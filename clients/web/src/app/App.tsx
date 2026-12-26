@@ -326,6 +326,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       controller.loadAttachmentPreviewUrl(attachmentId, variant, options),
     [controller],
   );
+  const handleLoadLiveVideoUrl = useCallback(
+    (attachmentId: string) => controller.loadLiveVideoUrl(attachmentId),
+    [controller],
+  );
+  const handleReleaseLiveVideoUrl = useCallback(
+    (attachmentId: string) => controller.releaseLiveVideoUrl(attachmentId),
+    [controller],
+  );
   const handlePrefetchOriginal = useCallback(
     (attachmentId: string) => {
       void controller.prefetchAttachmentOriginal(attachmentId);
@@ -806,6 +814,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onRetryAttachment={handleRetryAttachment}
                   onRemoveAttachment={handleRemoveAttachment}
                   onLoadAttachmentUrl={handleLoadAttachmentUrl}
+                  onLoadLiveVideoUrl={handleLoadLiveVideoUrl}
+                  onReleaseLiveVideoUrl={handleReleaseLiveVideoUrl}
                   onPrefetchOriginal={handlePrefetchOriginal}
                   onEnqueueOriginal={handleEnqueueOriginal}
                   onRetryOriginal={handleRetryOriginal}

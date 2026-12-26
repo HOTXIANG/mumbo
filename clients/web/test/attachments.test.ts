@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  ALLOWED_LIVE_VIDEO_MIME_TYPES,
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
   DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
   EagerOriginalDownloadQueue,
   LiveKitWebVoiceTransport,
+  MAX_LIVE_VIDEO_BYTES,
+  MAX_LIVE_VIDEO_DURATION_MS,
   MumboAPIClient,
   MumboAPIError,
   buildAttachmentCacheKey,
@@ -20,9 +23,16 @@ import {
   formatAttachmentBytes,
   formatAttachmentDimensions,
   formatOriginalDownloadAriaLabel,
+  formatRetentionDuration,
+  getExpiredMediaCopy,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
+  isAttachmentExpiredError,
+  isHdrAttachment,
+  isLivePhotoAttachment,
   isValidAttachmentId,
   redactSecretsFromError,
+  resolveLivePhotoAudioPolicy,
   sanitizeOriginalDownloadError,
   sanitizeUploadFilename,
   selectCompressionPlan,
@@ -1156,6 +1166,523 @@ test("MumboWebClientController eagerly downloads originals on history load & rec
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(controller.getAttachmentCacheStats().entries, 0);
     assert.deepEqual(controller.getState().originalDownloadStatesById, {});
+  } finally {
+    controller.dispose();
+  }
+});
+
+// MARK: - HDR, Live Photo & Expired-Media UX (#593)
+
+test("HDR & Live Photo helpers, MIME allowlist, audio policy, and localized expired copy", () => {
+  assert.deepEqual(ALLOWED_LIVE_VIDEO_MIME_TYPES, ["video/mp4", "video/quicktime"]);
+  assert.equal(MAX_LIVE_VIDEO_BYTES, 15 * 1024 * 1024);
+  assert.equal(MAX_LIVE_VIDEO_DURATION_MS, 6000);
+
+  assert.equal(isAllowedLiveVideoMimeType("video/mp4"), true);
+  assert.equal(isAllowedLiveVideoMimeType("VIDEO/QUICKTIME; codecs=avc1"), true);
+  assert.equal(isAllowedLiveVideoMimeType("image/svg+xml"), false);
+  assert.equal(isAllowedLiveVideoMimeType("text/html"), false);
+  assert.equal(isAllowedLiveVideoMimeType("image/jpeg"), false);
+  assert.equal(isAllowedLiveVideoMimeType("application/octet-stream"), false);
+
+  const legacy = makeAttachment(ATT_1);
+  assert.equal(isHdrAttachment(legacy), false);
+  assert.equal(isLivePhotoAttachment(legacy), false);
+
+  const hdrLive: Attachment = {
+    ...legacy,
+    is_hdr: true,
+    hdr_format: "gain_map_jpeg",
+    media_kind: "live_photo",
+    live_video_mime_type: "video/quicktime",
+    live_video_size_bytes: 2_500_000,
+    live_video_etag: '"lv-etag"',
+    live_video_duration_ms: 2800,
+    live_video_url: `/api/v1/attachments/${ATT_1}?variant=live_video`,
+  };
+  assert.equal(isHdrAttachment(hdrLive), true);
+  assert.equal(isLivePhotoAttachment(hdrLive), true);
+
+  // Encrypted attachments fail closed for HDR/Live Photo rendering.
+  const encrypted: Attachment = {
+    ...hdrLive,
+    encrypted: true,
+    live_video_mime_type: "application/octet-stream",
+  };
+  assert.equal(isHdrAttachment(encrypted), false);
+  assert.equal(isLivePhotoAttachment(encrypted), false);
+
+  // Audio policy: default muted on voice call, deafened, or hover; explicit override works.
+  assert.deepEqual(
+    resolveLivePhotoAudioPolicy({ isVoiceCallActive: true, isDeafened: false }),
+    { defaultMuted: true, effectiveMuted: true },
+  );
+  assert.deepEqual(
+    resolveLivePhotoAudioPolicy({ isVoiceCallActive: false, isDeafened: true }),
+    { defaultMuted: true, effectiveMuted: true },
+  );
+  assert.deepEqual(
+    resolveLivePhotoAudioPolicy({ isVoiceCallActive: false, isDeafened: false, isHoverTriggered: true }),
+    { defaultMuted: true, effectiveMuted: true },
+  );
+  assert.deepEqual(
+    resolveLivePhotoAudioPolicy({
+      isVoiceCallActive: true,
+      isDeafened: true,
+      hasExplicitUserUnmute: true,
+    }),
+    { defaultMuted: true, effectiveMuted: false },
+  );
+  assert.deepEqual(
+    resolveLivePhotoAudioPolicy({
+      isVoiceCallActive: false,
+      isDeafened: false,
+      hasExplicitUserMute: true,
+    }),
+    { defaultMuted: false, effectiveMuted: true },
+  );
+
+  // Expired error detection & localized copy.
+  assert.equal(isAttachmentExpiredError(new MumboAPIError(410, "attachment_expired", "gone")), true);
+  assert.equal(isAttachmentExpiredError({ statusCode: 410 }), true);
+  assert.equal(isAttachmentExpiredError({ code: "attachment_expired" }), true);
+  assert.equal(isAttachmentExpiredError(new MumboAPIError(404, "not_found", "nope")), false);
+  assert.equal(sanitizeOriginalDownloadError(new MumboAPIError(410, "attachment_expired", "gone")), "Media expired");
+
+  assert.equal(formatRetentionDuration(604_800, "en"), "Retention: 7d");
+  assert.equal(formatRetentionDuration(604_800, "zh-Hans"), "保留期：7 天");
+  assert.equal(formatRetentionDuration(7200, "en"), "Retention: 2h");
+  assert.equal(formatRetentionDuration(null, "en"), null);
+  assert.equal(getExpiredMediaCopy("en").title, "Media expired");
+  assert.equal(getExpiredMediaCopy("zh-CN").title, "图片已过期");
+});
+
+test("ServerInfo decodes optional retention_policy and remains backward-compatible", async () => {
+  let payload: unknown = {
+    name: "Mumbo",
+    version: "1.0.0",
+    protocol_version: "1",
+    root_channel_id: "root",
+    channel_count: 1,
+    retention_policy: {
+      message_retention_seconds: 2_592_000,
+      attachment_retention_seconds: 604_800,
+      max_retention_seconds: 7_776_000,
+    },
+  };
+  const api = new MumboAPIClient("https://mumbo.test", async () => {
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+
+  const withPolicy = await api.getServerInfo();
+  assert.deepEqual(withPolicy.retention_policy, {
+    message_retention_seconds: 2_592_000,
+    attachment_retention_seconds: 604_800,
+    max_retention_seconds: 7_776_000,
+  });
+
+  payload = {
+    name: "Mumbo Legacy",
+    version: "0.9.0",
+    protocol_version: "1",
+    root_channel_id: "root",
+    channel_count: 1,
+  };
+  const legacy = await api.getServerInfo();
+  assert.equal(legacy.retention_policy, undefined);
+});
+
+test("downloadAttachment supports variant=live_video with Range/206, MIME allowlist, and 410 redaction", async () => {
+  const secretJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.secretSigXYZ";
+  const seenRequests: Array<{ url: string; headers: Headers; cache?: RequestCache }> = [];
+  let responder: () => Response = () =>
+    new Response(new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]), {
+      status: 206,
+      headers: {
+        "Content-Type": "video/mp4",
+        "Content-Range": "bytes 0-7/1024",
+        ETag: '"live-1"',
+      },
+    });
+
+  const api = new MumboAPIClient("https://mumbo.test", async (input, init) => {
+    seenRequests.push({
+      url: String(input),
+      headers: new Headers(init?.headers),
+      cache: init?.cache,
+    });
+    return responder();
+  });
+
+  // Valid 206 Partial Content Range response.
+  const partial = await api.downloadAttachment(ATT_1, {
+    token: secretJwt,
+    variant: "live_video",
+    range: "bytes=0-7",
+  });
+  assert.equal(partial.status, "ok");
+  assert.equal(partial.variant, "live_video");
+  assert.equal(partial.isPartial, true);
+  assert.equal(partial.contentRange, "bytes 0-7/1024");
+  assert.equal(partial.mimeType, "video/mp4");
+  assert.equal(seenRequests[0].url, `https://mumbo.test/api/v1/attachments/${ATT_1}?variant=live_video`);
+  assert.equal(seenRequests[0].headers.get("Authorization"), `Bearer ${secretJwt}`);
+  assert.equal(seenRequests[0].headers.get("Range"), "bytes=0-7");
+  assert.equal(seenRequests[0].cache, "no-store");
+  assert.equal(seenRequests[0].url.includes(secretJwt), false);
+
+  // Reject unsafe MIME types strictly for live_video.
+  for (const badMime of ["image/svg+xml", "text/html", "application/octet-stream"]) {
+    responder = () =>
+      new Response("<svg/>", {
+        status: 200,
+        headers: { "Content-Type": badMime },
+      });
+    await assert.rejects(
+      () => api.downloadAttachment(ATT_1, { token: secretJwt, variant: "live_video" }),
+      (err: unknown) => err instanceof MumboAPIError && err.status === 415 && err.code === "unsupported_media_type",
+    );
+  }
+
+  // 410 Gone redacts leaked bearer JWT.
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          code: "attachment_expired",
+          message: `Expired for Bearer ${secretJwt}`,
+        },
+      }),
+      { status: 410, headers: { "Content-Type": "application/json" } },
+    );
+  await assert.rejects(
+    () => api.downloadAttachment(ATT_1, { token: secretJwt, variant: "live_video" }),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.status, 410);
+      assert.equal(err.code, "attachment_expired");
+      assert.equal(isAttachmentExpiredError(err), true);
+      assert.equal(err.message.includes(secretJwt), false);
+      assert.ok(err.message.includes("[REDACTED]"));
+      return true;
+    },
+  );
+});
+
+test("uploadAttachmentLiveVideo validates ID, MIME, 15 MiB cap, and sends bearer PUT", async () => {
+  const secretJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.liveUploadSig";
+  let capturedMethod = "";
+  let capturedUrl = "";
+  let capturedAuth = "";
+  let capturedType = "";
+
+  const api = new MumboAPIClient("https://mumbo.test", async (input, init) => {
+    capturedMethod = init?.method ?? "";
+    capturedUrl = String(input);
+    const headers = new Headers(init?.headers);
+    capturedAuth = headers.get("Authorization") ?? "";
+    capturedType = headers.get("Content-Type") ?? "";
+    return new Response(
+      JSON.stringify({
+        ...makeAttachment(ATT_1),
+        media_kind: "live_photo",
+        live_video_mime_type: "video/quicktime",
+        live_video_size_bytes: 16,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  });
+
+  const movBlob = new Blob([new Uint8Array(16)], { type: "video/quicktime" });
+  const updated = await api.uploadAttachmentLiveVideo({
+    attachmentId: ATT_1,
+    file: movBlob,
+    token: secretJwt,
+  });
+  assert.equal(capturedMethod, "PUT");
+  assert.equal(capturedUrl, `https://mumbo.test/api/v1/attachments/${ATT_1}/live-video`);
+  assert.equal(capturedAuth, `Bearer ${secretJwt}`);
+  assert.equal(capturedType, "video/quicktime");
+  assert.equal(updated.media_kind, "live_photo");
+
+  // Reject disallowed MIME type.
+  await assert.rejects(
+    () =>
+      api.uploadAttachmentLiveVideo({
+        attachmentId: ATT_1,
+        file: new Blob(["<svg/>"], { type: "image/svg+xml" }),
+        token: secretJwt,
+      }),
+    (err: unknown) => err instanceof MumboAPIError && err.status === 415,
+  );
+
+  // Reject oversized live video (> 15 MiB).
+  const oversized = { size: MAX_LIVE_VIDEO_BYTES + 1, type: "video/mp4" } as Blob;
+  await assert.rejects(
+    () =>
+      api.uploadAttachmentLiveVideo({
+        attachmentId: ATT_1,
+        file: oversized,
+        token: secretJwt,
+      }),
+    (err: unknown) => err instanceof MumboAPIError && err.status === 413,
+  );
+});
+
+test("BoundedAttachmentObjectUrlCache scopes live_video and revokes across all variants", () => {
+  const revoked: string[] = [];
+  const cache = new BoundedAttachmentObjectUrlCache({
+    maxBytes: 1024,
+    maxEntries: 8,
+    revokeObjectUrl: (url) => revoked.push(url),
+  });
+
+  cache.set(
+    { serverUrl: "https://a.test", identity: "alice", attachmentId: ATT_1, variant: "thumb" },
+    { objectUrl: "blob:thumb", byteLength: 10, mimeType: "image/jpeg" },
+  );
+  cache.set(
+    { serverUrl: "https://a.test", identity: "alice", attachmentId: ATT_1, variant: "original" },
+    { objectUrl: "blob:orig", byteLength: 20, mimeType: "image/jpeg" },
+  );
+  cache.set(
+    { serverUrl: "https://a.test", identity: "alice", attachmentId: ATT_1, variant: "live_video" },
+    { objectUrl: "blob:live-1", byteLength: 30, mimeType: "video/mp4" },
+  );
+  assert.equal(cache.getStats().entries, 3);
+
+  // Overwriting live_video revokes old URL only.
+  cache.set(
+    { serverUrl: "https://a.test", identity: "alice", attachmentId: ATT_1, variant: "live_video" },
+    { objectUrl: "blob:live-2", byteLength: 30, mimeType: "video/mp4" },
+  );
+  assert.deepEqual(revoked, ["blob:live-1"]);
+
+  // deleteAllVariants clears thumb + original + live_video.
+  const removed = cache.deleteAllVariants("https://a.test", "alice", ATT_1);
+  assert.equal(removed, 3);
+  assert.equal(cache.getStats().entries, 0);
+  assert.deepEqual(revoked, ["blob:live-1", "blob:orig", "blob:thumb", "blob:live-2"]);
+});
+
+test("EagerOriginalDownloadQueue treats 410 Gone as terminal expired state with no retry", async () => {
+  assert.deepEqual(evaluateQuickLookOpenGate({ status: "expired" }), { kind: "blocked_expired" });
+  assert.equal(
+    formatOriginalDownloadAriaLabel("Live Photo", { status: "expired" }, "en"),
+    "Live Photo. Media expired",
+  );
+  assert.equal(
+    formatOriginalDownloadAriaLabel("Live Photo", { status: "expired" }, "zh-Hans"),
+    "Live Photo. 图片已过期",
+  );
+
+  const queue = new EagerOriginalDownloadQueue({ maxConcurrent: 2 });
+  let attempts = 0;
+  queue.enqueue([ATT_1], async () => {
+    attempts += 1;
+    throw new MumboAPIError(410, "attachment_expired", "Attachment expired");
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(attempts, 1);
+  assert.deepEqual(queue.getState(ATT_1), { status: "expired" });
+
+  // Passive re-enqueue and manual retry must both be ignored for expired items.
+  queue.enqueue([ATT_1], async () => {
+    attempts += 1;
+    return "blob:should-not-happen";
+  });
+  queue.retry(ATT_1, async () => {
+    attempts += 1;
+    return "blob:should-not-happen";
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(attempts, 1);
+  assert.deepEqual(queue.getState(ATT_1), { status: "expired" });
+});
+
+test("Controller loads live_video, fails closed on E2EE, transitions 410 to expired without toast, and revokes on disconnect", async () => {
+  const revokedUrls: string[] = [];
+  let urlSeq = 1;
+  let expiredMode = false;
+
+  const mockRoom: LiveKitRoomLike = {
+    localParticipant: {
+      identity: "alice",
+      setMicrophoneEnabled: async () => undefined,
+    },
+    remoteParticipants: new Map(),
+    connect: async () => undefined,
+    disconnect: async () => undefined,
+    on: () => undefined,
+    off: () => undefined,
+    registerTextStreamHandler: () => undefined,
+    unregisterTextStreamHandler: () => undefined,
+    registerByteStreamHandler: () => undefined,
+    unregisterByteStreamHandler: () => undefined,
+  };
+  const factory: LiveKitRoomFactory = { createRoom: () => mockRoom };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const reqHeaders = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) {
+      return new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: "Mumbo Test",
+          version: "1.0.0",
+          protocol_version: "1",
+          root_channel_id: "root",
+          channel_count: 1,
+          retention_policy: {
+            message_retention_seconds: 2_592_000,
+            attachment_retention_seconds: 604_800,
+            max_retention_seconds: 7_776_000,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            {
+              id: "root",
+              parent_id: null,
+              name: "Lobby",
+              description: "",
+              position: 0,
+              max_users: 16,
+              room_name: "room-root",
+              created_at: "2026-12-25T00:00:00Z",
+            },
+            {
+              id: "secret",
+              parent_id: null,
+              name: "Secret",
+              description: "",
+              position: 1,
+              max_users: 16,
+              room_name: "room-secret",
+              e2ee_enabled: true,
+              created_at: "2026-12-25T00:00:00Z",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/v1/channels/root/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://livekit.test",
+          token: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig",
+          channel_id: "root",
+          room_name: "room-root",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T01:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/attachments/") && url.includes("variant=live_video")) {
+      if (expiredMode) {
+        return new Response(
+          JSON.stringify({ error: { code: "attachment_expired", message: "Expired" } }),
+          { status: 410, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (reqHeaders.get("Range")) {
+        return new Response(new Uint8Array([0, 0, 0, 24]), {
+          status: 206,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Range": "bytes 0-3/8",
+          },
+        });
+      }
+      return new Response(new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]), {
+        status: 200,
+        headers: { "Content-Type": "video/mp4", ETag: '"lv-1"' },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl: mockFetch,
+    createObjectUrl: () => `blob:live-${urlSeq++}`,
+    revokeObjectUrl: (url) => revokedUrls.push(url),
+  });
+
+  try {
+    controller.setServerUrl("http://127.0.0.1:8080");
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer(), true);
+    assert.equal(
+      controller.getState().serverInfo?.retention_policy?.attachment_retention_seconds,
+      604_800,
+    );
+    assert.equal(await controller.joinChannel("root"), true);
+
+    // Load & release live_video URL cleanly.
+    const liveUrl = await controller.loadLiveVideoUrl(ATT_1);
+    assert.equal(liveUrl, "blob:live-1");
+    controller.releaseLiveVideoUrl(ATT_1);
+    assert.ok(revokedUrls.includes("blob:live-1"));
+
+    // Load HTTP Range slice (206 Partial Content).
+    const slice = await controller.loadLiveVideoRange(ATT_1, "bytes=0-3");
+    assert.ok(slice);
+    assert.equal(slice.isPartial, true);
+    assert.equal(slice.contentRange, "bytes 0-3/8");
+    assert.equal(slice.data.byteLength, 4);
+
+    // Fail closed when selected channel has E2EE enabled.
+    controller.selectChannel("secret");
+    assert.equal(await controller.loadLiveVideoUrl(ATT_3), null);
+    assert.equal(await controller.loadLiveVideoRange(ATT_3, "bytes=0-3"), null);
+    controller.selectChannel("root");
+
+    // 410 Gone transitions state to terminal expired with zero error toasts.
+    const toastCountBefore = controller.getState().toasts.length;
+    expiredMode = true;
+    const expiredResult = await controller.loadLiveVideoUrl(ATT_2);
+    assert.equal(expiredResult, null);
+    assert.deepEqual(controller.getState().originalDownloadStatesById[ATT_2], {
+      status: "expired",
+    });
+    assert.equal(
+      controller.getState().toasts.slice(toastCountBefore).some((t) => t.tone === "error"),
+      false,
+    );
+
+    // Disconnect revokes cached URLs.
+    expiredMode = false;
+    const liveUrl2 = await controller.loadLiveVideoUrl(ATT_1);
+    assert.equal(liveUrl2, "blob:live-2");
+    await controller.disconnectServer();
+    assert.ok(revokedUrls.includes("blob:live-2"));
   } finally {
     controller.dispose();
   }

@@ -113,6 +113,8 @@ interface ChatPaneProps {
     variant: AttachmentVariant,
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
+  onLoadLiveVideoUrl?: (attachmentId: string) => Promise<string | null>;
+  onReleaseLiveVideoUrl?: (attachmentId: string) => void;
   onPrefetchOriginal?: (attachmentId: string) => void;
   onEnqueueOriginal?: (attachmentId: string) => void;
   onRetryOriginal?: (attachmentId: string) => void;
@@ -235,6 +237,8 @@ export function ChatPane({
   onRetryAttachment,
   onRemoveAttachment,
   onLoadAttachmentUrl,
+  onLoadLiveVideoUrl,
+  onReleaseLiveVideoUrl,
   onPrefetchOriginal,
   onEnqueueOriginal,
   onRetryOriginal,
@@ -1340,7 +1344,19 @@ export function ChatPane({
                               originalDownloadStatesById={state.originalDownloadStatesById}
                               cacheEpoch={state.attachmentCacheEpoch}
                               isSelf={group.isSelf}
+                              retentionSeconds={
+                                state.serverInfo?.retention_policy?.attachment_retention_seconds ??
+                                null
+                              }
+                              isVoiceCallActive={
+                                state.connectionState.status === "connected" ||
+                                state.joinedChannelId !== null
+                              }
+                              isDeafened={state.isDeafened}
+                              locale={locale}
                               onLoadAttachmentUrl={onLoadAttachmentUrl}
+                              onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+                              onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
                               onPrefetchOriginal={onPrefetchOriginal}
                               onEnqueueOriginal={onEnqueueOriginal}
                               onRetryOriginal={onRetryOriginal}
@@ -2022,11 +2038,22 @@ export function ChatPane({
           attachmentIds={galleryState.attachmentIds}
           initialIndex={galleryState.initialIndex}
           metadataById={state.attachmentsById}
+          originalDownloadStatesById={state.originalDownloadStatesById}
+          retentionSeconds={
+            state.serverInfo?.retention_policy?.attachment_retention_seconds ?? null
+          }
+          isVoiceCallActive={
+            state.connectionState.status === "connected" || state.joinedChannelId !== null
+          }
+          isDeafened={state.isDeafened}
+          locale={locale}
           originRect={galleryState.originRect}
           onRequestRestoreFocus={handleRestoreGalleryFocus}
           getCachedAttachmentUrl={getCachedAttachmentUrl}
           getPrefetchedDimensions={getPrefetchedDimensions}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
+          onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+          onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
           onDownloadAttachment={onDownloadAttachment}
           onNotify={onNotify}
           onClose={handleCloseGallery}
