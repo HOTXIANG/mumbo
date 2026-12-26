@@ -2,7 +2,9 @@ export type AdminRole = "viewer" | "moderator" | "admin";
 
 export type AdminAuthMethod = "session" | "bearer";
 
-export type AdminConfigSource = "default" | "env" | "file";
+export type AdminConfigSource = "default" | "env" | "file" | "persisted" | "admin" | "runtime";
+
+export type RetentionPolicySource = "default" | "env" | "persisted" | "admin" | "runtime";
 
 export type HealthStatus = "ok" | "degraded" | "not_ready" | "not_configured";
 
@@ -76,6 +78,11 @@ export interface AdminConfigResponse {
   attachment_s3_path_style?: AdminConfigField<boolean>;
   attachment_s3_access_key_id?: AdminSecretField;
   attachment_s3_secret_access_key?: AdminSecretField;
+  message_retention_ttl_seconds?: AdminConfigField<number>;
+  attachment_retention_ttl_seconds?: AdminConfigField<number>;
+  retention_max_ttl_seconds?: AdminConfigField<number>;
+  message_cleanup_interval_seconds?: AdminConfigField<number>;
+  attachment_cleanup_interval_seconds?: AdminConfigField<number>;
 }
 
 export interface ComponentHealth {
@@ -925,4 +932,29 @@ export interface AdminDeleteAttachmentRequest {
 export interface AdminDeleteAttachmentResponse {
   id: string;
   deleted: boolean;
+}
+
+export interface AdminRetentionSweepStats {
+  purged_messages: number;
+  purged_attachments: number;
+  freed_bytes: number;
+  swept_at: string;
+}
+
+export interface AdminRetentionPolicyResponse {
+  message_retention_seconds: number;
+  attachment_retention_seconds: number;
+  min_retention_seconds: number;
+  max_retention_seconds: number;
+  message_cleanup_interval_seconds: number;
+  attachment_cleanup_interval_seconds: number;
+  source: RetentionPolicySource;
+  updated_at?: string;
+  updated_by?: string;
+  last_sweep: AdminRetentionSweepStats | null;
+}
+
+export interface AdminUpdateRetentionPolicyRequest {
+  message_retention_seconds?: number;
+  attachment_retention_seconds?: number;
 }

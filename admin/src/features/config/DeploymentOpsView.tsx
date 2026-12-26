@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import type { OpsAPIClient } from "../../api/client.ts";
 import type { AdminOverviewResponse, AdminRole } from "../../api/types.ts";
 import { AttachmentOpsCard } from "../attachments/AttachmentOpsCard.tsx";
+import { RetentionPolicyCard } from "../attachments/RetentionPolicyCard.tsx";
 import type { Locale } from "../../i18n/messages.ts";
 import { t } from "../../i18n/messages.ts";
 
@@ -72,6 +73,7 @@ export function DeploymentOpsView({ client, role, overview, locale }: Deployment
   return (
     <div class="ops-stack">
       <AttachmentOpsCard client={client} role={role} locale={locale} />
+      <RetentionPolicyCard client={client} role={role} locale={locale} />
 
       <div class="callout callout-info" role="note">
         <span>{t(locale, "ops.placeholderNote")}</span>

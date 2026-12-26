@@ -121,7 +121,12 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
     config.attachment_s3_endpoint ||
     config.attachment_s3_path_style ||
     config.attachment_s3_access_key_id ||
-    config.attachment_s3_secret_access_key
+    config.attachment_s3_secret_access_key ||
+    config.message_retention_ttl_seconds ||
+    config.attachment_retention_ttl_seconds ||
+    config.retention_max_ttl_seconds ||
+    config.message_cleanup_interval_seconds ||
+    config.attachment_cleanup_interval_seconds
       ? [
           {
             titleKey: "config.group.attachments" as Parameters<typeof t>[1],
@@ -149,6 +154,21 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
                 : []),
               ...(config.attachment_s3_secret_access_key
                 ? [{ kind: "secret" as const, key: "attachment_s3_secret_access_key", field: config.attachment_s3_secret_access_key }]
+                : []),
+              ...(config.message_retention_ttl_seconds
+                ? [{ kind: "value" as const, key: "message_retention_ttl_seconds", field: config.message_retention_ttl_seconds }]
+                : []),
+              ...(config.attachment_retention_ttl_seconds
+                ? [{ kind: "value" as const, key: "attachment_retention_ttl_seconds", field: config.attachment_retention_ttl_seconds }]
+                : []),
+              ...(config.retention_max_ttl_seconds
+                ? [{ kind: "value" as const, key: "retention_max_ttl_seconds", field: config.retention_max_ttl_seconds }]
+                : []),
+              ...(config.message_cleanup_interval_seconds
+                ? [{ kind: "value" as const, key: "message_cleanup_interval_seconds", field: config.message_cleanup_interval_seconds }]
+                : []),
+              ...(config.attachment_cleanup_interval_seconds
+                ? [{ kind: "value" as const, key: "attachment_cleanup_interval_seconds", field: config.attachment_cleanup_interval_seconds }]
                 : []),
             ],
           },
