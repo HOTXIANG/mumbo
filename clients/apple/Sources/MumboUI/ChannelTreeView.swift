@@ -169,6 +169,7 @@ public struct ChannelTreeView: View {
     /// Retained for source compatibility only; ignored for rendering because the canonical
     /// sidebar RTT readout lives in `MumboWorkspaceView.sidebarFooter`.
     public let serverLatencyTier: MumboLatencyTier
+    public let audioTelemetry: MumboAudioTelemetryStore?
     public let avatarServerKey: String
     public let avatarIdentity: String
     public let sessionScopeGeneration: UInt64
@@ -247,6 +248,7 @@ public struct ChannelTreeView: View {
         isPriorityDuckingEnabled: Bool = true,
         serverLatencyMs: Int? = nil,
         serverLatencyTier: MumboLatencyTier = .unreachable,
+        audioTelemetry: MumboAudioTelemetryStore? = nil,
         avatarServerKey: String = "",
         avatarIdentity: String = "",
         sessionScopeGeneration: UInt64 = 0,
@@ -319,6 +321,7 @@ public struct ChannelTreeView: View {
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.serverLatencyMs = serverLatencyMs
         self.serverLatencyTier = serverLatencyTier
+        self.audioTelemetry = audioTelemetry
         self.avatarServerKey = avatarServerKey
         self.avatarIdentity = avatarIdentity
         self.sessionScopeGeneration = sessionScopeGeneration
@@ -565,6 +568,7 @@ public struct ChannelTreeView: View {
                                 onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                                 isParticipantIgnored: isParticipantIgnored,
                                 isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                                audioTelemetry: audioTelemetry,
                                 avatarServerKey: avatarServerKey,
                                 avatarIdentity: avatarIdentity,
                                 sessionScopeGeneration: sessionScopeGeneration,
@@ -681,6 +685,7 @@ public struct ChannelTreeView: View {
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                             isParticipantIgnored: isParticipantIgnored,
                             isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                            audioTelemetry: audioTelemetry,
                             avatarServerKey: avatarServerKey,
                             avatarIdentity: avatarIdentity,
                             sessionScopeGeneration: sessionScopeGeneration,
@@ -837,6 +842,7 @@ private struct ChannelRowView: View {
     let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     let isParticipantIgnored: ((String) -> Bool)?
     let isPriorityDuckingEnabled: Bool
+    let audioTelemetry: MumboAudioTelemetryStore?
     let avatarServerKey: String
     let avatarIdentity: String
     let sessionScopeGeneration: UInt64
@@ -880,12 +886,6 @@ private struct ChannelRowView: View {
                 Text(node.channel.name)
                     .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
                     .foregroundStyle(isActive ? .green : (isSwitchingTarget ? Color.accentColor : .primary))
-                    .shadow(
-                        color: isActive ? .green.opacity(0.35) : .clear,
-                        radius: isActive ? 1.2 : 0,
-                        x: 0,
-                        y: 0
-                    )
                     .lineLimit(1)
 
                 Spacer()
@@ -1122,6 +1122,7 @@ private struct ChannelRowView: View {
                             }
                         }
                     ),
+                    audioTelemetry: audioTelemetry,
                     avatarServerKey: avatarServerKey,
                     avatarIdentity: avatarIdentity,
                     sessionScopeGeneration: sessionScopeGeneration,
@@ -1197,6 +1198,7 @@ private struct UserRowView: View {
     let depth: Int
     let socialPreference: ParticipantSocialPreference
     @Binding var activePopoverKind: UserRowPopoverKind?
+    let audioTelemetry: MumboAudioTelemetryStore?
     let avatarServerKey: String
     let avatarIdentity: String
     let sessionScopeGeneration: UInt64
@@ -1289,21 +1291,33 @@ private struct UserRowView: View {
         HStack(spacing: 6) {
             Spacer().frame(width: indentWidth)
 
-            TalkingAvatarView(
-                userID: participant.id,
-                displayName: participant.displayName,
-                isTalking: participant.effectiveIsTalking,
-                serverKey: avatarServerKey,
-                identity: avatarIdentity,
-                sessionScopeGeneration: sessionScopeGeneration,
-                avatarVersionKey: avatarVersionKey,
-                loadAvatar: onLoadUserAvatar
-            )
+            if let audioTelemetry {
+                LiveTalkingAvatarRowView(
+                    audioTelemetry: audioTelemetry,
+                    participant: participant,
+                    serverKey: avatarServerKey,
+                    identity: avatarIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionKey: avatarVersionKey,
+                    loadAvatar: onLoadUserAvatar
+                )
+            } else {
+                TalkingAvatarView(
+                    userID: participant.id,
+                    displayName: participant.displayName,
+                    isTalking: participant.effectiveIsTalking,
+                    serverKey: avatarServerKey,
+                    identity: avatarIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionKey: avatarVersionKey,
+                    loadAvatar: onLoadUserAvatar
+                )
+                .equatable()
+            }
 
             Text(displayLabel)
                 .font(.system(size: MumboChannelMetrics.fontSize, weight: participant.effectiveIsTalking ? .semibold : .medium))
                 .foregroundStyle(nameForegroundColor)
-                .shadow(radius: participant.isSelf ? 1 : 0)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -1710,7 +1724,50 @@ private struct ConditionalParticipantDragModifier: ViewModifier {
     }
 }
 
-private struct TalkingAvatarView: View {
+private struct LiveTalkingAvatarRowView: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let participant: MumboParticipant
+    let serverKey: String
+    let identity: String
+    let sessionScopeGeneration: UInt64
+    let avatarVersionKey: String?
+    let loadAvatar: ((String, String?) async throws -> Data?)?
+
+    private var isTalking: Bool {
+        let canSpeak = !participant.isLocalMuted
+            && !participant.isMuted
+            && !participant.isDeafened
+            && !participant.isServerMuted
+            && !participant.isServerDeafened
+        return canSpeak && (participant.talkingState == .talking || audioTelemetry.isSpeaking(participant.id))
+    }
+
+    var body: some View {
+        TalkingAvatarView(
+            userID: participant.id,
+            displayName: participant.displayName,
+            isTalking: isTalking,
+            serverKey: serverKey,
+            identity: identity,
+            sessionScopeGeneration: sessionScopeGeneration,
+            avatarVersionKey: avatarVersionKey,
+            loadAvatar: loadAvatar
+        )
+        .equatable()
+    }
+}
+
+private struct TalkingAvatarView: View, Equatable {
+    static func == (lhs: TalkingAvatarView, rhs: TalkingAvatarView) -> Bool {
+        lhs.userID == rhs.userID
+            && lhs.displayName == rhs.displayName
+            && lhs.isTalking == rhs.isTalking
+            && lhs.serverKey == rhs.serverKey
+            && lhs.identity == rhs.identity
+            && lhs.sessionScopeGeneration == rhs.sessionScopeGeneration
+            && lhs.avatarVersionKey == rhs.avatarVersionKey
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let userID: String
     let displayName: String
@@ -2338,3 +2395,56 @@ private struct MacChannelScrollBarSuppressor: NSViewRepresentable {
     }
 }
 #endif
+
+extension ChannelRowView: Equatable {
+    static func == (lhs: ChannelRowView, rhs: ChannelRowView) -> Bool {
+        lhs.node == rhs.node
+            && lhs.depth == rhs.depth
+            && lhs.isActive == rhs.isActive
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isMoveTarget == rhs.isMoveTarget
+            && lhs.isSwitchingTarget == rhs.isSwitchingTarget
+            && lhs.switchProgress == rhs.switchProgress
+            && lhs.isCollapsed == rhs.isCollapsed
+            && lhs.isPinned == rhs.isPinned
+            && lhs.isHidden == rhs.isHidden
+            && lhs.isRoot == rhs.isRoot
+            && lhs.participants == rhs.participants
+            && lhs.deletable == rhs.deletable
+            && lhs.activeUserPopover == rhs.activeUserPopover
+            && lhs.canManageACL == rhs.canManageACL
+            && lhs.canModerate == rhs.canModerate
+            && lhs.isDragEnabled == rhs.isDragEnabled
+            && lhs.socialPreferences == rhs.socialPreferences
+            && lhs.unreadCount == rhs.unreadCount
+            && lhs.unreadMentionCount == rhs.unreadMentionCount
+            && lhs.liveStreamCount == rhs.liveStreamCount
+            && lhs.isPriorityDuckingEnabled == rhs.isPriorityDuckingEnabled
+            && lhs.audioTelemetry === rhs.audioTelemetry
+            && lhs.avatarServerKey == rhs.avatarServerKey
+            && lhs.avatarIdentity == rhs.avatarIdentity
+            && lhs.sessionScopeGeneration == rhs.sessionScopeGeneration
+            && lhs.userProfilesByID == rhs.userProfilesByID
+            && lhs.avatarVersionsByID == rhs.avatarVersionsByID
+    }
+}
+
+extension UserRowView: Equatable {
+    static func == (lhs: UserRowView, rhs: UserRowView) -> Bool {
+        lhs.participant == rhs.participant
+            && lhs.depth == rhs.depth
+            && lhs.socialPreference == rhs.socialPreference
+            && lhs.activePopoverKind == rhs.activePopoverKind
+            && lhs.audioTelemetry === rhs.audioTelemetry
+            && lhs.avatarServerKey == rhs.avatarServerKey
+            && lhs.avatarIdentity == rhs.avatarIdentity
+            && lhs.sessionScopeGeneration == rhs.sessionScopeGeneration
+            && lhs.userProfile == rhs.userProfile
+            && lhs.avatarVersionKey == rhs.avatarVersionKey
+            && lhs.canModerate == rhs.canModerate
+            && lhs.canMove == rhs.canMove
+            && lhs.isDragEnabled == rhs.isDragEnabled
+            && lhs.isIgnored == rhs.isIgnored
+            && lhs.isPriorityDuckingEnabled == rhs.isPriorityDuckingEnabled
+    }
+}

@@ -575,6 +575,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     private var activeEagerEntries: [String: ActiveEagerEntry] = [:]
     private var stateObservers: [UUID: (MumboOriginalDownloadStateChange) -> Void] = [:]
     private var terminationObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     public init(
         baseDirectory: URL? = nil,
@@ -617,17 +618,39 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             }
             #endif
         }
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
+        #endif
     }
 
     deinit {
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
         }
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
         if cleanupOnDeinit {
             clearAll()
         } else {
             cancelAllInFlightTasks()
         }
+    }
+
+    /// Trims in-memory decoded images on memory pressure while preserving the
+    /// temp-disk cache directory so visible media can reload without refetching.
+    public func handleMemoryWarning() {
+        lock.lock()
+        memoryEntries.removeAll(keepingCapacity: false)
+        memoryOrder.removeAll(keepingCapacity: false)
+        currentMemoryBytes = 0
+        lock.unlock()
     }
 
     // MARK: - Diagnostics / Snapshots
@@ -1799,11 +1822,38 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
 /// vertical scroll jumping or scrollbar length oscillation.
 @MainActor
 public final class MumboAttachmentDimensionCache {
+    public static let defaultMaxEntries = 512
     public static let shared = MumboAttachmentDimensionCache()
 
-    private var dimensions: [String: CGSize] = [:]
+    private var cache: MumboBoundedLRUCache<String, CGSize>
+    private var memoryWarningObserver: NSObjectProtocol?
 
-    public init() {}
+    public var capacity: Int { cache.capacity }
+    public var count: Int { cache.count }
+    public var hits: Int { cache.hits }
+    public var misses: Int { cache.misses }
+    public var evictions: Int { cache.evictions }
+
+    public init(maxEntries: Int = MumboAttachmentDimensionCache.defaultMaxEntries) {
+        self.cache = MumboBoundedLRUCache(capacity: maxEntries)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
 
     public func record(_ size: CGSize, for attachmentID: String) {
         guard !attachmentID.isEmpty,
@@ -1811,14 +1861,18 @@ public final class MumboAttachmentDimensionCache {
               size.width > 0, size.height > 0 else {
             return
         }
-        dimensions[attachmentID] = size
+        cache.setValue(size, for: attachmentID)
     }
 
     public func size(for attachmentID: String) -> CGSize? {
-        dimensions[attachmentID]
+        cache.value(for: attachmentID)
+    }
+
+    public func handleMemoryWarning() {
+        cache.removeAll()
     }
 
     public func clearAll() {
-        dimensions.removeAll()
+        cache.removeAll()
     }
 }

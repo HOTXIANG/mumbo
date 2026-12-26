@@ -250,6 +250,7 @@ public struct PreferencesView: View {
                     }
                 }
                 .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
+                .scrollDismissesKeyboard(.interactively)
                 .navigationTitle(l10n("Preferences"))
                 .navigationDestination(for: MumboPreferencesTab.self) { tab in
                     iosTabDestination(for: tab)
@@ -557,23 +558,12 @@ public struct PreferencesView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    AudioBarView(
-                        level: store.localInputMonitorLevel,
-                        lower: preferences.vadLowerThreshold,
-                        upper: preferences.vadUpperThreshold,
-                        height: 20
-                    )
-                    HStack {
-                        Text(microphoneMeterStatusLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localInputMonitorLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localInputMonitorLevel) * 100).rounded()))%)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                PreferencesLiveInputMeterRow(
+                    audioTelemetry: store.audioTelemetry,
+                    lower: preferences.vadLowerThreshold,
+                    upper: preferences.vadUpperThreshold,
+                    statusLabel: microphoneMeterStatusLabel
+                )
                 HStack {
                     Text("Input Mic Gain")
                         .font(.caption)
@@ -1799,3 +1789,30 @@ private struct PTTPermissionGuidanceBanner: View {
     }
 }
 #endif
+
+private struct PreferencesLiveInputMeterRow: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let lower: Double
+    let upper: Double
+    let statusLabel: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AudioBarView(
+                level: audioTelemetry.localInputMonitorLevel,
+                lower: lower,
+                upper: upper,
+                height: 20
+            )
+            HStack {
+                Text(statusLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: audioTelemetry.localInputMonitorLevel, showInfinityAtFloor: true)) (\(Int((Double(audioTelemetry.localInputMonitorLevel) * 100).rounded()))%)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}

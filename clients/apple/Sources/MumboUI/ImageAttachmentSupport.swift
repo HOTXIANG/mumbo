@@ -1232,6 +1232,109 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
 
 // MARK: - Restricted Markdown Message Body (Zero WKWebView / Zero Raw HTML)
 
+/// Bounded LRU cache for parsed restricted-Markdown and mention-styled `AttributedString`
+/// blocks so scrolling past unchanged chat bubbles skips regex/mention re-parsing.
+@MainActor
+public final class MumboRestrictedMessageBodyCache {
+    public static let defaultMaxEntries = 256
+    public static let shared = MumboRestrictedMessageBodyCache()
+
+    public struct CacheKey: Hashable, Sendable {
+        public let text: String
+        public let isMarkdown: Bool
+        public let isOutgoing: Bool
+        public let isDarkScheme: Bool
+        public let mentionIdentities: [String]
+        public let mentionAll: Bool
+        public let localIdentity: String?
+        public let mentionDisplayNames: [String: String]
+        public let isDirectMessage: Bool
+        public let allDisplayLabel: String
+
+        public init(
+            text: String,
+            isMarkdown: Bool,
+            isOutgoing: Bool,
+            isDarkScheme: Bool,
+            mentionIdentities: [String],
+            mentionAll: Bool,
+            localIdentity: String?,
+            mentionDisplayNames: [String: String],
+            isDirectMessage: Bool,
+            allDisplayLabel: String
+        ) {
+            self.text = text
+            self.isMarkdown = isMarkdown
+            self.isOutgoing = isOutgoing
+            self.isDarkScheme = isDarkScheme
+            self.mentionIdentities = mentionIdentities
+            self.mentionAll = mentionAll
+            self.localIdentity = localIdentity
+            self.mentionDisplayNames = mentionDisplayNames
+            self.isDirectMessage = isDirectMessage
+            self.allDisplayLabel = allDisplayLabel
+        }
+    }
+
+    public enum CachedBlock: Equatable {
+        case heading(level: Int, attributed: AttributedString)
+        case bullet(attributed: AttributedString)
+        case quote(attributed: AttributedString)
+        case paragraph(attributed: AttributedString)
+    }
+
+    private var cache: MumboBoundedLRUCache<CacheKey, [CachedBlock]>
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    public var capacity: Int { cache.capacity }
+    public var count: Int { cache.count }
+    public var hits: Int { cache.hits }
+    public var misses: Int { cache.misses }
+    public var evictions: Int { cache.evictions }
+
+    public init(maxEntries: Int = MumboRestrictedMessageBodyCache.defaultMaxEntries) {
+        self.cache = MumboBoundedLRUCache(capacity: maxEntries)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    public func blocks(
+        for key: CacheKey,
+        colorScheme: ColorScheme,
+        builder: () -> [CachedBlock]
+    ) -> [CachedBlock] {
+        if let cached = cache.value(for: key) {
+            return cached
+        }
+        let built = builder()
+        cache.setValue(built, for: key)
+        return built
+    }
+
+    public func handleMemoryWarning() {
+        cache.removeAll()
+    }
+
+    public func clearAll() {
+        cache.removeAll()
+    }
+}
+
 /// Renders chat message text natively using `AttributedString` via `MumboRestrictedMarkdown`.
 /// Supports safe auto-links (`http`, `https`, `mailto`, `mumbo`) while leaving raw HTML
 /// tags as literal escaped text and rejecting dangerous URL schemes.
@@ -1404,41 +1507,74 @@ public struct RestrictedMessageBodyView: View {
             onTapMention: onTapMention
         )
         #else
+        let cacheKey = MumboRestrictedMessageBodyCache.CacheKey(
+            text: text,
+            isMarkdown: isMarkdown,
+            isOutgoing: isOutgoing,
+            isDarkScheme: colorScheme == .dark,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            localIdentity: localIdentity,
+            mentionDisplayNames: mentionDisplayNames,
+            isDirectMessage: isDirectMessage,
+            allDisplayLabel: MumboMentionUIStyle.localizedAllTokenLabel
+        )
+        let cachedBlocks = MumboRestrictedMessageBodyCache.shared.blocks(
+            for: cacheKey,
+            colorScheme: colorScheme
+        ) {
+            if isMarkdown {
+                return MumboRestrictedMarkdown.parse(text, detectAutoLinks: true).map { block in
+                    switch block {
+                    case let .heading(level, runs):
+                        return .heading(level: level, attributed: styledText(for: runs))
+                    case let .bullet(runs):
+                        return .bullet(attributed: styledText(for: runs))
+                    case let .quote(runs):
+                        return .quote(attributed: styledText(for: runs))
+                    case let .paragraph(runs):
+                        return .paragraph(attributed: styledText(for: runs))
+                    }
+                }
+            } else {
+                let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
+                return [.paragraph(attributed: styledText(for: runs))]
+            }
+        }
         Group {
             if isMarkdown {
-                let blocks = MumboRestrictedMarkdown.parse(text, detectAutoLinks: true)
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    ForEach(Array(cachedBlocks.enumerated()), id: \.offset) { _, block in
                         switch block {
-                        case let .heading(level, runs):
-                            Text(styledText(for: runs))
+                        case let .heading(level, attributed):
+                            Text(attributed)
                                 .font(level == 1 ? .headline : .subheadline.weight(.semibold))
                                 .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .tint(isOutgoing ? Color.white : Color.accentColor)
                                 .textSelection(.enabled)
-                        case let .bullet(runs):
+                        case let .bullet(attributed):
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("•")
                                     .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
-                                Text(styledText(for: runs))
+                                Text(attributed)
                                     .font(.body)
                                     .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                     .tint(isOutgoing ? Color.white : Color.accentColor)
                                     .textSelection(.enabled)
                             }
-                        case let .quote(runs):
+                        case let .quote(attributed):
                             HStack(spacing: 6) {
                                 RoundedRectangle(cornerRadius: 1.5)
                                     .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
                                     .frame(width: 2.5)
-                                Text(styledText(for: runs))
+                                Text(attributed)
                                     .font(.callout)
                                     .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
                                     .tint(isOutgoing ? Color.white : Color.accentColor)
                                     .textSelection(.enabled)
                             }
-                        case let .paragraph(runs):
-                            Text(styledText(for: runs))
+                        case let .paragraph(attributed):
+                            Text(attributed)
                                 .font(.body)
                                 .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .tint(isOutgoing ? Color.white : Color.accentColor)
@@ -1446,9 +1582,8 @@ public struct RestrictedMessageBodyView: View {
                         }
                     }
                 }
-            } else {
-                let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
-                Text(styledText(for: runs))
+            } else if case let .paragraph(attributed)? = cachedBlocks.first {
+                Text(attributed)
                     .font(.body)
                     .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                     .tint(isOutgoing ? Color.white : Color.accentColor)

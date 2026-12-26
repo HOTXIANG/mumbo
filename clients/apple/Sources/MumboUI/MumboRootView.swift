@@ -1020,8 +1020,9 @@ public struct MumboWorkspaceView: View {
                         store.isParticipantIgnored(id)
                     },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
-                    serverLatencyMs: store.serverLatencyMs,
-                    serverLatencyTier: store.activeServerLatencyTier,
+                    serverLatencyMs: store.latencyStore.serverLatencyMs,
+                    serverLatencyTier: store.latencyStore.activeServerLatencyTier(activeBookmarkID: store.activeBookmark?.id),
+                    audioTelemetry: store.audioTelemetry,
                     avatarServerKey: store.currentServerKey ?? "",
                     avatarIdentity: store.activeBookmark?.identity ?? "",
                     sessionScopeGeneration: store.sessionScopeGeneration,
@@ -1046,6 +1047,9 @@ public struct MumboWorkspaceView: View {
                 )
                 .onChange(of: store.sessionScopeGeneration) { _, _ in
                     AttachmentPrefetchCache.shared.clearAll()
+                    MumboAttachmentDimensionCache.shared.clearAll()
+                    MumboImageCornerColorSampler.shared.clearAll()
+                    MumboRestrictedMessageBodyCache.shared.clearAll()
                     Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
                 }
                 Divider()
@@ -1501,10 +1505,10 @@ public struct MumboWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func sidebarLatencyBadge(ms: Int) -> some View {
-        SidebarLatencyBadgeView(
-            latencyMs: ms,
-            tier: store.activeServerLatencyTier
+    private func sidebarLatencyBadge() -> some View {
+        LiveSidebarLatencyBadge(
+            latencyStore: store.latencyStore,
+            activeBookmarkID: store.activeBookmark?.id
         )
     }
 
@@ -1551,9 +1555,7 @@ public struct MumboWorkspaceView: View {
 
                     Spacer(minLength: 4)
 
-                    if let ms = store.serverLatencyMs {
-                        sidebarLatencyBadge(ms: ms)
-                    }
+                    sidebarLatencyBadge()
                 }
             } else {
                 HStack {
@@ -1561,9 +1563,7 @@ public struct MumboWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let ms = store.serverLatencyMs {
-                        sidebarLatencyBadge(ms: ms)
-                    }
+                    sidebarLatencyBadge()
                 }
             }
         }
@@ -1591,10 +1591,10 @@ public struct MumboWorkspaceView: View {
                 .background(Color.orange.opacity(0.14))
             }
             if store.loopbackMode.isActive {
-                MumboLoopbackBannerView(
+                LiveLoopbackBannerContainer(
                     mode: store.loopbackMode,
                     isOutputMuted: store.isLoopbackOutputMuted,
-                    telemetry: store.loopbackTelemetry,
+                    audioTelemetry: store.audioTelemetry,
                     onStop: {
                         Task { await store.stopLoopback() }
                     }
@@ -2254,5 +2254,35 @@ struct SidebarLatencyBadgeView: View {
             .accessibilityIdentifier(SidebarLatencyPresentation.accessibilityIdentifier)
             .help(SidebarLatencyPresentation.helpText)
         }
+    }
+}
+
+private struct LiveSidebarLatencyBadge: View {
+    @ObservedObject var latencyStore: MumboLatencyStore
+    let activeBookmarkID: UUID?
+
+    var body: some View {
+        if let ms = latencyStore.serverLatencyMs {
+            SidebarLatencyBadgeView(
+                latencyMs: ms,
+                tier: latencyStore.activeServerLatencyTier(activeBookmarkID: activeBookmarkID)
+            )
+        }
+    }
+}
+
+private struct LiveLoopbackBannerContainer: View {
+    let mode: MumboLoopbackMode
+    let isOutputMuted: Bool
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let onStop: () -> Void
+
+    var body: some View {
+        MumboLoopbackBannerView(
+            mode: mode,
+            isOutputMuted: isOutputMuted,
+            telemetry: audioTelemetry.loopbackTelemetry,
+            onStop: onStop
+        )
     }
 }

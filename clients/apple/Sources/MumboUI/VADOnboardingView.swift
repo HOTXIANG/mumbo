@@ -60,22 +60,11 @@ public struct VADOnboardingView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Live Input Level")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localAudioLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localAudioLevel) * 100).rounded()))%)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        AudioBarView(
-                            level: store.localAudioLevel,
-                            lower: preferences.vadLowerThreshold,
-                            upper: preferences.vadUpperThreshold,
-                            height: 24
-                        )
-                    }
+                    VADOnboardingLiveMeterRow(
+                        audioTelemetry: store.audioTelemetry,
+                        lower: preferences.vadLowerThreshold,
+                        upper: preferences.vadUpperThreshold
+                    )
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -270,5 +259,30 @@ public struct VADOnboardingView: View {
         preferences.hasCompletedVADOnboarding = true
         onComplete?()
         dismiss()
+    }
+}
+
+private struct VADOnboardingLiveMeterRow: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let lower: Double
+    let upper: Double
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Live Input Level")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: audioTelemetry.localAudioLevel, showInfinityAtFloor: true)) (\(Int((Double(audioTelemetry.localAudioLevel) * 100).rounded()))%)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            AudioBarView(
+                level: audioTelemetry.localAudioLevel,
+                lower: lower,
+                upper: upper,
+                height: 24
+            )
+        }
     }
 }

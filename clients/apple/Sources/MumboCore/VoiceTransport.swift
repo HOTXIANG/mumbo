@@ -448,6 +448,7 @@ public protocol VoiceTransport: AnyObject {
     var e2eePeerCount: Int { get }
     var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason? { get }
     var onStateChange: (() -> Void)? { get set }
+    var onTelemetryChange: (() -> Void)? { get set }
     var onMediaStateChange: (() -> Void)? { get set }
     var onRecordingStateChange: ((Bool) -> Void)? { get set }
     var onAudioRouteFallback: ((String) -> Void)? { get set }
@@ -558,6 +559,10 @@ public extension VoiceTransport {
     var loopbackAudioLevel: Float { 0.0 }
     var loopbackTelemetry: MumboLoopbackTelemetry? { nil }
     var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onTelemetryChange: (() -> Void)? {
         get { nil }
         set {}
     }
@@ -721,16 +726,22 @@ public final class MockVoiceTransport: VoiceTransport {
         didSet { onStateChange?() }
     }
     public var localAudioLevel: Float = 0.0 {
-        didSet { onStateChange?() }
+        didSet { onTelemetryChange?() }
     }
     public var localInputMonitorLevel: Float = 0.0 {
-        didSet { onStateChange?() }
+        didSet { onTelemetryChange?() }
     }
     public var isLocalInputCaptureActive: Bool = true {
         didSet { onStateChange?() }
     }
     public var participants: [MumboParticipant] = [] {
-        didSet { onStateChange?() }
+        didSet {
+            if MumboAudioTelemetryStore.structuralParticipantsEqual(oldValue, participants) {
+                onTelemetryChange?()
+            } else {
+                onStateChange?()
+            }
+        }
     }
     public var inputDevices: [MumboAudioDevice] = [
         MumboAudioDevice(id: "default-in", name: "Default Microphone", isDefault: true)
@@ -775,12 +786,12 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var isLoopbackOutputMuted: Bool = false
     public private(set) var isChannelUplinkPaused: Bool = false
     public var loopbackAudioLevel: Float = 0.0 {
-        didSet { onStateChange?() }
+        didSet { onTelemetryChange?() }
     }
     public private(set) var loopbackTelemetry: MumboLoopbackTelemetry? {
         didSet {
             onLoopbackTelemetryUpdate?(loopbackTelemetry)
-            onStateChange?()
+            onTelemetryChange?()
         }
     }
     public var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)?
@@ -825,6 +836,7 @@ public final class MockVoiceTransport: VoiceTransport {
         )
     }
     public var onStateChange: (() -> Void)?
+    public var onTelemetryChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onRecordingStateChange: ((Bool) -> Void)?
     public var onAudioRouteFallback: ((String) -> Void)?

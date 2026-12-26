@@ -569,30 +569,107 @@ public final class MumboLiveVideoTempStore: @unchecked Sendable {
 
 // MARK: - Native Inline Live Photo Video Player (AVPlayerLayer, #554-safe teardown)
 
+/// Deterministic lifecycle state tracker for inline Live Photo `AVPlayer` hosts,
+/// ensuring offscreen scroll recycling, backgrounding, and dismantle pause playback
+/// and release observers cleanly.
+public enum MumboInlineLiveVideoLifecyclePhase: String, Equatable, Sendable {
+    case idle
+    case playing
+    case pausedOffscreen
+    case tornDown
+}
+
+public struct MumboInlineLiveVideoLifecycleTracker: Equatable, Sendable {
+    public private(set) var phase: MumboInlineLiveVideoLifecyclePhase = .idle
+    public private(set) var activeURL: URL?
+    public private(set) var hasPlayer: Bool = false
+    public private(set) var hasLoopObserver: Bool = false
+    public private(set) var isAttachedToWindow: Bool = true
+    public private(set) var isActive: Bool = true
+    public private(set) var isAppInBackground: Bool = false
+
+    public init() {}
+
+    public var shouldPlay: Bool {
+        isActive && isAttachedToWindow && !isAppInBackground && activeURL != nil
+    }
+
+    public mutating func markConfigured(url: URL, isActive: Bool) {
+        self.activeURL = url
+        self.isActive = isActive
+        self.hasPlayer = true
+        if shouldPlay {
+            self.hasLoopObserver = true
+            self.phase = .playing
+        } else {
+            self.hasLoopObserver = false
+            self.phase = .pausedOffscreen
+        }
+    }
+
+    public mutating func setActive(_ active: Bool) {
+        self.isActive = active
+        reconcilePlaybackPhase()
+    }
+
+    public mutating func setWindowAttached(_ attached: Bool) {
+        self.isAttachedToWindow = attached
+        reconcilePlaybackPhase()
+    }
+
+    public mutating func setAppInBackground(_ background: Bool) {
+        self.isAppInBackground = background
+        reconcilePlaybackPhase()
+    }
+
+    public mutating func markTornDown() {
+        self.activeURL = nil
+        self.hasPlayer = false
+        self.hasLoopObserver = false
+        self.phase = .tornDown
+    }
+
+    private mutating func reconcilePlaybackPhase() {
+        guard hasPlayer, activeURL != nil else {
+            return
+        }
+        if shouldPlay {
+            hasLoopObserver = true
+            phase = .playing
+        } else {
+            hasLoopObserver = false
+            phase = .pausedOffscreen
+        }
+    }
+}
+
 #if os(macOS)
 public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
     public let fileURL: URL
     public let isMuted: Bool
     public let videoGravity: AVLayerVideoGravity
+    public let isActive: Bool
 
     public init(
         fileURL: URL,
         isMuted: Bool,
-        videoGravity: AVLayerVideoGravity = .resizeAspectFill
+        videoGravity: AVLayerVideoGravity = .resizeAspectFill,
+        isActive: Bool = true
     ) {
         self.fileURL = fileURL
         self.isMuted = isMuted
         self.videoGravity = videoGravity
+        self.isActive = isActive
     }
 
     public func makeNSView(context: Context) -> LiveVideoHostNSView {
         let view = LiveVideoHostNSView()
-        view.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity)
+        view.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity, isActive: isActive)
         return view
     }
 
     public func updateNSView(_ nsView: LiveVideoHostNSView, context: Context) {
-        nsView.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity)
+        nsView.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity, isActive: isActive)
     }
 
     public static func dismantleNSView(_ nsView: LiveVideoHostNSView, coordinator: ()) {
@@ -604,6 +681,7 @@ public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
         private var player: AVPlayer?
         private var currentURL: URL?
         private var loopObserver: NSObjectProtocol?
+        private(set) var lifecycle = MumboInlineLiveVideoLifecycleTracker()
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -628,7 +706,13 @@ public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
             CATransaction.commit()
         }
 
-        func configure(url: URL, isMuted: Bool, gravity: AVLayerVideoGravity) {
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            lifecycle.setWindowAttached(window != nil)
+            applyPlaybackState()
+        }
+
+        func configure(url: URL, isMuted: Bool, gravity: AVLayerVideoGravity, isActive: Bool = true) {
             playerLayer.videoGravity = gravity
             if currentURL != url {
                 teardown()
@@ -637,19 +721,38 @@ public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
                 let newPlayer = AVPlayer(playerItem: item)
                 newPlayer.isMuted = isMuted
                 newPlayer.actionAtItemEnd = .none
-                loopObserver = NotificationCenter.default.addObserver(
-                    forName: .AVPlayerItemDidPlayToEndTime,
-                    object: item,
-                    queue: .main
-                ) { [weak newPlayer] _ in
-                    newPlayer?.seek(to: .zero)
-                    newPlayer?.play()
-                }
                 playerLayer.player = newPlayer
                 player = newPlayer
-                newPlayer.play()
+                lifecycle.setWindowAttached(window != nil)
+                lifecycle.markConfigured(url: url, isActive: isActive)
+                applyPlaybackState()
             } else {
                 player?.isMuted = isMuted
+                lifecycle.setActive(isActive)
+                applyPlaybackState()
+            }
+        }
+
+        private func applyPlaybackState() {
+            guard let player else { return }
+            if lifecycle.shouldPlay {
+                if loopObserver == nil, let item = player.currentItem {
+                    loopObserver = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemDidPlayToEndTime,
+                        object: item,
+                        queue: .main
+                    ) { [weak player] _ in
+                        player?.seek(to: .zero)
+                        player?.play()
+                    }
+                }
+                player.play()
+            } else {
+                if let loopObserver {
+                    NotificationCenter.default.removeObserver(loopObserver)
+                    self.loopObserver = nil
+                }
+                player.pause()
             }
         }
 
@@ -663,6 +766,7 @@ public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
             playerLayer.player = nil
             player = nil
             currentURL = nil
+            lifecycle.markTornDown()
         }
     }
 }
@@ -671,25 +775,28 @@ public struct MumboInlineLiveVideoPlayerView: UIViewRepresentable {
     public let fileURL: URL
     public let isMuted: Bool
     public let videoGravity: AVLayerVideoGravity
+    public let isActive: Bool
 
     public init(
         fileURL: URL,
         isMuted: Bool,
-        videoGravity: AVLayerVideoGravity = .resizeAspectFill
+        videoGravity: AVLayerVideoGravity = .resizeAspectFill,
+        isActive: Bool = true
     ) {
         self.fileURL = fileURL
         self.isMuted = isMuted
         self.videoGravity = videoGravity
+        self.isActive = isActive
     }
 
     public func makeUIView(context: Context) -> LiveVideoHostUIView {
         let view = LiveVideoHostUIView()
-        view.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity)
+        view.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity, isActive: isActive)
         return view
     }
 
     public func updateUIView(_ uiView: LiveVideoHostUIView, context: Context) {
-        uiView.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity)
+        uiView.configure(url: fileURL, isMuted: isMuted, gravity: videoGravity, isActive: isActive)
     }
 
     public static func dismantleUIView(_ uiView: LiveVideoHostUIView, coordinator: ()) {
@@ -702,12 +809,66 @@ public struct MumboInlineLiveVideoPlayerView: UIViewRepresentable {
         private var player: AVPlayer?
         private var currentURL: URL?
         private var loopObserver: NSObjectProtocol?
+        private var backgroundObserver: NSObjectProtocol?
+        private var foregroundObserver: NSObjectProtocol?
+        private(set) var lifecycle = MumboInlineLiveVideoLifecycleTracker()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            registerAppLifecycleObservers()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
 
         deinit {
+            removeAppLifecycleObservers()
             teardown()
         }
 
-        func configure(url: URL, isMuted: Bool, gravity: AVLayerVideoGravity) {
+        public override func didMoveToWindow() {
+            super.didMoveToWindow()
+            lifecycle.setWindowAttached(window != nil)
+            applyPlaybackState()
+        }
+
+        private func registerAppLifecycleObservers() {
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.lifecycle.setAppInBackground(true)
+                    self?.applyPlaybackState()
+                }
+            }
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.lifecycle.setAppInBackground(false)
+                    self?.applyPlaybackState()
+                }
+            }
+        }
+
+        private func removeAppLifecycleObservers() {
+            if let backgroundObserver {
+                NotificationCenter.default.removeObserver(backgroundObserver)
+                self.backgroundObserver = nil
+            }
+            if let foregroundObserver {
+                NotificationCenter.default.removeObserver(foregroundObserver)
+                self.foregroundObserver = nil
+            }
+        }
+
+        func configure(url: URL, isMuted: Bool, gravity: AVLayerVideoGravity, isActive: Bool = true) {
             playerLayer.videoGravity = gravity
             if currentURL != url {
                 teardown()
@@ -716,19 +877,38 @@ public struct MumboInlineLiveVideoPlayerView: UIViewRepresentable {
                 let newPlayer = AVPlayer(playerItem: item)
                 newPlayer.isMuted = isMuted
                 newPlayer.actionAtItemEnd = .none
-                loopObserver = NotificationCenter.default.addObserver(
-                    forName: .AVPlayerItemDidPlayToEndTime,
-                    object: item,
-                    queue: .main
-                ) { [weak newPlayer] _ in
-                    newPlayer?.seek(to: .zero)
-                    newPlayer?.play()
-                }
                 playerLayer.player = newPlayer
                 player = newPlayer
-                newPlayer.play()
+                lifecycle.setWindowAttached(window != nil)
+                lifecycle.markConfigured(url: url, isActive: isActive)
+                applyPlaybackState()
             } else {
                 player?.isMuted = isMuted
+                lifecycle.setActive(isActive)
+                applyPlaybackState()
+            }
+        }
+
+        private func applyPlaybackState() {
+            guard let player else { return }
+            if lifecycle.shouldPlay {
+                if loopObserver == nil, let item = player.currentItem {
+                    loopObserver = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemDidPlayToEndTime,
+                        object: item,
+                        queue: .main
+                    ) { [weak player] _ in
+                        player?.seek(to: .zero)
+                        player?.play()
+                    }
+                }
+                player.play()
+            } else {
+                if let loopObserver {
+                    NotificationCenter.default.removeObserver(loopObserver)
+                    self.loopObserver = nil
+                }
+                player.pause()
             }
         }
 
@@ -742,6 +922,7 @@ public struct MumboInlineLiveVideoPlayerView: UIViewRepresentable {
             playerLayer.player = nil
             player = nil
             currentURL = nil
+            lifecycle.markTornDown()
         }
     }
 }

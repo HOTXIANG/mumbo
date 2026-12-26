@@ -1,5 +1,8 @@
 import MumboCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Canonical Photo Stack Geometry Constants
 
@@ -1936,11 +1939,12 @@ private struct PhotoStackGlassCapsuleModifier: ViewModifier {
     func body(content: Content) -> some View {
         if overPhoto {
             content
-                .background(.ultraThinMaterial, in: Capsule())
-                .background(Color.black.opacity(0.42), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                )
+                .background {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Color.black.opacity(0.42), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                }
                 .shadow(color: .black.opacity(0.24), radius: 4, y: 1)
         } else {
             #if compiler(>=6.2)
@@ -1981,26 +1985,73 @@ private struct PhotoStackGlassCapsuleModifier: ViewModifier {
 private struct PhotoStackGlassCircleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .background(.ultraThinMaterial, in: Circle())
-            .background(Color.black.opacity(0.44), in: Circle())
-            .overlay(
-                Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-            )
+            .background {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Color.black.opacity(0.44), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+            }
             .shadow(color: .black.opacity(0.26), radius: 4, y: 1)
     }
 }
 
 /// Samples a small bottom-corner patch of a chat image to fill the curved iMessage
 /// bubble tail with an approximate matching gradient without cropping the image itself.
+/// Bounded with an LRU cache and cleared on iOS memory warnings / session scope resets.
 @MainActor
-private final class MumboImageCornerColorSampler {
+final class MumboImageCornerColorSampler {
+    static let defaultMaxEntries = 256
     static let shared = MumboImageCornerColorSampler()
 
-    private var cache: [String: [Color]] = [:]
+    private var cache: MumboBoundedLRUCache<String, [Color]>
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    var capacity: Int { cache.capacity }
+    var count: Int { cache.count }
+    var hits: Int { cache.hits }
+    var misses: Int { cache.misses }
+    var evictions: Int { cache.evictions }
+
+    init(maxEntries: Int = MumboImageCornerColorSampler.defaultMaxEntries) {
+        self.cache = MumboBoundedLRUCache(capacity: maxEntries)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    func recordForTesting(_ colors: [Color], key: String) {
+        cache.setValue(colors, for: key)
+    }
+
+    func cachedColors(for key: String) -> [Color]? {
+        cache.value(for: key)
+    }
+
+    func handleMemoryWarning() {
+        cache.removeAll()
+    }
+
+    func clearAll() {
+        cache.removeAll()
+    }
 
     func colors(for attachmentID: String, image: PlatformImage?, isPhysicalRight: Bool) -> [Color] {
         let key = "\(attachmentID)-\(isPhysicalRight ? "R" : "L")"
-        if let cached = cache[key] {
+        if let cached = cache.value(for: key) {
             return cached
         }
         let fallback: [Color] = [
@@ -2022,7 +2073,7 @@ private final class MumboImageCornerColorSampler {
         let topColor = Self.averageColor(of: patch, yStart: 0, yCount: max(1, sampleH / 2)) ?? fallback[0]
         let bottomColor = Self.averageColor(of: patch, yStart: sampleH / 2, yCount: max(1, sampleH - sampleH / 2)) ?? fallback[1]
         let result = [topColor, bottomColor]
-        cache[key] = result
+        cache.setValue(result, for: key)
         return result
     }
 
