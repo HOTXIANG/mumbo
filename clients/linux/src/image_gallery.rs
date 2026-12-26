@@ -68,7 +68,7 @@ fn wrap_gallery_scroll_edge_fade(scroller: &gtk::ScrolledWindow) -> gtk::Overlay
     overlay.set_vexpand(true);
     overlay.set_child(Some(scroller));
 
-    let make_edge = |is_top: bool, is_bottom: bool, is_start: bool, is_end: bool| {
+    let make_edge = |is_top: bool, is_bottom: bool, is_start: bool, _is_end: bool| {
         let area = gtk::DrawingArea::new();
         area.set_can_target(false);
         area.set_focusable(false);

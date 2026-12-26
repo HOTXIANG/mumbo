@@ -2027,7 +2027,6 @@ enum ScrollEdgeOrientation {
 fn wrap_with_scroll_edge_fade(
     scroller: &gtk::ScrolledWindow,
     orientation: ScrollEdgeOrientation,
-    window: &adw::ApplicationWindow,
     has_content: Rc<dyn Fn() -> bool>,
 ) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
@@ -2067,7 +2066,6 @@ fn wrap_with_scroll_edge_fade(
             }
         }
         let sc_weak = scroller.downgrade();
-        let win_weak = window.downgrade();
         let content_fn = Rc::clone(&has_content);
         area.set_draw_func(move |_a, cr, w, h| {
             if !content_fn() {
@@ -2096,9 +2094,19 @@ fn wrap_with_scroll_edge_fade(
             if strength <= 0.0 {
                 return;
             }
-            let is_dark = win_weak
-                .upgrade()
-                .is_some_and(|win| win.has_css_class("mumbo-dark"));
+            let is_dark = sc
+                .root()
+                .map(|r| r.upcast::<gtk::Widget>())
+                .map(|w| {
+                    if w.has_css_class("mumbo-dark") {
+                        true
+                    } else if w.has_css_class("mumbo-light") {
+                        false
+                    } else {
+                        adw::StyleManager::default().is_dark()
+                    }
+                })
+                .unwrap_or_else(|| adw::StyleManager::default().is_dark());
             let (r, g, b) = if is_dark {
                 (0.086, 0.086, 0.094)
             } else {
@@ -2271,7 +2279,6 @@ pub fn build_main_window(app: &adw::Application) {
     let welcome_fade = wrap_with_scroll_edge_fade(
         &welcome_scroll,
         ScrollEdgeOrientation::Vertical,
-        &window,
         Rc::new(|| true),
     );
 
@@ -2358,7 +2365,6 @@ pub fn build_main_window(app: &adw::Application) {
     let channel_fade = wrap_with_scroll_edge_fade(
         &channel_scroll,
         ScrollEdgeOrientation::Vertical,
-        &window,
         Rc::new(move || {
             channel_tree_fade_ref
                 .upgrade()
@@ -2618,7 +2624,6 @@ pub fn build_main_window(app: &adw::Application) {
     let messages_fade = wrap_with_scroll_edge_fade(
         &messages_scroll,
         ScrollEdgeOrientation::Vertical,
-        &window,
         Rc::new(move || {
             messages_box_fade_ref
                 .upgrade()
@@ -2696,7 +2701,6 @@ pub fn build_main_window(app: &adw::Application) {
     let pending_attachments_fade = wrap_with_scroll_edge_fade(
         &pending_attachments_scroll,
         ScrollEdgeOrientation::Horizontal,
-        &window,
         Rc::new(move || {
             pending_box_fade_ref
                 .upgrade()
@@ -5785,7 +5789,6 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     let scroll_fade = wrap_with_scroll_edge_fade(
         &scroll,
         ScrollEdgeOrientation::Vertical,
-        &ctx.widgets.window,
         Rc::new(move || {
             tracks_fade_ref
                 .upgrade()
@@ -7487,7 +7490,6 @@ fn open_move_participant_dialog(
     let move_scroll_fade = wrap_with_scroll_edge_fade(
         &scroll,
         ScrollEdgeOrientation::Vertical,
-        &ctx.widgets.window,
         Rc::new(move || {
             move_list_fade_ref
                 .upgrade()
@@ -10179,7 +10181,6 @@ fn open_reader_inspector_popover(
     let reader_scroll_fade = wrap_with_scroll_edge_fade(
         &scroll,
         ScrollEdgeOrientation::Vertical,
-        &ctx.widgets.window,
         Rc::new(move || {
             reader_box_fade_ref
                 .upgrade()
@@ -11554,7 +11555,6 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
     let dm_picker_scroll_fade = wrap_with_scroll_edge_fade(
         &scroll,
         ScrollEdgeOrientation::Vertical,
-        &ctx.widgets.window,
         Rc::new(move || {
             dm_picker_fade_ref
                 .upgrade()
