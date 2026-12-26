@@ -109,7 +109,7 @@ export interface ServerInfo {
   name: string;
   version: string;
   protocol_version: string;
-  livekit_url: string;
+  livekit_url?: string;
   root_channel_id: string;
   channel_count: number;
   mcp_endpoint?: string;
@@ -328,6 +328,57 @@ export interface JoinTokenRequest {
   metadata?: string;
 }
 
+export interface JoinTokenServerTiming {
+  acl_ms?: number;
+  conflict_ms?: number;
+  mint_ms?: number;
+}
+
+const SERVER_TIMING_DURATION_RE = /^\d+(?:\.\d+)?$/;
+
+/**
+ * Parses the privacy-safe `Server-Timing` header emitted by `POST /api/v1/channels/{id}/token`
+ * into numeric millisecond fields only. Unknown metrics, descriptions, negative numbers,
+ * non-finite values, and raw header text are strictly ignored.
+ */
+export function parseServerTimingHeader(
+  headerValue: string | null | undefined,
+): JoinTokenServerTiming | undefined {
+  if (typeof headerValue !== "string" || headerValue.trim().length === 0) {
+    return undefined;
+  }
+  const result: JoinTokenServerTiming = {};
+  let found = false;
+  for (const rawEntry of headerValue.split(",")) {
+    const parts = rawEntry.split(";");
+    const name = parts[0]?.trim().toLowerCase();
+    if (name !== "acl" && name !== "conflict" && name !== "mint") {
+      continue;
+    }
+    let dur: number | undefined;
+    for (let i = 1; i < parts.length; i += 1) {
+      const param = parts[i].trim();
+      const eq = param.indexOf("=");
+      if (eq <= 0) continue;
+      const key = param.slice(0, eq).trim().toLowerCase();
+      if (key !== "dur") continue;
+      const rawVal = param.slice(eq + 1).trim();
+      if (!SERVER_TIMING_DURATION_RE.test(rawVal)) continue;
+      const parsed = Number(rawVal);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        dur = parsed;
+        break;
+      }
+    }
+    if (dur === undefined) continue;
+    if (name === "acl") result.acl_ms = dur;
+    else if (name === "conflict") result.conflict_ms = dur;
+    else if (name === "mint") result.mint_ms = dur;
+    found = true;
+  }
+  return found ? result : undefined;
+}
+
 export interface JoinTokenResponse {
   url: string;
   token: string;
@@ -340,6 +391,7 @@ export interface JoinTokenResponse {
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   expires_at: string;
+  server_timing?: JoinTokenServerTiming;
 }
 
 export interface PresenceParticipant {
@@ -942,11 +994,16 @@ export class MumboAPIClient {
   }
 
   async requestJoinToken(channelId: string, body: JoinTokenRequest): Promise<JoinTokenResponse> {
-    return this.request<JoinTokenResponse>(
+    const { data, response } = await this.requestWithResponse<JoinTokenResponse>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(channelId)}/token`,
       body,
     );
+    const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
+    if (serverTiming) {
+      return { ...data, server_timing: serverTiming };
+    }
+    return data;
   }
 
   async listPresence(): Promise<PresenceParticipant[]> {
@@ -1383,6 +1440,15 @@ export class MumboAPIClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const { data } = await this.requestWithResponse<T>(method, path, body);
+    return data;
+  }
+
+  private async requestWithResponse<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<{ data: T; response: Response }> {
     const headers: Record<string, string> = { Accept: "application/json" };
     const init: RequestInit = { method, headers };
 
@@ -1406,10 +1472,10 @@ export class MumboAPIClient {
     }
 
     if (res.status === 204) {
-      return undefined as T;
+      return { data: undefined as T, response: res };
     }
 
-    return (await res.json()) as T;
+    return { data: (await res.json()) as T, response: res };
   }
 }
 
@@ -1613,6 +1679,7 @@ export {
   resolveLocalSpeakingState,
   softLimitSample,
   validateE2EEConfig,
+  validateLiveKitPrewarmUrl,
 } from "./livekit-transport.ts";
 export type {
   AudioQualitySettings,
@@ -1635,6 +1702,7 @@ export type {
   LiveKitTextStreamReaderLike,
   LiveKitTrackLike,
   LiveKitTrackPublicationLike,
+  LiveKitTransportTiming,
   LiveKitWebVoiceTransportOptions,
   LocalSpeakingStateInput,
   PostVADAGCConfig,

@@ -456,7 +456,12 @@ test("MumboWebSessionController isolates stale connect, disconnect, and subscrib
       room_name: params.room_name,
     });
   };
-  await controller.connect({ ...SAMPLE_JOIN, channel_id: "c", room_name: "room-c" });
+  const connected = await controller.connect({ ...SAMPLE_JOIN, channel_id: "c", room_name: "room-c" });
+  assert.deepEqual(connected.connection_state, { status: "connected", room_name: "room-c" });
+  // Initial deafen/mute sync runs asynchronously after connected emission.
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
   assert.equal(flippedOnce, true);
   assert.equal(controller.getSnapshot().is_deafened, false);
   assert.equal(controller.getSnapshot().is_muted, false);
@@ -743,4 +748,104 @@ test("parseInviteUrl passes dual-track golden deep link vectors and secret rejec
   for (const raw of rejectedVectors) {
     assert.equal(parseInviteUrl(raw), null, `expected rejection for ${raw}`);
   }
+});
+
+test("MumboWebSessionController emits connected before mic publish resolves and surfaces redacted async errors safely", async () => {
+  let resolveMic!: () => void;
+  let rejectMic!: (err: Error) => void;
+  let micAttempt = 0;
+  const mediaErrors: string[] = [];
+
+  class AsyncMicTransport implements WebVoiceTransport {
+    private snap: WebVoiceSessionSnapshot = {
+      connection_state: { status: "disconnected" },
+      channel_id: null,
+      room_name: null,
+      identity: null,
+      display_name: null,
+      is_muted: true,
+      is_deafened: false,
+      transmit_mode: "vad",
+      is_ptt_pressed: false,
+    };
+
+    async connect(params: WebVoiceJoinParams): Promise<void> {
+      this.snap = {
+        ...this.snap,
+        connection_state: { status: "connected", room_name: params.room_name },
+        channel_id: params.channel_id,
+        room_name: params.room_name,
+        identity: params.identity,
+        display_name: params.display_name,
+        is_muted: true,
+      };
+    }
+
+    async disconnect(): Promise<void> {
+      this.snap = {
+        ...this.snap,
+        connection_state: { status: "disconnected" },
+        channel_id: null,
+        room_name: null,
+      };
+    }
+
+    async setMuted(muted: boolean): Promise<void> {
+      micAttempt += 1;
+      if (micAttempt === 1) {
+        return new Promise<void>((resolve, reject) => {
+          resolveMic = resolve;
+          rejectMic = reject;
+        });
+      }
+      this.snap = { ...this.snap, is_muted: muted };
+    }
+
+    async setDeafened(deafened: boolean): Promise<void> {
+      this.snap = { ...this.snap, is_deafened: deafened };
+    }
+
+    getSnapshot(): WebVoiceSessionSnapshot {
+      return { ...this.snap, connection_state: { ...this.snap.connection_state } };
+    }
+  }
+
+  const transport = new AsyncMicTransport();
+  const controller = new MumboWebSessionController(transport, {
+    onMediaPublishError: (msg) => mediaErrors.push(msg),
+  });
+
+  // 1) connect() resolves to connected immediately while setMuted(false) is still pending.
+  const snap = await controller.connect(SAMPLE_JOIN);
+  assert.deepEqual(snap.connection_state, { status: "connected", room_name: "mumbo-gen" });
+  assert.equal(micAttempt, 1);
+
+  // Rejecting mic publish surfaces a redacted error and keeps room connected (muted = true).
+  rejectMic(new Error(`NotAllowedError: denied for ${SAMPLE_JOIN.token}`));
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+  assert.deepEqual(controller.getSnapshot().connection_state, {
+    status: "connected",
+    room_name: "mumbo-gen",
+  });
+  assert.equal(controller.getSnapshot().is_muted, true);
+  assert.equal(mediaErrors.length, 1);
+  assert.ok(!mediaErrors[0].includes(SAMPLE_JOIN.token));
+  assert.ok(mediaErrors[0].includes("[REDACTED]"));
+
+  // 2) Stale async mic error after disconnect must not trigger callback or overwrite state.
+  micAttempt = 0;
+  await controller.connect(SAMPLE_JOIN);
+  await controller.disconnect();
+  rejectMic(new Error("stale mic error"));
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+  assert.equal(mediaErrors.length, 1);
+  assert.deepEqual(controller.getSnapshot().connection_state, { status: "disconnected" });
+
+  // Clean reference check for resolveMic.
+  resolveMic?.();
+  controller.dispose();
 });

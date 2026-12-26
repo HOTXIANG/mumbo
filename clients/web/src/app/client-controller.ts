@@ -31,6 +31,7 @@ import type {
   AttachmentDownloadResult,
   AttachmentVariant,
   Channel,
+  JoinTokenResponse,
   LiveKitExtendedSnapshot,
   LiveKitRoomFactory,
   LiveKitWebVoiceTransport,
@@ -141,6 +142,38 @@ export interface MoveParticipantResult {
   stale?: boolean;
 }
 
+export interface JoinTimingDiagnostics {
+  serverConnectMs?: number;
+  tokenMintMs?: number;
+  serverAclMs?: number;
+  serverConflictMs?: number;
+  serverMintMs?: number;
+  roomConnectMs?: number;
+  micPublishMs?: number;
+  timeToEnterMs?: number;
+  totalReadyMs?: number;
+}
+
+export interface ConnectToServerOptions {
+  /**
+   * Optional explicit auto-join target (e.g. saved, invite, or root channel).
+   * When set, `connectToServer()` starts a best-effort speculative token fetch
+   * without touching the microphone; cold-start idle browsing omits this.
+   */
+  autoJoinChannelId?: string | null;
+}
+
+const SPECULATIVE_TOKEN_TTL_MS = 10_000;
+
+interface SpeculativeTokenEntry {
+  serverConnectGen: number;
+  channelId: string;
+  identity: string;
+  displayName: string;
+  createdAtMs: number;
+  promise: Promise<JoinTokenResponse | null>;
+}
+
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
 
 export class MumboWebClientController {
@@ -226,10 +259,18 @@ export class MumboWebClientController {
   private unsubVideoTracks?: () => void;
   private unloadHandler?: () => void;
   private liveRefreshGen = 0;
+  private joinTiming: JoinTimingDiagnostics | null = null;
+  private speculativeToken: SpeculativeTokenEntry | null = null;
 
   constructor(options: MumboWebClientControllerOptions) {
     this.transport = options.transport;
-    this.session = new MumboWebSessionController(this.transport);
+    this.session = new MumboWebSessionController(this.transport, {
+      onMediaPublishError: (safeMessage) => {
+        if (!this.disposed) {
+          this.pushToast("error", "Microphone error", safeMessage);
+        }
+      },
+    });
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
     this.createObjectUrl =
@@ -403,6 +444,33 @@ export class MumboWebClientController {
 
   getState(): WebAppViewState {
     return this.state;
+  }
+
+  get lastJoinTiming(): JoinTimingDiagnostics | null {
+    return this.getLastJoinTiming();
+  }
+
+  getLastJoinTiming(): JoinTimingDiagnostics | null {
+    if (!this.joinTiming) return null;
+    const out: JoinTimingDiagnostics = { ...this.joinTiming };
+    const transportTiming = this.transport.getLastTimingSnapshot?.();
+    if (
+      transportTiming &&
+      typeof transportTiming.roomConnectMs === "number" &&
+      Number.isFinite(transportTiming.roomConnectMs) &&
+      transportTiming.roomConnectMs >= 0
+    ) {
+      out.roomConnectMs = transportTiming.roomConnectMs;
+    }
+    if (
+      transportTiming &&
+      typeof transportTiming.micPublishMs === "number" &&
+      Number.isFinite(transportTiming.micPublishMs) &&
+      transportTiming.micPublishMs >= 0
+    ) {
+      out.micPublishMs = transportTiming.micPublishMs;
+    }
+    return out;
   }
 
   subscribe(listener: (state: WebAppViewState) => void): () => void {
@@ -725,7 +793,10 @@ export class MumboWebClientController {
     this.toastTimers.set(id, timer);
   }
 
-  async connectToServer(rawServerUrl?: string): Promise<boolean> {
+  async connectToServer(
+    rawServerUrl?: string,
+    options?: ConnectToServerOptions,
+  ): Promise<boolean> {
     const serverUrl = (rawServerUrl ?? this.state.serverUrl).trim().replace(/\/+$/, "");
     let parsed: URL;
     try {
@@ -745,6 +816,7 @@ export class MumboWebClientController {
 
     const gen = ++this.serverConnectGen;
     this.sessionScopeGeneration += 1;
+    this.speculativeToken = null;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
     this.adminBearerToken = null;
@@ -771,15 +843,68 @@ export class MumboWebClientController {
 
     try {
       const startMs = performance.now();
-      await this.api.healthz();
-      const serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
       const expectedScope = this.sessionScopeGeneration;
       const startEventSeq = this.eventSequenceApplied;
-      const [serverInfo, channels, participants] = await Promise.all([
-        this.api.getServerInfo(),
+      let serverRttMs = 0;
+
+      const healthzPromise = this.api.healthz().then((res) => {
+        serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
+        return res;
+      });
+      const serverInfoPromise = this.api.getServerInfo().then((info) => {
+        if (
+          gen === this.serverConnectGen &&
+          expectedScope === this.sessionScopeGeneration &&
+          !this.disposed &&
+          typeof info.livekit_url === "string" &&
+          info.livekit_url.trim().length > 0
+        ) {
+          // Best-effort LiveKit DNS/TLS/edge pre-warm; never throws or touches microphone.
+          void this.transport.prepareConnection?.(info.livekit_url)?.catch?.(() => undefined);
+        }
+        return info;
+      });
+
+      const rawAutoJoinTarget = options?.autoJoinChannelId?.trim() ?? "";
+      if (rawAutoJoinTarget.length > 0) {
+        const specDisplayName = this.state.displayName.trim() || "Web Guest";
+        const specIdentity = this.state.identity.trim() || sanitizeIdentity(specDisplayName);
+        const specPromise = this.api
+          .requestJoinToken(rawAutoJoinTarget, {
+            identity: specIdentity,
+            display_name: specDisplayName,
+          })
+          .then((join) => {
+            if (
+              gen === this.serverConnectGen &&
+              expectedScope === this.sessionScopeGeneration &&
+              !this.disposed
+            ) {
+              void this.transport
+                .prepareConnection?.(join.url, join.token)
+                ?.catch?.(() => undefined);
+              return join;
+            }
+            return null;
+          })
+          .catch(() => null);
+        this.speculativeToken = {
+          serverConnectGen: gen,
+          channelId: rawAutoJoinTarget,
+          identity: specIdentity,
+          displayName: specDisplayName,
+          createdAtMs: Date.now(),
+          promise: specPromise,
+        };
+      }
+
+      const [, serverInfo, channels, participants] = await Promise.all([
+        healthzPromise,
+        serverInfoPromise,
         this.api.listChannels(this.activeJoinToken ?? undefined),
         this.api.listPresence(),
       ]);
+      const serverConnectMs = Math.max(0, Math.round(performance.now() - startMs));
       if (
         gen !== this.serverConnectGen ||
         expectedScope !== this.sessionScopeGeneration ||
@@ -787,6 +912,11 @@ export class MumboWebClientController {
       ) {
         return false;
       }
+
+      this.joinTiming = {
+        ...(this.joinTiming ?? {}),
+        serverConnectMs,
+      };
 
       const selectedChannelId = this.pickInitialChannel(channels);
       const nextUnread =
@@ -935,23 +1065,51 @@ export class MumboWebClientController {
 
     let pendingToken: string | null = null;
     let replacedActiveSession = false;
+    const joinStartMs = performance.now();
     try {
-      await this.stopLoopback();
-      if (isStale()) return false;
-      await this.localMicPreview.suspendForVoiceCall();
-      if (isStale()) return false;
-
-      const join = await this.raceWithAbort(
-        this.api.requestJoinToken(targetId, {
-          identity,
-          display_name: displayName,
-        }),
+      // Overlap local loopback teardown and mic-preview suspension with token acquisition.
+      const preflightPromise = (async () => {
+        await this.stopLoopback();
+        if (isStale()) return;
+        await this.localMicPreview.suspendForVoiceCall();
+      })();
+      const tokenStartMs = performance.now();
+      const tokenPromise = this.raceWithAbort(
+        this.acquireJoinToken(targetId, identity, displayName),
         abortController.signal,
       );
+      let join: JoinTokenResponse;
+      try {
+        join = await tokenPromise;
+      } catch (tokenErr) {
+        await preflightPromise.catch(() => undefined);
+        throw tokenErr;
+      }
+      const tokenMintMs = Math.max(0, Math.round(performance.now() - tokenStartMs));
+      await preflightPromise;
       if (isStale()) {
         pendingToken = null;
         return false;
       }
+
+      const nextTiming: JoinTimingDiagnostics = {
+        ...(typeof this.joinTiming?.serverConnectMs === "number"
+          ? { serverConnectMs: this.joinTiming.serverConnectMs }
+          : {}),
+        tokenMintMs,
+      };
+      if (join.server_timing) {
+        if (typeof join.server_timing.acl_ms === "number") {
+          nextTiming.serverAclMs = join.server_timing.acl_ms;
+        }
+        if (typeof join.server_timing.conflict_ms === "number") {
+          nextTiming.serverConflictMs = join.server_timing.conflict_ms;
+        }
+        if (typeof join.server_timing.mint_ms === "number") {
+          nextTiming.serverMintMs = join.server_timing.mint_ms;
+        }
+      }
+      this.joinTiming = nextTiming;
 
       pendingToken = join.token;
       const resolvedName = this.resolveChannelName(join.channel_id);
@@ -971,6 +1129,9 @@ export class MumboWebClientController {
       replacedActiveSession = true;
       this.sessionConnectClaimGen = gen;
 
+      // Register chat stream handlers before session.connect() so LiveKitWebVoiceTransport
+      // binds them onto the new room before room.connect() finishes.
+      this.registerChatStreamHandlers(join.channel_id);
       await this.session.connect({
         url: join.url,
         token: join.token,
@@ -996,6 +1157,7 @@ export class MumboWebClientController {
         return false;
       }
 
+      const timeToEnterMs = Math.max(0, Math.round(performance.now() - joinStartMs));
       this.setChannelSwitchState({
         generation: gen,
         targetChannelId: join.channel_id,
@@ -1012,10 +1174,22 @@ export class MumboWebClientController {
       if (this.state.serverUrl && (prevToken !== join.token || !this.eventStream)) {
         this.startEventStream(this.state.serverUrl, join.token);
       }
-      this.registerChatStreamHandlers(join.channel_id);
       if (this.channelSwitchAbort === abortController) {
         this.channelSwitchAbort = null;
       }
+      const totalReadyMs = Math.max(0, Math.round(performance.now() - joinStartMs));
+      const transportTiming = this.transport.getLastTimingSnapshot?.();
+      this.joinTiming = {
+        ...this.joinTiming,
+        ...(typeof transportTiming?.roomConnectMs === "number"
+          ? { roomConnectMs: transportTiming.roomConnectMs }
+          : {}),
+        ...(typeof transportTiming?.micPublishMs === "number"
+          ? { micPublishMs: transportTiming.micPublishMs }
+          : {}),
+        timeToEnterMs,
+        totalReadyMs,
+      };
       this.patch({
         joinedChannelId: join.channel_id,
         joinedRoomName: join.room_name,
@@ -1064,6 +1238,7 @@ export class MumboWebClientController {
         if (this.sessionConnectClaimGen === gen) {
           this.sessionConnectClaimGen = 0;
         }
+        this.clearStreamHandlers();
         this.patch({
           joinedChannelId: null,
           joinedRoomName: null,
@@ -1145,6 +1320,7 @@ export class MumboWebClientController {
     await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
     this.sessionScopeGeneration += 1;
+    this.speculativeToken = null;
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     this.clearStreamHandlers();
@@ -3431,6 +3607,7 @@ export class MumboWebClientController {
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
+    this.speculativeToken = null;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
     this.clearStreamHandlers();
@@ -3791,6 +3968,34 @@ export class MumboWebClientController {
     if (ext.duplicate_identity_kicked) {
       this.pushToast("error", "Disconnected", "Another session joined with your identity.");
     }
+  }
+
+  private async acquireJoinToken(
+    targetId: string,
+    identity: string,
+    displayName: string,
+  ): Promise<JoinTokenResponse> {
+    const spec = this.speculativeToken;
+    if (
+      spec &&
+      spec.serverConnectGen === this.serverConnectGen &&
+      spec.channelId === targetId &&
+      spec.identity === identity &&
+      spec.displayName === displayName &&
+      Date.now() - spec.createdAtMs <= SPECULATIVE_TOKEN_TTL_MS
+    ) {
+      this.speculativeToken = null;
+      const prefetched = await spec.promise;
+      if (prefetched) {
+        return prefetched;
+      }
+    } else if (spec && Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS) {
+      this.speculativeToken = null;
+    }
+    return this.api!.requestJoinToken(targetId, {
+      identity,
+      display_name: displayName,
+    });
   }
 
   private registerChatStreamHandlers(channelId: string): void {

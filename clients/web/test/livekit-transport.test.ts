@@ -24,6 +24,7 @@ import {
   processPostVADAGCFrame,
   softLimitSample,
   validateE2EEConfig,
+  validateLiveKitPrewarmUrl,
 } from "../src/index.ts";
 import type {
   ExternalE2EEKeyProviderLike,
@@ -145,7 +146,9 @@ class FakeRoom implements LiveKitRoomLike {
     },
   };
 
-  async connect(url: string, token: string): Promise<void> {
+  prepareConnection?: (url: string, token?: string) => Promise<void>;
+
+  async connect(url: string, token: string, _options?: { autoSubscribe?: boolean }): Promise<void> {
     this.connectCalls.push({ url, token });
     this.emit("connected");
   }
@@ -919,4 +922,133 @@ test("LiveKitWebVoiceTransport isolates E2EE keyProvider per room and never reus
   assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_enabled, false);
   assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_key_derivation, null);
   assert.equal(noWorkerTransport.getExtendedSnapshot().switch_phase, "failed");
+});
+
+test("validateLiveKitPrewarmUrl and prepareConnection enforce fail-closed URL validation and swallow errors", async () => {
+  assert.equal(validateLiveKitPrewarmUrl("wss://lk.example.com"), "wss://lk.example.com");
+  assert.equal(validateLiveKitPrewarmUrl("ws://127.0.0.1:7880"), "ws://127.0.0.1:7880");
+  assert.equal(validateLiveKitPrewarmUrl("https://lk.example.com"), "https://lk.example.com");
+  assert.equal(validateLiveKitPrewarmUrl("http://localhost:7880"), "http://localhost:7880");
+  assert.equal(validateLiveKitPrewarmUrl("wss://user:pass@lk.example.com"), null);
+  assert.equal(validateLiveKitPrewarmUrl("wss://token@lk.example.com"), null);
+  assert.equal(validateLiveKitPrewarmUrl("wss://@lk.example.com"), null);
+  assert.equal(validateLiveKitPrewarmUrl("ftp://lk.example.com"), null);
+  assert.equal(validateLiveKitPrewarmUrl("javascript:alert(1)"), null);
+  assert.equal(validateLiveKitPrewarmUrl("file:///etc/passwd"), null);
+  assert.equal(validateLiveKitPrewarmUrl(""), null);
+  assert.equal(validateLiveKitPrewarmUrl("wss://lk.example.com\r\nInjected: 1"), null);
+
+  const prewarmCalls: Array<{ url: string; token?: string }> = [];
+  let shouldThrow = false;
+  const room = new FakeRoom();
+  room.prepareConnection = async (url: string, token?: string) => {
+    prewarmCalls.push({ url, token });
+    if (shouldThrow) {
+      throw new Error("prewarm boom token=secret-tok");
+    }
+  };
+  let createCount = 0;
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => {
+        createCount += 1;
+        return room;
+      },
+    },
+  });
+
+  // Invalid URLs fail closed before room creation.
+  await transport.prepareConnection("wss://user:secret@lk.example.com?q=secret");
+  await transport.prepareConnection("ftp://lk.example.com");
+  assert.equal(createCount, 0);
+  assert.equal(prewarmCalls.length, 0);
+
+  // Valid URL pre-warms and stores numeric prewarmMs only.
+  await transport.prepareConnection("wss://lk.example.com", "tok-prewarm");
+  assert.equal(createCount, 1);
+  assert.deepEqual(prewarmCalls, [{ url: "wss://lk.example.com", token: "tok-prewarm" }]);
+  const timing = transport.getLastTimingSnapshot();
+  assert.equal(typeof timing.prewarmMs, "number");
+  assert.ok(!JSON.stringify(timing).includes("tok-prewarm"));
+  assert.ok(!JSON.stringify(timing).includes("lk.example.com"));
+
+  // Pre-warm failure never throws.
+  shouldThrow = true;
+  await transport.prepareConnection("wss://lk.example.com");
+  assert.equal(prewarmCalls.length, 2);
+});
+
+test("LiveKitWebVoiceTransport binds pre-registered text stream handlers, records timing, and subscribes voice audio selectively", async () => {
+  const rooms: FakeRoom[] = [];
+  const connectOptionsSeen: Array<{ autoSubscribe?: boolean } | undefined> = [];
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => {
+        const r = new FakeRoom();
+        const origConnect = r.connect.bind(r);
+        r.connect = async (url: string, token: string, opts?: { autoSubscribe?: boolean }) => {
+          connectOptionsSeen.push(opts);
+          await origConnect(url, token, opts);
+        };
+        rooms.push(r);
+        return r;
+      },
+    },
+  });
+
+  // Register handler before connect().
+  const unregister = transport.registerTextStreamHandler(MUMBO_REALTIME_TOPICS.textChat, async () => {});
+
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-1",
+    channel_id: "ch-1",
+    room_name: "mumbo-1",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(connectOptionsSeen[0]?.autoSubscribe, false);
+  assert.equal(rooms[0].textHandlers.has(MUMBO_REALTIME_TOPICS.textChat), true);
+
+  // Voice audio publication auto-subscribes immediately; video publication stays unsubscribed.
+  let audioSubscribed = 0;
+  let videoSubscribed = 0;
+  rooms[0].emit(
+    "trackPublished",
+    {
+      trackSid: "TR_AUD_1",
+      kind: "audio",
+      source: "microphone",
+      isSubscribed: false,
+      setSubscribed: async (sub: boolean) => {
+        if (sub) audioSubscribed += 1;
+      },
+    },
+    { identity: "bob" },
+  );
+  rooms[0].emit(
+    "trackPublished",
+    {
+      trackSid: "TR_VID_1",
+      kind: "video",
+      source: "screen_share",
+      isSubscribed: false,
+      setSubscribed: async (sub: boolean) => {
+        if (sub) videoSubscribed += 1;
+      },
+    },
+    { identity: "bob" },
+  );
+  await Promise.resolve();
+  assert.equal(audioSubscribed, 1);
+  assert.equal(videoSubscribed, 0);
+
+  await transport.setMuted(false);
+  const timing = transport.getLastTimingSnapshot();
+  assert.equal(typeof timing.roomConnectMs, "number");
+  assert.equal(typeof timing.micPublishMs, "number");
+
+  // Unregister cleans up handler on active room.
+  unregister();
+  assert.equal(rooms[0].textHandlers.has(MUMBO_REALTIME_TOPICS.textChat), false);
 });

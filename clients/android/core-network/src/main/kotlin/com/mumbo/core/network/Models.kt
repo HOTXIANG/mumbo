@@ -156,6 +156,83 @@ data class JoinTokenResponse(
     }
 }
 
+/**
+ * Privacy-safe numeric durations (in milliseconds) parsed from HTTP `Server-Timing`
+ * headers on `POST /api/v1/channels/{id}/token` (and token refresh responses).
+ * Retains strictly fixed-stage non-negative numeric durations — never tokens,
+ * headers, identities, room names, passwords, or URLs.
+ */
+data class TokenServerTiming(
+    val aclMs: Double? = null,
+    val conflictMs: Double? = null,
+    val mintMs: Double? = null,
+) {
+    val hasAny: Boolean
+        get() = aclMs != null || conflictMs != null || mintMs != null
+
+    override fun toString(): String =
+        "TokenServerTiming(aclMs=$aclMs, conflictMs=$conflictMs, mintMs=$mintMs)"
+
+    companion object {
+        /**
+         * Parses an HTTP `Server-Timing` header such as
+         * `"acl;dur=0.2, conflict;dur=0.4, mint;dur=1.1"`.
+         * Unknown metric names, malformed values, negative values, and non-finite
+         * numbers are ignored so zero arbitrary header content is ever retained.
+         */
+        fun parse(headerValue: String?): TokenServerTiming? {
+            if (headerValue.isNullOrBlank()) return null
+            var aclMs: Double? = null
+            var conflictMs: Double? = null
+            var mintMs: Double? = null
+            for (entry in headerValue.split(',')) {
+                val parts = entry.split(';')
+                val metricName = parts.firstOrNull()?.trim()?.lowercase(java.util.Locale.US)
+                    ?: continue
+                if (metricName != "acl" && metricName != "conflict" && metricName != "mint") {
+                    continue
+                }
+                for (i in 1 until parts.size) {
+                    val param = parts[i].trim()
+                    val eqIdx = param.indexOf('=')
+                    if (eqIdx <= 0) continue
+                    val key = param.substring(0, eqIdx).trim().lowercase(java.util.Locale.US)
+                    if (key != "dur") continue
+                    val rawVal = param.substring(eqIdx + 1).trim().trim('"')
+                    val parsed = rawVal.toDoubleOrNull()
+                    if (parsed != null && parsed.isFinite() && parsed >= 0.0) {
+                        when (metricName) {
+                            "acl" -> aclMs = parsed
+                            "conflict" -> conflictMs = parsed
+                            "mint" -> mintMs = parsed
+                        }
+                    }
+                    break
+                }
+            }
+            return if (aclMs != null || conflictMs != null || mintMs != null) {
+                TokenServerTiming(aclMs = aclMs, conflictMs = conflictMs, mintMs = mintMs)
+            } else {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Companion result pairing a [JoinTokenResponse] with privacy-safe optional
+ * [serverTiming] parsed from `Server-Timing` and client-measured [tokenMintMs].
+ * Redacts the token in [toString].
+ */
+data class JoinTokenResult(
+    val token: JoinTokenResponse,
+    val serverTiming: TokenServerTiming? = null,
+    val tokenMintMs: Double? = null,
+) {
+    override fun toString(): String =
+        "JoinTokenResult(token=<redacted>, serverTiming=$serverTiming, tokenMintMs=$tokenMintMs)"
+}
+
 @Serializable
 data class PresenceParticipant(
     val identity: String,

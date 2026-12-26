@@ -1,6 +1,9 @@
 package com.mumbo.core.voice
 
 import com.mumbo.core.network.JoinTokenResponse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -199,5 +202,146 @@ class FakeVoiceTransportTest {
         val (emptyLevel, emptyDbfs) = computeMicRmsLevelAndDbfs(ShortArray(0), 0)
         assertEquals(0f, emptyLevel, 0.001f)
         assertEquals(-60f, emptyDbfs, 0.001f)
+    }
+
+    @Test
+    fun `JoinTimingDiagnostics toString emits numeric durations only`() {
+        val timing = JoinTimingDiagnostics(
+            serverConnectMs = 12.5,
+            tokenMintMs = 8.1,
+            serverAclMs = 0.2,
+            serverConflictMs = 0.4,
+            serverMintMs = 1.1,
+            audioPrepMs = 3.0,
+            roomConnectMs = 45.2,
+            audioSubscribeMs = 2.4,
+            micPublishMs = 19.7,
+            timeToEnterMs = 68.8,
+            totalReadyMs = 88.5,
+        )
+        val rendered = timing.toString()
+        assertTrue(rendered.contains("serverConnectMs=12.5"))
+        assertTrue(rendered.contains("serverAclMs=0.2"))
+        assertTrue(rendered.contains("serverConflictMs=0.4"))
+        assertTrue(rendered.contains("serverMintMs=1.1"))
+        assertTrue(rendered.contains("micPublishMs=19.7"))
+        assertTrue(rendered.contains("timeToEnterMs=68.8"))
+        assertTrue(rendered.contains("totalReadyMs=88.5"))
+        assertFalse(rendered.contains("eyJ"))
+        assertFalse(rendered.contains("access_token"))
+        assertFalse(rendered.contains("password"))
+        assertFalse(rendered.contains("identity"))
+
+        val sanitized = JoinTimingDiagnostics(
+            serverConnectMs = -5.0,
+            tokenMintMs = Double.NaN,
+            roomConnectMs = Double.POSITIVE_INFINITY,
+        ).toString()
+        assertTrue(sanitized.contains("serverConnectMs=null"))
+        assertTrue(sanitized.contains("tokenMintMs=null"))
+        assertTrue(sanitized.contains("roomConnectMs=null"))
+    }
+
+    @Test
+    fun `subscribeRemoteTracksInParallel fans out audio and gates unrequested video`() = runTest {
+        val firstAudioEntered = CompletableDeferred<Unit>()
+        val secondAudioEntered = CompletableDeferred<Unit>()
+        val releaseBarrier = CompletableDeferred<Unit>()
+        val subscribed = mutableListOf<String>()
+
+        val targets = listOf(
+            TrackSubscriptionTarget(sid = "aud-1", isAudio = true),
+            TrackSubscriptionTarget(sid = "aud-2", isAudio = true),
+            TrackSubscriptionTarget(sid = "vid-unrequested", isAudio = false),
+            TrackSubscriptionTarget(sid = "vid-requested", isAudio = false),
+            TrackSubscriptionTarget(sid = "aud-fail", isAudio = true),
+        )
+
+        val job = async {
+            subscribeRemoteTracksInParallel(
+                targets = targets,
+                requestedVideoTrackSids = setOf("vid-requested"),
+            ) { target ->
+                when (target.sid) {
+                    "aud-1" -> {
+                        firstAudioEntered.complete(Unit)
+                        releaseBarrier.await()
+                    }
+                    "aud-2" -> {
+                        secondAudioEntered.complete(Unit)
+                        releaseBarrier.await()
+                    }
+                    "aud-fail" -> throw IllegalStateException("transient subscribe error")
+                }
+                subscribed.add(target.sid)
+            }
+        }
+
+        // Proves aud-1 and aud-2 execute concurrently before either finishes.
+        firstAudioEntered.await()
+        secondAudioEntered.await()
+        releaseBarrier.complete(Unit)
+        job.await()
+
+        assertTrue(subscribed.contains("aud-1"))
+        assertTrue(subscribed.contains("aud-2"))
+        assertTrue(subscribed.contains("vid-requested"))
+        assertFalse(subscribed.contains("vid-unrequested"))
+    }
+
+    @Test
+    fun `runGenerationGuardedMicPublish guards stale switch and redacts failures`() = runTest {
+        var activeGen = 1L
+        val secretJwt = "eyJhbGciOiJIUzI1NiJ9.micsecret.sig777"
+        val micGate = CompletableDeferred<Unit>()
+        var successCount = 0
+        var failureMessage: String? = null
+        var recordedFailureMs: Double? = null
+
+        // Stale generation completes after switchGeneration advances -> must not call callbacks.
+        val staleJob = async {
+            runGenerationGuardedMicPublish(
+                isCurrentGeneration = { activeGen == 1L },
+                publishMic = { micGate.await() },
+                onSuccess = { successCount += 1 },
+                onFailure = { _, msg -> failureMessage = msg },
+                explicitSecretForRedaction = secretJwt,
+            )
+        }
+        testScheduler.runCurrent()
+        activeGen = 2L
+        micGate.complete(Unit)
+        staleJob.await()
+        assertEquals(0, successCount)
+        assertNull(failureMessage)
+
+        // Current generation failure surfaces sanitized error and duration.
+        runGenerationGuardedMicPublish(
+            isCurrentGeneration = { activeGen == 2L },
+            publishMic = { throw SecurityException("RECORD_AUDIO denied token=$secretJwt") },
+            onSuccess = { successCount += 1 },
+            onFailure = { ms, msg ->
+                recordedFailureMs = ms
+                failureMessage = msg
+            },
+            explicitSecretForRedaction = secretJwt,
+        )
+        assertEquals(0, successCount)
+        assertTrue((recordedFailureMs ?: -1.0) >= 0.0)
+        assertFalse(failureMessage.orEmpty().contains(secretJwt))
+        assertTrue(failureMessage.orEmpty().contains("<redacted>"))
+
+        // Cancellation propagates instead of triggering onFailure.
+        var cancelledTriggeredFailure = false
+        val thrown = runCatching {
+            runGenerationGuardedMicPublish(
+                isCurrentGeneration = { true },
+                publishMic = { throw CancellationException("cancelled") },
+                onSuccess = {},
+                onFailure = { _, _ -> cancelledTriggeredFailure = true },
+            )
+        }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+        assertFalse(cancelledTriggeredFailure)
     }
 }

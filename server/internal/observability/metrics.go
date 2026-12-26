@@ -43,6 +43,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/channels/{id}/live":                         {},
 	"/api/v1/channels/{id}/live/whip":                    {},
 	"/api/v1/channels/{id}/live/whip/{ingressID}":        {},
+	"/api/v1/direct-messages":                            {},
 	"/api/v1/direct-messages/{identity}":                 {},
 	"/api/v1/direct-messages/{identity}/read-cursor":     {},
 	"/api/v1/attachments":                                {},

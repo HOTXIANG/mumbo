@@ -1317,3 +1317,237 @@ func TestStructuredMentionsValidationDMsAndRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestListDirectConversationsInboxAuthEnrichmentAndPrivacy(t *testing.T) {
+	ctx := context.Background()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	cfg := config.Config{
+		ListenAddr:             ":0",
+		LiveKitURL:             "ws://localhost:7880",
+		LiveKitAPIKey:          "devkey",
+		LiveKitAPISecret:       "secret-test-key",
+		ServerName:             "Mumbo",
+		ServerVersion:          "0.1.0",
+		ProtocolVersion:        "1",
+		TokenTTL:               time.Hour,
+		MessageRateLimitPerMin: 60,
+	}
+	chStore := channel.NewStore()
+	ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Inbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	auditStore := audit.NewMemoryStore()
+	msgStore := message.NewMemoryStore()
+	profStore := profile.NewMemoryProfileStore()
+	tracker := presence.NewTracker()
+	userStore := users.NewMemoryStore()
+
+	bobDisplay := "Bob Profile"
+	if _, err := profStore.Patch(ctx, "bob", profile.PatchInput{DisplayName: &bobDisplay}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(ctx, "bob", profile.AvatarMeta{
+		UserID:      "bob",
+		ContentType: "image/png",
+		ETag:        "etag-bob-dm",
+		SizeBytes:   24,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: ch.RoomName()},
+		Participant: presence.WebhookParticipant{Identity: "carol", Name: "Carol Presence"},
+	}, func(string) string { return ch.ID })
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "dave", DisplayName: "Dave Registered"}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandlerWithOptions(
+		cfg, chStore, minter, minter, logger,
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithAuditStore(auditStore),
+		WithMessageStore(msgStore),
+		WithProfileStore(profStore),
+		WithPresenceTracker(tracker),
+		WithUserStore(userStore),
+	)
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+
+	// 1. Unauthenticated -> 401 with Cache-Control: no-store.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unauth GET /direct-messages: code=%d cc=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+
+	// 2. Third-party query params and headers -> 403 fail-closed with Cache-Control: no-store.
+	for _, key := range []string{"sender_identity", "from", "as", "participant", "identity", "peer", "other", "with", "conversation_with", "recipient_identity"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages?"+key+"=mallory", nil)
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("third-party query %s: want 403 no-store, got %d cc=%q body=%s", key, w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+		}
+	}
+	for _, hdr := range []string{"X-Mumbo-Identity", "X-Mumbo-Peer"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages", nil)
+		req.Header.Set("Authorization", aliceAuth)
+		req.Header.Set(hdr, "mallory")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("third-party header %s: want 403 no-store, got %d cc=%q body=%s", hdr, w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+		}
+	}
+
+	// 3. Invalid limits -> 400 invalid_limit.
+	for _, rawLimit := range []string{"0", "-1", "101", "abc"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages?limit="+rawLimit, nil)
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_limit"`) {
+			t.Fatalf("invalid limit %s: want 400 invalid_limit, got %d body=%s", rawLimit, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. Empty inbox returns [] (not null).
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("empty inbox: code=%d cc=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"conversations":[]`) {
+		t.Fatalf("expected empty conversations array [], got %s", w.Body.String())
+	}
+
+	// Seed DMs across bob (profiles), carol (presence), dave (users), and an attachment-only message.
+	secretPreview := "super-private-inbox-preview-777"
+	dmBob1, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       uuidForTest(501),
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "bob",
+		RecipientIdentity: "alice",
+		Body:              "first from bob",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	_, _, err = msgStore.Create(message.CreateInput{
+		ClientMsgID:       uuidForTest(502),
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "bob",
+		RecipientIdentity: "alice",
+		Body:              "  " + secretPreview + "\n   line2  ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	_, _, err = msgStore.Create(message.CreateInput{
+		ClientMsgID:       uuidForTest(503),
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "carol",
+		RecipientIdentity: "alice",
+		AttachmentIDs:     []string{"att-img-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	_, _, err = msgStore.Create(message.CreateInput{
+		ClientMsgID:       uuidForTest(504),
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "alice",
+		RecipientIdentity: "dave",
+		Body:              strings.Repeat("你", 140),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark dmBob1 as read by alice -> 1 remaining unread from bob.
+	if _, _, err := msgStore.SetDirectReadCursor("alice", "bob", dmBob1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages?peer=alice", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET inbox: code=%d cc=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	var resp directConversationListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal inbox: %v", err)
+	}
+	if len(resp.Conversations) != 3 {
+		t.Fatalf("expected 3 conversations, got %d: %+v", len(resp.Conversations), resp.Conversations)
+	}
+	// Order: dave (newest) -> carol -> bob (oldest).
+	dave := resp.Conversations[0]
+	if dave.PeerIdentity != "dave" || dave.PeerDisplayName != "Dave Registered" || dave.PeerHasAvatar || dave.PeerAvatarETag != "" ||
+		dave.UnreadCount != 0 || dave.LastMessageSenderIdentity != "alice" || len([]rune(dave.LastMessagePreview)) != message.MaxDirectPreviewRunes {
+		t.Fatalf("unexpected dave conversation: %+v", dave)
+	}
+	carol := resp.Conversations[1]
+	if carol.PeerIdentity != "carol" || carol.PeerDisplayName != "Carol Presence" || carol.PeerHasAvatar || carol.PeerAvatarETag != "" ||
+		carol.UnreadCount != 1 || carol.LastMessagePreview != "[Image]" {
+		t.Fatalf("unexpected carol conversation: %+v", carol)
+	}
+	bob := resp.Conversations[2]
+	if bob.PeerIdentity != "bob" || bob.PeerDisplayName != "Bob Profile" || !bob.PeerHasAvatar || bob.PeerAvatarETag != "etag-bob-dm" ||
+		bob.UnreadCount != 1 || bob.LastMessagePreview != secretPreview+" line2" {
+		t.Fatalf("unexpected bob conversation: %+v", bob)
+	}
+
+	// Limit=1 returns only dave.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages?limit=1", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var limited directConversationListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &limited); err != nil {
+		t.Fatal(err)
+	}
+	if len(limited.Conversations) != 1 || limited.Conversations[0].PeerIdentity != "dave" {
+		t.Fatalf("limit=1 unexpected result: %+v", limited.Conversations)
+	}
+
+	// Zero DM leakage in eventLog, auditStore, or slog.
+	if strings.Contains(logBuf.String(), secretPreview) || strings.Contains(logBuf.String(), "carol") || strings.Contains(logBuf.String(), "dave") {
+		t.Fatalf("slog leaked DM metadata: %s", logBuf.String())
+	}
+	for _, entry := range evLog.List("", 200) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), secretPreview) || strings.Contains(string(raw), "carol") || strings.Contains(string(raw), "dave") {
+			t.Fatalf("eventLog leaked DM metadata: %s", raw)
+		}
+	}
+	auditPage, err := auditStore.Query(ctx, audit.Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range auditPage.Entries {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), secretPreview) || strings.Contains(string(raw), "carol") || strings.Contains(string(raw), "dave") {
+			t.Fatalf("auditStore leaked DM metadata: %s", raw)
+		}
+	}
+}
