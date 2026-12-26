@@ -79,14 +79,15 @@ use crate::live_stage_view::{
 use crate::photo_stack::{build_media_group, PhotoStackOptions};
 use crate::state::{
     derive_tray_menu_state, describe_move_error, device_picker_selection,
-    execute_participant_move_with_fallback, format_bitrate_tier_label, format_dbfs_percent_label,
-    format_user_count, format_volume_percent, move_error_needs_password_prompt,
-    participant_move_scope_matches, ping_quality_class, resolve_participant_move_action,
-    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    AppearanceMode, ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState,
-    ParticipantMoveAction, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
-    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
+    format_dbfs_percent_label, format_user_count, format_volume_percent,
+    move_error_needs_password_prompt, participant_move_scope_matches, ping_quality_class,
+    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
+    system_default_display_label, AppearanceMode, ChannelMessage, DraggedParticipant,
+    MoveScopeGuard, MumboSessionState, ParticipantMoveAction, PreferencesTab, ServerBookmark,
+    SessionError, SessionSnapshot, SidebarSearchState, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, VadDetectionMode, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::voice::{
     default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
@@ -2765,31 +2766,59 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
         } else {
             bookmark.display_name.clone()
         };
-        let token_res = client.request_join_token(
-            &channel_id,
-            &JoinTokenRequest {
-                identity: bookmark.identity,
-                display_name,
-                metadata: String::new(),
-                password: None,
-                passphrase: None,
-            },
-        );
-        let update = match session.lock() {
+        let (token_res, token_mint_ms, _prep_res) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let prep_handle = scope.spawn(move || {
+                if let Ok(mut g) = session_ref.lock() {
+                    if g.connection_epoch() == epoch && g.is_switch_generation_current(gen) {
+                        return Some(g.prepare_audio_for_join());
+                    }
+                }
+                None
+            });
+            let tok_start = Instant::now();
+            let tok = client.request_join_token_with_timing(
+                &channel_id,
+                &JoinTokenRequest {
+                    identity: bookmark.identity,
+                    display_name,
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            );
+            let tok_ms = tok_start.elapsed().as_millis() as u64;
+            let prep = prep_handle.join().ok().flatten();
+            (tok, tok_ms, prep)
+        });
+        let (ready_update, should_enable_tx) = match session.lock() {
             Ok(mut guard) => {
                 if guard.connection_epoch() != epoch || !guard.is_switch_generation_current(gen) {
                     return;
                 }
-                let toast = match token_res {
-                    Ok(token) => {
+                match token_res {
+                    Ok((token, server_timing)) => {
+                        guard.record_server_timing(server_timing, token_mint_ms);
                         match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
-                            Ok(true) => guard.take_latest_toast(),
+                            Ok(true) => (
+                                UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: guard.take_latest_toast(),
+                                },
+                                true,
+                            ),
                             Ok(false) => return,
-                            Err(err) => Some(ToastMessage {
-                                title: "Switch failed".to_string(),
-                                message: sanitize_switch_error(&err.to_string()),
-                                severity: ToastSeverity::Error,
-                            }),
+                            Err(err) => (
+                                UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: Some(ToastMessage {
+                                        title: "Switch failed".to_string(),
+                                        message: sanitize_switch_error(&err.to_string()),
+                                        severity: ToastSeverity::Error,
+                                    }),
+                                },
+                                false,
+                            ),
                         }
                     }
                     Err(err) => {
@@ -2797,21 +2826,50 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                         if !guard.fail_channel_switch(gen, &redacted) {
                             return;
                         }
-                        Some(ToastMessage {
-                            title: "Switch failed".to_string(),
-                            message: redacted,
-                            severity: ToastSeverity::Error,
-                        })
+                        (
+                            UiUpdate {
+                                snapshot: guard.snapshot(),
+                                toast: Some(ToastMessage {
+                                    title: "Switch failed".to_string(),
+                                    message: redacted,
+                                    severity: ToastSeverity::Error,
+                                }),
+                            },
+                            false,
+                        )
                     }
-                };
-                UiUpdate {
-                    snapshot: guard.snapshot(),
-                    toast,
                 }
             }
             Err(_) => return,
         };
-        let _ = tx.send(update);
+        let _ = tx.send(ready_update);
+        if should_enable_tx {
+            let followup = match session.lock() {
+                Ok(mut guard) => {
+                    match guard.enable_post_connect_transmit_for_generation(epoch, gen) {
+                        Ok(true) => Some(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        }),
+                        Ok(false) => None,
+                        Err(err) => Some(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: guard.take_latest_toast().or_else(|| {
+                                Some(ToastMessage {
+                                    title: "Microphone failed".to_string(),
+                                    message: sanitize_switch_error(&err.to_string()),
+                                    severity: ToastSeverity::Warning,
+                                })
+                            }),
+                        }),
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some(update) = followup {
+                let _ = tx.send(update);
+            }
+        }
     });
 }
 
@@ -3527,12 +3585,7 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
         let mut connected_sse: Option<(MumboApiClient, u64, u64, Option<String>)> = None;
         let result = (|| -> Result<(), SessionError> {
             let client = MumboApiClient::new(&bookmark.base_url)?;
-            let start = Instant::now();
-            let _ = client.health()?;
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let (info, server_caps) = client.server_info_with_capabilities()?;
-            let meta = client.list_channels_with_metadata(None)?;
-            let presence = client.list_presence().unwrap_or_default();
+            let bundle = fetch_connect_bundle(&client, &bookmark, None)?;
 
             let mut guard = match session.lock() {
                 Ok(g) => g,
@@ -3541,15 +3594,16 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             guard.apply_connected(
                 client.clone(),
                 bookmark,
-                info,
-                meta.channels,
-                presence,
-                elapsed_ms,
+                bundle.info,
+                bundle.channels_meta.channels,
+                bundle.presence,
+                bundle.health_rtt_ms,
             )?;
-            guard.set_server_capabilities(server_caps);
-            guard.set_channel_capabilities(meta.capabilities);
-            guard.set_channel_move_permissions(meta.move_permissions);
-            guard.apply_channel_read_summaries(&meta.read_summaries);
+            guard.record_connect_timing_ms(bundle.total_connect_ms);
+            guard.set_server_capabilities(bundle.server_caps);
+            guard.set_channel_capabilities(bundle.channels_meta.capabilities);
+            guard.set_channel_move_permissions(bundle.channels_meta.move_permissions);
+            guard.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
             connected_sse = Some((
                 client,
                 guard.connection_epoch(),

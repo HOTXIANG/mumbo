@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mumbo_core::{
     ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
@@ -220,6 +220,7 @@ pub fn channel_password_error(err: &ApiError) -> Option<ChannelPasswordError> {
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const PREWARM_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_HEADER_BYTES: usize = 64 * 1024;
@@ -1575,6 +1576,239 @@ pub struct ChannelsWithMetadata {
     pub move_permissions: HashMap<String, bool>,
 }
 
+/// Privacy-safe parsed `Server-Timing` durations (numeric milliseconds only)
+/// returned by `POST /api/v1/channels/{id}/token`. Never stores raw headers,
+/// metric descriptions, tokens, passwords, or identities.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenServerTiming {
+    pub acl_ms: Option<f64>,
+    pub conflict_ms: Option<f64>,
+    pub mint_ms: Option<f64>,
+}
+
+impl TokenServerTiming {
+    /// Returns `true` when at least one server stage duration was parsed.
+    pub fn has_any(&self) -> bool {
+        self.acl_ms.is_some() || self.conflict_ms.is_some() || self.mint_ms.is_some()
+    }
+}
+
+impl fmt::Display for TokenServerTiming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::with_capacity(3);
+        if let Some(ms) = self.acl_ms {
+            parts.push(format!("acl={ms:.1}ms"));
+        }
+        if let Some(ms) = self.conflict_ms {
+            parts.push(format!("conflict={ms:.1}ms"));
+        }
+        if let Some(ms) = self.mint_ms {
+            parts.push(format!("mint={ms:.1}ms"));
+        }
+        if parts.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&parts.join(" "))
+        }
+    }
+}
+
+/// Parses an HTTP `Server-Timing` response header into numeric-only stage
+/// durations (`acl`, `conflict`, `mint`).
+///
+/// Unknown metrics, descriptions (`desc=...`), malformed entries, negative
+/// values, `NaN`, and infinities are silently ignored so no untrusted header
+/// text is ever retained.
+pub fn parse_server_timing(header: &str) -> TokenServerTiming {
+    let mut timing = TokenServerTiming::default();
+    for entry in header.split(',') {
+        let mut segments = entry.split(';');
+        let Some(name) = segments.next().map(str::trim) else {
+            continue;
+        };
+        let target = if name.eq_ignore_ascii_case("acl") {
+            &mut timing.acl_ms
+        } else if name.eq_ignore_ascii_case("conflict") {
+            &mut timing.conflict_ms
+        } else if name.eq_ignore_ascii_case("mint") {
+            &mut timing.mint_ms
+        } else {
+            continue;
+        };
+        for param in segments {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("dur") {
+                continue;
+            }
+            let raw = v.trim().trim_matches('"');
+            if let Ok(ms) = raw.parse::<f64>() {
+                if ms.is_finite() && ms >= 0.0 {
+                    *target = Some(ms);
+                }
+            }
+        }
+    }
+    timing
+}
+
+/// Validates a LiveKit endpoint URL for bounded DNS/TCP pre-warming without
+/// ever exposing raw URLs, userinfo, or query strings in returned errors.
+fn parse_prewarm_target(url: &str) -> Result<(String, u16, bool), ApiError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL must not be empty".to_string(),
+        ));
+    }
+    if has_ctl_or_whitespace(trimmed) {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if trimmed.contains('#') {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL must not contain fragment".to_string(),
+        ));
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| ApiError::InvalidBaseUrl("prewarm URL is missing scheme".to_string()))?;
+    let default_port = if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return Err(ApiError::UnsupportedScheme(
+            "unsupported prewarm scheme".to_string(),
+        ));
+    };
+    let authority = match rest.find(['/', '?']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority.is_empty() {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL authority must not be empty".to_string(),
+        ));
+    }
+    if authority.contains('@') {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL must not contain userinfo credentials".to_string(),
+        ));
+    }
+    if authority.contains('\\') {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL authority contains invalid separator".to_string(),
+        ));
+    }
+
+    let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| ApiError::InvalidBaseUrl("unclosed IPv6 host".to_string()))?;
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| ApiError::InvalidBaseUrl("invalid prewarm port".to_string()))?
+        } else {
+            return Err(ApiError::InvalidBaseUrl(
+                "unexpected prewarm authority suffix".to_string(),
+            ));
+        };
+        (addr.to_string(), port, true)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| ApiError::InvalidBaseUrl("invalid prewarm port".to_string()))?;
+        (h.to_string(), port, false)
+    } else {
+        (authority.to_string(), default_port, false)
+    };
+
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL host is invalid".to_string(),
+        ));
+    }
+    if port == 0 {
+        return Err(ApiError::InvalidBaseUrl(
+            "prewarm URL port must be non-zero".to_string(),
+        ));
+    }
+    Ok((host, port, is_ipv6))
+}
+
+/// Performs a bounded, best-effort DNS resolution and TCP connect pre-warm
+/// toward a LiveKit SFU endpoint (`ws://`, `wss://`, `http://`, or `https://`).
+///
+/// Rejects userinfo, fragments, invalid schemes, and sends zero bytes or auth
+/// credentials (closes the socket immediately on connect).
+pub fn prewarm_livekit_endpoint(url: &str) -> Result<Duration, ApiError> {
+    prewarm_livekit_endpoint_with_timeout(url, PREWARM_TIMEOUT)
+}
+
+/// Same as [`prewarm_livekit_endpoint`] with an explicit bounded timeout.
+pub fn prewarm_livekit_endpoint_with_timeout(
+    url: &str,
+    timeout: Duration,
+) -> Result<Duration, ApiError> {
+    let (host, port, is_ipv6) = parse_prewarm_target(url)?;
+    let budget = if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout.min(PREWARM_TIMEOUT)
+    };
+    let start = Instant::now();
+    let deadline = start + budget;
+    let addr_str = if is_ipv6 {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addrs = addr_str
+        .to_socket_addrs()
+        .map_err(|_| ApiError::Transport("livekit prewarm DNS resolution failed".to_string()))?;
+    let mut attempted = false;
+    for sock_addr in addrs {
+        attempted = true;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ApiError::Transport("livekit prewarm timed out".to_string()));
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&sock_addr, remaining) {
+            drop(stream);
+            return Ok(start.elapsed());
+        }
+    }
+    if !attempted {
+        return Err(ApiError::Transport(
+            "livekit prewarm resolved no addresses".to_string(),
+        ));
+    }
+    Err(ApiError::Transport(
+        "livekit prewarm TCP connect failed".to_string(),
+    ))
+}
+
+/// Fires a non-blocking, best-effort background pre-warm for `url` only when
+/// `url` passes strict validation. Failures are silently discarded and never
+/// block or fail server connect.
+pub fn spawn_livekit_prewarm(url: String) -> Option<std::thread::JoinHandle<()>> {
+    if parse_prewarm_target(&url).is_err() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("mumbo-sfu-prewarm".to_string())
+        .spawn(move || {
+            let _ = prewarm_livekit_endpoint(&url);
+        })
+        .ok()
+}
+
 impl MumboApiClient {
     /// Creates a client backed by [`StdHttpTransport`].
     pub fn new(base_url: &str) -> Result<Self, ApiError> {
@@ -1605,14 +1839,26 @@ impl MumboApiClient {
 
     /// `GET /api/v1/server`
     pub fn server_info(&self) -> Result<ServerInfo, ApiError> {
-        self.get_json("/api/v1/server")
+        self.server_info_with_capabilities().map(|(info, _)| info)
     }
 
-    /// `GET /api/v1/server`, also parsing optional `server_loopback_enabled`.
+    /// `GET /api/v1/server`, also parsing optional `server_loopback_enabled`
+    /// and tolerating missing/empty/null `livekit_url` on legacy servers.
     pub fn server_info_with_capabilities(
         &self,
     ) -> Result<(ServerInfo, ServerCapabilities), ApiError> {
-        let raw: serde_json::Value = self.get_json("/api/v1/server")?;
+        let mut raw: serde_json::Value = self.get_json("/api/v1/server")?;
+        if let Some(obj) = raw.as_object_mut() {
+            match obj.get("livekit_url") {
+                None | Some(serde_json::Value::Null) => {
+                    obj.insert(
+                        "livekit_url".to_string(),
+                        serde_json::Value::String(String::new()),
+                    );
+                }
+                _ => {}
+            }
+        }
         let info: ServerInfo = serde_json::from_value(raw.clone())
             .map_err(|err| ApiError::Json(format!("decode server info: {err}")))?;
         let caps = ServerCapabilities {
@@ -1760,6 +2006,18 @@ impl MumboApiClient {
         channel_id: &str,
         request: &JoinTokenRequest,
     ) -> Result<JoinTokenResponse, ApiError> {
+        self.request_join_token_with_timing(channel_id, request)
+            .map(|(tok, _)| tok)
+    }
+
+    /// `POST /api/v1/channels/{id}/token`, also parsing optional numeric-only
+    /// `Server-Timing` durations (`acl`, `conflict`, `mint`) without storing
+    /// raw headers, tokens, or identities.
+    pub fn request_join_token_with_timing(
+        &self,
+        channel_id: &str,
+        request: &JoinTokenRequest,
+    ) -> Result<(JoinTokenResponse, TokenServerTiming), ApiError> {
         let trimmed = channel_id.trim();
         if trimmed.is_empty() {
             return Err(ApiError::InvalidArgument(
@@ -1772,7 +2030,19 @@ impl MumboApiClient {
             ));
         }
         let encoded = percent_encode_path_segment(trimmed);
-        self.post_json(&format!("/api/v1/channels/{encoded}/token"), request)
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "POST",
+            format!("{}/api/v1/channels/{encoded}/token", self.base_url),
+            Some(body),
+        ))?;
+        let timing = resp
+            .header("server-timing")
+            .map(parse_server_timing)
+            .unwrap_or_default();
+        let token: JoinTokenResponse = decode_json_response(&resp)?;
+        Ok((token, timing))
     }
 
     /// `POST /api/v1/channels/{id}/participants/{identity}/move`
@@ -4310,5 +4580,135 @@ mod tests {
         assert!(body_json.get("password").is_none());
         assert_eq!(body_json["target_channel_id"], "ops");
         assert_eq!(body_json["reason"], "mod move");
+    }
+
+    #[test]
+    fn parse_server_timing_keeps_only_numeric_known_stages() {
+        let parsed = parse_server_timing(
+            r#"acl;dur=1.2;desc="secret-alice", CONFLICT; dur="0.5", mint;dur=3.75, other;dur=9.9"#,
+        );
+        assert_eq!(parsed.acl_ms, Some(1.2));
+        assert_eq!(parsed.conflict_ms, Some(0.5));
+        assert_eq!(parsed.mint_ms, Some(3.75));
+        assert!(parsed.has_any());
+        let rendered = format!("{parsed} | {parsed:?}");
+        assert!(rendered.contains("1.2"));
+        assert!(!rendered.contains("secret-alice"));
+        assert!(!rendered.contains("other"));
+
+        let bad = parse_server_timing("acl;dur=-1, conflict;dur=NaN, mint;dur=inf, acl;dur=abc");
+        assert!(!bad.has_any());
+        assert_eq!(bad.to_string(), "none");
+    }
+
+    #[test]
+    fn server_info_tolerates_missing_and_null_livekit_url() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"name":"Legacy","version":"0.1.0","protocol_version":"1","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"LegacyNull","version":"0.1.0","protocol_version":"1","livekit_url":null,"root_channel_id":"root","channel_count":1,"server_loopback_enabled":true}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let info1 = client.server_info().expect("missing livekit_url allowed");
+        assert_eq!(info1.livekit_url, "");
+        let (info2, caps2) = client
+            .server_info_with_capabilities()
+            .expect("null livekit_url allowed");
+        assert_eq!(info2.livekit_url, "");
+        assert_eq!(caps2.server_loopback_enabled, Some(true));
+    }
+
+    #[test]
+    fn request_join_token_with_timing_extracts_header_without_secrets() {
+        let mock = Arc::new(MockTransport::with_responses(vec![HttpResponse {
+            status: 200,
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Server-Timing".to_string(),
+                    r#"acl;dur=2.4;desc="alice", conflict;dur=0.8, mint;dur=4.1"#.to_string(),
+                ),
+            ],
+            body: br#"{"url":"ws://127.0.0.1:7880","token":"jwt-top-secret","channel_id":"gen","room_name":"mumbo-gen","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#.to_vec(),
+        }]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let (tok, timing) = client
+            .request_join_token_with_timing(
+                "gen",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            )
+            .expect("token with timing");
+        assert_eq!(tok.token, "jwt-top-secret");
+        assert_eq!(timing.acl_ms, Some(2.4));
+        assert_eq!(timing.conflict_ms, Some(0.8));
+        assert_eq!(timing.mint_ms, Some(4.1));
+        let diag = format!("{timing} | {timing:?}");
+        assert!(!diag.contains("jwt-top-secret"));
+        assert!(!diag.contains("alice"));
+    }
+
+    #[test]
+    fn prewarm_livekit_endpoint_validates_urls_and_warms_loopback_tcp() {
+        let invalid = [
+            "",
+            "ws://user:supersecret@127.0.0.1:7880?token=leakme",
+            "ftp://127.0.0.1:7880",
+            "javascript:alert(1)",
+            "ws://127.0.0.1:7880#frag",
+            "ws://127.0.0.1:0",
+            "ws://127.0.0.1:badport",
+            "ws:///nohost",
+            "ws://127.0.0.1:7880\r\nInjected: 1",
+        ];
+        for url in invalid {
+            let err = prewarm_livekit_endpoint_with_timeout(url, Duration::from_millis(50))
+                .expect_err("invalid prewarm URL must fail closed");
+            let msg = err.to_string();
+            assert!(!msg.contains("supersecret"), "leaked password for {url}");
+            assert!(!msg.contains("leakme"), "leaked query token for {url}");
+            assert!(!msg.contains("token="), "leaked query key for {url}");
+            assert!(spawn_livekit_prewarm(url.to_string()).is_none());
+        }
+
+        // Valid loopback TCP listener receives connection and zero bytes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accept_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 16];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            n
+        });
+        let url = format!("ws://{addr}/rtc?access_token=should-never-be-sent");
+        let elapsed = prewarm_livekit_endpoint_with_timeout(&url, Duration::from_millis(500))
+            .expect("loopback prewarm succeeds");
+        assert!(elapsed <= Duration::from_millis(500));
+        assert_eq!(accept_handle.join().expect("accept join"), 0);
+
+        // IPv6 syntax parses cleanly and rejects unreachable quickly without panicking.
+        assert_eq!(
+            parse_prewarm_target("wss://[::1]:7443/rtc?a=b").unwrap(),
+            ("::1".to_string(), 7443, true)
+        );
+        assert_eq!(
+            parse_prewarm_target("https://sfu.example.com").unwrap(),
+            ("sfu.example.com".to_string(), 443, false)
+        );
+        assert_eq!(
+            parse_prewarm_target("http://sfu.example.com").unwrap(),
+            ("sfu.example.com".to_string(), 80, false)
+        );
     }
 }
