@@ -82,6 +82,7 @@ import {
   isSystemDefaultDeviceId,
   loadAudioPreferences,
   mergeChannelReadCursors,
+  mergeReadReceiptMetadata,
   resolveSelectedDeviceId,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
@@ -201,6 +202,11 @@ export class MumboWebClientController {
   private readonly canceledPendingIds = new Set<string>();
   private readonly inflightAttachmentLoads = new Map<string, Promise<string | null>>();
   private readonly prefetchedDimensionsById = new Map<string, { width: number; height: number }>();
+  private readonly userAvatarCache = new Map<
+    string,
+    { objectUrl: string | null; eTag: string | null; notFound: boolean; knownETag: string | null }
+  >();
+  private readonly inflightUserAvatarLoads = new Map<string, Promise<string | null>>();
   private readonly channelReadDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly directReadDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly lastReportedChannelCursorByChannel = new Map<
@@ -1207,6 +1213,13 @@ export class MumboWebClientController {
       void this.refreshChannelLive(join.channel_id);
       void this.loadChannelHistory(join.channel_id);
       void this.refreshChannelReadCursors(join.channel_id);
+      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
+        void this.refreshChannelReadCursors(this.state.selectedChannelId);
+      }
+      this.reportLatestReadForChannel(join.channel_id);
+      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
+        this.reportLatestReadForChannel(this.state.selectedChannelId);
+      }
       return true;
     } catch (err) {
       if (isStale()) {
@@ -2332,11 +2345,159 @@ export class MumboWebClientController {
         (channelId === this.state.selectedChannelId || channelId === this.state.joinedChannelId)
       ) {
         this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(mergedMessages));
+        this.reportLatestReadForChannel(channelId);
       }
       return true;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Re-fires `scheduleMarkChannelRead` on the latest sent chat message in the channel
+   * (used on join-time transitions and post-history hydration).
+   */
+  reportLatestReadForChannel(channelId: string): void {
+    const trimmed = channelId.trim();
+    if (!trimmed || !this.activeJoinToken) return;
+    const entries = this.state.messagesByChannel[trimmed] ?? [];
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const msg = entries[i];
+      if (msg.kind === "chat" && msg.status === "sent" && msg.id.trim().length > 0) {
+        this.scheduleMarkChannelRead(trimmed, msg.id, msg.seq);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Returns a cached user avatar object URL when present and not invalidated by a new ETag.
+   */
+  getCachedUserAvatarUrl(userId: string, knownETag?: string): string | null {
+    const trimmedId = userId.trim();
+    if (!trimmedId) return null;
+    const entry = this.userAvatarCache.get(trimmedId);
+    if (!entry || entry.notFound || !entry.objectUrl) return null;
+    const normalizedKnown = knownETag?.trim() || null;
+    if (normalizedKnown && entry.eTag && entry.eTag !== normalizedKnown && entry.knownETag !== normalizedKnown) {
+      return null;
+    }
+    return entry.objectUrl;
+  }
+
+  /**
+   * Loads a user's avatar via `GET /api/v1/users/{id}/avatar` with header-only
+   * `Authorization: Bearer <token>`, ETag revalidation (`If-None-Match`), negative
+   * 404 caching, and strict session-scope guards across all async boundaries.
+   */
+  async loadUserAvatarUrl(userId: string, knownETag?: string): Promise<string | null> {
+    const trimmedId = userId.trim();
+    const api = this.api;
+    if (!trimmedId || !api || this.disposed || !this.activeJoinToken) return null;
+
+    const normalizedKnown = knownETag?.trim() || null;
+    const existing = this.userAvatarCache.get(trimmedId);
+    if (existing) {
+      const etagMatches =
+        !normalizedKnown ||
+        existing.eTag === normalizedKnown ||
+        existing.knownETag === normalizedKnown;
+      if (existing.notFound && etagMatches) {
+        return null;
+      }
+      if (existing.objectUrl && etagMatches) {
+        return existing.objectUrl;
+      }
+    }
+
+    const inflightKey = `${this.sessionScopeGeneration}:${trimmedId}:${normalizedKnown ?? ""}`;
+    const inflight = this.inflightUserAvatarLoads.get(inflightKey);
+    if (inflight) return inflight;
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        const res = await api.getUserAvatar(trimmedId, {
+          token: expectedToken ?? undefined,
+          // Only send If-None-Match when cached bytes actually exist locally;
+          // sending a cursor ETag on a cold cache causes a 304 empty body.
+          ifNoneMatch: existing?.objectUrl ? (existing.eTag ?? undefined) : undefined,
+        });
+        if (
+          this.disposed ||
+          expectedScope !== this.sessionScopeGeneration ||
+          expectedServerUrl !== this.state.serverUrl ||
+          expectedIdentity !== this.state.identity ||
+          expectedToken !== this.activeJoinToken
+        ) {
+          return null;
+        }
+        if (res.status === "not_found") {
+          if (existing?.objectUrl) {
+            this.safeRevokeObjectUrl(existing.objectUrl);
+          }
+          this.userAvatarCache.set(trimmedId, {
+            objectUrl: null,
+            eTag: null,
+            notFound: true,
+            knownETag: normalizedKnown,
+          });
+          return null;
+        }
+        if (res.status === "not_modified") {
+          if (existing?.objectUrl) {
+            this.userAvatarCache.set(trimmedId, {
+              ...existing,
+              eTag: res.eTag ?? existing.eTag,
+              knownETag: normalizedKnown ?? existing.knownETag,
+            });
+            return existing.objectUrl;
+          }
+          return null;
+        }
+        const nextUrl = this.createObjectUrl(res.blob);
+        if (existing?.objectUrl && existing.objectUrl !== nextUrl) {
+          this.safeRevokeObjectUrl(existing.objectUrl);
+        }
+        this.userAvatarCache.set(trimmedId, {
+          objectUrl: nextUrl,
+          eTag: res.eTag ?? normalizedKnown,
+          notFound: false,
+          knownETag: normalizedKnown,
+        });
+        return nextUrl;
+      } catch {
+        if (
+          this.disposed ||
+          expectedScope !== this.sessionScopeGeneration ||
+          expectedServerUrl !== this.state.serverUrl ||
+          expectedIdentity !== this.state.identity ||
+          expectedToken !== this.activeJoinToken
+        ) {
+          return null;
+        }
+        return existing?.objectUrl ?? null;
+      } finally {
+        this.inflightUserAvatarLoads.delete(inflightKey);
+      }
+    })();
+
+    this.inflightUserAvatarLoads.set(inflightKey, task);
+    return task;
+  }
+
+  private clearUserAvatarCache(): void {
+    for (const entry of this.userAvatarCache.values()) {
+      if (entry.objectUrl) {
+        this.safeRevokeObjectUrl(entry.objectUrl);
+      }
+    }
+    this.userAvatarCache.clear();
+    this.inflightUserAvatarLoads.clear();
   }
 
   async refreshChannelReadCursors(channelId: string): Promise<boolean> {
@@ -2543,8 +2704,35 @@ export class MumboWebClientController {
 
       if (res.peer_cursor) {
         const existingPeer = nextPeerReceipts[trimmedPeer];
+        const meta = mergeReadReceiptMetadata(existingPeer, res.peer_cursor);
         if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
-          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: res.peer_cursor };
+          const mergedPeer = {
+            identity: res.peer_cursor.identity,
+            last_read_message_id: res.peer_cursor.last_read_message_id,
+            ...(typeof res.peer_cursor.last_read_seq === "number"
+              ? { last_read_seq: res.peer_cursor.last_read_seq }
+              : {}),
+            ...(res.peer_cursor.updated_at || existingPeer?.updated_at
+              ? { updated_at: res.peer_cursor.updated_at || existingPeer?.updated_at }
+              : {}),
+            ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+            ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+            ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+          };
+          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: mergedPeer };
+        } else if (meta.changed) {
+          const patchedPeer = {
+            identity: existingPeer.identity,
+            last_read_message_id: existingPeer.last_read_message_id,
+            ...(typeof existingPeer.last_read_seq === "number"
+              ? { last_read_seq: existingPeer.last_read_seq }
+              : {}),
+            ...(existingPeer.updated_at ? { updated_at: existingPeer.updated_at } : {}),
+            ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+            ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+            ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+          };
+          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: patchedPeer };
         }
       }
 
@@ -2599,8 +2787,39 @@ export class MumboWebClientController {
       let nextPeerReceipts = this.state.directPeerReceiptsByPeer;
       if (res.peer_cursor) {
         const existingPeer = nextPeerReceipts[trimmedPeer];
+        const meta = mergeReadReceiptMetadata(existingPeer, res.peer_cursor);
         if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
-          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: res.peer_cursor };
+          nextPeerReceipts = {
+            ...nextPeerReceipts,
+            [trimmedPeer]: {
+              identity: res.peer_cursor.identity,
+              last_read_message_id: res.peer_cursor.last_read_message_id,
+              ...(typeof res.peer_cursor.last_read_seq === "number"
+                ? { last_read_seq: res.peer_cursor.last_read_seq }
+                : {}),
+              ...(res.peer_cursor.updated_at || existingPeer?.updated_at
+                ? { updated_at: res.peer_cursor.updated_at || existingPeer?.updated_at }
+                : {}),
+              ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+              ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+              ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+            },
+          };
+        } else if (meta.changed) {
+          nextPeerReceipts = {
+            ...nextPeerReceipts,
+            [trimmedPeer]: {
+              identity: existingPeer.identity,
+              last_read_message_id: existingPeer.last_read_message_id,
+              ...(typeof existingPeer.last_read_seq === "number"
+                ? { last_read_seq: existingPeer.last_read_seq }
+              : {}),
+              ...(existingPeer.updated_at ? { updated_at: existingPeer.updated_at } : {}),
+              ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+              ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+              ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+            },
+          };
         }
       }
       this.patch({
@@ -2706,8 +2925,39 @@ export class MumboWebClientController {
       let nextPeerReceipts = this.state.directPeerReceiptsByPeer;
       if (res.peer_cursor) {
         const existingPeer = nextPeerReceipts[peerIdentity];
+        const meta = mergeReadReceiptMetadata(existingPeer, res.peer_cursor);
         if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
-          nextPeerReceipts = { ...nextPeerReceipts, [peerIdentity]: res.peer_cursor };
+          nextPeerReceipts = {
+            ...nextPeerReceipts,
+            [peerIdentity]: {
+              identity: res.peer_cursor.identity,
+              last_read_message_id: res.peer_cursor.last_read_message_id,
+              ...(typeof res.peer_cursor.last_read_seq === "number"
+                ? { last_read_seq: res.peer_cursor.last_read_seq }
+                : {}),
+              ...(res.peer_cursor.updated_at || existingPeer?.updated_at
+                ? { updated_at: res.peer_cursor.updated_at || existingPeer?.updated_at }
+                : {}),
+              ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+              ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+              ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+            },
+          };
+        } else if (meta.changed) {
+          nextPeerReceipts = {
+            ...nextPeerReceipts,
+            [peerIdentity]: {
+              identity: existingPeer.identity,
+              last_read_message_id: existingPeer.last_read_message_id,
+              ...(typeof existingPeer.last_read_seq === "number"
+                ? { last_read_seq: existingPeer.last_read_seq }
+                : {}),
+              ...(existingPeer.updated_at ? { updated_at: existingPeer.updated_at } : {}),
+              ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+              ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+              ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+            },
+          };
         }
       }
       this.patch({
@@ -3986,6 +4236,9 @@ export class MumboWebClientController {
     this.directReadDebounceTimers.clear();
     this.lastReportedChannelCursorByChannel.clear();
     this.lastReportedDirectCursorByPeer.clear();
+    if (clearMessages) {
+      this.clearUserAvatarCache();
+    }
 
     const partial: Partial<WebAppViewState> = {
       readCursorsByChannel: {},
@@ -4012,6 +4265,9 @@ export class MumboWebClientController {
     this.inflightAttachmentLoads.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
+    if (clearMetadata) {
+      this.clearUserAvatarCache();
+    }
     for (const list of Object.values(this.state.pendingAttachmentsByChannel)) {
       for (const item of list) {
         this.canceledPendingIds.add(item.localId);

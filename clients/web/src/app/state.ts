@@ -349,6 +349,7 @@ export interface WebAppViewState {
   directPeerReceiptsByPeer: Record<string, PeerReadReceipt>;
   unreadCountByChannel: Record<string, number>;
   unreadCountByPeer: Record<string, number>;
+  socialAliasesByIdentity?: Record<string, string>;
   typingParticipantsByChannel?: Record<string, string[]>;
   attachmentsById: Record<string, Attachment>;
   originalDownloadStatesById: Record<string, OriginalDownloadState>;
@@ -1169,9 +1170,627 @@ export function shouldAdvanceReadCursor(
 }
 
 /**
+ * Design tokens for who-read watermark avatar stacks, inline reader summaries,
+ * DM receipts, and the interactive Reader Inspector popover.
+ * Replicates docs/ui-reference/read-receipts-who-read/README.md §2 1:1.
+ */
+export const READ_RECEIPT_UI_STYLE = Object.freeze({
+  miniAvatarSize: 16,
+  miniAvatarOverlap: -4,
+  miniAvatarRingWidth: 1.5,
+  maxVisibleMiniAvatars: 5,
+  overflowCapsuleHeight: 16,
+  overflowCapsuleMinWidth: 20,
+  overflowCapsuleHorizontalPadding: 4,
+  inspectorAvatarSize: 28,
+  popoverWidth: 280,
+  popoverMaxHeight: 340,
+  inspectorHorizontalPadding: 14,
+  inspectorVerticalPadding: 12,
+  inspectorRowSpacing: 8,
+  inspectorSectionSpacing: 12,
+});
+
+/**
+ * 6-color WCAG AA (>= 4.5:1 with pure white text in both Light & Dark modes)
+ * deterministic initial fallback palette matching Apple `MumboAvatarView.initialFallbackColor`.
+ */
+export const AVATAR_INITIAL_FALLBACK_PALETTE: readonly string[] = Object.freeze([
+  "#1E62D0",
+  "#2E7D32",
+  "#6A1B9A",
+  "#B7472A",
+  "#00695C",
+  "#455A64",
+]);
+
+const FNV1A_64_OFFSET = 1469598103934665603n;
+const FNV1A_64_PRIME = 1099511628211n;
+const FNV1A_64_MASK = 0xffffffffffffffffn;
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Deterministically maps an identity/seed string to one of the 6 WCAG AA initial
+ * fallback colors using the exact 64-bit FNV-1a hash from Apple `UserProfileSupport.swift`.
+ */
+export function getAvatarInitialFallbackColor(seed: string): string {
+  const bytes = UTF8_ENCODER.encode(seed);
+  let hash = FNV1A_64_OFFSET;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= BigInt(bytes[i]);
+    hash = (hash * FNV1A_64_PRIME) & FNV1A_64_MASK;
+  }
+  const index = Number(hash % BigInt(AVATAR_INITIAL_FALLBACK_PALETTE.length));
+  return AVATAR_INITIAL_FALLBACK_PALETTE[index] ?? AVATAR_INITIAL_FALLBACK_PALETTE[0];
+}
+
+/**
+ * Returns a single uppercase initial character for circular mini/inspector avatars.
+ */
+export function getAvatarSingleInitial(displayName: string, fallback?: string): string {
+  const primary = displayName.trim();
+  if (primary.length > 0) {
+    const first = Array.from(primary)[0];
+    return first ? first.toUpperCase() : "?";
+  }
+  const fb = (fallback ?? "").trim();
+  if (fb.length > 0) {
+    const first = Array.from(fb)[0];
+    return first ? first.toUpperCase() : "?";
+  }
+  return "?";
+}
+
+function nonEmptyTrimmed(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Non-regressively merges optional reader profile metadata matching Apple
+ * `MumboReadReceiptPolicy.mergedMetadata`.
+ * - Preserves existing non-empty fields when omitted by partial SSE frames or older servers.
+ * - Explicitly clears `avatar_etag` when `incoming.has_avatar === false`.
+ */
+export function mergeReadReceiptMetadata(
+  existing: { display_name?: string; has_avatar?: boolean; avatar_etag?: string } | undefined,
+  incoming: { display_name?: string; has_avatar?: boolean; avatar_etag?: string },
+): {
+  changed: boolean;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
+} {
+  const prevName = nonEmptyTrimmed(existing?.display_name);
+  const prevHas = existing?.has_avatar;
+  const prevEtag = nonEmptyTrimmed(existing?.avatar_etag);
+
+  const nextName = nonEmptyTrimmed(incoming.display_name) ?? prevName;
+  const nextHas = typeof incoming.has_avatar === "boolean" ? incoming.has_avatar : prevHas;
+  const nextEtag =
+    incoming.has_avatar === false
+      ? undefined
+      : (nonEmptyTrimmed(incoming.avatar_etag) ?? prevEtag);
+
+  const changed = nextName !== prevName || nextHas !== prevHas || nextEtag !== prevEtag;
+  return {
+    changed,
+    ...(nextName !== undefined ? { display_name: nextName } : {}),
+    ...(nextHas !== undefined ? { has_avatar: nextHas } : {}),
+    ...(nextEtag !== undefined ? { avatar_etag: nextEtag } : {}),
+  };
+}
+
+export interface MessageReaderInfo {
+  identity: string;
+  displayName: string;
+  hasAvatar?: boolean;
+  avatarETag?: string;
+  readAt?: string;
+  lastReadMessageID: string;
+  lastReadSeq?: number;
+}
+
+export interface ReaderInspectorUnreadParticipant {
+  identity: string;
+  displayName: string;
+}
+
+export interface ReaderInspectorModel {
+  readers: MessageReaderInfo[];
+  unreadParticipants: ReaderInspectorUnreadParticipant[];
+  isDirectMessage: boolean;
+  isEmpty: boolean;
+}
+
+/**
+ * Checks whether a reader cursor covers `(messageId, messageSeq)`.
+ */
+export function cursorCoversMessage(
+  cursor: { last_read_message_id: string; last_read_seq?: number },
+  messageId: string,
+  messageSeq?: number,
+): boolean {
+  if (!cursor.last_read_message_id || !messageId) return false;
+  if (cursor.last_read_message_id === messageId) return true;
+  if (
+    typeof messageSeq === "number" &&
+    messageSeq > 0 &&
+    typeof cursor.last_read_seq === "number" &&
+    cursor.last_read_seq > 0
+  ) {
+    return cursor.last_read_seq >= messageSeq;
+  }
+  return false;
+}
+
+/**
+ * Resolves a reader's display name using the exact 5-step fallback chain:
+ * 1. Local social alias/note
+ * 2. `cursor.display_name`
+ * 3. Live presence participant display name
+ * 4. History message sender display name
+ * 5. Raw `identity`
+ */
+export function resolveReaderDisplayName(params: {
+  identity: string;
+  cursorDisplayName?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): string {
+  const trimmedId = params.identity.trim();
+  if (!trimmedId) return "";
+
+  const alias = nonEmptyTrimmed(params.socialAliases?.[trimmedId]);
+  if (alias) return alias;
+
+  const fromCursor = nonEmptyTrimmed(params.cursorDisplayName);
+  if (fromCursor) return fromCursor;
+
+  const fromPresence = nonEmptyTrimmed(
+    params.presenceParticipants?.find((p) => p.identity.trim() === trimmedId)?.display_name,
+  );
+  if (fromPresence) return fromPresence;
+
+  const fromHistory = nonEmptyTrimmed(params.historySenderNames?.[trimmedId]);
+  if (fromHistory) return fromHistory;
+
+  return trimmedId;
+}
+
+/**
+ * Builds a lookup of non-empty history sender display names keyed by trimmed identity.
+ * Later non-system messages take precedence so renamed senders reflect their latest name.
+ */
+export function buildHistorySenderNames(
+  entries: readonly ChatMessageEntry[],
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const entry of entries) {
+    if (entry.kind === "system") continue;
+    const id = entry.senderId.trim();
+    const name = nonEmptyTrimmed(entry.senderName);
+    if (id && name) {
+      result[id] = name;
+    }
+  }
+  return result;
+}
+
+function isNewerIsoTimestamp(candidate: string | undefined, current: string | undefined): boolean {
+  const cand = nonEmptyTrimmed(candidate);
+  if (!cand) return false;
+  const curr = nonEmptyTrimmed(current);
+  if (!curr) return true;
+  const candMs = Date.parse(cand);
+  const currMs = Date.parse(curr);
+  if (Number.isFinite(candMs) && Number.isFinite(currMs)) {
+    return candMs > currMs;
+  }
+  return cand > curr;
+}
+
+/**
+ * Deterministic comparator: `updatedAt` DESC -> `displayName` ASC (case-insensitive) -> `identity` ASC.
+ */
+export function compareReaders(a: MessageReaderInfo, b: MessageReaderInfo): number {
+  const aMs = a.readAt ? Date.parse(a.readAt) : Number.NaN;
+  const bMs = b.readAt ? Date.parse(b.readAt) : Number.NaN;
+  const aValid = Number.isFinite(aMs);
+  const bValid = Number.isFinite(bMs);
+  if (aValid && bValid && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1;
+  }
+  const aRaw = a.readAt ?? "";
+  const bRaw = b.readAt ?? "";
+  if (aRaw !== bRaw) {
+    return bRaw.localeCompare(aRaw);
+  }
+  const nameCmp = a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" });
+  if (nameCmp !== 0) return nameCmp;
+  if (a.displayName !== b.displayName) {
+    return a.displayName < b.displayName ? -1 : 1;
+  }
+  return a.identity.localeCompare(b.identity);
+}
+
+/**
+ * Returns distinct non-excluded readers whose cursor covers `(messageId, messageSeq)`,
+ * sorted deterministically (`updatedAt` DESC -> `displayName` ASC -> `identity` ASC).
+ */
+export function readersForMessage(params: {
+  cursors: readonly ReadCursor[];
+  messageId: string;
+  messageSeq?: number;
+  excludingIdentity?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): MessageReaderInfo[] {
+  const excluded = nonEmptyTrimmed(params.excludingIdentity);
+  const byIdentity = new Map<string, MessageReaderInfo>();
+  for (const cursor of params.cursors) {
+    const readerId = nonEmptyTrimmed(cursor.identity);
+    if (!readerId || readerId === excluded) continue;
+    if (!cursorCoversMessage(cursor, params.messageId, params.messageSeq)) continue;
+    const displayName = resolveReaderDisplayName({
+      identity: readerId,
+      cursorDisplayName: cursor.display_name,
+      socialAliases: params.socialAliases,
+      presenceParticipants: params.presenceParticipants,
+      historySenderNames: params.historySenderNames,
+    });
+    const readAt = nonEmptyTrimmed(cursor.updated_at);
+    const info: MessageReaderInfo = {
+      identity: readerId,
+      displayName,
+      ...(typeof cursor.has_avatar === "boolean" ? { hasAvatar: cursor.has_avatar } : {}),
+      ...(cursor.has_avatar !== false && nonEmptyTrimmed(cursor.avatar_etag)
+        ? { avatarETag: nonEmptyTrimmed(cursor.avatar_etag) }
+        : {}),
+      ...(readAt ? { readAt } : {}),
+      lastReadMessageID: cursor.last_read_message_id,
+      ...(typeof cursor.last_read_seq === "number" ? { lastReadSeq: cursor.last_read_seq } : {}),
+    };
+    const existing = byIdentity.get(readerId);
+    if (!existing) {
+      byIdentity.set(readerId, info);
+      continue;
+    }
+    const fresher =
+      shouldAdvanceReadCursor(
+        { last_read_message_id: existing.lastReadMessageID, last_read_seq: existing.lastReadSeq },
+        cursor,
+      ) ||
+      (cursor.last_read_message_id === existing.lastReadMessageID &&
+        isNewerIsoTimestamp(info.readAt, existing.readAt));
+    if (fresher) {
+      byIdentity.set(readerId, info);
+    }
+  }
+  return Array.from(byIdentity.values()).sort(compareReaders);
+}
+
+/**
+ * Maps each non-excluded reader to the latest visible non-system, non-PM, sent message
+ * they did NOT author whose `(id, seq)` is covered by their cursor.
+ */
+export function computeWatermarkReadersByMessage(params: {
+  entries: readonly ChatMessageEntry[];
+  cursors: readonly ReadCursor[];
+  excludingIdentity?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): Record<string, MessageReaderInfo[]> {
+  const excluded = nonEmptyTrimmed(params.excludingIdentity);
+  const candidates = params.entries.filter(
+    (entry) =>
+      entry.kind === "chat" &&
+      entry.variant !== "pm" &&
+      entry.status === "sent" &&
+      Boolean(nonEmptyTrimmed(entry.id)),
+  );
+  if (candidates.length === 0 || params.cursors.length === 0) return {};
+
+  const resolvedHistory = params.historySenderNames ?? buildHistorySenderNames(params.entries);
+  const latestByReader = new Map<string, ReadCursor>();
+  for (const cursor of params.cursors) {
+    const readerId = nonEmptyTrimmed(cursor.identity);
+    if (!readerId || readerId === excluded) continue;
+    if (!nonEmptyTrimmed(cursor.last_read_message_id)) continue;
+    const prev = latestByReader.get(readerId);
+    if (!prev) {
+      latestByReader.set(readerId, cursor);
+      continue;
+    }
+    const shouldReplace =
+      shouldAdvanceReadCursor(prev, cursor) ||
+      (cursor.last_read_message_id === prev.last_read_message_id &&
+        isNewerIsoTimestamp(cursor.updated_at, prev.updated_at));
+    if (shouldReplace) {
+      latestByReader.set(readerId, cursor);
+    }
+  }
+
+  const buckets: Record<string, MessageReaderInfo[]> = {};
+  for (const [readerId, cursor] of latestByReader.entries()) {
+    let landing: ChatMessageEntry | null = null;
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const msg = candidates[i];
+      if (msg.senderId.trim() === readerId) continue;
+      if (cursorCoversMessage(cursor, msg.id, msg.seq)) {
+        landing = msg;
+        break;
+      }
+    }
+    if (!landing) continue;
+    const displayName = resolveReaderDisplayName({
+      identity: readerId,
+      cursorDisplayName: cursor.display_name,
+      socialAliases: params.socialAliases,
+      presenceParticipants: params.presenceParticipants,
+      historySenderNames: resolvedHistory,
+    });
+    const readAt = nonEmptyTrimmed(cursor.updated_at);
+    const reader: MessageReaderInfo = {
+      identity: readerId,
+      displayName,
+      ...(typeof cursor.has_avatar === "boolean" ? { hasAvatar: cursor.has_avatar } : {}),
+      ...(cursor.has_avatar !== false && nonEmptyTrimmed(cursor.avatar_etag)
+        ? { avatarETag: nonEmptyTrimmed(cursor.avatar_etag) }
+        : {}),
+      ...(readAt ? { readAt } : {}),
+      lastReadMessageID: cursor.last_read_message_id,
+      ...(typeof cursor.last_read_seq === "number" ? { lastReadSeq: cursor.last_read_seq } : {}),
+    };
+    const list = buckets[landing.id] ?? [];
+    list.push(reader);
+    buckets[landing.id] = list;
+  }
+
+  for (const key of Object.keys(buckets)) {
+    buckets[key].sort(compareReaders);
+  }
+  return buckets;
+}
+
+/**
+ * Slices readers into at most `maxVisible` (default 5) mini-avatars plus `+N` overflow.
+ */
+export function sliceReaderAvatarStack(
+  readers: readonly MessageReaderInfo[],
+  maxVisible: number = READ_RECEIPT_UI_STYLE.maxVisibleMiniAvatars,
+): { visible: MessageReaderInfo[]; overflowCount: number } {
+  const cap = Math.max(1, Math.floor(maxVisible));
+  if (readers.length <= cap) {
+    return { visible: [...readers], overflowCount: 0 };
+  }
+  return {
+    visible: readers.slice(0, cap),
+    overflowCount: readers.length - cap,
+  };
+}
+
+/**
+ * Detects whether a locale tag represents Simplified/Traditional Chinese.
+ */
+export function isChineseLocale(locale?: string | null): boolean {
+  const tag = (locale ?? "").trim().toLowerCase();
+  return tag === "zh" || tag.startsWith("zh-") || tag.startsWith("zh_");
+}
+
+/**
+ * Detects preferred UI locale safely in browser or Node test environments.
+ */
+export function detectPreferredLocale(): string {
+  try {
+    if (typeof document !== "undefined" && document.documentElement?.lang) {
+      return document.documentElement.lang;
+    }
+    if (typeof navigator !== "undefined" && navigator.language) {
+      return navigator.language;
+    }
+  } catch {
+    // Fallback to English in restricted contexts.
+  }
+  return "en";
+}
+
+/**
+ * Formats a compact localized inline reader summary matching Apple
+ * `MumboReadReceiptPolicy.formatReaderSummary`:
+ * - EN: `"Read by Alice"`, `"Read by Alice, Bob"`, `"Read by Alice, Bob +2"`
+ * - zh-Hans: `"Alice 已读"`, `"Alice、Bob 已读"`, `"Alice、Bob 等 4 人已读"`
+ */
+export function formatReaderSummary(
+  readers: readonly Pick<MessageReaderInfo, "displayName">[],
+  locale: string = "en",
+): string {
+  if (readers.length === 0) return "";
+  const zh = isChineseLocale(locale);
+  const first = readers[0].displayName;
+  if (readers.length === 1) {
+    return zh ? `${first} 已读` : `Read by ${first}`;
+  }
+  const second = readers[1].displayName;
+  if (readers.length === 2) {
+    return zh ? `${first}、${second} 已读` : `Read by ${first}, ${second}`;
+  }
+  if (zh) {
+    return `${first}、${second} 等 ${readers.length} 人已读`;
+  }
+  return `Read by ${first}, ${second} +${readers.length - 2}`;
+}
+
+/**
+ * Returns localized UI labels matching `docs/ui-reference/read-receipts-who-read/README.md` §5.
+ */
+export function getReadReceiptLabels(locale: string = "en"): {
+  readByMenuItem: string;
+  readBySection: (count: number) => string;
+  notYetReadSection: (count: number) => string;
+  emptyReaders: string;
+  readReceiptsLabel: string;
+  showsWhoReadHint: string;
+  dmRead: string;
+  dmReadWithTime: (hhmm: string) => string;
+  close: string;
+} {
+  if (isChineseLocale(locale)) {
+    return {
+      readByMenuItem: "查看已读人员",
+      readBySection: (count) => `已读 (${count})`,
+      notYetReadSection: (count) => `频道内未读 (${count})`,
+      emptyReaders: "暂无已读人员",
+      readReceiptsLabel: "已读回执",
+      showsWhoReadHint: "查看已读此消息的人员",
+      dmRead: "已读",
+      dmReadWithTime: (hhmm) => `已读 · ${hhmm}`,
+      close: "关闭",
+    };
+  }
+  return {
+    readByMenuItem: "Read by…",
+    readBySection: (count) => `Read by (${count})`,
+    notYetReadSection: (count) => `Not yet read in channel (${count})`,
+    emptyReaders: "No readers yet",
+    readReceiptsLabel: "Read receipts",
+    showsWhoReadHint: "Shows who has read this message",
+    dmRead: "Read",
+    dmReadWithTime: (hhmm) => `Read · ${hhmm}`,
+    close: "Close",
+  };
+}
+
+/**
+ * Formats an ISO-8601 timestamp string as local `HH:mm`.
+ * Returns `null` when absent or unparseable so DM captions render plain `"Read"` without a stray dot.
+ */
+export function formatReadTimestampHHmm(raw?: string | null): string | null {
+  const trimmed = nonEmptyTrimmed(raw);
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+  const h = String(date.getHours()).padStart(2, "0");
+  const m = String(date.getMinutes()).padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+/**
+ * Builds the pure Reader Inspector view model for a channel or DM message.
+ * DM messages NEVER include `unreadParticipants` ("Not yet read in channel").
+ */
+export function buildReaderInspectorModel(params: {
+  entry: ChatMessageEntry;
+  channelReadCursors?: readonly ReadCursor[];
+  directPeerReceipt?: PeerReadReceipt | null;
+  directPeerDisplayName?: string | null;
+  channelParticipants?: readonly PresenceParticipant[];
+  presenceParticipants?: readonly PresenceParticipant[];
+  localIdentity?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  historySenderNames?: Readonly<Record<string, string>>;
+}): ReaderInspectorModel {
+  const senderId = params.entry.senderId.trim();
+  const localId = nonEmptyTrimmed(params.localIdentity);
+  const messageId = params.entry.id.trim();
+
+  if (params.entry.variant === "pm") {
+    const receipt = params.directPeerReceipt;
+    if (!messageId || !receipt || !cursorCoversMessage(receipt, messageId, params.entry.seq)) {
+      return {
+        readers: [],
+        unreadParticipants: [],
+        isDirectMessage: true,
+        isEmpty: true,
+      };
+    }
+    const displayName = resolveReaderDisplayName({
+      identity: receipt.identity,
+      cursorDisplayName: receipt.display_name ?? params.directPeerDisplayName,
+      socialAliases: params.socialAliases,
+      presenceParticipants: params.presenceParticipants,
+      historySenderNames: params.historySenderNames,
+    });
+    const readAt = nonEmptyTrimmed(receipt.updated_at);
+    const reader: MessageReaderInfo = {
+      identity: receipt.identity,
+      displayName,
+      ...(typeof receipt.has_avatar === "boolean" ? { hasAvatar: receipt.has_avatar } : {}),
+      ...(receipt.has_avatar !== false && nonEmptyTrimmed(receipt.avatar_etag)
+        ? { avatarETag: nonEmptyTrimmed(receipt.avatar_etag) }
+        : {}),
+      ...(readAt ? { readAt } : {}),
+      lastReadMessageID: receipt.last_read_message_id,
+      ...(typeof receipt.last_read_seq === "number" ? { lastReadSeq: receipt.last_read_seq } : {}),
+    };
+    return {
+      readers: [reader],
+      unreadParticipants: [],
+      isDirectMessage: true,
+      isEmpty: false,
+    };
+  }
+
+  const readers = messageId
+    ? readersForMessage({
+        cursors: params.channelReadCursors ?? [],
+        messageId,
+        messageSeq: params.entry.seq,
+        excludingIdentity: senderId,
+        socialAliases: params.socialAliases,
+        presenceParticipants: params.presenceParticipants,
+        historySenderNames: params.historySenderNames,
+      })
+    : [];
+
+  const readerIds = new Set(readers.map((r) => r.identity));
+  const seenUnread = new Set<string>();
+  const unreadParticipants: ReaderInspectorUnreadParticipant[] = [];
+  for (const participant of params.channelParticipants ?? []) {
+    if (participant.hidden) continue;
+    const pid = nonEmptyTrimmed(participant.identity);
+    if (!pid || pid === senderId) continue;
+    if (senderId === localId && pid === localId) continue;
+    if (readerIds.has(pid) || seenUnread.has(pid)) continue;
+    seenUnread.add(pid);
+    unreadParticipants.push({
+      identity: pid,
+      displayName: resolveReaderDisplayName({
+        identity: pid,
+        cursorDisplayName: participant.display_name,
+        socialAliases: params.socialAliases,
+        presenceParticipants: params.presenceParticipants,
+        historySenderNames: params.historySenderNames,
+      }),
+    });
+  }
+  unreadParticipants.sort((a, b) => {
+    const nameCmp = a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" });
+    if (nameCmp !== 0) return nameCmp;
+    if (a.displayName !== b.displayName) return a.displayName < b.displayName ? -1 : 1;
+    return a.identity.localeCompare(b.identity);
+  });
+
+  return {
+    readers,
+    unreadParticipants,
+    isDirectMessage: false,
+    isEmpty: readers.length === 0,
+  };
+}
+
+/**
  * Merges channel read cursors monotonically per participant identity.
- * When `preserveUnreadWhenMissing` is set (for SSE `read_cursor_updated`, which
- * omits `unread_count`), preserves the previous cursor's `unread_count`.
+ * Non-regressively preserves optional reader profile metadata (`display_name`,
+ * `has_avatar`, `avatar_etag`) and clears `avatar_etag` when `has_avatar === false`.
  */
 export function mergeChannelReadCursors(
   existing: readonly ReadCursor[],
@@ -1185,12 +1804,50 @@ export function mergeChannelReadCursors(
     if (!cursor.identity || !cursor.last_read_message_id) continue;
     const prev = byIdentity.get(cursor.identity);
     if (!prev) {
-      byIdentity.set(cursor.identity, cursor);
+      const cleaned: ReadCursor = {
+        ...cursor,
+        ...(nonEmptyTrimmed(cursor.display_name)
+          ? { display_name: nonEmptyTrimmed(cursor.display_name) }
+          : {}),
+        ...(cursor.has_avatar === false
+          ? { avatar_etag: undefined }
+          : nonEmptyTrimmed(cursor.avatar_etag)
+            ? { avatar_etag: nonEmptyTrimmed(cursor.avatar_etag) }
+            : {}),
+      };
+      if (cleaned.has_avatar === false) {
+        delete cleaned.avatar_etag;
+      }
+      byIdentity.set(cursor.identity, cleaned);
       continue;
     }
+    const meta = mergeReadReceiptMetadata(prev, cursor);
     const advances = shouldAdvanceReadCursor(prev, cursor);
-    if (advances || (cursor.last_read_message_id === prev.last_read_message_id && cursor.unread_count !== prev.unread_count)) {
-      byIdentity.set(cursor.identity, cursor);
+    const sameWithUnreadChange =
+      cursor.last_read_message_id === prev.last_read_message_id &&
+      cursor.unread_count !== prev.unread_count;
+    if (advances || sameWithUnreadChange) {
+      const merged: ReadCursor = {
+        ...cursor,
+        ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+        ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+        ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+      };
+      if (meta.display_name === undefined) delete merged.display_name;
+      if (meta.has_avatar === undefined) delete merged.has_avatar;
+      if (meta.avatar_etag === undefined) delete merged.avatar_etag;
+      byIdentity.set(cursor.identity, merged);
+    } else if (meta.changed) {
+      const patched: ReadCursor = {
+        ...prev,
+        ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+        ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+        ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
+      };
+      if (meta.display_name === undefined) delete patched.display_name;
+      if (meta.has_avatar === undefined) delete patched.has_avatar;
+      if (meta.avatar_etag === undefined) delete patched.avatar_etag;
+      byIdentity.set(cursor.identity, patched);
     }
   }
   return Array.from(byIdentity.values()).sort((a, b) => {
@@ -1199,6 +1856,9 @@ export function mergeChannelReadCursors(
     if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
       return bTime - aTime;
     }
+    const aName = (a.display_name ?? a.identity).toLowerCase();
+    const bName = (b.display_name ?? b.identity).toLowerCase();
+    if (aName !== bName) return aName < bName ? -1 : 1;
     return a.identity.localeCompare(b.identity);
   });
 }
@@ -1257,6 +1917,7 @@ export function applyReadCursorUpdatedEvent(params: {
     }
     const existingList = readCursorsByChannel[channelId] ?? [];
     const existingForUser = existingList.find((c) => c.identity === payload.identity);
+    const meta = mergeReadReceiptMetadata(existingForUser, payload);
     const updatedCursor: ReadCursor = {
       identity: payload.identity,
       channel_id: channelId,
@@ -1266,6 +1927,9 @@ export function applyReadCursorUpdatedEvent(params: {
         : {}),
       unread_count: existingForUser?.unread_count ?? 0,
       updated_at: payload.updated_at || existingForUser?.updated_at || "",
+      ...(meta.display_name !== undefined ? { display_name: meta.display_name } : {}),
+      ...(meta.has_avatar !== undefined ? { has_avatar: meta.has_avatar } : {}),
+      ...(meta.avatar_etag !== undefined ? { avatar_etag: meta.avatar_etag } : {}),
     };
     readCursorsByChannel[channelId] = mergeChannelReadCursors(existingList, [updatedCursor]);
     return {
@@ -1330,6 +1994,7 @@ export function applyReadCursorUpdatedEvent(params: {
   // Peer read receipt (peer_identity === trimmedSelf); intentionally omits unread_count.
   const peerId = payload.identity;
   const existingPeer = directPeerReceiptsByPeer[peerId];
+  const peerMeta = mergeReadReceiptMetadata(existingPeer, payload);
   if (shouldAdvanceReadCursor(existingPeer, payload)) {
     directPeerReceiptsByPeer[peerId] = {
       identity: peerId,
@@ -1338,7 +2003,32 @@ export function applyReadCursorUpdatedEvent(params: {
         ? { last_read_seq: payload.last_read_seq }
         : {}),
       updated_at: payload.updated_at || existingPeer?.updated_at,
+      ...(peerMeta.display_name !== undefined ? { display_name: peerMeta.display_name } : {}),
+      ...(peerMeta.has_avatar !== undefined ? { has_avatar: peerMeta.has_avatar } : {}),
+      ...(peerMeta.avatar_etag !== undefined ? { avatar_etag: peerMeta.avatar_etag } : {}),
     };
+    return {
+      applied: true,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+  if (existingPeer && peerMeta.changed) {
+    const patchedPeer: PeerReadReceipt = {
+      identity: existingPeer.identity,
+      last_read_message_id: existingPeer.last_read_message_id,
+      ...(typeof existingPeer.last_read_seq === "number"
+        ? { last_read_seq: existingPeer.last_read_seq }
+        : {}),
+      ...(existingPeer.updated_at ? { updated_at: existingPeer.updated_at } : {}),
+      ...(peerMeta.display_name !== undefined ? { display_name: peerMeta.display_name } : {}),
+      ...(peerMeta.has_avatar !== undefined ? { has_avatar: peerMeta.has_avatar } : {}),
+      ...(peerMeta.avatar_etag !== undefined ? { avatar_etag: peerMeta.avatar_etag } : {}),
+    };
+    directPeerReceiptsByPeer[peerId] = patchedPeer;
     return {
       applied: true,
       readCursorsByChannel,

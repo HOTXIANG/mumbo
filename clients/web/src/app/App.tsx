@@ -311,6 +311,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     (attachmentId: string) => controller.downloadAttachmentFile(attachmentId),
     [controller],
   );
+  const handleReportLatestRead = useCallback(
+    (channelId: string) => controller.reportLatestReadForChannel(channelId),
+    [controller],
+  );
+  const handleGetCachedUserAvatarUrl = useCallback(
+    (userId: string, knownETag?: string) => controller.getCachedUserAvatarUrl(userId, knownETag),
+    [controller],
+  );
+  const handleLoadUserAvatarUrl = useCallback(
+    (userId: string, knownETag?: string) => controller.loadUserAvatarUrl(userId, knownETag),
+    [controller],
+  );
   const handleNotify = useCallback(
     (tone: "info" | "success" | "error", title: string, detail?: string) => {
       controller.pushToast(tone, title, detail);
@@ -744,6 +756,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   getCachedAttachmentUrl={handleGetCachedAttachmentUrl}
                   getPrefetchedDimensions={handleGetPrefetchedDimensions}
                   onDownloadAttachment={handleDownloadAttachment}
+                  onReportLatestRead={handleReportLatestRead}
+                  getCachedUserAvatarUrl={handleGetCachedUserAvatarUrl}
+                  onLoadUserAvatarUrl={handleLoadUserAvatarUrl}
                   onNotify={handleNotify}
                 />
               </div>

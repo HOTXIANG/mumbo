@@ -9,17 +9,27 @@ import {
 import type { AttachmentVariant } from "../attachments.ts";
 import {
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
+  READ_RECEIPT_UI_STYLE,
+  buildHistorySenderNames,
+  buildReaderInspectorModel,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
+  computeWatermarkReadersByMessage,
+  detectPreferredLocale,
   formatReadReceiptCaption,
+  formatReadTimestampHHmm,
+  formatReaderSummary,
   getActiveLiveStreams,
   getConcentricSenderPillMetrics,
   getInitials,
+  getReadReceiptLabels,
   groupChatMessages,
   hasInFlightPendingAttachments,
+  readersForMessage,
+  resolveReaderDisplayName,
   tokenizeSafeMessageLinks,
 } from "./state.ts";
-import type { ToastTone, WebAppViewState } from "./state.ts";
+import type { ChatMessageEntry, ToastTone, WebAppViewState } from "./state.ts";
 import {
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
@@ -35,11 +45,17 @@ import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
 import type { PhotoOpenPayload } from "./PhotoStackView.tsx";
 import {
+  ReaderAvatar,
+  ReaderAvatarStack,
+  ReaderInspectorPopover,
+} from "./ReadReceiptComponents.tsx";
+import {
   IconAlert,
   IconArrowDown,
   IconBroadcast,
   IconClose,
   IconImagePlus,
+  IconMessageCheck,
   IconPaperclip,
   IconPlay,
   IconPlus,
@@ -70,6 +86,9 @@ interface ChatPaneProps {
   onDownloadAttachment?: (
     attachmentId: string,
   ) => Promise<{ blob: Blob; filename: string; mimeType: string } | null>;
+  onReportLatestRead?: (channelId: string) => void;
+  getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
+  onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
   onNotify?: (tone: ToastTone, title: string, detail?: string) => void;
 }
 
@@ -77,6 +96,20 @@ interface GalleryState {
   attachmentIds: string[];
   initialIndex: number;
   originRect: RectLike | null;
+}
+
+interface AnchorRect {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
+interface MessageContextMenuState {
+  messageId: string;
+  x: number;
+  y: number;
+  anchorRect: AnchorRect;
 }
 
 /**
@@ -155,6 +188,9 @@ export function ChatPane({
   getCachedAttachmentUrl,
   getPrefetchedDimensions,
   onDownloadAttachment,
+  onReportLatestRead,
+  getCachedUserAvatarUrl,
+  onLoadUserAvatarUrl,
   onNotify,
 }: ChatPaneProps) {
   const [draft, setDraft] = useState("");
@@ -165,11 +201,17 @@ export function ChatPane({
   const [unseenCount, setUnseenCount] = useState(0);
   const [swipeOffsetX, setSwipeOffsetX] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
+  const [inspectorAnchorRect, setInspectorAnchorRect] = useState<AnchorRect | null>(null);
+  const [msgContextMenu, setMsgContextMenu] = useState<MessageContextMenuState | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const msgContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const lastInspectorTriggerRef = useRef<HTMLElement | null>(null);
+  const prevIsJoinedRef = useRef(false);
   const pinnedRef = useRef(true);
   const prevEntriesLenRef = useRef(0);
   const prevChannelIdRef = useRef<string | null>(null);
@@ -231,7 +273,41 @@ export function ChatPane({
     setIntakeError(null);
     setGalleryState(null);
     setPlusMenuOpen(false);
+    setInspectedMessageId(null);
+    setInspectorAnchorRect(null);
+    setMsgContextMenu(null);
   }, [activeChannelId]);
+
+  // Re-fire read-cursor report when joining an already-selected channel (false -> true).
+  useEffect(() => {
+    const wasJoined = prevIsJoinedRef.current;
+    prevIsJoinedRef.current = isInVoiceChannel;
+    if (!wasJoined && isInVoiceChannel && activeChannelId && onReportLatestRead) {
+      onReportLatestRead(activeChannelId);
+    }
+  }, [isInVoiceChannel, activeChannelId, onReportLatestRead]);
+
+  useEffect(() => {
+    if (!msgContextMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMsgContextMenu(null);
+      }
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && msgContextMenuRef.current?.contains(target)) {
+        return;
+      }
+      setMsgContextMenu(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onOutside);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onOutside);
+    };
+  }, [msgContextMenu]);
 
   useEffect(() => {
     if (!plusMenuOpen) return;
@@ -579,9 +655,72 @@ export function ChatPane({
     activeChannel?.allow_screen_share !== false &&
     Boolean(onOpenGoLive);
   const pasteHint = formatPasteHint();
+  const locale = detectPreferredLocale();
+  const receiptLabels = getReadReceiptLabels(locale);
   const channelReadCursors = activeChannelId
     ? (state.readCursorsByChannel[activeChannelId] ?? [])
     : [];
+  const channelParticipants = activeChannelId
+    ? state.participants.filter((p) => p.channel_id === activeChannelId)
+    : [];
+  const historySenderNames = buildHistorySenderNames(entries);
+  const presenceAvatarUrlByIdentity: Record<string, string | undefined> = {};
+  for (const participant of state.participants) {
+    if (participant.avatar_url) {
+      presenceAvatarUrlByIdentity[participant.identity] = participant.avatar_url;
+    }
+  }
+  const watermarksByMessageId = computeWatermarkReadersByMessage({
+    entries,
+    cursors: channelReadCursors,
+    excludingIdentity: state.identity,
+    socialAliases: state.socialAliasesByIdentity,
+    presenceParticipants: state.participants,
+    historySenderNames,
+  });
+
+  const openReaderInspector = useCallback((messageId: string, anchorEl: HTMLElement | null) => {
+    setMsgContextMenu(null);
+    if (anchorEl) {
+      lastInspectorTriggerRef.current = anchorEl;
+      const r = anchorEl.getBoundingClientRect();
+      setInspectorAnchorRect({ top: r.top, left: r.left, bottom: r.bottom, right: r.right });
+    }
+    setInspectedMessageId(messageId);
+  }, []);
+
+  const closeReaderInspector = useCallback(() => {
+    setInspectedMessageId(null);
+    setInspectorAnchorRect(null);
+    const trigger = lastInspectorTriggerRef.current;
+    if (trigger && trigger.isConnected) {
+      trigger.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const inspectedEntry: ChatMessageEntry | null = inspectedMessageId
+    ? (entries.find((e) => e.id === inspectedMessageId) ?? null)
+    : null;
+  const inspectedDmPeerId = inspectedEntry
+    ? inspectedEntry.senderId === state.identity
+      ? (inspectedEntry.recipientIdentity ?? "")
+      : inspectedEntry.senderId
+    : "";
+  const inspectedModel = inspectedEntry
+    ? buildReaderInspectorModel({
+        entry: inspectedEntry,
+        channelReadCursors,
+        directPeerReceipt:
+          inspectedEntry.variant === "pm" && inspectedDmPeerId
+            ? state.directPeerReceiptsByPeer[inspectedDmPeerId]
+            : null,
+        channelParticipants,
+        presenceParticipants: state.participants,
+        localIdentity: state.identity,
+        socialAliases: state.socialAliasesByIdentity,
+        historySenderNames,
+      })
+    : null;
 
   return (
     <section
@@ -695,6 +834,10 @@ export function ChatPane({
                         entry.senderId === state.identity
                           ? (entry.recipientIdentity ?? "")
                           : entry.senderId;
+                      const dmPeerReceipt =
+                        entry.variant === "pm" && dmPeerId
+                          ? state.directPeerReceiptsByPeer[dmPeerId]
+                          : null;
                       const receipt = formatReadReceiptCaption({
                         scope: entry.variant === "pm" ? "direct" : "channel",
                         status: entry.status,
@@ -703,13 +846,75 @@ export function ChatPane({
                         messageSeq: entry.seq,
                         selfIdentity: state.identity,
                         channelCursors: channelReadCursors,
-                        peerReceipt:
-                          entry.variant === "pm" && dmPeerId
-                            ? state.directPeerReceiptsByPeer[dmPeerId]
-                            : null,
+                        peerReceipt: dmPeerReceipt,
                         errorMessage: entry.errorMessage,
                       });
+                      const watermarkReaders =
+                        entry.variant === "pm" ? [] : (watermarksByMessageId[entry.id] ?? []);
+                      const messageReaders =
+                        entry.variant !== "pm" && receipt.kind === "read"
+                          ? readersForMessage({
+                              cursors: channelReadCursors,
+                              messageId: entry.id,
+                              messageSeq: entry.seq,
+                              excludingIdentity: state.identity || entry.senderId,
+                              socialAliases: state.socialAliasesByIdentity,
+                              presenceParticipants: state.participants,
+                              historySenderNames,
+                            })
+                          : [];
+                      const inlineReaderSummary =
+                        entry.variant !== "pm" && receipt.kind === "read"
+                          ? formatReaderSummary(messageReaders, locale)
+                          : "";
+                      const isChannelReadSummary =
+                        entry.variant !== "pm" &&
+                        receipt.kind === "read" &&
+                        watermarkReaders.length > 0 &&
+                        inlineReaderSummary.length > 0;
+                      const showWatermarkStackOnly =
+                        watermarkReaders.length > 0 && !isChannelReadSummary;
                       const showDeliveryCaption = receipt.kind !== "none";
+                      const canInspectMessage = entry.kind === "chat" && entry.status === "sent";
+                      const handleBubbleContextMenu = (e: MouseEvent) => {
+                        if (!canInspectMessage) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const target = e.currentTarget as HTMLElement;
+                        const rect = target.getBoundingClientRect();
+                        lastInspectorTriggerRef.current = target;
+                        const menuW = 168;
+                        const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+                        const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                        setMsgContextMenu({
+                          messageId: entry.id,
+                          x: Math.max(8, Math.min(vw - menuW - 8, e.clientX)),
+                          y: Math.max(8, Math.min(vh - 48, e.clientY)),
+                          anchorRect: {
+                            top: rect.top,
+                            left: rect.left,
+                            bottom: rect.bottom,
+                            right: rect.right,
+                          },
+                        });
+                      };
+                      const dmPeerDisplayName =
+                        entry.variant === "pm" && dmPeerReceipt
+                          ? resolveReaderDisplayName({
+                              identity: dmPeerReceipt.identity,
+                              cursorDisplayName: dmPeerReceipt.display_name,
+                              socialAliases: state.socialAliasesByIdentity,
+                              presenceParticipants: state.participants,
+                              historySenderNames,
+                            })
+                          : "";
+                      const dmReadTimestamp =
+                        entry.variant === "pm" && dmPeerReceipt
+                          ? formatReadTimestampHHmm(dmPeerReceipt.updated_at)
+                          : null;
+                      const dmReadLabel = dmReadTimestamp
+                        ? receiptLabels.dmReadWithTime(dmReadTimestamp)
+                        : receiptLabels.dmRead;
 
                       return (
                         <div
@@ -721,6 +926,7 @@ export function ChatPane({
                               <div
                                 class={`chat-bubble pos-${position}${itemVariant}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
                                 style={bubbleStyle}
+                                onContextMenu={handleBubbleContextMenu}
                               >
                                 {tokenizeSafeMessageLinks(entry.body).map((seg, idx) =>
                                   seg.type === "link" ? (
@@ -764,6 +970,19 @@ export function ChatPane({
                             />
                           )}
 
+                          {showWatermarkStackOnly && (
+                            <div class={`chat-meta chat-watermark-row ${group.isSelf ? "self" : "peer"}`}>
+                              <ReaderAvatarStack
+                                readers={watermarkReaders}
+                                locale={locale}
+                                presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+                                onOpen={(anchorEl) => openReaderInspector(entry.id, anchorEl)}
+                                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                              />
+                            </div>
+                          )}
+
                           {showDeliveryCaption && (
                             <div class={`chat-meta ${group.isSelf ? "self" : "peer"}`}>
                               {receipt.kind === "sending" && (
@@ -772,8 +991,58 @@ export function ChatPane({
                                   <span>{receipt.text}</span>
                                 </span>
                               )}
-                              {receipt.kind === "read" && (
-                                <span class="chat-delivery-read">{receipt.text}</span>
+                              {receipt.kind === "read" && entry.variant === "pm" && dmPeerReceipt && (
+                                <button
+                                  type="button"
+                                  class="chat-dm-receipt-btn"
+                                  aria-label={`${dmPeerDisplayName}, ${dmReadLabel}`}
+                                  title={receiptLabels.showsWhoReadHint}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openReaderInspector(entry.id, e.currentTarget);
+                                  }}
+                                >
+                                  <ReaderAvatar
+                                    identity={dmPeerReceipt.identity}
+                                    displayName={dmPeerDisplayName}
+                                    size={READ_RECEIPT_UI_STYLE.miniAvatarSize}
+                                    hasAvatar={dmPeerReceipt.has_avatar}
+                                    avatarETag={dmPeerReceipt.avatar_etag}
+                                    presenceAvatarUrl={presenceAvatarUrlByIdentity[dmPeerReceipt.identity]}
+                                    getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                                    onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                                  />
+                                  <span class="chat-delivery-read chat-dm-read-text">
+                                    {dmReadLabel}
+                                  </span>
+                                </button>
+                              )}
+                              {receipt.kind === "read" && entry.variant !== "pm" && isChannelReadSummary && (
+                                <ReaderAvatarStack
+                                  readers={watermarkReaders}
+                                  locale={locale}
+                                  inlineSummary={inlineReaderSummary}
+                                  presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+                                  onOpen={(anchorEl) => openReaderInspector(entry.id, anchorEl)}
+                                  getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                                  onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                                />
+                              )}
+                              {receipt.kind === "read" && entry.variant !== "pm" && !isChannelReadSummary && (
+                                <button
+                                  type="button"
+                                  class="chat-receipt-btn"
+                                  aria-label={inlineReaderSummary || receipt.text}
+                                  title={receiptLabels.showsWhoReadHint}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openReaderInspector(entry.id, e.currentTarget);
+                                  }}
+                                >
+                                  <span class="chat-delivery-read">
+                                    {inlineReaderSummary || receipt.text}
+                                  </span>
+                                </button>
                               )}
                               {receipt.kind === "delivered" && (
                                 <span class="chat-delivery-sent">{receipt.text}</span>
@@ -1076,6 +1345,43 @@ export function ChatPane({
           </div>
         </div>
       </div>
+
+      {msgContextMenu && (
+        <div
+          ref={msgContextMenuRef}
+          class="channel-context-menu chat-msg-context-menu"
+          role="menu"
+          aria-label={receiptLabels.readReceiptsLabel}
+          style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="chat-plus-menu-item chat-msg-context-item"
+            onClick={() => {
+              const { messageId, anchorRect } = msgContextMenu;
+              setInspectorAnchorRect(anchorRect);
+              setMsgContextMenu(null);
+              setInspectedMessageId(messageId);
+            }}
+          >
+            <IconMessageCheck size={14} />
+            <span>{receiptLabels.readByMenuItem}</span>
+          </button>
+        </div>
+      )}
+
+      {inspectedEntry && inspectedModel && (
+        <ReaderInspectorPopover
+          model={inspectedModel}
+          anchorRect={inspectorAnchorRect}
+          locale={locale}
+          presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+          onClose={closeReaderInspector}
+          getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+          onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+        />
+      )}
 
       {galleryState && galleryState.attachmentIds.length > 0 && onLoadAttachmentUrl && (
         <ImageGalleryModal

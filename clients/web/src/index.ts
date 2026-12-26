@@ -210,6 +210,9 @@ export interface ReadCursor {
   last_read_seq?: number;
   unread_count: number;
   updated_at: string;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
 }
 
 /** Mirrors `ChannelReadCursorsResponse` in `protocol/openapi.yaml` 1:1. */
@@ -238,6 +241,9 @@ export interface PeerReadReceipt {
   last_read_message_id: string;
   last_read_seq?: number;
   updated_at?: string;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
 }
 
 /** Mirrors `DirectReadCursorResponse` in `protocol/openapi.yaml` 1:1. */
@@ -283,6 +289,9 @@ export interface ReadCursorUpdatedPayload {
   last_read_message_id: string;
   last_read_seq?: number;
   updated_at: string;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
 }
 
 /** Mirrors `ReadCursorUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
@@ -767,7 +776,80 @@ export class MumboAPIClient {
     if (typeof obj.updated_at === "string" && obj.updated_at.length > 0) {
       receipt.updated_at = obj.updated_at;
     }
+    if (typeof obj.display_name === "string") {
+      const trimmedName = obj.display_name.trim();
+      if (trimmedName.length > 0) {
+        receipt.display_name = trimmedName;
+      }
+    }
+    if (typeof obj.has_avatar === "boolean") {
+      receipt.has_avatar = obj.has_avatar;
+    }
+    if (receipt.has_avatar !== false && typeof obj.avatar_etag === "string") {
+      const trimmedEtag = obj.avatar_etag.trim();
+      if (trimmedEtag.length > 0) {
+        receipt.avatar_etag = trimmedEtag;
+      }
+    }
     return receipt;
+  }
+
+  /**
+   * Fetches a user's avatar image via `GET /api/v1/users/{id}/avatar` with ETag
+   * revalidation and optional header-only `Authorization: Bearer <token>`.
+   * Never puts tokens in query strings or logs credentials.
+   */
+  async getUserAvatar(
+    userId: string,
+    options: { token?: string; ifNoneMatch?: string | null; signal?: AbortSignal } = {},
+  ): Promise<
+    | { status: "ok"; blob: Blob; mimeType: string; eTag: string | null }
+    | { status: "not_modified"; eTag: string | null }
+    | { status: "not_found" }
+  > {
+    const trimmedUserId = userId.trim();
+    if (!trimmedUserId) {
+      throw new MumboAPIError(400, "invalid_identity", "User identity is required.");
+    }
+    const trimmedToken = options.token?.trim() ?? "";
+    const headers: Record<string, string> = {};
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    if (options.ifNoneMatch && options.ifNoneMatch.trim().length > 0) {
+      headers["If-None-Match"] = options.ifNoneMatch.trim();
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/users/${encodeURIComponent(trimmedUserId)}/avatar`,
+      {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: options.signal,
+      },
+    );
+    if (res.status === 304) {
+      return {
+        status: "not_modified",
+        eTag: res.headers.get("etag") ?? options.ifNoneMatch ?? null,
+      };
+    }
+    if (res.status === 404) {
+      return { status: "not_found" };
+    }
+    if (!res.ok) {
+      throw await this.parseAPIError(res, trimmedToken ? [trimmedToken] : []);
+    }
+    const data = await res.arrayBuffer();
+    const mimeType =
+      normalizeMimeType(res.headers.get("content-type") ?? "") || "image/png";
+    const blob = new Blob([data], { type: mimeType });
+    return {
+      status: "ok",
+      blob,
+      mimeType,
+      eTag: res.headers.get("etag"),
+    };
   }
 
   async listDirectMessages(

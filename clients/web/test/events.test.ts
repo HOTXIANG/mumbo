@@ -373,4 +373,44 @@ test("MumboEventStreamClient uses header-only Bearer fetch streaming, parses mes
       }),
     /forbidden key/,
   );
+
+  // Enriched optional profile metadata passes through cleanly without unread_count.
+  const enriched = sanitizeReadCursorPayload({
+    scope: "channel",
+    identity: "maya",
+    channel_id: "lobby",
+    last_read_message_id: "m9",
+    last_read_seq: 9,
+    updated_at: "2026-12-26T17:42:00Z",
+    unread_count: 99,
+    display_name: "  Maya Chen  ",
+    has_avatar: true,
+    avatar_etag: "  etag-abc123  ",
+  });
+  assert.deepEqual(enriched, {
+    scope: "channel",
+    identity: "maya",
+    channel_id: "lobby",
+    last_read_message_id: "m9",
+    last_read_seq: 9,
+    updated_at: "2026-12-26T17:42:00Z",
+    display_name: "Maya Chen",
+    has_avatar: true,
+    avatar_etag: "etag-abc123",
+  });
+  assert.equal("unread_count" in (enriched ?? {}), false);
+
+  // Explicitly false has_avatar drops avatar_etag.
+  const clearedAvatar = sanitizeReadCursorPayload({
+    scope: "direct",
+    identity: "maya",
+    peer_identity: "alice",
+    last_read_message_id: "dm_9",
+    updated_at: "2026-12-26T17:43:00Z",
+    has_avatar: false,
+    avatar_etag: "stale-etag",
+  });
+  assert.equal(clearedAvatar?.has_avatar, false);
+  assert.equal("avatar_etag" in (clearedAvatar ?? {}), false);
+  assert.equal("unread_count" in (clearedAvatar ?? {}), false);
 });
