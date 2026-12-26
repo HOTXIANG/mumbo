@@ -52,7 +52,10 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
         val statusCode: Int,
         val code: String,
         val detailMessage: String,
-    ) : MumboApiException("HTTP $statusCode ($code): $detailMessage")
+    ) : MumboApiException("HTTP $statusCode ($code): $detailMessage") {
+        val isAttachmentExpired: Boolean
+            get() = statusCode == 410 || code == "attachment_expired"
+    }
 
     class DecodingError(reason: String, cause: Throwable? = null) :
         MumboApiException("Failed to decode response: $reason", cause)
@@ -123,14 +126,31 @@ interface MumboControlPlaneClient {
     }
 
     /**
-     * Downloads an image attachment (or its thumbnail) via `GET /api/v1/attachments/{id}`.
-     * Returns [AttachmentDownloadResult.NotModified] on HTTP 304 when [ifNoneMatch] matches.
+     * Attaches a Live Photo companion video (`video/mp4` or `video/quicktime`) to an existing
+     * attachment via `PUT /api/v1/attachments/{id}/live-video`.
+     */
+    suspend fun uploadAttachmentLiveVideo(
+        joinToken: String,
+        attachmentId: String,
+        bytes: ByteArray,
+        filename: String,
+        mimeType: String,
+    ): AttachmentResponse {
+        throw UnsupportedOperationException("uploadAttachmentLiveVideo is not implemented")
+    }
+
+    /**
+     * Downloads an image attachment, its thumbnail, or a Live Photo companion video via
+     * `GET /api/v1/attachments/{id}`. Supports HTTP `Range` (`206 Partial Content`) on
+     * [AttachmentVariant.LIVE_VIDEO] and returns [AttachmentDownloadResult.NotModified] on HTTP 304
+     * when [ifNoneMatch] matches.
      */
     suspend fun downloadAttachment(
         joinToken: String,
         attachmentId: String,
         variant: AttachmentVariant = AttachmentVariant.THUMB,
         ifNoneMatch: String? = null,
+        rangeHeader: String? = null,
     ): AttachmentDownloadResult {
         throw UnsupportedOperationException("downloadAttachment is not implemented")
     }
@@ -448,15 +468,61 @@ class MumboApiClient(
         return decode(AttachmentResponse.serializer(), body)
     }
 
+    override suspend fun uploadAttachmentLiveVideo(
+        joinToken: String,
+        attachmentId: String,
+        bytes: ByteArray,
+        filename: String,
+        mimeType: String,
+    ): AttachmentResponse {
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
+        require(bytes.isNotEmpty()) { "Live video bytes must not be empty" }
+        require(bytes.size <= AttachmentUploadLimits.MAX_LIVE_VIDEO_BYTES) {
+            "Live video exceeds max size of ${AttachmentUploadLimits.MAX_LIVE_VIDEO_BYTES} bytes"
+        }
+        val cleanMime = mimeType.substringBefore(';').trim().lowercase(java.util.Locale.US)
+        require(cleanMime in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES) {
+            "Unsupported live video MIME type: $cleanMime"
+        }
+        val safeFilename = sanitizeMultipartFilename(filename, defaultName = "live.mov")
+        val multipartBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                safeFilename,
+                bytes.toRequestBody(cleanMime.toMediaType()),
+            )
+            .build()
+
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "attachments", attachmentId, "live-video"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .put(multipartBody)
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(AttachmentResponse.serializer(), body)
+    }
+
     override suspend fun downloadAttachment(
         joinToken: String,
         attachmentId: String,
         variant: AttachmentVariant,
         ifNoneMatch: String?,
+        rangeHeader: String?,
     ): AttachmentDownloadResult {
         val cleanToken = joinToken.trim()
         require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
         require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
+        val cleanRange = rangeHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanRange != null) {
+            require(!cleanRange.contains('\r') && !cleanRange.contains('\n')) {
+                "Invalid Range header"
+            }
+        }
 
         val url = buildUrl("api", "v1", "attachments", attachmentId)
             .newBuilder()
@@ -468,6 +534,20 @@ class MumboApiClient(
             .get()
         ifNoneMatch?.trim()?.takeIf { it.isNotEmpty() }?.let {
             reqBuilder.header("If-None-Match", it)
+        }
+        cleanRange?.let {
+            reqBuilder.header("Range", it)
+        }
+
+        val maxDownloadBytes = if (variant == AttachmentVariant.LIVE_VIDEO) {
+            AttachmentUploadLimits.MAX_LIVE_VIDEO_BYTES
+        } else {
+            AttachmentUploadLimits.MAX_DOWNLOAD_BYTES
+        }
+        val allowedMimeTypes = if (variant == AttachmentVariant.LIVE_VIDEO) {
+            AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES
+        } else {
+            AttachmentUploadLimits.ALLOWED_MIME_TYPES
         }
 
         val response = client.newCall(reqBuilder.build()).await()
@@ -484,26 +564,26 @@ class MumboApiClient(
             val body = res.body
                 ?: throw MumboApiException.NetworkError("Attachment response body was null")
             val contentLength = body.contentLength()
-            if (contentLength > AttachmentUploadLimits.MAX_DOWNLOAD_BYTES.toLong()) {
+            if (contentLength > maxDownloadBytes.toLong()) {
                 throw MumboApiException.NetworkError(
-                    "Attachment response exceeds ${AttachmentUploadLimits.MAX_DOWNLOAD_BYTES} byte cap",
+                    "Attachment response exceeds $maxDownloadBytes byte cap",
                 )
             }
             val contentType = res.header("Content-Type")
                 ?.substringBefore(';')
                 ?.trim()
-                ?.lowercase()
+                ?.lowercase(java.util.Locale.US)
                 .orEmpty()
-            if (contentType !in AttachmentUploadLimits.ALLOWED_MIME_TYPES) {
+            if (contentType !in allowedMimeTypes) {
                 throw MumboApiException.DecodingError("Unsupported attachment content type: $contentType")
             }
             val bytes = try {
                 body.byteStream().use { stream ->
-                    readBoundedBytes(stream, AttachmentUploadLimits.MAX_DOWNLOAD_BYTES)
+                    readBoundedBytes(stream, maxDownloadBytes)
                 }
             } catch (err: AttachmentSizeExceededException) {
                 throw MumboApiException.NetworkError(
-                    "Attachment response exceeds ${AttachmentUploadLimits.MAX_DOWNLOAD_BYTES} byte cap",
+                    "Attachment response exceeds $maxDownloadBytes byte cap",
                     err,
                 )
             } catch (err: IOException) {
@@ -513,6 +593,9 @@ class MumboApiClient(
                 bytes = bytes,
                 mimeType = contentType,
                 eTag = res.header("ETag"),
+                contentRange = res.header("Content-Range"),
+                acceptRanges = res.header("Accept-Ranges"),
+                isPartial = res.code == 206,
             )
         }
     }
@@ -1323,7 +1406,7 @@ class MumboApiClient(
             return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
         }
 
-        private fun sanitizeMultipartFilename(raw: String): String {
+        private fun sanitizeMultipartFilename(raw: String, defaultName: String = "image.jpg"): String {
             val cleaned = raw
                 .substringAfterLast('/')
                 .substringAfterLast('\\')
@@ -1331,7 +1414,7 @@ class MumboApiClient(
                 .replace("\r", "")
                 .replace("\n", "")
                 .trim()
-            return cleaned.ifEmpty { "image.jpg" }
+            return cleaned.ifEmpty { defaultName }
         }
 
         private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {

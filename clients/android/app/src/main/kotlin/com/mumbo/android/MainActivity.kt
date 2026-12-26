@@ -292,6 +292,8 @@ class MainActivity : ComponentActivity() {
                         onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
                         onEnqueueOriginal = viewModel::enqueueOriginalDownload,
                         onRetryOriginal = viewModel::retryOriginalDownload,
+                        loadLiveVideoFile = viewModel::loadLiveVideoFile,
+                        onAttachmentExpired = viewModel::markAttachmentExpired,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                         onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                         onPasteImage = { uri ->

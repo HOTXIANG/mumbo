@@ -3,10 +3,13 @@ package com.mumbo.feature.channels
 import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Gainmap
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
+import androidx.annotation.RequiresApi
 import com.mumbo.core.network.AttachmentUploadLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -23,6 +26,7 @@ data class CompressedImageResult(
     val width: Int,
     val height: Int,
     val previewBytes: ByteArray = bytes,
+    val hasGainMap: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -31,6 +35,7 @@ data class CompressedImageResult(
             filename == other.filename &&
             width == other.width &&
             height == other.height &&
+            hasGainMap == other.hasGainMap &&
             bytes.contentEquals(other.bytes) &&
             previewBytes.contentEquals(other.previewBytes)
     }
@@ -41,13 +46,14 @@ data class CompressedImageResult(
         result = 31 * result + filename.hashCode()
         result = 31 * result + width
         result = 31 * result + height
+        result = 31 * result + hasGainMap.hashCode()
         result = 31 * result + previewBytes.contentHashCode()
         return result
     }
 
     override fun toString(): String {
         return "CompressedImageResult(size=${bytes.size}, mimeType=$mimeType, filename=$filename, " +
-            "width=$width, height=$height)"
+            "width=$width, height=$height, hasGainMap=$hasGainMap)"
     }
 }
 
@@ -136,6 +142,7 @@ object AndroidImageCompressor {
         maxDimension: Int = AttachmentUploadLimits.MAX_IMAGE_DIMENSION,
         maxBytes: Int = AttachmentUploadLimits.MAX_UPLOAD_BYTES,
         initialQuality: Int = AttachmentUploadLimits.DEFAULT_JPEG_QUALITY,
+        preserveHdrGainMap: Boolean = true,
     ): CompressedImageResult = withContext(Dispatchers.Default) {
         compressSync(
             rawBytes = rawBytes,
@@ -144,6 +151,7 @@ object AndroidImageCompressor {
             maxDimension = maxDimension,
             maxBytes = maxBytes,
             initialQuality = initialQuality,
+            preserveHdrGainMap = preserveHdrGainMap,
         )
     }
 
@@ -154,6 +162,7 @@ object AndroidImageCompressor {
         maxDimension: Int = AttachmentUploadLimits.MAX_IMAGE_DIMENSION,
         maxBytes: Int = AttachmentUploadLimits.MAX_UPLOAD_BYTES,
         initialQuality: Int = AttachmentUploadLimits.DEFAULT_JPEG_QUALITY,
+        preserveHdrGainMap: Boolean = true,
     ): CompressedImageResult {
         if (rawBytes.isEmpty()) {
             throw ImageCompressionException.InvalidImageData()
@@ -203,12 +212,22 @@ object AndroidImageCompressor {
             ?: throw ImageCompressionException.InvalidImageData()
 
         try {
+            val savedGainmap: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                GainmapSupportApi34.extractGainmapIfRequested(working, preserveHdrGainMap)
+            } else {
+                null
+            }
+
             val oriented = applyExifOrientation(working, orientation)
+            val orientationMatrix = if (oriented !== working) buildExifOrientationMatrix(orientation) else null
             if (oriented !== working) {
                 working.recycle()
                 working = oriented
             }
 
+            var scaledWidth = working.width
+            var scaledHeight = working.height
+            var didScale = false
             val maxSide = max(working.width, working.height)
             if (maxSide > boundedMaxDim) {
                 val scale = boundedMaxDim.toFloat() / maxSide.toFloat()
@@ -218,7 +237,24 @@ object AndroidImageCompressor {
                 if (scaled !== working) {
                     working.recycle()
                     working = scaled
+                    scaledWidth = targetWidth
+                    scaledHeight = targetHeight
+                    didScale = true
                 }
+            }
+
+            val hasOutputGainMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                GainmapSupportApi34.applyGainmap(
+                    target = working,
+                    sourceGainmap = savedGainmap,
+                    preserveHdrGainMap = preserveHdrGainMap,
+                    orientationMatrix = orientationMatrix,
+                    didScale = didScale,
+                    targetWidth = scaledWidth,
+                    targetHeight = scaledHeight,
+                )
+            } else {
+                false
             }
 
             val minQuality = AttachmentUploadLimits.MIN_JPEG_QUALITY
@@ -255,6 +291,7 @@ object AndroidImageCompressor {
                 width = working.width,
                 height = working.height,
                 previewBytes = finalBytes,
+                hasGainMap = hasOutputGainMap,
             )
         } finally {
             if (!working.isRecycled) {
@@ -380,7 +417,7 @@ object AndroidImageCompressor {
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
     }
 
-    private fun applyExifOrientation(source: Bitmap, orientation: Int): Bitmap {
+    private fun buildExifOrientationMatrix(orientation: Int): Matrix? {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
@@ -398,11 +435,94 @@ object AndroidImageCompressor {
             }
 
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(-90f)
-            else -> return source
+            else -> return null
         }
+        return matrix
+    }
+
+    private fun applyExifOrientation(source: Bitmap, orientation: Int): Bitmap {
+        val matrix = buildExifOrientationMatrix(orientation) ?: return source
         return runCatching {
             Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
         }.getOrDefault(source)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private object GainmapSupportApi34 {
+        fun extractGainmapIfRequested(bitmap: Bitmap, preserveHdrGainMap: Boolean): Any? {
+            if (!preserveHdrGainMap) return null
+            return runCatching {
+                if (!bitmap.hasGainmap()) return@runCatching null
+                bitmap.gainmap
+            }.getOrNull()
+        }
+
+        fun applyGainmap(
+            target: Bitmap,
+            sourceGainmap: Any?,
+            preserveHdrGainMap: Boolean,
+            orientationMatrix: Matrix?,
+            didScale: Boolean,
+            targetWidth: Int,
+            targetHeight: Int,
+        ): Boolean {
+            if (!preserveHdrGainMap || sourceGainmap !is Gainmap) {
+                runCatching { target.setGainmap(null) }
+                return false
+            }
+            return runCatching {
+                val baseContents = sourceGainmap.gainmapContents
+                if (baseContents.isRecycled) return@runCatching false
+
+                var workingContents = baseContents
+                if (orientationMatrix != null) {
+                    val rotated = Bitmap.createBitmap(
+                        workingContents,
+                        0,
+                        0,
+                        workingContents.width,
+                        workingContents.height,
+                        orientationMatrix,
+                        true,
+                    )
+                    workingContents = rotated
+                }
+                if (didScale) {
+                    val gmTargetW = max(1, (targetWidth / 2f).roundToInt())
+                    val gmTargetH = max(1, (targetHeight / 2f).roundToInt())
+                    if (workingContents.width > gmTargetW || workingContents.height > gmTargetH) {
+                        val scaled = Bitmap.createScaledBitmap(workingContents, gmTargetW, gmTargetH, true)
+                        if (scaled !== workingContents && workingContents !== baseContents) {
+                            workingContents.recycle()
+                        }
+                        workingContents = scaled
+                    }
+                }
+
+                val nextGainmap = if (workingContents === baseContents) {
+                    sourceGainmap
+                } else {
+                    Gainmap(workingContents).apply {
+                        val ratioMin = sourceGainmap.ratioMin
+                        val ratioMax = sourceGainmap.ratioMax
+                        val gamma = sourceGainmap.gamma
+                        val epsilonSdr = sourceGainmap.epsilonSdr
+                        val epsilonHdr = sourceGainmap.epsilonHdr
+                        setRatioMin(ratioMin[0], ratioMin[1], ratioMin[2])
+                        setRatioMax(ratioMax[0], ratioMax[1], ratioMax[2])
+                        setGamma(gamma[0], gamma[1], gamma[2])
+                        setEpsilonSdr(epsilonSdr[0], epsilonSdr[1], epsilonSdr[2])
+                        setEpsilonHdr(epsilonHdr[0], epsilonHdr[1], epsilonHdr[2])
+                        minDisplayRatioForHdrTransition = sourceGainmap.minDisplayRatioForHdrTransition
+                        displayRatioForFullHdr = sourceGainmap.displayRatioForFullHdr
+                    }
+                }
+                target.setGainmap(nextGainmap)
+                target.hasGainmap()
+            }.onFailure {
+                runCatching { target.setGainmap(null) }
+            }.getOrDefault(false)
+        }
     }
 
     private fun normalizedFilename(original: String, ext: String): String {

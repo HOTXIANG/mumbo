@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.Settings
 import android.view.View
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -200,6 +201,8 @@ fun ChannelTreeScreen(
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
     onEnqueueOriginal: ((String) -> Unit)? = null,
     onRetryOriginal: ((String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    onAttachmentExpired: ((String) -> Unit)? = null,
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
@@ -576,6 +579,10 @@ fun ChannelTreeScreen(
                             onEnqueueEagerOriginals = onEnqueueEagerOriginals,
                             onEnqueueOriginal = onEnqueueOriginal,
                             onRetryOriginal = onRetryOriginal,
+                            loadLiveVideoFile = loadLiveVideoFile,
+                            isDeafened = state.isDeafened,
+                            attachmentRetentionSeconds = state.serverInfo?.retentionPolicy?.attachmentRetentionSeconds,
+                            onAttachmentExpired = onAttachmentExpired,
                             onRemovePendingAttachment = onRemovePendingAttachment,
                             onRetryPendingAttachment = onRetryPendingAttachment,
                             loadAttachmentBytes = loadAttachmentBytes,
@@ -739,6 +746,10 @@ fun ChannelTreeScreen(
                                     onEnqueueEagerOriginals = onEnqueueEagerOriginals,
                                     onEnqueueOriginal = onEnqueueOriginal,
                                     onRetryOriginal = onRetryOriginal,
+                                    loadLiveVideoFile = loadLiveVideoFile,
+                                    isDeafened = state.isDeafened,
+                                    attachmentRetentionSeconds = state.serverInfo?.retentionPolicy?.attachmentRetentionSeconds,
+                                    onAttachmentExpired = onAttachmentExpired,
                                     onRemovePendingAttachment = onRemovePendingAttachment,
                                     onRetryPendingAttachment = onRetryPendingAttachment,
                                     loadAttachmentBytes = loadAttachmentBytes,

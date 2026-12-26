@@ -1144,6 +1144,7 @@ class ChannelSessionViewModelTest {
             attachmentId: String,
             variant: AttachmentVariant,
             ifNoneMatch: String?,
+            rangeHeader: String?,
         ): AttachmentDownloadResult {
             lastIfNoneMatch = ifNoneMatch
             return if (ifNoneMatch == "\"etag-1\"") {

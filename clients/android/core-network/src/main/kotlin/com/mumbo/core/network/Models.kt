@@ -11,6 +11,16 @@ data class HealthResponse(
 )
 
 @Serializable
+data class RetentionPolicyInfo(
+    @SerialName("message_retention_seconds")
+    val messageRetentionSeconds: Long,
+    @SerialName("attachment_retention_seconds")
+    val attachmentRetentionSeconds: Long,
+    @SerialName("max_retention_seconds")
+    val maxRetentionSeconds: Long,
+)
+
+@Serializable
 data class ServerInfo(
     val name: String,
     val version: String,
@@ -24,6 +34,8 @@ data class ServerInfo(
     val channelCount: Int,
     @SerialName("mcp_endpoint")
     val mcpEndpoint: String? = null,
+    @SerialName("retention_policy")
+    val retentionPolicy: RetentionPolicyInfo? = null,
 )
 
 @Serializable
@@ -557,11 +569,16 @@ enum class AttachmentVariant(val wireValue: String) {
 
     @SerialName("thumb")
     THUMB("thumb"),
+
+    @SerialName("live_video")
+    LIVE_VIDEO("live_video"),
 }
 
 object AttachmentUploadLimits {
     const val MAX_UPLOAD_BYTES: Int = 10 * 1024 * 1024 // 10 MiB
     const val MAX_DOWNLOAD_BYTES: Int = 12 * 1024 * 1024 // 12 MiB safety cap
+    const val MAX_LIVE_VIDEO_BYTES: Int = 15 * 1024 * 1024 // 15 MiB Live Photo companion video cap
+    const val MAX_LIVE_VIDEO_DURATION_MS: Long = 6_000L
     const val MAX_IMAGE_DIMENSION: Int = 2048
     const val DEFAULT_JPEG_QUALITY: Int = 82
     const val MIN_JPEG_QUALITY: Int = 35
@@ -572,6 +589,11 @@ object AttachmentUploadLimits {
         "image/png",
         "image/gif",
         "image/webp",
+    )
+
+    val ALLOWED_LIVE_VIDEO_MIME_TYPES: Set<String> = setOf(
+        "video/mp4",
+        "video/quicktime",
     )
 }
 
@@ -596,19 +618,50 @@ data class AttachmentResponse(
     val createdAt: String,
     @SerialName("expires_at")
     val expiresAt: String? = null,
-)
+    val encrypted: Boolean = false,
+    @SerialName("is_hdr")
+    val isHdr: Boolean? = null,
+    @SerialName("hdr_format")
+    val hdrFormat: String? = null,
+    @SerialName("media_kind")
+    val mediaKind: String? = null,
+    @SerialName("live_video_mime_type")
+    val liveVideoMimeType: String? = null,
+    @SerialName("live_video_size_bytes")
+    val liveVideoSizeBytes: Long? = null,
+    @SerialName("live_video_etag")
+    val liveVideoEtag: String? = null,
+    @SerialName("live_video_duration_ms")
+    val liveVideoDurationMs: Long? = null,
+    @SerialName("live_video_url")
+    val liveVideoUrl: String? = null,
+) {
+    val isHdrImage: Boolean
+        get() = !encrypted && isHdr == true
+
+    val isLivePhoto: Boolean
+        get() = !encrypted &&
+            (mediaKind == "live_photo" || !liveVideoUrl.isNullOrBlank()) &&
+            (liveVideoMimeType == null || liveVideoMimeType in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES)
+}
 
 sealed class AttachmentDownloadResult {
     data class Data(
         val bytes: ByteArray,
         val mimeType: String,
         val eTag: String?,
+        val contentRange: String? = null,
+        val acceptRanges: String? = null,
+        val isPartial: Boolean = false,
     ) : AttachmentDownloadResult() {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is Data) return false
             return mimeType == other.mimeType &&
                 eTag == other.eTag &&
+                contentRange == other.contentRange &&
+                acceptRanges == other.acceptRanges &&
+                isPartial == other.isPartial &&
                 bytes.contentEquals(other.bytes)
         }
 
@@ -616,11 +669,15 @@ sealed class AttachmentDownloadResult {
             var result = bytes.contentHashCode()
             result = 31 * result + mimeType.hashCode()
             result = 31 * result + (eTag?.hashCode() ?: 0)
+            result = 31 * result + (contentRange?.hashCode() ?: 0)
+            result = 31 * result + (acceptRanges?.hashCode() ?: 0)
+            result = 31 * result + isPartial.hashCode()
             return result
         }
 
         override fun toString(): String {
-            return "AttachmentDownloadResult.Data(size=${bytes.size}, mimeType=$mimeType, eTag=$eTag)"
+            return "AttachmentDownloadResult.Data(size=${bytes.size}, mimeType=$mimeType, eTag=$eTag, " +
+                "contentRange=$contentRange, acceptRanges=$acceptRanges, isPartial=$isPartial)"
         }
     }
 
