@@ -516,11 +516,131 @@ class MentionsAndDirectMessagesTest {
         assertNull(vm.uiState.value.feedback)
     }
 
+    @Test
+    fun `sendChatMessage rejects phantom mentionAll when body lacks @all token`() = runTest {
+        val fakeApi = FakeMentionDmApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        val bookmark = ServerBookmark(
+            id = "srv-1",
+            name = "Test",
+            baseUrl = "https://mumbo.example.test",
+            identity = "jordan",
+            displayName = "Jordan",
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+        )
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        val lobby = Channel(
+            id = "lobby",
+            parentId = "root",
+            name = "Lobby",
+            roomName = "r-lobby",
+            createdAt = isoOffset(System.currentTimeMillis(), -3_600_000L),
+        )
+        vm.joinChannel(lobby)
+        advanceUntilIdle()
+
+        vm.sendChatMessage("plain hello without token", mentionIdentities = listOf("ghost"), mentionAll = true)
+        advanceUntilIdle()
+        assertNotNull(fakeApi.lastSentChannelRequest)
+        assertFalse(fakeApi.lastSentChannelRequest!!.mentionAll)
+        assertTrue(fakeApi.lastSentChannelRequest!!.mentionIdentities.isEmpty())
+
+        vm.sendChatMessage("heads up @all", mentionAll = false)
+        advanceUntilIdle()
+        assertTrue(fakeApi.lastSentChannelRequest!!.mentionAll)
+    }
+
+    @Test
+    fun `in-flight loadDirectMessages does not overwrite live DM unread incremented by SSE`() = runTest {
+        val fakeApi = FakeMentionDmApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        val deferredMessages = CompletableDeferred<DirectMessageListResponse>()
+        fakeApi.pendingDirectMessagesResponse = deferredMessages
+
+        val bookmark = ServerBookmark(
+            id = "srv-1",
+            name = "Test",
+            baseUrl = "https://mumbo.example.test",
+            identity = "jordan",
+            displayName = "Jordan",
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+        )
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        val lobby = Channel(
+            id = "lobby",
+            parentId = "root",
+            name = "Lobby",
+            roomName = "r-lobby",
+            createdAt = isoOffset(System.currentTimeMillis(), -3_600_000L),
+        )
+        vm.joinChannel(lobby)
+        advanceUntilIdle()
+
+        // Start in-flight GET /api/v1/direct-messages/maya while NOT viewing maya's thread.
+        vm.loadDirectMessages("maya")
+        testDispatcher.scheduler.runCurrent()
+
+        val nowIso = isoOffset(System.currentTimeMillis(), 0L)
+        fakeApi.events.emit(
+            PublicEvent(
+                id = 0L,
+                timestamp = nowIso,
+                type = PublicEvent.TYPE_DIRECT_MESSAGE_CREATED,
+                message = MessageDto(
+                    id = "dm_live_1",
+                    seq = 5L,
+                    scope = "direct",
+                    senderIdentity = "maya",
+                    senderDisplayName = "Maya",
+                    recipientIdentity = "jordan",
+                    body = "new ping",
+                    createdAt = nowIso,
+                ),
+            ),
+        )
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(1, vm.uiState.value.unreadCountForDirectPeer("maya"))
+
+        // Complete the stale GET with unreadCount = 0; eventSequenceApplied guard must block overwrite.
+        deferredMessages.complete(
+            DirectMessageListResponse(
+                messages = emptyList(),
+                selfCursor = DirectReadCursor(
+                    identity = "jordan",
+                    peerIdentity = "maya",
+                    lastReadMessageId = "dm_old_1",
+                    lastReadSeq = 1L,
+                    unreadCount = 0,
+                ),
+                peerCursor = PeerReadReceipt(
+                    identity = "maya",
+                    lastReadMessageId = "",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.unreadCountForDirectPeer("maya"))
+    }
+
     private class FakeMentionDmApiClient : MumboControlPlaneClient {
         val events = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 32)
         var failNextSendDm: Boolean = false
         var lastSentDmRequest: CreateMessageRequest? = null
+        var lastSentChannelRequest: CreateMessageRequest? = null
         var pendingConversationsResponse: CompletableDeferred<DirectConversationListResponse>? = null
+        var pendingDirectMessagesResponse: CompletableDeferred<DirectMessageListResponse>? = null
 
         private val nowIso = isoOffset(System.currentTimeMillis(), -60_000L)
         private val lobby = Channel(
@@ -590,19 +710,45 @@ class MentionsAndDirectMessagesTest {
             before: String?,
             limit: Int,
             bearerToken: String,
-        ): DirectMessageListResponse = DirectMessageListResponse(
-            messages = emptyList(),
-            selfCursor = DirectReadCursor(
-                identity = "jordan",
-                peerIdentity = peerIdentity,
-                lastReadMessageId = "",
-                unreadCount = 0,
-            ),
-            peerCursor = PeerReadReceipt(
-                identity = peerIdentity,
-                lastReadMessageId = "",
-            ),
-        )
+        ): DirectMessageListResponse {
+            val deferred = pendingDirectMessagesResponse
+            if (deferred != null) return deferred.await()
+            return DirectMessageListResponse(
+                messages = emptyList(),
+                selfCursor = DirectReadCursor(
+                    identity = "jordan",
+                    peerIdentity = peerIdentity,
+                    lastReadMessageId = "",
+                    unreadCount = 0,
+                ),
+                peerCursor = PeerReadReceipt(
+                    identity = peerIdentity,
+                    lastReadMessageId = "",
+                ),
+            )
+        }
+
+        override suspend fun sendChannelMessage(
+            joinToken: String,
+            channelId: String,
+            request: CreateMessageRequest,
+        ): MessageMutationResponse {
+            lastSentChannelRequest = request
+            return MessageMutationResponse(
+                message = MessageDto(
+                    id = "msg_confirmed",
+                    seq = 99L,
+                    clientMsgId = request.clientMsgId,
+                    scope = "channel",
+                    channelId = channelId,
+                    senderIdentity = "jordan",
+                    body = request.body,
+                    mentionIdentities = request.mentionIdentities,
+                    mentionAll = request.mentionAll,
+                    createdAt = isoOffset(System.currentTimeMillis(), 0L),
+                ),
+            )
+        }
 
         override suspend fun sendDirectMessage(
             peerIdentity: String,

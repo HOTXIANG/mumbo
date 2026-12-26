@@ -2159,7 +2159,8 @@ class ChannelSessionViewModel(
             selectedIdentities = mentionIdentities,
             isDirectMessage = false,
         )
-        val effectiveMentionAll = mentionAll || validatedMentionAll
+        // Gate mention_all strictly on @all / @所有人 presence in body (prevents phantom @all).
+        val effectiveMentionAll = validatedMentionAll
         val message = ChannelChatMessage(
             id = clientMsgId,
             channelId = channelId,
@@ -3145,6 +3146,7 @@ class ChannelSessionViewModel(
                     body = converted.body,
                     attachmentCount = converted.attachmentIds.size,
                 )
+                eventSequenceApplied += 1L
                 directConversationsMutationGeneration += 1L
                 _uiState.update { current ->
                     val existing = current.directMessagesByPeer[peerIdentity].orEmpty()

@@ -35,9 +35,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -2604,18 +2606,21 @@ private fun ChatBubbleGroupItem(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(
-                                start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
-                                end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
-                                top = 9.dp,
-                                bottom = 9.dp,
-                            ),
+                            modifier = Modifier
+                                .height(IntrinsicSize.Min)
+                                .padding(
+                                    start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                                    end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                                    top = 9.dp,
+                                    bottom = 9.dp,
+                                ),
                         ) {
                             if (isMentionHighlight) {
                                 Box(
                                     modifier = Modifier
                                         .width(MentionTokens.HighlightAccentBarWidth)
-                                        .height(18.dp)
+                                        .fillMaxHeight()
+                                        .heightIn(min = 18.dp)
                                         .clip(CircleShape)
                                         .background(MentionTokens.accentBarColor(palette.isDark)),
                                 )
