@@ -68,6 +68,45 @@ Canonical tokens, verified metrics, and platform-by-platform native implementati
     5. 系统标准快捷键修饰键（`Ctrl` vs `Cmd`）
   - **继续严守原生 SDK 边界（[ADR-0002](adr/0002-native-client-sdks.md)）**：复刻上述能力不放宽技术栈限制，严禁引入 Electron、Flutter、React Native 或 WebView 套壳。
 
+### Cross-Platform Native Liquid Glass Material Strategy & Scroll-Performance Red Line / 跨端原生液态玻璃材质策略与滚动性能红线
+
+Canonical material tokens, static-vs-scrolling surface classifications, graceful fallback rules, and platform mappings are maintained in [`docs/ui-reference/liquid-glass-materials/README.md`](ui-reference/liquid-glass-materials/README.md).
+
+- **EN:**
+  - **Approved per-platform native-SDK helper libraries & rendering strategies:**
+    - **Apple (`clients/apple/`):** SwiftUI `.glassEffect` (macOS 26+ / iOS 26+ with Swift `>= 6.2`) via `PlatformTypes.swift` (`GlassEffectModifier`, `RedGlassCapsuleModifier`, `TintedGlassRowModifier`, `ClearGlassModifier`, `MumboScrollEdgeEffectModifier`), falling back cleanly to `.regularMaterial` / `.ultraThinMaterial` on macOS 14–25 / iOS 17–25 (and unmodified native scroll containers for `MumboScrollEdgeEffectModifier`).
+    - **Android (`clients/android/`):** `io.github.feice11:mochi-compose` (Apache-2.0, Maven Central; native Kotlin/Compose) delivering AGSL `RuntimeShader` refractive glass, G2 continuous corners, and iOS-matched spring physics on API 33+; graceful non-shader translucent fallback on `Android < API 33` (`minSdk 24`–`32`) and reduced-motion/transparency states.
+    - **Windows (`clients/windows/`):** WinUI 3 `XamlCompositionBrushBase` + Win2D `LiquidGlassBrush` custom composition effect brush; graceful fallback to native Acrylic / layered translucent tinted brush under Windows reduced transparency, low-power/battery-saver mode, or unsupported composition environments.
+    - **Linux (`clients/linux/`):** GTK4 / GSK `gsk::PathBuilder` G2 continuous squircle + `gsk::BlurNode` native scene-graph rendering. Deprecated `GskGLShader` and heavy `wgpu` rendering backends are **explicitly banned** in the GTK4 UI layer; gracefully degrade to flat translucent CSS surfaces on software renderers (e.g., `llvmpipe` / Cairo fallback) or reduced-transparency/motion preferences.
+    - **Web (`clients/web/`):** Zero-CDN inline SVG `feDisplacementMap` refraction filter layered with CSS `backdrop-filter` / `-webkit-backdrop-filter`, building on existing `--glass-bg`, `--glass-bg-elevated`, `--glass-blur`, and `--chat-glass-blur` tokens in `clients/web/src/styles/theme.css`. Degrade cleanly on `prefers-reduced-motion`, `prefers-reduced-transparency`, mobile Safari, and engines lacking full SVG filter `backdrop-filter: url(#...)` displacement.
+  - **Mandatory Scroll-Performance Red Line:**
+    - **Static floating chrome ONLY (heavy refractive/blur shaders allowed):**
+      1. Top concentric 3-button toolbar pill (`Deafen | Mute | Leave`)
+      2. Floating composer capsule and embedded circular icon/send controls
+      3. Popovers, sheets, dialogs, and modal/overlay panels (e.g., profile inspector, channel picker, Quick Look frame chrome)
+      4. Scroll-edge soft blur/fade overlays (`mumboScrollEdgeEffect` parity)
+      5. Photo Stack floating badges and controls (`1 / N` counter capsule, `Stack ↔ Grid` pill, hover chevrons)
+    - **Scrolling rows & items (heavy refractive/blur shaders FORBIDDEN):** Heavy refractive/blur shaders MUST **NEVER** be applied per-item on scrolling message rows or channel-tree rows — including per-bubble or per-row live `backdrop-filter`, AGSL `RuntimeShader`, Win2D refractive effect brushes, or `gsk::BlurNode` instances inside virtualized scrolling lists. Use flat/tinted scroll-safe surfaces with hairline borders instead.
+    - **Mandatory graceful degradation:** Older OS versions (`Android < API 33`, macOS/iOS `< 26`), Windows reduced transparency / low power, Linux software renderers (`llvmpipe` / Cairo), and Web `prefers-reduced-motion` / `prefers-reduced-transparency` / mobile Safari MUST fall back cleanly with intact contrast, legible text, and zero broken surfaces.
+  - **Native-First SDK boundary ([ADR-0002](adr/0002-native-client-sdks.md)) strictly preserved:** Approved material libraries and rendering primitives operate strictly inside each platform's native UI SDK — zero Electron, Flutter, React Native, or WebView shells, and zero external CDN dependencies on Web.
+- **ZH:**
+  - **各平台获批原生 SDK 辅助库与渲染策略**：
+    - **Apple（`clients/apple/`）：** 通过 `PlatformTypes.swift`（`GlassEffectModifier`、`RedGlassCapsuleModifier`、`TintedGlassRowModifier`、`ClearGlassModifier`、`MumboScrollEdgeEffectModifier`）在 macOS 26+ / iOS 26+（Swift `>= 6.2`）使用 SwiftUI `.glassEffect`；在 macOS 14–25 / iOS 17–25 平滑回退至 `.regularMaterial` / `.ultraThinMaterial`（`MumboScrollEdgeEffectModifier` 回退为未修改的原生滚动容器）。
+    - **Android（`clients/android/`）：** 使用 `io.github.feice11:mochi-compose`（Apache-2.0，Maven Central；原生 Kotlin/Compose），在 API 33+ 提供 AGSL `RuntimeShader` 折射玻璃、G2 连续圆角与对齐 iOS 的弹簧物理；在 `Android < API 33`（`minSdk 24`–`32`）及减弱动态效果/降低透明度状态下优雅回退至无着色器半透明材质。
+    - **Windows（`clients/windows/`）：** 使用 WinUI 3 `XamlCompositionBrushBase` + Win2D `LiquidGlassBrush` 自定义合成效果画刷；在 Windows 降低透明度、省电/低功耗模式或不支持合成效果的环境中，优雅回退至原生 Acrylic / 分层半透明着色画刷。
+    - **Linux（`clients/linux/`）：** 使用 GTK4 / GSK `gsk::PathBuilder` 绘制 G2 连续超椭圆圆角并配合 `gsk::BlurNode` 原生场景图渲染。在 GTK4 UI 层**明确禁用**已弃用的 `GskGLShader` 与沉重的 `wgpu` 渲染后端；在软件渲染器（如 `llvmpipe` / Cairo 回退）或降低透明度/减弱动态效果偏好下优雅降级为扁平半透明 CSS 表面。
+    - **Web（`clients/web/`）：** 使用零 CDN 内联 SVG `feDisplacementMap` 折射滤镜叠加 CSS `backdrop-filter` / `-webkit-backdrop-filter`（基于 `clients/web/src/styles/theme.css` 现有的 `--glass-bg`、`--glass-bg-elevated`、`--glass-blur`、`--chat-glass-blur` 令牌）。在 `prefers-reduced-motion`、`prefers-reduced-transparency`、移动端 Safari 以及不支持完整 `backdrop-filter: url(#...)` SVG 位移滤镜的引擎上干净降级。
+  - **强制滚动性能红线**：
+    - **仅限静态悬浮外壳（允许使用重度折射/模糊着色器）**：
+      1. 顶部同心三键工具栏胶囊（`Deafen | Mute | Leave`）
+      2. 底部悬浮输入胶囊与内嵌圆形图标/发送按钮
+      3. 浮层气泡框、抽屉、弹窗与模态面板（如用户资料检视器、频道选择器、Quick Look 外框）
+      4. 滚动边缘柔和模糊/渐隐覆盖层（`mumboScrollEdgeEffect` 对齐项）
+      5. 照片堆叠悬浮徽章与控件（`1 / N` 计数胶囊、`Stack ↔ Grid` 药丸、悬停切换箭头）
+    - **滚动列表行/条目（严禁使用重度折射/模糊着色器）**：**严禁**在虚拟化滚动列表内的消息行或频道树行上逐项挂载重度折射/模糊着色器——包括逐气泡或逐行的实时 `backdrop-filter`、AGSL `RuntimeShader`、Win2D 折射效果画刷或 `gsk::BlurNode` 实例。滚动行必须改用扁平/轻着色的滚动安全表面并搭配细线描边。
+    - **强制优雅降级**：旧版系统（`Android < API 33`、macOS/iOS `< 26`）、Windows 降低透明度/低功耗、Linux 软件渲染器（`llvmpipe` / Cairo）以及 Web `prefers-reduced-motion` / `prefers-reduced-transparency` / 移动端 Safari 必须干净回退，确保表面无破损、文本清晰可读、对比度不退化。
+  - **严守原生 SDK 边界（[ADR-0002](adr/0002-native-client-sdks.md)）**：所有获批材质库与渲染原语均须严格运行在各平台原生 UI SDK 内——禁止引入 Electron、Flutter、React Native 或 WebView 套壳，Web 端禁止引入外部 CDN 依赖。
+
 ---
 
 ## 2. Mandatory 3-Stage UI Development Workflow / 强制三阶段 UI 开发流程
@@ -150,4 +189,5 @@ Canonical tokens, verified metrics, and platform-by-platform native implementati
 - [ ] Non-Apple implementation faithfully replicates the Apple reference using the platform's native UI SDK (no Electron/Flutter/React Native/WebView).
 - [ ] Apple-native interactive capabilities required by the mandate are replicated natively (no skipped `"OS-only"` features, or linked tracking Issue if intentionally out of scope for a single PR).
 - [ ] Scroll-edge soft blur/fade, Spacebar Quick Look sizing/zoom, Photo Stack flipping/context menu, Live Photo/HDR fallback, pull-to-reveal sidebar search, and contrast-safe self-ID accent match [`docs/ui-reference/apple-native-parity/README.md`](ui-reference/apple-native-parity/README.md).
+- [ ] Liquid Glass refractive/blur shaders are restricted strictly to static floating chrome (zero per-item shaders on scrolling message/channel rows), use only approved native-SDK primitives with graceful fallbacks, and follow [`docs/ui-reference/liquid-glass-materials/README.md`](ui-reference/liquid-glass-materials/README.md).
 - [ ] Only the 5 narrow OS-level chrome exceptions (window titlebar/min-max-close, system tray/menu bar, Android ongoing notification, OS permission dialogs, `Ctrl` vs `Cmd`) deviate from the Apple benchmark, and each is explicitly documented in the PR.
