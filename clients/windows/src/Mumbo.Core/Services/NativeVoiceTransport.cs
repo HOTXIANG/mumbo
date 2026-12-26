@@ -87,6 +87,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _selectedOutputDeviceId;
     private AudioQualityProfile _audioQualityProfile = AudioQualityProfile.Voice;
     private bool _hasLocalAudioQualityOverride;
+    private bool _hasRoomAudioPolicy;
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
@@ -988,6 +989,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _activeChannelId = token.ChannelId;
                     _activeRoomName = token.RoomName;
                     _activeServerUrl = token.Url;
+                    _hasRoomAudioPolicy = token.AudioProfile is not null || token.AudioPreset is not null;
                     _localIdentity = token.Identity;
                     _isPttActive = false;
                     _isPostVadGateOpen = false;
@@ -1203,6 +1205,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _activeChannelId = token.ChannelId;
                     _activeRoomName = token.RoomName;
                     _activeServerUrl = token.Url;
+                    _hasRoomAudioPolicy = token.AudioProfile is not null || token.AudioPreset is not null;
                     _localIdentity = token.Identity;
                     _isPttActive = false;
                     _isPostVadGateOpen = false;
@@ -2347,7 +2350,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             : _localIdentity;
         bool nextPostVadGateOpen = snapshot.Participants.FirstOrDefault(p => p.IsLocal)?.IsSpeaking ?? false;
         AudioQualityProfile nextAudioQualityProfile = _audioQualityProfile;
-        if (!_hasLocalAudioQualityOverride && !string.IsNullOrWhiteSpace(snapshot.AudioProfileWire))
+        // A room's native snapshot must not become the default for a later, policy-free join.
+        if (!_hasLocalAudioQualityOverride && !_hasRoomAudioPolicy && !string.IsNullOrWhiteSpace(snapshot.AudioProfileWire))
         {
             string currentEngineWire = AudioQualityDefaults.ToVoiceEngineProfileWireName(
                 _audioQualityProfile,
@@ -2757,6 +2761,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
     private string BuildConnectPayloadJson(JoinTokenResponse token)
     {
+        static bool IsKnownProfile(string? profile) => profile is "voice" or "low_bandwidth" or "music_hifi";
+
+        // Pass the room policy and user target separately. Rust applies the ceiling
+        // on first publish and again when preferences or network conditions change.
+        AudioProfilePreset? preset = token.AudioPreset is { MaxBitrateBps: > 0 } candidate
+            && IsKnownProfile(candidate.Profile)
+            && (token.AudioProfile != "low_bandwidth" || candidate.Profile == "low_bandwidth")
+            ? candidate : null;
+        string? roomProfile = preset?.Profile ?? (IsKnownProfile(token.AudioProfile) ? token.AudioProfile : null);
         uint effectiveBitrate = _audioBitrateBps == 0
             ? AudioQualityDefaults.DefaultBitrateBps
             : AudioQualityDefaults.ClampBitrateBps(_audioBitrateBps);
@@ -2778,9 +2791,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 auto_gain_control = _autoGainControlEnabled,
                 e2ee_enabled = token.E2eeEnabled,
                 e2ee_mode = string.IsNullOrWhiteSpace(token.E2eeMode) ? "none" : token.E2eeMode,
-                audio_profile = AudioQualityDefaults.ToVoiceEngineProfileWireName(
+                audio_profile = roomProfile ?? AudioQualityDefaults.ToVoiceEngineProfileWireName(
                     _audioQualityProfile,
                     _hiResAudioEnabled),
+                audio_preset = preset,
                 allow_screen_share = token.AllowScreenShare,
                 allow_video = token.AllowVideo,
                 auto_reconnect = true,

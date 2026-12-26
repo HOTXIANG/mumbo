@@ -94,6 +94,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
     private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
+    private readonly ISocialListStore? _socialListStore;
+    private SocialListPreferences _socialLists;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
@@ -296,12 +298,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TimeSpan? presencePollInterval = null,
         IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
         IAudioDeviceEnumerator? audioDeviceEnumerator = null,
-        MumboAttachmentCache? attachmentCache = null)
+        MumboAttachmentCache? attachmentCache = null,
+        ISocialListStore? socialListStore = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
+        _socialListStore = socialListStore;
+        _socialLists = LoadSocialListsSafe(socialListStore);
         _attachmentCache = attachmentCache ?? new MumboAttachmentCache();
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
         TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
@@ -2993,9 +2998,184 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return uploaded;
     }
 
+    /// <summary>Gets whether a voice call session is currently active or connecting.</summary>
+    public bool IsVoiceCallActive =>
+        VoiceState is VoiceConnectionState.Connected
+            or VoiceConnectionState.Connecting
+            or VoiceConnectionState.Reconnecting;
+
     /// <summary>
-    /// Downloads an authenticated attachment variant (<c>thumb</c> or <c>original</c>),
+    /// Computes whether Live Photo playback should start muted by default
+    /// (always muted during an active voice call, when deafened, or on hover preview).
+    /// </summary>
+    public bool ShouldMuteLivePhotoByDefault(bool isHoverTriggered = true) =>
+        LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(IsVoiceCallActive, IsDeafened, isHoverTriggered);
+
+    /// <summary>
+    /// Uploads a Live Photo companion video (<c>video/mp4</c> or <c>video/quicktime</c>) for an existing
+    /// attachment using the in-memory channel join JWT without logging IDs, peer identities, URLs, or tokens.
+    /// </summary>
+    public async Task<AttachmentResponse> UploadPendingLiveVideoAsync(
+        string attachmentId,
+        byte[] data,
+        string mimeType,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient client = RequireClient();
+        string token = RequireJoinToken();
+        string serverKey = client.BaseUri.AbsoluteUri;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        try
+        {
+            AttachmentResponse updated = await client.UploadAttachmentLiveVideoAsync(
+                attachmentId: attachmentId,
+                data: data,
+                mimeType: mimeType,
+                bearerToken: token,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            RememberAttachmentMetadata(updated);
+            return updated;
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Downloads a Live Photo companion video (<c>variant=live_video</c>) into the bounded
+    /// <c>0700</c>/<c>0600</c> temp-disk cache (cleared on channel/server/identity switch &amp; dispose).
+    /// Transitions <c>410 Gone</c> to terminal expired state without logging or toasts.
+    /// </summary>
+    public async Task<string?> LoadLiveVideoFileAsync(
+        string attachmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        long epoch = Volatile.Read(ref _attachmentSessionEpoch);
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        string? cachedPath = _attachmentCache.GetCachedLiveVideoFilePath(attachmentId, serverKey, identity);
+        if (!string.IsNullOrEmpty(cachedPath))
+        {
+            return cachedPath;
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        AttachmentDownloadResult result;
+        try
+        {
+            result = await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+
+        if (result.Data is null || result.Data.Length == 0 || string.IsNullOrWhiteSpace(result.MimeType))
+        {
+            throw new InvalidDataException("Live Photo video download returned empty data.");
+        }
+
+        if (Volatile.Read(ref _attachmentSessionEpoch) != epoch)
+        {
+            return null;
+        }
+
+        return _attachmentCache.StoreLiveVideoFile(
+            attachmentId,
+            result.Data,
+            result.MimeType,
+            serverUrl: serverKey,
+            identity: identity);
+    }
+
+    /// <summary>
+    /// Downloads a byte range of a Live Photo companion video (<c>variant=live_video</c>)
+    /// preserving HTTP <c>206 Partial Content</c> metadata and handling <c>410 Gone</c> cleanly.
+    /// </summary>
+    public async Task<AttachmentDownloadResult> LoadLiveVideoRangeAsync(
+        string attachmentId,
+        string? rangeHeader = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        try
+        {
+            return await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken,
+                rangeHeader: rangeHeader).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment variant (<c>thumb</c>, <c>original</c>, or <c>live_video</c>),
     /// reusing <see cref="MumboAttachmentCache"/> with <c>If-None-Match</c> ETag revalidation.
+    /// Maps <c>410 Gone</c> (<c>attachment_expired</c>) to terminal expired state without toast spam or secret logging.
     /// </summary>
     public async Task<byte[]> LoadAttachmentBytesAsync(
         string attachmentId,
@@ -3013,12 +3193,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
         string identity = _activeBookmark?.Identity ?? string.Empty;
 
-        bool hasCached = _attachmentCache.TryGet(
-            attachmentId,
-            variant,
-            out CachedAttachmentEntry? cached,
-            serverUrl: serverKey,
-            identity: identity);
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        CachedAttachmentEntry? cached = null;
+        bool hasCached = variant != AttachmentVariant.LiveVideo
+            && _attachmentCache.TryGet(
+                attachmentId,
+                variant,
+                out cached,
+                serverUrl: serverKey,
+                identity: identity);
 
         if (client is null || string.IsNullOrEmpty(token))
         {
@@ -3030,27 +3220,36 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidOperationException("Join a channel to load image attachments.");
         }
 
-        AttachmentDownloadResult result = await client.DownloadAttachmentAsync(
-            attachmentId: attachmentId,
-            bearerToken: token,
-            variant: variant,
-            ifNoneMatch: hasCached ? cached?.ETag : null,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        if (result.IsNotModified)
+        AttachmentDownloadResult result;
+        try
         {
-            if (hasCached && cached is not null)
-            {
-                return cached.Data;
-            }
-
-            // Server returned 304 without a local entry; refetch unconditionally once.
             result = await client.DownloadAttachmentAsync(
                 attachmentId: attachmentId,
                 bearerToken: token,
                 variant: variant,
-                ifNoneMatch: null,
+                ifNoneMatch: hasCached ? cached?.ETag : null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (result.IsNotModified)
+            {
+                if (hasCached && cached is not null)
+                {
+                    return cached.Data;
+                }
+
+                // Server returned 304 without a local entry; refetch unconditionally once.
+                result = await client.DownloadAttachmentAsync(
+                    attachmentId: attachmentId,
+                    bearerToken: token,
+                    variant: variant,
+                    ifNoneMatch: null,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
         }
 
         if (result.Data is null || string.IsNullOrWhiteSpace(result.MimeType))
@@ -3058,7 +3257,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidDataException("Attachment download returned empty data.");
         }
 
-        if (Volatile.Read(ref _attachmentSessionEpoch) == epoch)
+        if (variant != AttachmentVariant.LiveVideo && Volatile.Read(ref _attachmentSessionEpoch) == epoch)
         {
             _attachmentCache.Set(
                 attachmentId,
@@ -3413,6 +3612,316 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (removed)
         {
             RebuildParticipantsByChannel();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local-Only Social Lists (Friends, Ignore, Aliases, Notes)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Optional persistence store backing local-only social lists.</summary>
+    public ISocialListStore? SocialListStore => _socialListStore;
+
+    /// <summary>Returns a cloned snapshot of current local-only social list preferences.</summary>
+    public SocialListPreferences SocialLists
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _socialLists.Clone();
+            }
+        }
+    }
+
+    public bool IsFriend(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsFriend(identity);
+        }
+    }
+
+    public bool IsIgnored(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsIgnored(identity);
+        }
+    }
+
+    public string? GetLocalAlias(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetAlias(identity);
+        }
+    }
+
+    public string? GetLocalNote(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetNote(identity);
+        }
+    }
+
+    public SocialEntry? GetSocialEntry(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetEntry(identity);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a user's display name using precedence:
+    /// local alias -&gt; <paramref name="fallbackDisplayName"/> -&gt; <paramref name="identity"/>.
+    /// </summary>
+    public string ResolveSocialDisplayName(string? identity, string? fallbackDisplayName = null)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.ResolveDisplayName(identity, fallbackDisplayName);
+        }
+    }
+
+    /// <summary>
+    /// Toggles friend status for a non-local user and returns the resulting friend state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleFriend(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextFriendState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextFriendState = !_socialLists.IsFriend(key);
+            if (_socialLists.SetFriend(key, nextFriendState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextFriendState;
+    }
+
+    /// <summary>
+    /// Toggles ignore status for a non-local user and returns the resulting ignored state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleIgnored(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextIgnoredState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextIgnoredState = !_socialLists.IsIgnored(key);
+            if (_socialLists.SetIgnored(key, nextIgnoredState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextIgnoredState;
+    }
+
+    public void SetFriend(string identity, bool isFriend, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetFriend(key, isFriend, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnored(string identity, bool isIgnored, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetIgnored(key, isIgnored, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnoreVoiceUnmuteOverride(string identity, bool unmuteOverride)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetIgnoreVoiceUnmuteOverride(key, unmuteOverride))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetLocalAliasAndNote(string identity, string? alias, string? note, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetAliasAndNote(key, alias, note, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void RemoveSocialEntry(string identity)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.RemoveEntry(key))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    private bool IsSelfIdentityLocked(string normalizedIdentity)
+    {
+        string? localIdentity = SocialEntry.NormalizeUserId(_activeBookmark?.Identity);
+        return localIdentity is not null
+            && string.Equals(localIdentity, normalizedIdentity, StringComparison.Ordinal);
+    }
+
+    private void CommitSocialLists(SocialListPreferences snapshot)
+    {
+        try
+        {
+            _socialListStore?.Save(snapshot);
+        }
+        catch
+        {
+            // Keep in-memory state responsive if disk persistence fails transiently.
+        }
+
+        OnPropertyChanged(nameof(SocialLists));
+        OnPropertyChanged(nameof(ParticipantsByChannel));
+    }
+
+    private static SocialListPreferences LoadSocialListsSafe(ISocialListStore? store)
+    {
+        if (store is null)
+        {
+            return SocialListPreferences.CreateEmpty();
+        }
+
+        try
+        {
+            SocialListPreferences loaded = store.Load() ?? SocialListPreferences.CreateEmpty();
+            SocialListPreferences copy = loaded.Clone();
+            copy.Prune();
+            return copy;
+        }
+        catch
+        {
+            return SocialListPreferences.CreateEmpty();
         }
     }
 
@@ -7672,14 +8181,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private IReadOnlyDictionary<string, string>? BuildSocialAliasSnapshot(IEnumerable<string> identities)
     {
         Func<string, string?>? provider;
+        SocialListPreferences socialSnapshot;
         lock (_stateSync)
         {
             provider = _socialAliasProvider;
-        }
-
-        if (provider is null)
-        {
-            return null;
+            socialSnapshot = _socialLists.Clone();
         }
 
         Dictionary<string, string>? aliases = null;
@@ -7691,7 +8197,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 continue;
             }
 
-            string? alias = ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed));
+            string? alias = provider is not null
+                ? ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed))
+                : null;
+            alias ??= socialSnapshot.GetAlias(trimmed);
             if (alias is null)
             {
                 continue;

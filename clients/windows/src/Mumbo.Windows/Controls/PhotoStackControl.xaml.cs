@@ -34,6 +34,16 @@ public sealed partial class PhotoStackControl : UserControl
         Border DownloadingBadge,
         ProgressRing DownloadingRing,
         Button RetryButton,
+        Border LiveBadge,
+        FontIcon LiveBadgeIcon,
+        Border HdrBadge,
+        Button AudioToggleButton,
+        FontIcon AudioToggleIcon,
+        Border ExpiredPanel,
+        Image TileImage,
+        ProgressRing LoadingRing,
+        FontIcon FailIcon,
+        MediaPlayerElement LiveVideoPlayer,
         int Index,
         int Total);
 
@@ -45,12 +55,23 @@ public sealed partial class PhotoStackControl : UserControl
     private readonly Dictionary<string, OriginalDownloadState> _originalStates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, GridTileOverlayRefs> _gridTileOverlays = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _expiredIds = new(StringComparer.Ordinal);
     private readonly List<CancellationTokenSource> _activeLoads = new();
 
     private Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? _loadBytesAsync;
     private Func<string, AttachmentResponse?>? _metadataProvider;
     private Func<string, OriginalDownloadState>? _originalStateProvider;
     private Func<string, byte[]?>? _originalBytesProvider;
+    private Func<string, CancellationToken, Task<string?>>? _loadLiveVideoFileAsync;
+    private Func<bool, bool>? _shouldMuteLivePhotoByDefault;
+    private Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
+    private CancellationTokenSource? _liveVideoCts;
+    private global::Windows.Media.Playback.MediaPlayer? _liveMediaPlayer;
+    private global::Windows.Media.Core.MediaSource? _liveMediaSource;
+    private MediaPlayerElement? _activeLiveVideoElement;
+    private string? _activeLiveVideoAttachmentId;
+    private MediaPlayerElement? _stackTopLiveVideoElement;
+    private LivePhotoPlaybackState _livePlaybackState;
     private int _currentIndex;
     private bool _isGridMode;
     private bool _animationsEnabled = true;
@@ -86,12 +107,23 @@ public sealed partial class PhotoStackControl : UserControl
     private SolidColorBrush _gridHeaderBorder = null!;
     private SolidColorBrush _gridHeaderFg = null!;
     private SolidColorBrush _cardBorderBrush = null!;
+    private SolidColorBrush _expiredBgBrush = null!;
+    private SolidColorBrush _expiredTitleBrush = null!;
+    private SolidColorBrush _expiredCaptionBrush = null!;
+    private SolidColorBrush _expiredIconBrush = null!;
 
     public PhotoStackControl()
     {
         InitializeComponent();
         ApplyThemeBrushes();
         ActualThemeChanged += PhotoStackControl_ActualThemeChanged;
+        Unloaded += PhotoStackControl_Unloaded;
+    }
+
+    private void PhotoStackControl_Unloaded(object sender, RoutedEventArgs e)
+    {
+        StopLiveVideoPlayback();
+        CancelPendingLoads();
     }
 
     /// <summary>Raised when the user clicks an image/stack or presses Space to open Quick Look.</summary>
@@ -124,14 +156,17 @@ public sealed partial class PhotoStackControl : UserControl
     /// <summary>Gets whether the control is displaying the 2-column Grid layout.</summary>
     public bool IsGridMode => _isGridMode;
 
-    /// <summary>Binds attachment IDs, loader callbacks, animation preference, and optional <c>.original</c> state provider.</summary>
+    /// <summary>Binds attachment IDs, loader callbacks, animation preference, and optional <c>.original</c> / Live Photo providers.</summary>
     public void Configure(
         IReadOnlyList<string> attachmentIds,
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? loadBytesAsync,
         Func<string, AttachmentResponse?>? metadataProvider,
         bool animationsEnabled = true,
         Func<string, OriginalDownloadState>? originalStateProvider = null,
-        Func<string, byte[]?>? originalBytesProvider = null)
+        Func<string, byte[]?>? originalBytesProvider = null,
+        Func<string, CancellationToken, Task<string?>>? loadLiveVideoFileAsync = null,
+        Func<bool, bool>? shouldMuteLivePhotoByDefault = null,
+        Func<RetentionPolicyInfo?>? retentionPolicyProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         CancelPendingLoads();
@@ -143,15 +178,24 @@ public sealed partial class PhotoStackControl : UserControl
         _metadataProvider = metadataProvider;
         _originalStateProvider = originalStateProvider;
         _originalBytesProvider = originalBytesProvider;
+        _loadLiveVideoFileAsync = loadLiveVideoFileAsync;
+        _shouldMuteLivePhotoByDefault = shouldMuteLivePhotoByDefault;
+        _retentionPolicyProvider = retentionPolicyProvider;
         _animationsEnabled = animationsEnabled;
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count);
 
         _originalStates.Clear();
+        _expiredIds.Clear();
         if (_originalStateProvider is not null)
         {
             foreach (string id in _attachmentIds)
             {
-                _originalStates[id] = _originalStateProvider(id);
+                OriginalDownloadState st = _originalStateProvider(id);
+                _originalStates[id] = st;
+                if (st.IsExpired)
+                {
+                    _expiredIds.Add(id);
+                }
             }
         }
 
@@ -183,10 +227,27 @@ public sealed partial class PhotoStackControl : UserControl
         }
 
         _originalStates[attachmentId] = state;
+        if (state.IsExpired)
+        {
+            _expiredIds.Add(attachmentId);
+            if (string.Equals(_activeLiveVideoAttachmentId, attachmentId, StringComparison.Ordinal))
+            {
+                StopLiveVideoPlayback();
+            }
+        }
 
         if (_attachmentIds.Count == 1)
         {
-            ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, state);
+            if (state.IsExpired)
+            {
+                ApplySingleExpiredVisual();
+            }
+            else
+            {
+                ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, state);
+                UpdateSingleMediaBadges(attachmentId, isExpired: false);
+            }
+
             UpdateSingleAccessibility(state);
             return;
         }
@@ -195,7 +256,16 @@ public sealed partial class PhotoStackControl : UserControl
         {
             if (_gridTileOverlays.TryGetValue(attachmentId, out GridTileOverlayRefs? refs))
             {
-                ApplyBadgeVisual(refs.DownloadingBadge, refs.DownloadingRing, refs.RetryButton, state);
+                if (state.IsExpired)
+                {
+                    ApplyGridTileExpiredVisual(refs);
+                }
+                else
+                {
+                    ApplyBadgeVisual(refs.DownloadingBadge, refs.DownloadingRing, refs.RetryButton, state);
+                    ApplyMediaBadges(refs.LiveBadge, refs.HdrBadge, attachmentId, isExpired: false);
+                }
+
                 UpdateGridTileAccessibility(refs, state);
             }
         }
@@ -204,7 +274,15 @@ public sealed partial class PhotoStackControl : UserControl
             string? topId = CurrentAttachmentId;
             if (string.Equals(topId, attachmentId, StringComparison.Ordinal))
             {
-                ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, state);
+                if (state.IsExpired)
+                {
+                    RenderStackDeck();
+                }
+                else
+                {
+                    ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, state);
+                    ApplyMediaBadges(StackLiveBadge, StackHdrBadge, attachmentId, isExpired: false);
+                }
             }
         }
 
@@ -259,8 +337,9 @@ public sealed partial class PhotoStackControl : UserControl
 
             case OriginalDownloadStatus.Idle:
             case OriginalDownloadStatus.Ready:
+            case OriginalDownloadStatus.Expired:
             default:
-                // CRITICAL: Idle (including after LRU eviction) shows NO perpetual spinner.
+                // CRITICAL: Idle (including after LRU eviction) and Expired show NO spinner and NO Retry pill.
                 downloadingBadge.Visibility = Visibility.Collapsed;
                 downloadingRing.IsActive = false;
                 retryButton.Visibility = Visibility.Collapsed;
@@ -279,6 +358,7 @@ public sealed partial class PhotoStackControl : UserControl
         _animationsEnabled = animationsEnabled;
         if (_attachmentIds.Count >= 2 && !_isGridMode)
         {
+            StopLiveVideoPlayback();
             RenderStackDeck();
         }
     }
@@ -287,6 +367,7 @@ public sealed partial class PhotoStackControl : UserControl
     public void CancelPendingLoads()
     {
         _isDisposed = true;
+        StopLiveVideoPlayback();
         // Single-owner CTS disposal: only cancel here; LoadThumbnailAsync disposes in its finally.
         foreach (CancellationTokenSource cts in _activeLoads)
         {
@@ -307,14 +388,22 @@ public sealed partial class PhotoStackControl : UserControl
         _topCardRotate = null;
         _topShadowTranslate = null;
         _topShadowRotate = null;
+        _stackTopLiveVideoElement = null;
         _activeLoads.Clear();
         SingleDownloadingRing.IsActive = false;
         SingleDownloadingBadge.Visibility = Visibility.Collapsed;
         SingleRetryButton.Visibility = Visibility.Collapsed;
+        SingleLiveBadge.Visibility = Visibility.Collapsed;
+        SingleHdrBadge.Visibility = Visibility.Collapsed;
+        SingleAudioToggleButton.Visibility = Visibility.Collapsed;
+        SingleExpiredPanel.Visibility = Visibility.Collapsed;
         SingleImageTailPath.Visibility = Visibility.Collapsed;
         StackDownloadingRing.IsActive = false;
         StackDownloadingBadge.Visibility = Visibility.Collapsed;
         StackRetryButton.Visibility = Visibility.Collapsed;
+        StackLiveBadge.Visibility = Visibility.Collapsed;
+        StackHdrBadge.Visibility = Visibility.Collapsed;
+        StackAudioToggleButton.Visibility = Visibility.Collapsed;
         SingleImageView.Source = null;
         StackDeckCanvas.Children.Clear();
         PhotoGridContainer.Children.Clear();
@@ -325,6 +414,7 @@ public sealed partial class PhotoStackControl : UserControl
         _thumbBytesCache.Clear();
         _cornerColorCache.Clear();
         _failedIds.Clear();
+        _expiredIds.Clear();
     }
 
     private void PhotoStackControl_ActualThemeChanged(FrameworkElement sender, object args)
@@ -338,6 +428,7 @@ public sealed partial class PhotoStackControl : UserControl
         ApplyThemeBrushes();
         if (!_isDisposed && _attachmentIds.Count > 0)
         {
+            StopLiveVideoPlayback();
             RenderCurrentMode();
         }
     }
@@ -355,6 +446,11 @@ public sealed partial class PhotoStackControl : UserControl
             _gridHeaderBorder = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
             _gridHeaderFg = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
             _cardBorderBrush = BrushFromArgb(0x24, 0x00, 0x00, 0x00);
+            // Measured WCAG AA tokens from docs/ui-reference/hdr-and-live-photos/README.md (Light)
+            _expiredBgBrush = BrushFromArgb(0xFF, 0xF0, 0xF2, 0xF5);
+            _expiredTitleBrush = BrushFromArgb(0xFF, 0x38, 0x3D, 0x47);
+            _expiredCaptionBrush = BrushFromArgb(0xFF, 0x5C, 0x61, 0x6E);
+            _expiredIconBrush = BrushFromArgb(0xFF, 0x57, 0x5C, 0x69);
         }
         else
         {
@@ -366,12 +462,21 @@ public sealed partial class PhotoStackControl : UserControl
             _gridHeaderBorder = BrushFromArgb(0x2E, 0xFF, 0xFF, 0xFF);
             _gridHeaderFg = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
             _cardBorderBrush = BrushFromArgb(0x2E, 0xFF, 0xFF, 0xFF);
+            // Measured WCAG AA tokens from docs/ui-reference/hdr-and-live-photos/README.md (Dark)
+            _expiredBgBrush = BrushFromArgb(0xFF, 0x29, 0x2B, 0x30);
+            _expiredTitleBrush = BrushFromArgb(0xFF, 0xDB, 0xE0, 0xEB);
+            _expiredCaptionBrush = BrushFromArgb(0xFF, 0xAD, 0xB5, 0xC4);
+            _expiredIconBrush = BrushFromArgb(0xFF, 0xBD, 0xC4, 0xD1);
         }
 
         SingleImageBorder.Background = _placeholderBg;
         SingleImageBorder.BorderBrush = _singleStrokeBrush;
         SingleFailureIcon.Foreground = _mutedTextBrush;
         SingleFailureText.Foreground = _mutedTextBrush;
+        SingleExpiredPanel.Background = _expiredBgBrush;
+        SingleExpiredIcon.Foreground = _expiredIconBrush;
+        SingleExpiredTitle.Foreground = _expiredTitleBrush;
+        SingleExpiredCaption.Foreground = _expiredCaptionBrush;
         SingleLoadingRing.Foreground = _gridHeaderFg;
 
         GridCountPill.Background = _gridHeaderBg;
@@ -435,8 +540,19 @@ public sealed partial class PhotoStackControl : UserControl
         UpdateSingleImageTail(attachmentId);
 
         OriginalDownloadState origState = GetOriginalState(attachmentId);
+        bool isExpired = origState.IsExpired || _expiredIds.Contains(attachmentId);
         ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, origState);
+        UpdateSingleMediaBadges(attachmentId, isExpired);
         UpdateSingleAccessibility(origState);
+
+        if (isExpired)
+        {
+            ApplySingleExpiredVisual();
+            return;
+        }
+
+        SingleExpiredPanel.Visibility = Visibility.Collapsed;
+        SingleImageButton.IsEnabled = true;
 
         if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
         {
@@ -490,14 +606,21 @@ public sealed partial class PhotoStackControl : UserControl
         {
             SingleLoadingRing.IsActive = false;
             SingleLoadingRing.Visibility = Visibility.Collapsed;
-            SingleFailurePanel.Visibility = Visibility.Visible;
-            SingleImageTailPath.Visibility = Visibility.Collapsed;
+            if (_expiredIds.Contains(attachmentId))
+            {
+                ApplySingleExpiredVisual();
+            }
+            else
+            {
+                SingleFailurePanel.Visibility = Visibility.Visible;
+                SingleImageTailPath.Visibility = Visibility.Collapsed;
+            }
         });
     }
 
     private void UpdateSingleImageTail(string attachmentId)
     {
-        if (!_showSingleImageTail || _attachmentIds.Count != 1 || _failedIds.Contains(attachmentId))
+        if (!_showSingleImageTail || _attachmentIds.Count != 1 || _failedIds.Contains(attachmentId) || _expiredIds.Contains(attachmentId))
         {
             SingleImageTailPath.Visibility = Visibility.Collapsed;
             SingleImageButton.Margin = new Thickness(0);
@@ -668,6 +791,7 @@ public sealed partial class PhotoStackControl : UserControl
             };
             toggleItem.Click += (_, _) =>
             {
+                StopLiveVideoPlayback();
                 _isGridMode = !_isGridMode;
                 RenderCurrentMode();
             };
@@ -727,6 +851,7 @@ public sealed partial class PhotoStackControl : UserControl
         _topCardRotate = null;
         _topShadowTranslate = null;
         _topShadowRotate = null;
+        _stackTopLiveVideoElement = null;
 
         StackDeckCanvas.Children.Clear();
         int count = _attachmentIds.Count;
@@ -741,7 +866,10 @@ public sealed partial class PhotoStackControl : UserControl
         UpdateHoverChevrons();
         if (CurrentAttachmentId is string activeTopId)
         {
-            ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, GetOriginalState(activeTopId));
+            OriginalDownloadState topState = GetOriginalState(activeTopId);
+            bool topExpired = topState.IsExpired || _expiredIds.Contains(activeTopId);
+            ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, topState);
+            ApplyMediaBadges(StackLiveBadge, StackHdrBadge, activeTopId, topExpired);
         }
 
         IReadOnlyList<(int AttachmentIndex, int LayerDepth)> layers =
@@ -805,6 +933,20 @@ public sealed partial class PhotoStackControl : UserControl
                 Visibility = Visibility.Collapsed,
             };
 
+            MediaPlayerElement? stackLiveElement = null;
+            if (depth == 0)
+            {
+                stackLiveElement = new MediaPlayerElement
+                {
+                    AreTransportControlsEnabled = false,
+                    AutoPlay = true,
+                    Stretch = Stretch.UniformToFill,
+                    IsHitTestVisible = false,
+                    Visibility = Visibility.Collapsed,
+                };
+                _stackTopLiveVideoElement = stackLiveElement;
+            }
+
             var ring = new ProgressRing
             {
                 Width = 20,
@@ -826,9 +968,17 @@ public sealed partial class PhotoStackControl : UserControl
                 Visibility = Visibility.Collapsed,
             };
 
+            var expiredPanel = CreateCompactExpiredPanel(PhotoStackMetrics.StackCornerRadius);
+
             cardGrid.Children.Add(img);
+            if (stackLiveElement is not null)
+            {
+                cardGrid.Children.Add(stackLiveElement);
+            }
+
             cardGrid.Children.Add(ring);
             cardGrid.Children.Add(failIcon);
+            cardGrid.Children.Add(expiredPanel);
 
             var cardBorder = new Border
             {
@@ -845,7 +995,13 @@ public sealed partial class PhotoStackControl : UserControl
 
             StackDeckCanvas.Children.Add(cardBorder);
 
-            if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
+            bool cardExpired = _expiredIds.Contains(attachmentId) || GetOriginalState(attachmentId).IsExpired;
+            if (cardExpired)
+            {
+                _expiredIds.Add(attachmentId);
+                expiredPanel.Visibility = Visibility.Visible;
+            }
+            else if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
             {
                 img.Source = cached;
                 img.Visibility = Visibility.Visible;
@@ -868,7 +1024,18 @@ public sealed partial class PhotoStackControl : UserControl
                 {
                     ring.IsActive = false;
                     ring.Visibility = Visibility.Collapsed;
-                    failIcon.Visibility = Visibility.Visible;
+                    if (_expiredIds.Contains(attachmentId))
+                    {
+                        expiredPanel.Visibility = Visibility.Visible;
+                        if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+                        {
+                            ApplyMediaBadges(StackLiveBadge, StackHdrBadge, attachmentId, isExpired: true);
+                        }
+                    }
+                    else
+                    {
+                        failIcon.Visibility = Visibility.Visible;
+                    }
                 });
             }
         }
@@ -909,6 +1076,15 @@ public sealed partial class PhotoStackControl : UserControl
                 Visibility = Visibility.Collapsed,
             };
 
+            var tileLivePlayer = new MediaPlayerElement
+            {
+                AreTransportControlsEnabled = false,
+                AutoPlay = true,
+                Stretch = Stretch.UniformToFill,
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+            };
+
             var ring = new ProgressRing
             {
                 Width = 18,
@@ -930,9 +1106,13 @@ public sealed partial class PhotoStackControl : UserControl
                 Visibility = Visibility.Collapsed,
             };
 
+            var tileExpiredPanel = CreateCompactExpiredPanel(PhotoStackMetrics.GridCornerRadius);
+
             tileGrid.Children.Add(img);
+            tileGrid.Children.Add(tileLivePlayer);
             tileGrid.Children.Add(ring);
             tileGrid.Children.Add(failIcon);
+            tileGrid.Children.Add(tileExpiredPanel);
 
             var tileBorder = new Border
             {
@@ -1048,33 +1228,165 @@ public sealed partial class PhotoStackControl : UserControl
             AutomationProperties.SetHelpText(tileRetryButton, "Activate to retry downloading full-resolution image");
             tileRetryButton.Click += (_, _) => RetryOriginalRequested?.Invoke(this, capturedAttachmentId);
 
+            var tileLiveBadgeIcon = new FontIcon
+            {
+                Glyph = "\uE91F",
+                FontSize = 9,
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var tileLiveBadge = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(6, 6, 0, 0),
+                Padding = new Thickness(6, 2.5, 6, 2.5),
+                CornerRadius = new CornerRadius(11),
+                Background = BrushFromArgb(0x8F, 0x00, 0x00, 0x00),
+                BorderBrush = BrushFromArgb(0x47, 0xFF, 0xFF, 0xFF),
+                BorderThickness = new Thickness(0.75),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 3,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Children =
+                    {
+                        tileLiveBadgeIcon,
+                        new TextBlock
+                        {
+                            Text = "LIVE",
+                            FontSize = 9,
+                            FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                            CharacterSpacing = 30,
+                            Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                            TextWrapping = TextWrapping.NoWrap,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                    },
+                },
+            };
+
+            var tileHdrBadge = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 6, 6, 0),
+                Padding = new Thickness(5.5, 2.5, 5.5, 2.5),
+                CornerRadius = new CornerRadius(11),
+                Background = BrushFromArgb(0x8F, 0x00, 0x00, 0x00),
+                BorderBrush = BrushFromArgb(0x47, 0xFF, 0xFF, 0xFF),
+                BorderThickness = new Thickness(0.75),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = new TextBlock
+                {
+                    Text = "HDR",
+                    FontSize = 8.5,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                    CharacterSpacing = 40,
+                    Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                    TextWrapping = TextWrapping.NoWrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+
+            var tileAudioToggleIcon = new FontIcon
+            {
+                Glyph = "\uE74F",
+                FontSize = 9.5,
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var tileAudioToggleButton = new Button
+            {
+                Width = 22,
+                Height = 22,
+                MinWidth = 22,
+                MinHeight = 22,
+                Padding = new Thickness(0),
+                Margin = new Thickness(6, 0, 0, 6),
+                CornerRadius = new CornerRadius(11),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Background = BrushFromArgb(0x94, 0x00, 0x00, 0x00),
+                BorderBrush = BrushFromArgb(0x47, 0xFF, 0xFF, 0xFF),
+                BorderThickness = new Thickness(0.75),
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                Visibility = Visibility.Collapsed,
+                Content = tileAudioToggleIcon,
+            };
+            tileAudioToggleButton.Resources["ButtonBackgroundPointerOver"] = BrushFromArgb(0xB8, 0x00, 0x00, 0x00);
+            tileAudioToggleButton.Resources["ButtonBackgroundPressed"] = BrushFromArgb(0xD9, 0x00, 0x00, 0x00);
+            tileAudioToggleButton.Resources["ButtonForegroundPointerOver"] = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+            tileAudioToggleButton.Resources["ButtonForegroundPressed"] = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+            AutomationProperties.SetName(tileAudioToggleButton, "Unmute Live Photo");
+            tileAudioToggleButton.Click += (_, _) => ToggleLiveVideoAudio();
+
             var tileOverlayHost = new Grid
             {
                 Width = PhotoStackMetrics.GridTileWidth,
                 Height = PhotoStackMetrics.GridTileHeight,
             };
             tileOverlayHost.Children.Add(tileButton);
+            tileOverlayHost.Children.Add(tileLiveBadge);
+            tileOverlayHost.Children.Add(tileHdrBadge);
+            tileOverlayHost.Children.Add(tileAudioToggleButton);
             tileOverlayHost.Children.Add(tileDownloadingBadge);
             tileOverlayHost.Children.Add(tileRetryButton);
+            tileOverlayHost.PointerEntered += (_, _) =>
+            {
+                if (_isGridMode && !_isDisposed && !_expiredIds.Contains(capturedAttachmentId))
+                {
+                    StartLiveVideoPlaybackForAttachment(capturedAttachmentId, tileLivePlayer, isHoverTriggered: true);
+                }
+            };
+            tileOverlayHost.PointerExited += (_, _) =>
+            {
+                if (string.Equals(_activeLiveVideoAttachmentId, capturedAttachmentId, StringComparison.Ordinal))
+                {
+                    StopLiveVideoPlayback();
+                }
+            };
 
             var tileRefs = new GridTileOverlayRefs(
                 tileButton,
                 tileDownloadingBadge,
                 tileDownloadingRing,
                 tileRetryButton,
+                tileLiveBadge,
+                tileLiveBadgeIcon,
+                tileHdrBadge,
+                tileAudioToggleButton,
+                tileAudioToggleIcon,
+                tileExpiredPanel,
+                img,
+                ring,
+                failIcon,
+                tileLivePlayer,
                 i,
                 count);
             _gridTileOverlays[attachmentId] = tileRefs;
 
             OriginalDownloadState tileState = GetOriginalState(attachmentId);
+            bool tileExpired = tileState.IsExpired || _expiredIds.Contains(attachmentId);
             ApplyBadgeVisual(tileDownloadingBadge, tileDownloadingRing, tileRetryButton, tileState);
+            ApplyMediaBadges(tileLiveBadge, tileHdrBadge, attachmentId, tileExpired);
             UpdateGridTileAccessibility(tileRefs, tileState);
 
             Grid.SetRow(tileOverlayHost, i / 2);
             Grid.SetColumn(tileOverlayHost, i % 2);
             PhotoGridContainer.Children.Add(tileOverlayHost);
 
-            if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
+            if (tileExpired)
+            {
+                _expiredIds.Add(attachmentId);
+                ApplyGridTileExpiredVisual(tileRefs);
+            }
+            else if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
             {
                 img.Source = cached;
                 img.Visibility = Visibility.Visible;
@@ -1097,7 +1409,14 @@ public sealed partial class PhotoStackControl : UserControl
                 {
                     ring.IsActive = false;
                     ring.Visibility = Visibility.Collapsed;
-                    failIcon.Visibility = Visibility.Visible;
+                    if (_expiredIds.Contains(attachmentId))
+                    {
+                        ApplyGridTileExpiredVisual(tileRefs);
+                    }
+                    else
+                    {
+                        failIcon.Visibility = Visibility.Visible;
+                    }
                 });
             }
         }
@@ -1143,6 +1462,15 @@ public sealed partial class PhotoStackControl : UserControl
         catch (OperationCanceledException)
         {
         }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            if (!cts.IsCancellationRequested && !_isDisposed)
+            {
+                _expiredIds.Add(attachmentId);
+                _originalStates[attachmentId] = OriginalDownloadState.Expired;
+                onFailure();
+            }
+        }
         catch (Exception)
         {
             if (!cts.IsCancellationRequested && !_isDisposed)
@@ -1165,6 +1493,7 @@ public sealed partial class PhotoStackControl : UserControl
             return;
         }
 
+        StopLiveVideoPlayback();
         _currentIndex = PhotoStackMath.StepIndex(_currentIndex, delta, _attachmentIds.Count);
         RenderStackDeck();
         UpdateAccessibilityName();
@@ -1231,24 +1560,53 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void UpdateSingleAccessibility(OriginalDownloadState state)
     {
-        (string name, string helpText) = FormatAccessibility("Image attachment", state);
+        string baseLabel = _attachmentIds.Count > 0
+            ? BuildMediaDescriptorLabel("Image attachment", _attachmentIds[0], state.IsExpired)
+            : "Image attachment";
+        (string name, string helpText) = FormatAccessibility(baseLabel, state);
         AutomationProperties.SetName(this, name);
         AutomationProperties.SetHelpText(this, helpText);
         AutomationProperties.SetName(SingleImageButton, name);
         AutomationProperties.SetHelpText(SingleImageButton, helpText);
     }
 
-    private static void UpdateGridTileAccessibility(GridTileOverlayRefs refs, OriginalDownloadState state)
+    private void UpdateGridTileAccessibility(GridTileOverlayRefs refs, OriginalDownloadState state)
     {
-        string baseLabel = $"Photo {refs.Index + 1} of {refs.Total}";
+        string id = refs.Index >= 0 && refs.Index < _attachmentIds.Count ? _attachmentIds[refs.Index] : string.Empty;
+        string baseLabel = BuildMediaDescriptorLabel($"Photo {refs.Index + 1} of {refs.Total}", id, state.IsExpired);
         (string name, string helpText) = FormatAccessibility(baseLabel, state);
         AutomationProperties.SetName(refs.TileButton, name);
         AutomationProperties.SetHelpText(refs.TileButton, helpText);
     }
 
+    private string BuildMediaDescriptorLabel(string baseLabel, string attachmentId, bool isExpired)
+    {
+        if (isExpired)
+        {
+            return baseLabel;
+        }
+
+        MediaBadgeVisibility badges = MediaBadgeVisibility.Compute(_metadataProvider?.Invoke(attachmentId), isExpired: false);
+        var parts = new List<string>(3) { baseLabel };
+        if (badges.ShowLiveBadge)
+        {
+            parts.Add("Live Photo");
+        }
+
+        if (badges.ShowHdrBadge)
+        {
+            parts.Add("HDR");
+        }
+
+        return string.Join(", ", parts);
+    }
+
     private static (string Name, string HelpText) FormatAccessibility(string baseLabel, OriginalDownloadState state) =>
         state.Status switch
         {
+            OriginalDownloadStatus.Expired => (
+                $"{baseLabel}, {ExpiredMediaLabel.FormatTitle()}",
+                string.Empty),
             OriginalDownloadStatus.Downloading => (
                 $"{baseLabel}, Downloading full-resolution image",
                 "Downloading full-resolution image"),
@@ -1276,8 +1634,9 @@ public sealed partial class PhotoStackControl : UserControl
 
         switch (QuickLookOpenGate.Evaluate(state))
         {
+            case QuickLookOpenGateDecision.BlockedExpired:
             case QuickLookOpenGateDecision.BlockedDownloading:
-                // Downloading pill active: block opening, keep stack cycling/toggle interactive.
+                // Expired or downloading: block opening, keep stack cycling/toggle interactive.
                 return;
 
             case QuickLookOpenGateDecision.RetryRequired:
@@ -1289,6 +1648,7 @@ public sealed partial class PhotoStackControl : UserControl
                 return;
 
             case QuickLookOpenGateDecision.Allowed:
+                StopLiveVideoPlayback();
                 global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originBoundsElement ?? originControl);
                 GalleryRequested?.Invoke(
                     this,
@@ -1356,14 +1716,22 @@ public sealed partial class PhotoStackControl : UserControl
         RaiseGalleryRequest(CurrentIndex, this, StackDeckCanvas);
     }
 
+    private void SingleAudioToggleButton_Click(object sender, RoutedEventArgs e) =>
+        ToggleLiveVideoAudio();
+
+    private void StackAudioToggleButton_Click(object sender, RoutedEventArgs e) =>
+        ToggleLiveVideoAudio();
+
     private void SwitchToGridButton_Click(object sender, RoutedEventArgs e)
     {
+        StopLiveVideoPlayback();
         _isGridMode = true;
         RenderCurrentMode();
     }
 
     private void SwitchToStackButton_Click(object sender, RoutedEventArgs e)
     {
+        StopLiveVideoPlayback();
         _isGridMode = false;
         RenderCurrentMode();
     }
@@ -1671,9 +2039,17 @@ public sealed partial class PhotoStackControl : UserControl
         if (_attachmentIds.Count > 0)
         {
             string topId = _attachmentIds[PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count)];
-            if (AttachmentUploadLimits.IsValidAttachmentId(topId))
+            if (AttachmentUploadLimits.IsValidAttachmentId(topId) && !_expiredIds.Contains(topId))
             {
                 PrefetchRequested?.Invoke(this, topId);
+                if (_attachmentIds.Count == 1)
+                {
+                    StartLiveVideoPlaybackForAttachment(topId, SingleLiveVideoPlayer, isHoverTriggered: true);
+                }
+                else if (!_isGridMode && _stackTopLiveVideoElement is not null)
+                {
+                    StartLiveVideoPlaybackForAttachment(topId, _stackTopLiveVideoElement, isHoverTriggered: true);
+                }
             }
         }
     }
@@ -1686,6 +2062,7 @@ public sealed partial class PhotoStackControl : UserControl
             InteractionLockChanged?.Invoke(this, false);
         }
 
+        StopLiveVideoPlayback();
         UpdateHoverChevrons();
     }
 
@@ -1767,6 +2144,31 @@ public sealed partial class PhotoStackControl : UserControl
             return;
         }
 
+        if (e.Key == global::Windows.System.VirtualKey.Enter
+            && !hasModifiers
+            && _attachmentIds.Count > 0)
+        {
+            string topId = _attachmentIds[PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count)];
+            if (!_expiredIds.Contains(topId) && MediaBadgeVisibility.Compute(_metadataProvider?.Invoke(topId), isExpired: false).ShowLiveBadge)
+            {
+                if (_livePlaybackState.IsPlaying && string.Equals(_activeLiveVideoAttachmentId, topId, StringComparison.Ordinal))
+                {
+                    StopLiveVideoPlayback();
+                }
+                else if (_attachmentIds.Count == 1)
+                {
+                    StartLiveVideoPlaybackForAttachment(topId, SingleLiveVideoPlayer, isHoverTriggered: false);
+                }
+                else if (!_isGridMode && _stackTopLiveVideoElement is not null)
+                {
+                    StartLiveVideoPlaybackForAttachment(topId, _stackTopLiveVideoElement, isHoverTriggered: false);
+                }
+
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (_attachmentIds.Count >= 2 && !_isGridMode
             && QuickLookKeyboardGuard.ShouldHandleQuickLookNavigation(isImeComposing: false, hasModifiers: hasModifiers))
         {
@@ -1825,6 +2227,400 @@ public sealed partial class PhotoStackControl : UserControl
 
         double scale = Math.Min(1.0, Math.Min(maxWidth / sourceWidth, maxHeight / sourceHeight));
         return (Math.Max(1.0, Math.Round(sourceWidth * scale)), Math.Max(1.0, Math.Round(sourceHeight * scale)));
+    }
+
+    private void UpdateSingleMediaBadges(string attachmentId, bool isExpired) =>
+        ApplyMediaBadges(SingleLiveBadge, SingleHdrBadge, attachmentId, isExpired);
+
+    private void ApplyMediaBadges(Border liveBadge, Border hdrBadge, string attachmentId, bool isExpired)
+    {
+        MediaBadgeVisibility visibility = MediaBadgeVisibility.Compute(_metadataProvider?.Invoke(attachmentId), isExpired);
+        liveBadge.Visibility = visibility.ShowLiveBadge ? Visibility.Visible : Visibility.Collapsed;
+        hdrBadge.Visibility = visibility.ShowHdrBadge ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ApplySingleExpiredVisual()
+    {
+        StopLiveVideoPlayback();
+        SingleImageView.Source = null;
+        SingleImageView.Visibility = Visibility.Collapsed;
+        SingleLoadingRing.IsActive = false;
+        SingleLoadingRing.Visibility = Visibility.Collapsed;
+        SingleFailurePanel.Visibility = Visibility.Collapsed;
+        SingleDownloadingBadge.Visibility = Visibility.Collapsed;
+        SingleDownloadingRing.IsActive = false;
+        SingleRetryButton.Visibility = Visibility.Collapsed;
+        SingleLiveBadge.Visibility = Visibility.Collapsed;
+        SingleHdrBadge.Visibility = Visibility.Collapsed;
+        SingleAudioToggleButton.Visibility = Visibility.Collapsed;
+        SingleImageTailPath.Visibility = Visibility.Collapsed;
+        SingleImageButton.Margin = new Thickness(0);
+        SingleImageButton.IsEnabled = false;
+
+        string title = ExpiredMediaLabel.FormatTitle();
+        SingleExpiredTitle.Text = title;
+        string? retentionCaption = ExpiredMediaLabel.FormatRetentionCaption(_retentionPolicyProvider?.Invoke());
+        if (!string.IsNullOrEmpty(retentionCaption))
+        {
+            SingleExpiredCaption.Text = retentionCaption;
+            SingleExpiredCaption.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SingleExpiredCaption.Visibility = Visibility.Collapsed;
+        }
+
+        AutomationProperties.SetName(SingleExpiredPanel, title);
+        SingleExpiredPanel.Visibility = Visibility.Visible;
+    }
+
+    private void ApplyGridTileExpiredVisual(GridTileOverlayRefs refs)
+    {
+        if (string.Equals(_activeLiveVideoAttachmentId, _attachmentIds.ElementAtOrDefault(refs.Index), StringComparison.Ordinal))
+        {
+            StopLiveVideoPlayback();
+        }
+
+        refs.TileImage.Source = null;
+        refs.TileImage.Visibility = Visibility.Collapsed;
+        refs.LoadingRing.IsActive = false;
+        refs.LoadingRing.Visibility = Visibility.Collapsed;
+        refs.FailIcon.Visibility = Visibility.Collapsed;
+        refs.DownloadingBadge.Visibility = Visibility.Collapsed;
+        refs.DownloadingRing.IsActive = false;
+        refs.RetryButton.Visibility = Visibility.Collapsed;
+        refs.LiveBadge.Visibility = Visibility.Collapsed;
+        refs.HdrBadge.Visibility = Visibility.Collapsed;
+        refs.AudioToggleButton.Visibility = Visibility.Collapsed;
+        refs.TileButton.IsEnabled = false;
+        refs.ExpiredPanel.Visibility = Visibility.Visible;
+    }
+
+    private Border CreateCompactExpiredPanel(double cornerRadius)
+    {
+        string title = ExpiredMediaLabel.FormatTitle();
+        var panel = new Border
+        {
+            Padding = new Thickness(8),
+            CornerRadius = new CornerRadius(cornerRadius),
+            Background = _expiredBgBrush,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Visibility = Visibility.Collapsed,
+            Child = new StackPanel
+            {
+                Spacing = 4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children =
+                {
+                    new FontIcon
+                    {
+                        Glyph = "\uE81C",
+                        FontSize = 18,
+                        Foreground = _expiredIconBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                    },
+                    new TextBlock
+                    {
+                        Text = title,
+                        FontSize = 10.5,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Foreground = _expiredTitleBrush,
+                        TextAlignment = TextAlignment.Center,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxLines = 2,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                    },
+                },
+            },
+        };
+        AutomationProperties.SetName(panel, title);
+        return panel;
+    }
+
+    private void StartLiveVideoPlaybackForAttachment(
+        string attachmentId,
+        MediaPlayerElement targetElement,
+        bool isHoverTriggered)
+    {
+        if (_isDisposed
+            || _loadLiveVideoFileAsync is null
+            || _expiredIds.Contains(attachmentId)
+            || GetOriginalState(attachmentId).IsExpired)
+        {
+            return;
+        }
+
+        MediaBadgeVisibility badges = MediaBadgeVisibility.Compute(_metadataProvider?.Invoke(attachmentId), isExpired: false);
+        if (!badges.ShowLiveBadge)
+        {
+            return;
+        }
+
+        if (string.Equals(_activeLiveVideoAttachmentId, attachmentId, StringComparison.Ordinal)
+            && ReferenceEquals(_activeLiveVideoElement, targetElement)
+            && _livePlaybackState.IsPlaying)
+        {
+            return;
+        }
+
+        StopLiveVideoPlayback();
+
+        var cts = new CancellationTokenSource();
+        _liveVideoCts = cts;
+        _activeLiveVideoAttachmentId = attachmentId;
+        _activeLiveVideoElement = targetElement;
+        _ = LoadAndStartLiveVideoAsync(attachmentId, targetElement, isHoverTriggered, cts);
+    }
+
+    private async Task LoadAndStartLiveVideoAsync(
+        string attachmentId,
+        MediaPlayerElement targetElement,
+        bool isHoverTriggered,
+        CancellationTokenSource cts)
+    {
+        try
+        {
+            Func<string, CancellationToken, Task<string?>>? loader = _loadLiveVideoFileAsync;
+            if (loader is null)
+            {
+                return;
+            }
+
+            string? filePath = await loader(attachmentId, cts.Token);
+            if (cts.IsCancellationRequested
+                || _isDisposed
+                || string.IsNullOrEmpty(filePath)
+                || !File.Exists(filePath)
+                || !ReferenceEquals(_liveVideoCts, cts))
+            {
+                return;
+            }
+
+            bool isVoiceCallOrHoverMuted = _shouldMuteLivePhotoByDefault?.Invoke(isHoverTriggered) ?? true;
+            _livePlaybackState.BeginPlayback(
+                isVoiceCallActive: isVoiceCallOrHoverMuted,
+                isDeafened: false,
+                isHoverTriggered: isHoverTriggered);
+
+            global::Windows.Media.Core.MediaSource? mediaSource = null;
+            global::Windows.Media.Playback.MediaPlayer? player = null;
+            try
+            {
+                mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(
+                    MediaFileUriHelper.FromLocalPath(filePath));
+                player = new global::Windows.Media.Playback.MediaPlayer
+                {
+                    Source = mediaSource,
+                    IsLoopingEnabled = true,
+                    IsMuted = _livePlaybackState.IsMuted,
+                    AutoPlay = true,
+                };
+                targetElement.SetMediaPlayer(player);
+                targetElement.Visibility = Visibility.Visible;
+            }
+            catch
+            {
+                try
+                {
+                    targetElement.SetMediaPlayer(null);
+                    targetElement.Visibility = Visibility.Collapsed;
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    player?.Pause();
+                    if (player is not null)
+                    {
+                        player.Source = null;
+                    }
+
+                    player?.Dispose();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    mediaSource?.Dispose();
+                }
+                catch
+                {
+                }
+
+                throw;
+            }
+
+            _liveMediaSource = mediaSource;
+            _liveMediaPlayer = player;
+            player.Play();
+            UpdateLiveAudioToggleVisual(attachmentId, isPlaying: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            if (!_isDisposed && !cts.IsCancellationRequested)
+            {
+                _expiredIds.Add(attachmentId);
+                UpdateOriginalDownloadState(attachmentId, OriginalDownloadState.Expired);
+            }
+        }
+        catch
+        {
+            // Gracefully fall back to still image if codec/media pipeline is unavailable.
+            if (ReferenceEquals(_liveVideoCts, cts))
+            {
+                StopLiveVideoPlayback();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_liveVideoCts, cts))
+            {
+                _liveVideoCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void ToggleLiveVideoAudio()
+    {
+        if (!_livePlaybackState.IsPlaying || _liveMediaPlayer is null || _activeLiveVideoAttachmentId is null)
+        {
+            return;
+        }
+
+        _livePlaybackState.ToggleAudio();
+        try
+        {
+            _liveMediaPlayer.IsMuted = _livePlaybackState.IsMuted;
+        }
+        catch
+        {
+        }
+
+        UpdateLiveAudioToggleVisual(_activeLiveVideoAttachmentId, isPlaying: true);
+    }
+
+    private void UpdateLiveAudioToggleVisual(string attachmentId, bool isPlaying)
+    {
+        bool isMuted = _livePlaybackState.IsMuted;
+        string glyph = isMuted ? "\uE74F" : "\uE767";
+        string label = isMuted ? "Unmute Live Photo" : "Mute Live Photo";
+        string liveGlyph = isPlaying ? "\uE768" : "\uE91F";
+
+        if (_attachmentIds.Count == 1)
+        {
+            SingleAudioToggleIcon.Glyph = glyph;
+            AutomationProperties.SetName(SingleAudioToggleButton, label);
+            ToolTipService.SetToolTip(SingleAudioToggleButton, label);
+            SingleAudioToggleButton.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
+            SingleLiveBadgeIcon.Glyph = liveGlyph;
+            return;
+        }
+
+        if (_isGridMode)
+        {
+            if (_gridTileOverlays.TryGetValue(attachmentId, out GridTileOverlayRefs? refs))
+            {
+                refs.AudioToggleIcon.Glyph = glyph;
+                AutomationProperties.SetName(refs.AudioToggleButton, label);
+                ToolTipService.SetToolTip(refs.AudioToggleButton, label);
+                refs.AudioToggleButton.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
+                refs.LiveBadgeIcon.Glyph = liveGlyph;
+            }
+
+            return;
+        }
+
+        StackAudioToggleIcon.Glyph = glyph;
+        AutomationProperties.SetName(StackAudioToggleButton, label);
+        ToolTipService.SetToolTip(StackAudioToggleButton, label);
+        StackAudioToggleButton.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
+        StackLiveBadgeIcon.Glyph = liveGlyph;
+    }
+
+    private void StopLiveVideoPlayback()
+    {
+        CancellationTokenSource? cts = _liveVideoCts;
+        _liveVideoCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        string? previousId = _activeLiveVideoAttachmentId;
+        MediaPlayerElement? previousElement = _activeLiveVideoElement;
+        global::Windows.Media.Playback.MediaPlayer? player = _liveMediaPlayer;
+        global::Windows.Media.Core.MediaSource? source = _liveMediaSource;
+
+        _activeLiveVideoAttachmentId = null;
+        _activeLiveVideoElement = null;
+        _liveMediaPlayer = null;
+        _liveMediaSource = null;
+        _livePlaybackState.EndPlayback();
+
+        if (previousElement is not null)
+        {
+            try
+            {
+                previousElement.Visibility = Visibility.Collapsed;
+                previousElement.SetMediaPlayer(null);
+            }
+            catch
+            {
+            }
+        }
+
+        if (player is not null)
+        {
+            try
+            {
+                player.Pause();
+                player.Source = null;
+                player.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        if (source is not null)
+        {
+            try
+            {
+                source.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        if (previousId is not null)
+        {
+            UpdateLiveAudioToggleVisual(previousId, isPlaying: false);
+        }
+        else
+        {
+            SingleAudioToggleButton.Visibility = Visibility.Collapsed;
+            StackAudioToggleButton.Visibility = Visibility.Collapsed;
+            SingleLiveBadgeIcon.Glyph = "\uE91F";
+            StackLiveBadgeIcon.Glyph = "\uE91F";
+        }
     }
 
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>

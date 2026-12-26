@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ContentDialog
+    x:Class="Mumbo.Windows.Views.SocialEditAliasDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Edit Alias &amp; Note"
+    PrimaryButtonText="Save"
+    SecondaryButtonText="Clear"
+    CloseButtonText="Cancel"
+    DefaultButton="Primary"
+    CornerRadius="16"
+    PrimaryButtonClick="OnPrimaryButtonClick"
+    SecondaryButtonClick="OnSecondaryButtonClick"
+    CloseButtonClick="OnCloseButtonClick">
+
+    <ContentDialog.Resources>
+        <x:Double x:Key="ContentDialogMinWidth">420</x:Double>
+        <x:Double x:Key="ContentDialogMaxWidth">480</x:Double>
+    </ContentDialog.Resources>
+
+    <StackPanel Width="380"
+                Spacing="14"
+                Padding="2,4,2,4">
+
+        <!-- Target User Header -->
+        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+            <Border Width="42"
+                    Height="42"
+                    CornerRadius="12"
+                    Background="#295E5CE6"
+                    BorderBrush="#665E5CE6"
+                    BorderThickness="1">
+                <FontIcon Glyph="&#xE70B;"
+                          FontSize="18"
+                          Foreground="#FF5E5CE6"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+            </Border>
+
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+                <TextBlock x:Name="UserDisplayNameText"
+                           Text="User"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="UserIdentityText"
+                           FontSize="11"
+                           FontFamily="Consolas"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- Local Alias Input -->
+        <StackPanel Spacing="6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="Local Alias"
+                           FontSize="12"
+                           FontWeight="SemiBold" />
+                <TextBlock x:Name="AliasCounterText"
+                           Grid.Column="1"
+                           Text="0/64"
+                           FontSize="11"
+                           FontFamily="Consolas"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Grid>
+            <TextBox x:Name="AliasTextBox"
+                     PlaceholderText="Custom nickname shown only to you"
+                     MaxLength="64"
+                     CornerRadius="8"
+                     AutomationProperties.Name="Local alias"
+                     TextChanged="InputField_TextChanged" />
+        </StackPanel>
+
+        <!-- Private Note Input -->
+        <StackPanel Spacing="6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="Private Note"
+                           FontSize="12"
+                           FontWeight="SemiBold" />
+                <TextBlock x:Name="NoteCounterText"
+                           Grid.Column="1"
+                           Text="0/200"
+                           FontSize="11"
+                           FontFamily="Consolas"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Grid>
+            <TextBox x:Name="NoteTextBox"
+                     PlaceholderText="Add a private note (e.g., met in raid channel)"
+                     MaxLength="200"
+                     MinHeight="80"
+                     MaxHeight="140"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     VerticalContentAlignment="Top"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     CornerRadius="8"
+                     AutomationProperties.Name="Private note"
+                     TextChanged="InputField_TextChanged" />
+        </StackPanel>
+
+        <!-- Local-Only Privacy Notice -->
+        <Border CornerRadius="8"
+                Padding="10,8"
+                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon Glyph="&#xE72E;"
+                          FontSize="12"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                          VerticalAlignment="Center" />
+                <TextBlock Text="Local aliases and notes are stored only on this device and are never sent to the server."
+                           FontSize="11"
+                           TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</ContentDialog>

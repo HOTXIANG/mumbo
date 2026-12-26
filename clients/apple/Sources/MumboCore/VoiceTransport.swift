@@ -998,8 +998,7 @@ public final class MockVoiceTransport: VoiceTransport {
         remoteVideoTracks.removeAll()
         let baseConfig = audioProcessingConfig.resolved(for: joinToken)
         baseChannelAudioProcessingConfig = baseConfig
-        activePolicyCeilingBps = joinToken.audioPreset?.policyMaxBitrateBps
-            ?? joinToken.audioProfile?.policyMaxBitrateBps
+        activePolicyCeilingBps = joinToken.resolvedAudioPreset?.policyMaxBitrateBps
             ?? baseConfig.profile.policyMaxBitrateBps
         let resolvedConfig = audioProcessingConfig.resolved(
             for: joinToken,

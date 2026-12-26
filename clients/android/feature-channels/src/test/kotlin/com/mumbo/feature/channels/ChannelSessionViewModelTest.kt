@@ -36,6 +36,7 @@ import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import com.mumbo.core.voice.VoiceTransport
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -113,6 +114,33 @@ class ChannelSessionViewModelTest {
         advanceUntilIdle()
         assertNull(viewModel.uiState.value.activeChannelId)
         assertEquals(VoiceConnectionState.Disconnected, viewModel.uiState.value.connectionState)
+    }
+
+    @Test
+    fun `only manual toggles can request a fresh microphone publication`() = runTest {
+        val manualMutes = mutableListOf<Boolean>()
+        val transport = object : VoiceTransport by fakeVoice {
+            override suspend fun setUserMuted(muted: Boolean) {
+                manualMutes += muted
+                fakeVoice.setMuted(muted)
+            }
+        }
+        val session = ChannelSessionViewModel(
+            voiceTransport = transport,
+            apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
+        )
+        session.toggleMute()
+        advanceUntilIdle()
+        session.toggleMute()
+        advanceUntilIdle()
+        session.setTransmitMode(TransmitMode.PTT)
+        advanceUntilIdle()
+        session.setPttPressed(true)
+        advanceUntilIdle()
+        session.setPttPressed(false)
+        advanceUntilIdle()
+        assertEquals(listOf(true, false), manualMutes)
     }
 
     @Test

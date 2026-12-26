@@ -135,6 +135,14 @@ data class CreateTokenRequest(
     val metadata: String = "",
 )
 
+/** Publish policy fields used by the Android microphone. Older servers omit the preset. */
+@Serializable
+data class AudioProfilePreset(
+    val profile: String? = null,
+    @SerialName("max_bitrate_bps") val maxBitrateBps: Int? = null,
+    val stereo: Boolean = false,
+)
+
 @Serializable
 data class JoinTokenResponse(
     val url: String,
@@ -148,6 +156,8 @@ data class JoinTokenResponse(
     val displayName: String,
     @SerialName("expires_at")
     val expiresAt: String,
+    @SerialName("audio_profile") val audioProfile: String? = null,
+    @SerialName("audio_preset") val audioPreset: AudioProfilePreset? = null,
 ) {
     /** Redacts the raw signed JWT from accidental log/exception formatting. */
     override fun toString(): String {

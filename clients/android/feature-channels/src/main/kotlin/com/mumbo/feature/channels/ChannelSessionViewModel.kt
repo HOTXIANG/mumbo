@@ -1216,7 +1216,10 @@ class ChannelSessionViewModel(
     fun toggleMute() {
         val next = !_uiState.value.isMuted
         viewModelScope.launch {
-            runCatching { voiceTransport.setMuted(next) }
+            runCatching {
+                if (_uiState.value.transmitMode == TransmitMode.PTT) voiceTransport.setMuted(next)
+                else voiceTransport.setUserMuted(next)
+            }
                 .onFailure { err ->
                     showFeedback(FeedbackType.Error, err.message ?: "Failed to update mute state")
                 }

@@ -120,6 +120,7 @@ public sealed partial class ChannelTreePane : UserControl
     private IReadOnlyDictionary<string, int> _unreadCountsByChannel =
         new Dictionary<string, int>(StringComparer.Ordinal);
     private Func<string, bool>? _canDeleteChannel;
+    private SocialListPreferences? _socialLists;
     private DraggedParticipantPayload? _activeDragPayload;
     private bool _hasActiveJoinToken;
     private bool _canModerateParticipants;
@@ -209,7 +210,17 @@ public sealed partial class ChannelTreePane : UserControl
     /// <summary>Raised when the user chooses "Move to Channel…" from a participant context menu.</summary>
     public event EventHandler<ParticipantMovePickerRequestEventArgs>? ParticipantMovePickerRequested;
 
+    /// <summary>Raised when the user clicks a participant row or chooses "View Profile".</summary>
     public event EventHandler<ParticipantProfileRequestedEventArgs>? ParticipantProfileRequested;
+
+    /// <summary>Raised when the user toggles Add/Remove Friend from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantFriendToggleRequested;
+
+    /// <summary>Raised when the user toggles Ignore/Unignore from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantIgnoreToggleRequested;
+
+    /// <summary>Raised when the user chooses "Edit Alias &amp; Note…" from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantEditAliasNoteRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -270,7 +281,8 @@ public sealed partial class ChannelTreePane : UserControl
         IReadOnlyDictionary<string, int>? unreadCountsByChannel = null,
         Func<string, bool>? canDeleteChannel = null,
         bool hasActiveJoinToken = false,
-        bool canModerateParticipants = false)
+        bool canModerateParticipants = false,
+        SocialListPreferences? socialLists = null)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
@@ -283,6 +295,7 @@ public sealed partial class ChannelTreePane : UserControl
         _unreadCountsByChannel = unreadCountsByChannel
             ?? new Dictionary<string, int>(StringComparer.Ordinal);
         _canDeleteChannel = canDeleteChannel;
+        _socialLists = socialLists;
         _hasActiveJoinToken = hasActiveJoinToken;
         _canModerateParticipants = canModerateParticipants;
         ActiveChannelId = activeChannelId;
@@ -671,6 +684,7 @@ public sealed partial class ChannelTreePane : UserControl
 
         foreach (ParticipantState p in GetParticipants(ch.Id))
         {
+            SocialEntry? social = !p.IsLocal ? _socialLists?.GetEntry(p.Identity) : null;
             sb.Append("P:").Append(p.Identity).Append(':').Append(p.DisplayName).Append(':')
                 .Append(p.IsLocal ? '1' : '0')
                 .Append(p.IsMuted ? '1' : '0')
@@ -678,6 +692,11 @@ public sealed partial class ChannelTreePane : UserControl
                 .Append(p.IsServerMuted ? '1' : '0')
                 .Append(p.IsServerDeafened ? '1' : '0')
                 .Append(p.IsLocalMuted ? '1' : '0')
+                .Append(social?.IsFriend == true ? 'F' : '-')
+                .Append(social?.IsIgnored == true ? 'I' : '-')
+                .Append(social?.IgnoreVoiceUnmuteOverride == true ? 'U' : '-')
+                .Append(':').Append(social?.Alias ?? string.Empty)
+                .Append(':').Append(social?.Note ?? string.Empty)
                 .Append(':').Append(p.AvatarUrl ?? string.Empty)
                 .Append(':').Append(p.AvatarBytes?.Length ?? 0)
                 .Append(':').Append((int)Math.Round(p.LocalVolume * 100.0)).Append(';');
@@ -835,9 +854,31 @@ public sealed partial class ChannelTreePane : UserControl
         return false;
     }
 
-    private static bool ParticipantMatchesQuery(ParticipantState participant, string query) =>
-        participant.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-        || participant.Identity.Contains(query, StringComparison.OrdinalIgnoreCase);
+    private bool ParticipantMatchesQuery(ParticipantState participant, string query)
+    {
+        if (participant.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || participant.Identity.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (_socialLists is not null)
+        {
+            string? alias = _socialLists.GetAlias(participant.Identity);
+            if (alias is not null && alias.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string? note = _socialLists.GetNote(participant.Identity);
+            if (note is not null && note.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private Border BuildChannelRow(ChannelNode node, int depth, int participantCount, bool isCollapsed)
     {
@@ -1337,6 +1378,14 @@ public sealed partial class ChannelTreePane : UserControl
             || (participant.AvatarBytes is { Length: > 0 });
         bool canDrag = ParticipantMoveResolver.CanDragParticipant(
             participant.IsLocal, channelId, _flatChannels, _canModerateParticipants);
+        SocialEntry? socialEntry = !participant.IsLocal ? _socialLists?.GetEntry(participant.Identity) : null;
+        bool isFriend = socialEntry is not null && socialEntry.IsFriend && !socialEntry.IsIgnored;
+        bool isIgnored = socialEntry?.IsIgnored == true;
+        string? localAlias = !participant.IsLocal ? _socialLists?.GetAlias(participant.Identity) : null;
+        string? localNote = !participant.IsLocal ? _socialLists?.GetNote(participant.Identity) : null;
+        string resolvedDisplayName = !participant.IsLocal && _socialLists is not null
+            ? _socialLists.ResolveDisplayName(participant.Identity, participant.DisplayName)
+            : participant.DisplayName;
 
         var rowBorder = new Border
         {
@@ -1346,6 +1395,7 @@ public sealed partial class ChannelTreePane : UserControl
             CornerRadius = new CornerRadius(RowCornerRadius),
             BorderThickness = new Thickness(1),
             CanDrag = canDrag,
+            Opacity = isIgnored ? 0.62 : 1.0,
         };
 
         if (canDrag)
@@ -1462,7 +1512,7 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(avatarHost, 0);
         grid.Children.Add(avatarHost);
 
-        // Column 1: Participant display name + optional local user tag & volume pill
+        // Column 1: Participant display name + optional friend/note badges, local user tag & volume pill
         var namePanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -1472,12 +1522,40 @@ public sealed partial class ChannelTreePane : UserControl
 
         var nameText = new TextBlock
         {
-            Text = participant.DisplayName,
+            Text = resolvedDisplayName,
             FontSize = 13,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
         namePanel.Children.Add(nameText);
+
+        if (isFriend)
+        {
+            var friendIcon = new FontIcon
+            {
+                Glyph = "\uEB52",
+                FontSize = 10,
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0x37, 0x5F),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(friendIcon, "Friend");
+            AutomationProperties.SetName(friendIcon, "Friend");
+            namePanel.Children.Add(friendIcon);
+        }
+
+        if (!string.IsNullOrEmpty(localNote))
+        {
+            var noteIcon = new FontIcon
+            {
+                Glyph = "\uE70B",
+                FontSize = 10,
+                Foreground = BrushMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(noteIcon, $"Note: {localNote}");
+            AutomationProperties.SetName(noteIcon, $"Custom note: {localNote}");
+            namePanel.Children.Add(noteIcon);
+        }
 
         if (participant.IsLocal)
         {
@@ -1524,6 +1602,22 @@ public sealed partial class ChannelTreePane : UserControl
             Spacing = 4,
             VerticalAlignment = VerticalAlignment.Center,
         };
+
+        if (isIgnored)
+        {
+            var ignoredIcon = new FontIcon
+            {
+                Glyph = "\uED1A",
+                FontSize = 11,
+                Foreground = BrushMuted,
+            };
+            string ignoredTooltip = socialEntry?.IgnoreVoiceUnmuteOverride == true
+                ? "Ignored (chat hidden; voice manually unmuted)"
+                : "Ignored user";
+            ToolTipService.SetToolTip(ignoredIcon, ignoredTooltip);
+            AutomationProperties.SetName(ignoredIcon, "Ignored user");
+            statusIcons.Children.Add(ignoredIcon);
+        }
 
         if (participant.IsLocalMuted)
         {
@@ -1590,6 +1684,23 @@ public sealed partial class ChannelTreePane : UserControl
                 new ParticipantProfileRequestedEventArgs(participant, rowBorder));
         };
         string statusLabel = WorkspaceFormatting.FormatParticipantStatusLabel(participant);
+        if (!string.IsNullOrEmpty(localAlias) && !string.Equals(localAlias, participant.DisplayName, StringComparison.Ordinal))
+        {
+            statusLabel = $"{localAlias} ({participant.DisplayName}) — {statusLabel}";
+        }
+        if (isFriend)
+        {
+            statusLabel = $"{statusLabel} · Friend";
+        }
+        if (isIgnored)
+        {
+            statusLabel = $"{statusLabel} · Ignored";
+        }
+        if (!string.IsNullOrEmpty(localNote))
+        {
+            statusLabel = $"{statusLabel}\nNote: {localNote}";
+        }
+
         ToolTipService.SetToolTip(rowBorder, statusLabel);
         AutomationProperties.SetName(rowBorder, statusLabel);
 
@@ -1650,6 +1761,48 @@ public sealed partial class ChannelTreePane : UserControl
         };
         localMuteItem.Click += (_, _) => ParticipantMuteToggleRequested?.Invoke(this, participant);
         flyout.Items.Add(localMuteItem);
+
+        if (!participant.IsLocal)
+        {
+            SocialEntry? social = _socialLists?.GetEntry(participant.Identity);
+            bool isFriend = social is not null && social.IsFriend && !social.IsIgnored;
+            bool isIgnored = social?.IsIgnored == true;
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var friendItem = new MenuFlyoutItem
+            {
+                Text = isFriend ? "Remove Friend" : "Add Friend",
+                Icon = new FontIcon
+                {
+                    Glyph = isFriend ? "\uEA92" : "\uEB51",
+                    Foreground = isFriend ? BrushMuted : BrushFromArgb(0xFF, 0xFF, 0x37, 0x5F),
+                },
+            };
+            friendItem.Click += (_, _) => ParticipantFriendToggleRequested?.Invoke(this, participant);
+            flyout.Items.Add(friendItem);
+
+            var aliasNoteItem = new MenuFlyoutItem
+            {
+                Text = "Edit Alias & Note…",
+                Icon = new FontIcon { Glyph = "\uE70B" },
+            };
+            aliasNoteItem.Click += (_, _) => ParticipantEditAliasNoteRequested?.Invoke(this, participant);
+            flyout.Items.Add(aliasNoteItem);
+
+            var ignoreItem = new MenuFlyoutItem
+            {
+                Text = isIgnored ? "Unignore" : "Ignore",
+                Icon = new FontIcon
+                {
+                    Glyph = isIgnored ? "\uE7B3" : "\uED1A",
+                    Foreground = isIgnored ? BrushPrimaryText : BrushRed,
+                },
+                Foreground = isIgnored ? BrushPrimaryText : BrushRed,
+            };
+            ignoreItem.Click += (_, _) => ParticipantIgnoreToggleRequested?.Invoke(this, participant);
+            flyout.Items.Add(ignoreItem);
+        }
 
         return flyout;
     }

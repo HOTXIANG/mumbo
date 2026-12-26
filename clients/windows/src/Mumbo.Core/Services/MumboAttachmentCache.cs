@@ -25,6 +25,7 @@ public enum OriginalDownloadStatus
     Downloading,
     Ready,
     Failed,
+    Expired,
 }
 
 /// <summary>
@@ -39,6 +40,8 @@ public sealed record OriginalDownloadState(
 
     public static OriginalDownloadState Downloading { get; } = new(OriginalDownloadStatus.Downloading);
 
+    public static OriginalDownloadState Expired { get; } = new(OriginalDownloadStatus.Expired);
+
     public static OriginalDownloadState Ready(string localPath) =>
         new(OriginalDownloadStatus.Ready, LocalPath: localPath);
 
@@ -52,6 +55,8 @@ public sealed record OriginalDownloadState(
     public bool IsReady => Status == OriginalDownloadStatus.Ready && !string.IsNullOrEmpty(LocalPath);
 
     public bool IsFailed => Status == OriginalDownloadStatus.Failed;
+
+    public bool IsExpired => Status == OriginalDownloadStatus.Expired;
 
     public bool CanOpenQuickLook => IsReady;
 }
@@ -78,6 +83,7 @@ public enum QuickLookOpenGateDecision
     BlockedDownloading,
     BlockedNotReady,
     RetryRequired,
+    BlockedExpired,
 }
 
 /// <summary>
@@ -95,6 +101,7 @@ public static class QuickLookOpenGate
                 QuickLookOpenGateDecision.Allowed,
             OriginalDownloadStatus.Downloading => QuickLookOpenGateDecision.BlockedDownloading,
             OriginalDownloadStatus.Failed => QuickLookOpenGateDecision.RetryRequired,
+            OriginalDownloadStatus.Expired => QuickLookOpenGateDecision.BlockedExpired,
             _ => QuickLookOpenGateDecision.BlockedNotReady,
         };
     }
@@ -479,8 +486,13 @@ public sealed class MumboAttachmentCache : IDisposable
             return;
         }
 
+        if (variant == AttachmentVariant.LiveVideo)
+        {
+            return;
+        }
+
         string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(mimeType);
-        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime))
+        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime, variant))
         {
             return;
         }
@@ -526,13 +538,16 @@ public sealed class MumboAttachmentCache : IDisposable
                 removed = true;
             }
 
-            if (variant == AttachmentVariant.Original
+            if ((variant == AttachmentVariant.Original || variant == AttachmentVariant.LiveVideo)
                 && _diskEntries.Remove(key, out DiskEntry? diskRemoved))
             {
                 _diskTotalBytes -= diskRemoved.ByteCount;
                 _diskLruOrder.Remove(diskRemoved.LruNode);
                 filesToDelete.Add(diskRemoved.FilePath);
-                if (_originalStates.Remove(attachmentId))
+                if (variant == AttachmentVariant.Original
+                    && _originalStates.TryGetValue(attachmentId, out OriginalDownloadState? prevState)
+                    && prevState.Status != OriginalDownloadStatus.Expired
+                    && _originalStates.Remove(attachmentId))
                 {
                     changesToEmit.Add((attachmentId, OriginalDownloadState.Idle));
                 }
@@ -572,6 +587,12 @@ public sealed class MumboAttachmentCache : IDisposable
 
         lock (_sync)
         {
+            if (_originalStates.TryGetValue(attachmentId, out OriginalDownloadState? expiredCheck)
+                && expiredCheck.Status == OriginalDownloadStatus.Expired)
+            {
+                return expiredCheck;
+            }
+
             if (TryValidateDiskHitLocked(key, out DiskEntry? validDisk))
             {
                 var ready = OriginalDownloadState.Ready(validDisk.FilePath);
@@ -655,6 +676,230 @@ public sealed class MumboAttachmentCache : IDisposable
     }
 
     /// <summary>
+    /// Marks an attachment as terminally <see cref="OriginalDownloadStatus.Expired"/> (<c>HTTP 410 Gone</c>),
+    /// evicting stale memory and disk entries across all variants (<c>Thumb</c>, <c>Original</c>, <c>LiveVideo</c>),
+    /// canceling any in-flight hover prefetch, and notifying observers strictly outside locks.
+    /// </summary>
+    public void MarkExpired(
+        string attachmentId,
+        string serverUrl = "",
+        string identity = "")
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return;
+        }
+
+        string serverKey = NormalizeServerKey(serverUrl);
+        string trimmedIdentity = (identity ?? string.Empty).Trim();
+        var filesToDelete = new List<string>();
+        var hoverCtsToCancel = new List<CancellationTokenSource>();
+        var changesToEmit = new List<(string AttachmentId, OriginalDownloadState State)>();
+        List<(EagerQueueItem Item, long TrackerToken, ScopeTokenHolder ScopeHolder)> toStart;
+
+        lock (_sync)
+        {
+            AttachmentVariant[] variants =
+            [
+                AttachmentVariant.Thumb,
+                AttachmentVariant.Original,
+                AttachmentVariant.LiveVideo,
+            ];
+
+            foreach (AttachmentVariant variant in variants)
+            {
+                var key = new CacheKey(serverKey, trimmedIdentity, attachmentId, variant);
+                if (_entries.Remove(key, out CacheNode? memNode))
+                {
+                    _totalBytes -= memNode.Data.Length;
+                    _lruOrder.Remove(memNode.LruNode);
+                }
+
+                _dimensions.Remove(key);
+
+                if (_diskEntries.Remove(key, out DiskEntry? diskNode))
+                {
+                    _diskTotalBytes = Math.Max(0, _diskTotalBytes - diskNode.ByteCount);
+                    _diskLruOrder.Remove(diskNode.LruNode);
+                    filesToDelete.Add(diskNode.FilePath);
+                }
+
+                if (_inflightPrefetches.Remove(key, out InFlightPrefetch? inflight) && inflight.HoverCts is not null)
+                {
+                    hoverCtsToCancel.Add(inflight.HoverCts);
+                }
+            }
+
+            if (_queuedEagerIds.Remove(attachmentId))
+            {
+                LinkedListNode<EagerQueueItem>? node = _eagerQueue.First;
+                while (node is not null)
+                {
+                    LinkedListNode<EagerQueueItem>? next = node.Next;
+                    if (string.Equals(node.Value.Key.AttachmentId, attachmentId, StringComparison.Ordinal))
+                    {
+                        _eagerQueue.Remove(node);
+                    }
+
+                    node = next;
+                }
+            }
+
+            _activeEager.Remove(attachmentId);
+            SetOriginalStateLocked(attachmentId, OriginalDownloadState.Expired, changesToEmit);
+            toStart = PumpEagerQueueLocked(changesToEmit);
+        }
+
+        foreach (CancellationTokenSource cts in hoverCtsToCancel)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        DeleteFilesBestEffort(filesToDelete);
+        NotifyStateObservers(changesToEmit);
+        StartEagerWorkers(toStart);
+    }
+
+    /// <summary>
+    /// Returns the validated local file path of a cached <c>LiveVideo</c> entry if present on disk
+    /// inside the active <c>0700</c> cache directory and not marked expired.
+    /// </summary>
+    public string? GetCachedLiveVideoFilePath(
+        string attachmentId,
+        string serverUrl = "",
+        string identity = "")
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return null;
+        }
+
+        var key = BuildKey(serverUrl, identity, attachmentId, AttachmentVariant.LiveVideo);
+        lock (_sync)
+        {
+            if (_originalStates.TryGetValue(attachmentId, out OriginalDownloadState? state)
+                && state.Status == OriginalDownloadStatus.Expired)
+            {
+                return null;
+            }
+
+            if (TryValidateDiskHitLocked(key, out DiskEntry? entry))
+            {
+                _diskLruOrder.Remove(entry.LruNode);
+                _diskLruOrder.AddLast(entry.LruNode);
+                return entry.FilePath;
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Writes a Live Photo companion video to the bounded <c>0700</c>/<c>0600</c> temp-disk LRU cache
+    /// keyed strictly by <c>(serverUrl, identity, attachmentId, AttachmentVariant.LiveVideo)</c>.
+    /// Never stores video blobs in the in-memory image cache.
+    /// </summary>
+    public string? StoreLiveVideoFile(
+        string attachmentId,
+        byte[] data,
+        string? mimeType = null,
+        string serverUrl = "",
+        string identity = "")
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId)
+            || data is null
+            || data.Length == 0
+            || data.Length > Math.Min(MaxDiskBytes, AttachmentUploadLimits.MaxLiveVideoBytes))
+        {
+            return null;
+        }
+
+        string resolvedMime = ResolveMimeType(mimeType, data);
+        if (!AttachmentUploadLimits.IsAllowedLiveVideoMimeType(resolvedMime))
+        {
+            return null;
+        }
+
+        var key = BuildKey(serverUrl, identity, attachmentId, AttachmentVariant.LiveVideo);
+        string? filePath;
+        List<string> filesToDelete = [];
+        var changesToEmit = new List<(string AttachmentId, OriginalDownloadState State)>();
+
+        lock (_sync)
+        {
+            if (_disposed != 0)
+            {
+                return null;
+            }
+
+            if (_originalStates.TryGetValue(attachmentId, out OriginalDownloadState? state)
+                && state.Status == OriginalDownloadStatus.Expired)
+            {
+                return null;
+            }
+
+            string dir = EnsureDiskDirectoryLocked();
+            string fileName = BuildSanitizedCacheFileName(key, resolvedMime);
+            filePath = Path.GetFullPath(Path.Combine(dir, fileName));
+            if (!IsPathInsideDirectory(filePath, dir))
+            {
+                throw new InvalidOperationException("Rejected live video cache path outside cache directory.");
+            }
+
+            if (_diskEntries.Remove(key, out DiskEntry? existingDisk))
+            {
+                _diskTotalBytes = Math.Max(0, _diskTotalBytes - existingDisk.ByteCount);
+                _diskLruOrder.Remove(existingDisk.LruNode);
+                if (!string.Equals(existingDisk.FilePath, filePath, StringComparison.Ordinal))
+                {
+                    TryDeleteFileBestEffort(existingDisk.FilePath);
+                }
+            }
+
+            WriteFileWithRestrictivePermissions(filePath, data);
+
+            LinkedListNode<CacheKey> lruNode = _diskLruOrder.AddLast(key);
+            _diskEntries[key] = new DiskEntry
+            {
+                Key = key,
+                FilePath = filePath,
+                MimeType = resolvedMime,
+                ByteCount = data.Length,
+                LruNode = lruNode,
+            };
+            _diskTotalBytes += data.Length;
+
+            while ((_diskTotalBytes > MaxDiskBytes || _diskEntries.Count > MaxDiskEntries)
+                && _diskLruOrder.First is { } oldest)
+            {
+                _diskLruOrder.RemoveFirst();
+                if (_diskEntries.Remove(oldest.Value, out DiskEntry? evicted))
+                {
+                    _diskTotalBytes = Math.Max(0, _diskTotalBytes - evicted.ByteCount);
+                    filesToDelete.Add(evicted.FilePath);
+                    if (evicted.Key.Variant == AttachmentVariant.Original
+                        && !string.Equals(evicted.Key.AttachmentId, key.AttachmentId, StringComparison.Ordinal))
+                    {
+                        SetOriginalStateLocked(evicted.Key.AttachmentId, OriginalDownloadState.Idle, changesToEmit);
+                    }
+                }
+            }
+
+            filePath = _diskEntries.TryGetValue(key, out DiskEntry? stored) ? stored.FilePath : null;
+        }
+
+        DeleteFilesBestEffort(filesToDelete);
+        NotifyStateObservers(changesToEmit);
+        return filePath;
+    }
+
+    /// <summary>
     /// Writes <c>.original</c> bytes to the bounded <c>0700</c>/<c>0600</c> temp-disk LRU cache
     /// and emits <see cref="OriginalDownloadState.Ready"/> / LRU <see cref="OriginalDownloadState.Idle"/>
     /// transitions strictly outside locks.
@@ -732,9 +977,10 @@ public sealed class MumboAttachmentCache : IDisposable
                     continue;
                 }
 
-                // Passive re-renders on Failed entries never auto-retry.
+                // Passive re-renders on Failed or terminal Expired entries never auto-retry.
                 if (_originalStates.TryGetValue(rawId, out OriginalDownloadState? existing)
-                    && existing.Status == OriginalDownloadStatus.Failed)
+                    && (existing.Status == OriginalDownloadStatus.Failed
+                        || existing.Status == OriginalDownloadStatus.Expired))
                 {
                     continue;
                 }
@@ -794,7 +1040,13 @@ public sealed class MumboAttachmentCache : IDisposable
             ulong currentEpoch = _epoch;
             var key = BuildKey(serverUrl, identity, attachmentId, AttachmentVariant.Original);
 
-            if (TryValidateDiskHitLocked(key, out DiskEntry? diskHit))
+            // Terminal Expired state never retries.
+            if (_originalStates.TryGetValue(attachmentId, out OriginalDownloadState? existingState)
+                && existingState.Status == OriginalDownloadStatus.Expired)
+            {
+                toStart = [];
+            }
+            else if (TryValidateDiskHitLocked(key, out DiskEntry? diskHit))
             {
                 SetOriginalStateLocked(attachmentId, OriginalDownloadState.Ready(diskHit.FilePath), changesToEmit);
                 toStart = [];
@@ -1203,6 +1455,11 @@ public sealed class MumboAttachmentCache : IDisposable
         {
             resultState = OriginalDownloadState.Idle;
         }
+        catch (MumboApiException api) when (api.StatusCode == HttpStatusCode.Gone)
+        {
+            MarkExpired(item.Key.AttachmentId, item.Key.ServerKey, item.Key.Identity);
+            resultState = null;
+        }
         catch (Exception ex)
         {
             resultState = OriginalDownloadState.Failed(SanitizeFailureMessage(ex));
@@ -1325,7 +1582,8 @@ public sealed class MumboAttachmentCache : IDisposable
                 {
                     _diskTotalBytes -= evicted.ByteCount;
                     filesToDelete.Add(evicted.FilePath);
-                    if (!string.Equals(evicted.Key.AttachmentId, key.AttachmentId, StringComparison.Ordinal))
+                    if (evicted.Key.Variant == AttachmentVariant.Original
+                        && !string.Equals(evicted.Key.AttachmentId, key.AttachmentId, StringComparison.Ordinal))
                     {
                         SetOriginalStateLocked(evicted.Key.AttachmentId, OriginalDownloadState.Idle, changesToEmit);
                     }
@@ -1531,18 +1789,21 @@ public sealed class MumboAttachmentCache : IDisposable
 
     private static string BuildSanitizedCacheFileName(CacheKey key, string mimeType)
     {
-        string raw = $"{key.ServerKey}|{key.Identity}|{key.AttachmentId}";
+        string raw = $"{key.ServerKey}|{key.Identity}|{key.AttachmentId}|{key.Variant}";
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
         string hex = Convert.ToHexString(hash[..12]).ToLowerInvariant();
+        string prefix = key.Variant == AttachmentVariant.LiveVideo ? "live" : "orig";
         string ext = mimeType switch
         {
             "image/png" => "png",
             "image/jpeg" => "jpg",
             "image/gif" => "gif",
             "image/webp" => "webp",
+            "video/mp4" => "mp4",
+            "video/quicktime" => "mov",
             _ => "bin",
         };
-        return $"orig-{hex}.{ext}";
+        return $"{prefix}-{hex}.{ext}";
     }
 
     private static string ResolveMimeType(string? mimeType, byte[] data)
@@ -1550,10 +1811,22 @@ public sealed class MumboAttachmentCache : IDisposable
         if (!string.IsNullOrWhiteSpace(mimeType))
         {
             string normalized = AttachmentUploadLimits.NormalizeMimeType(mimeType);
-            if (AttachmentUploadLimits.IsAllowedMimeType(normalized))
+            if (AttachmentUploadLimits.IsAllowedMimeType(normalized)
+                || AttachmentUploadLimits.IsAllowedLiveVideoMimeType(normalized))
             {
                 return normalized;
             }
+        }
+
+        if (data.Length >= 12
+            && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p')
+        {
+            if (data[8] == 'q' && data[9] == 't' && data[10] == ' ' && data[11] == ' ')
+            {
+                return "video/quicktime";
+            }
+
+            return "video/mp4";
         }
 
         if (data.Length >= 8
@@ -1601,6 +1874,7 @@ public sealed class MumboAttachmentCache : IDisposable
     public static string SanitizeFailureMessage(Exception ex) => ex switch
     {
         TimeoutException or TaskCanceledException => "Request timed out",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Gone => ExpiredMediaLabel.EnglishTitle,
         MumboApiException api when api.StatusCode == HttpStatusCode.RequestTimeout => "Request timed out",
         MumboApiException api when api.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "Access denied",
         MumboApiException api when api.StatusCode == HttpStatusCode.NotFound => "Image not found",

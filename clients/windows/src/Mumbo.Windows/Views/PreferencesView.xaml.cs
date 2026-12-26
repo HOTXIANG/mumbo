@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using Microsoft.UI;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -271,6 +272,18 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when the user toggles speech-only post-VAD Auto Gain Control.</summary>
     public event EventHandler<bool>? AutoGainControlChanged;
+
+    /// <summary>Raised when the user removes a friend from the inline Social Lists card.</summary>
+    public event EventHandler<string>? SocialRemoveFriendRequested;
+
+    /// <summary>Raised when the user unignores a user from the inline Social Lists card.</summary>
+    public event EventHandler<string>? SocialUnignoreRequested;
+
+    /// <summary>Raised when the user chooses to edit an entry's local alias &amp; note.</summary>
+    public event EventHandler<SocialEntry>? SocialEditAliasNoteRequested;
+
+    /// <summary>Raised when the user removes an alias/note-only social entry.</summary>
+    public event EventHandler<string>? SocialRemoveEntryRequested;
 
     /// <summary>Gets the currently selected tab.</summary>
     public PreferencesTab SelectedTab => _selectedTab;
@@ -783,6 +796,181 @@ public sealed partial class PreferencesView : UserControl
             _isUpdatingControls = false;
         }
     }
+
+    /// <summary>Updates the compact Social Lists summary counts and inline management rows.</summary>
+    public void UpdateSocialLists(SocialListPreferences? socialLists)
+    {
+        SocialListPreferences effective = socialLists ?? SocialListPreferences.CreateEmpty();
+        int friends = effective.FriendCount;
+        int ignored = effective.IgnoredCount;
+        int aliases = effective.AliasCount;
+
+        SocialFriendsCountText.Text = friends == 1 ? "1 Friend" : $"{friends} Friends";
+        SocialIgnoredCountText.Text = $"{ignored} Ignored";
+        SocialAliasesCountText.Text = aliases == 1 ? "1 Alias" : $"{aliases} Aliases";
+
+        IReadOnlyList<SocialEntry> entries = effective.GetAllActiveEntries();
+        SocialEntriesListPanel.Children.Clear();
+
+        if (entries.Count == 0)
+        {
+            SocialEmptyStateText.Visibility = Visibility.Visible;
+            SocialEntriesListPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        SocialEmptyStateText.Visibility = Visibility.Collapsed;
+        SocialEntriesListPanel.Visibility = Visibility.Visible;
+
+        Brush subCardBg = ResolveBrush("PrefSubCardBrush", BrushFromArgb(0x66, 0x26, 0x26, 0x2B));
+        Brush cardBorder = ResolveBrush("PrefCardBorderBrush", BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+        Brush primaryText = ResolveBrush("PrefPrimaryTextBrush", BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+        Brush secondaryText = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        Brush friendBrush = BrushFromArgb(0xFF, 0xFF, 0x37, 0x5F);
+        Brush friendBg = BrushFromArgb(0x24, 0xFF, 0x37, 0x5F);
+        Brush ignoredBrush = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
+        Brush ignoredBg = BrushFromArgb(0x24, 0xFF, 0x9F, 0x0A);
+        Brush aliasBrush = ResolveBrush("PrefAccentIndigoBrush", BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6));
+        Brush aliasBg = BrushFromArgb(0x24, 0x5E, 0x5C, 0xE6);
+
+        foreach (SocialEntry entry in entries)
+        {
+            var rowGrid = new Grid { ColumnSpacing = 10 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var infoStack = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+
+            titleRow.Children.Add(new TextBlock
+            {
+                Text = entry.ResolveLabel(),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = primaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            if (entry.IsFriend && !entry.IsIgnored)
+            {
+                titleRow.Children.Add(BuildSocialTag("Friend", friendBrush, friendBg));
+            }
+            if (entry.IsIgnored)
+            {
+                titleRow.Children.Add(BuildSocialTag("Ignored", ignoredBrush, ignoredBg));
+            }
+            if (SocialEntry.NormalizeAlias(entry.Alias) is not null)
+            {
+                titleRow.Children.Add(BuildSocialTag("Alias", aliasBrush, aliasBg));
+            }
+            if (SocialEntry.NormalizeNote(entry.Note) is not null)
+            {
+                titleRow.Children.Add(BuildSocialTag("Note", secondaryText, subCardBg));
+            }
+
+            infoStack.Children.Add(titleRow);
+
+            string? note = SocialEntry.NormalizeNote(entry.Note);
+            string detail = note is not null
+                ? $"{entry.UserId} — {note}"
+                : entry.UserId;
+            infoStack.Children.Add(new TextBlock
+            {
+                Text = detail,
+                FontSize = 11,
+                Foreground = secondaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+
+            Grid.SetColumn(infoStack, 0);
+            rowGrid.Children.Add(infoStack);
+
+            var actionStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            SocialEntry captured = entry;
+            var editBtn = new Button
+            {
+                Content = "Edit",
+                FontSize = 11,
+                Padding = new Thickness(9, 4, 9, 4),
+                CornerRadius = new CornerRadius(6),
+            };
+            editBtn.Click += (_, _) => SocialEditAliasNoteRequested?.Invoke(this, captured);
+            actionStack.Children.Add(editBtn);
+
+            if (entry.IsIgnored)
+            {
+                var unignoreBtn = new Button
+                {
+                    Content = "Unignore",
+                    FontSize = 11,
+                    Padding = new Thickness(9, 4, 9, 4),
+                    CornerRadius = new CornerRadius(6),
+                };
+                unignoreBtn.Click += (_, _) => SocialUnignoreRequested?.Invoke(this, captured.UserId);
+                actionStack.Children.Add(unignoreBtn);
+            }
+            else if (entry.IsFriend)
+            {
+                var removeFriendBtn = new Button
+                {
+                    Content = "Remove",
+                    FontSize = 11,
+                    Padding = new Thickness(9, 4, 9, 4),
+                    CornerRadius = new CornerRadius(6),
+                };
+                removeFriendBtn.Click += (_, _) => SocialRemoveFriendRequested?.Invoke(this, captured.UserId);
+                actionStack.Children.Add(removeFriendBtn);
+            }
+            else
+            {
+                var removeEntryBtn = new Button
+                {
+                    Content = "Remove",
+                    FontSize = 11,
+                    Padding = new Thickness(9, 4, 9, 4),
+                    CornerRadius = new CornerRadius(6),
+                };
+                removeEntryBtn.Click += (_, _) => SocialRemoveEntryRequested?.Invoke(this, captured.UserId);
+                actionStack.Children.Add(removeEntryBtn);
+            }
+
+            Grid.SetColumn(actionStack, 1);
+            rowGrid.Children.Add(actionStack);
+
+            SocialEntriesListPanel.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(12, 8, 12, 8),
+                Background = subCardBg,
+                BorderBrush = cardBorder,
+                BorderThickness = new Thickness(1),
+                Child = rowGrid,
+            });
+        }
+    }
+
+    private static Border BuildSocialTag(string text, Brush foreground, Brush background) =>
+        new()
+        {
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(5, 1, 5, 1),
+            Background = background,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 9,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = foreground,
+            },
+        };
 
     /// <summary>Sets the version badge strings displayed on the About tab.</summary>
     public void SetVersionInfo(string appVersion, string? coreVersion = null)

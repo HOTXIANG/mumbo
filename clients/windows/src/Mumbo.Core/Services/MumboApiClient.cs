@@ -24,6 +24,8 @@ public sealed class MumboApiException : Exception
     public HttpStatusCode StatusCode { get; }
 
     public string ErrorCode { get; }
+
+    public bool IsAttachmentExpired => StatusCode == HttpStatusCode.Gone;
 }
 
 /// <summary>
@@ -603,16 +605,15 @@ public sealed class MumboApiClient
     }
 
     /// <summary>
-    /// Downloads an authenticated attachment (<c>original</c> or <c>thumb</c>) via
-    /// <c>GET /api/v1/attachments/{id}?variant=...</c>, supporting <c>If-None-Match</c> ETag revalidation,
-    /// <c>X-Content-Type-Options: nosniff</c>, MIME allowlist validation, and bounded byte streaming.
+    /// Attaches a Live Photo companion video (<c>video/mp4</c> or <c>video/quicktime</c>) to an existing
+    /// attachment via <c>PUT /api/v1/attachments/{id}/live-video</c>.
+    /// Sends the bearer join token strictly to the configured server origin and never leaks it in errors.
     /// </summary>
-    public async Task<AttachmentDownloadResult> DownloadAttachmentAsync(
+    public async Task<AttachmentResponse> UploadAttachmentLiveVideoAsync(
         string attachmentId,
+        byte[] data,
+        string mimeType,
         string bearerToken,
-        AttachmentVariant variant = AttachmentVariant.Original,
-        string? ifNoneMatch = null,
-        int maxResponseBytes = AttachmentUploadLimits.MaxUploadBytes,
         CancellationToken cancellationToken = default)
     {
         if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
@@ -620,7 +621,80 @@ public sealed class MumboApiClient
             throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
         }
 
-        if (maxResponseBytes <= 0)
+        ArgumentNullException.ThrowIfNull(data);
+        if (data.Length == 0)
+        {
+            throw new ArgumentException("Live Photo companion video payload must not be empty.", nameof(data));
+        }
+
+        if (data.Length > AttachmentUploadLimits.MaxLiveVideoBytes)
+        {
+            throw new MumboApiException(
+                HttpStatusCode.RequestEntityTooLarge,
+                "payload_too_large",
+                $"Live Photo video exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(AttachmentUploadLimits.MaxLiveVideoBytes)}.");
+        }
+
+        string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(mimeType);
+        if (!AttachmentUploadLimits.IsAllowedLiveVideoMimeType(normalizedMime))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.UnsupportedMediaType,
+                "unsupported_media_type",
+                "Only MP4 and QuickTime (MOV) Live Photo companion videos are supported.");
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(attachmentId);
+        Uri targetUri = BuildUri($"api/v1/attachments/{encodedId}/live-video");
+        EnsureSameOrigin(targetUri);
+
+        using var content = new ByteArrayContent(data);
+        content.Headers.ContentType = new MediaTypeHeaderValue(normalizedMime);
+
+        using var request = new HttpRequestMessage(HttpMethod.Put, targetUri)
+        {
+            Content = content,
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        AttachmentResponse attachment = await ReadJsonOrThrowAsync<AttachmentResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachment.Id))
+        {
+            throw new InvalidDataException("Server returned an invalid attachment ID.");
+        }
+
+        return attachment;
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment (<c>original</c>, <c>thumb</c>, or <c>live_video</c>) via
+    /// <c>GET /api/v1/attachments/{id}?variant=...</c>, supporting <c>If-None-Match</c> ETag revalidation,
+    /// optional HTTP <c>Range</c> / <c>206 Partial Content</c> for <c>live_video</c>,
+    /// <c>X-Content-Type-Options: nosniff</c>, variant-scoped MIME allowlist validation, and bounded byte streaming.
+    /// </summary>
+    public async Task<AttachmentDownloadResult> DownloadAttachmentAsync(
+        string attachmentId,
+        string bearerToken,
+        AttachmentVariant variant = AttachmentVariant.Original,
+        string? ifNoneMatch = null,
+        int? maxResponseBytes = null,
+        CancellationToken cancellationToken = default,
+        string? rangeHeader = null)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        int effectiveMaxBytes = maxResponseBytes ?? (variant == AttachmentVariant.LiveVideo
+            ? AttachmentUploadLimits.MaxLiveVideoBytes
+            : AttachmentUploadLimits.MaxUploadBytes);
+        if (effectiveMaxBytes <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(maxResponseBytes), "Maximum response bytes must be positive.");
         }
@@ -638,6 +712,15 @@ public sealed class MumboApiClient
             if (sanitizedEtag.Length > 0)
             {
                 request.Headers.TryAddWithoutValidation("If-None-Match", sanitizedEtag);
+            }
+        }
+
+        if (variant == AttachmentVariant.LiveVideo && !string.IsNullOrWhiteSpace(rangeHeader))
+        {
+            string sanitizedRange = SanitizeHeaderValue(rangeHeader);
+            if (sanitizedRange.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("Range", sanitizedRange);
             }
         }
 
@@ -665,7 +748,7 @@ public sealed class MumboApiClient
 
         string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(
             response.Content.Headers.ContentType?.MediaType);
-        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime))
+        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime, variant))
         {
             throw new MumboApiException(
                 HttpStatusCode.UnsupportedMediaType,
@@ -673,17 +756,70 @@ public sealed class MumboApiClient
                 "Server returned a disallowed attachment content type.");
         }
 
-        if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxResponseBytes)
+        if (response.Content.Headers.ContentLength is long contentLength && contentLength > effectiveMaxBytes)
         {
             throw new MumboApiException(
                 HttpStatusCode.RequestEntityTooLarge,
                 "payload_too_large",
-                $"Attachment download exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(maxResponseBytes)}.");
+                $"Attachment download exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(effectiveMaxBytes)}.");
         }
 
-        byte[] bytes = await ReadBoundedBytesAsync(response.Content, maxResponseBytes, cancellationToken)
+        byte[] bytes = await ReadBoundedBytesAsync(response.Content, effectiveMaxBytes, cancellationToken)
             .ConfigureAwait(false);
-        return AttachmentDownloadResult.FromData(bytes, normalizedMime, eTag);
+
+        string? acceptRanges = response.Headers.TryGetValues("Accept-Ranges", out IEnumerable<string>? arValues)
+            ? arValues.FirstOrDefault()?.Trim()
+            : null;
+
+        if (response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            string? contentRange = response.Content.Headers.TryGetValues("Content-Range", out IEnumerable<string>? crValues)
+                ? crValues.FirstOrDefault()?.Trim()
+                : null;
+            if (string.IsNullOrEmpty(contentRange) && response.Content.Headers.ContentRange is { } parsedRange)
+            {
+                contentRange = parsedRange.ToString();
+            }
+
+            long? totalLength = response.Content.Headers.ContentRange?.Length ?? ParseContentRangeTotalLength(contentRange);
+            return AttachmentDownloadResult.Partial(
+                bytes,
+                normalizedMime,
+                eTag,
+                contentRange,
+                acceptRanges,
+                totalLength);
+        }
+
+        return AttachmentDownloadResult.FromData(bytes, normalizedMime, eTag, acceptRanges);
+    }
+
+    private static long? ParseContentRangeTotalLength(string? contentRange)
+    {
+        if (string.IsNullOrWhiteSpace(contentRange))
+        {
+            return null;
+        }
+
+        int slash = contentRange.LastIndexOf('/');
+        if (slash < 0 || slash + 1 >= contentRange.Length)
+        {
+            return null;
+        }
+
+        string totalText = contentRange[(slash + 1)..].Trim();
+        if (totalText == "*")
+        {
+            return null;
+        }
+
+        return long.TryParse(
+            totalText,
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out long total) && total >= 0
+            ? total
+            : null;
     }
 
     /// <summary>Posts a persistent channel message with optional validated image attachment IDs.</summary>

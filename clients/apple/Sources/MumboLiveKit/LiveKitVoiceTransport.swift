@@ -132,7 +132,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         didSet { onStateChange?() }
     }
     public private(set) var lastDisconnectReason: MumboDisconnectReason?
-    public private(set) var isMuted: Bool = false
+    public private(set) var isMuted: Bool = false {
+        didSet {
+            if isMuted { microphoneUplink.resetFeedback() }
+        }
+    }
     public private(set) var isDeafened: Bool = false
     public private(set) var isServerMuted: Bool = false
     public private(set) var isServerDeafened: Bool = false
@@ -236,7 +240,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         #endif
         return base
     }
-    public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice) {
+        didSet {
+            if !audioProcessingConfig.supportsMicrophoneAdaptation {
+                microphoneUplink = MicrophoneUplinkPolicy()
+            }
+        }
+    }
     private var preferredPostVADAGCEnabled: Bool = true
     public private(set) var e2eeState: MumboE2EEState = .disabled {
         didSet {
@@ -380,6 +390,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var inputMuteChangeObserver: NSObjectProtocol?
     #endif
     private var qosSamplingTask: Task<Void, Never>?
+    private var microphoneUplink = MicrophoneUplinkPolicy()
     private var lastQoSSampleUptime: UInt64 = 0
     private var switchTask: Task<Void, Never>?
     private var connectionGeneration: UInt64 = 0
@@ -697,8 +708,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         let baseConfig = audioProcessingConfig.resolved(for: joinToken)
         baseChannelAudioProcessingConfig = baseConfig
-        activePolicyCeilingBps = joinToken.audioPreset?.policyMaxBitrateBps
-            ?? joinToken.audioProfile?.policyMaxBitrateBps
+        activePolicyCeilingBps = joinToken.resolvedAudioPreset?.policyMaxBitrateBps
             ?? baseConfig.profile.policyMaxBitrateBps
         let effectiveConfig = audioProcessingConfig.resolved(
             for: joinToken,
@@ -727,6 +737,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return false
             }
         }()
+
+        microphoneUplink.beginPublication(
+            samePath: isSameOriginWarmSwitch && !lastIdentity.isEmpty && lastIdentity == joinToken.identity
+        )
 
         // On same-origin warm switches, keep always-prepared recording warm BEFORE spawning previousRoom
         // teardown so the 1 -> 0 -> 1 track transition never stops CoreAudio / AVAudioEngine.
@@ -1061,12 +1075,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let captureOptionsToPass: AudioCaptureOptions? = reusedCaptureOptions
                 ? nil
                 : LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig)
-            let publishOptionsToPass: AudioPublishOptions? = reusedCaptureOptions
-                ? nil
-                : LiveKitAudioProfileMapper.makePublishOptions(
-                    from: effectiveConfig,
-                    policyCeilingBps: activePolicyCeilingBps
-                )
 
             // Mark room entered immediately (timeToEnterMs) while microphone capture/publish runs
             // in a generation-guarded background task.
@@ -1160,10 +1168,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
                 let micPublishStartNs = mumboMonotonicNowNs()
                 do {
+                    // A warm capture can reuse its hardware configuration even
+                    // when recent feedback requires a different encoding limit.
+                    let options = self.microphonePublishOptions(from: self.audioProcessingConfig)
+                    let useDefaults = reusedCaptureOptions && options == roomOptions.defaultAudioPublishOptions
                     try await capturedRoom.localParticipant.setMicrophone(
                         enabled: shouldEnableMicNow,
                         captureOptions: captureOptionsToPass,
-                        publishOptions: publishOptionsToPass
+                        publishOptions: useDefaults ? nil : options
                     )
                     let micPublishMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPublishStartNs)
                     let totalReadyMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
@@ -1294,6 +1306,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.delegateProxy = nil
             self.audioRepublishCoordinator.reset()
             self.activePolicyCeilingBps = nil
+            self.microphoneUplink = MicrophoneUplinkPolicy()
             self.baseChannelAudioProcessingConfig = .preset(.voice)
             self.configuredChannelMediaACL = .audioOnly
             self.sfuChannelMediaACL = nil
@@ -1320,6 +1333,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func disconnect() async {
         connectionGeneration &+= 1
+        microphoneUplink = MicrophoneUplinkPolicy()
         let expectedGeneration = connectionGeneration
         audioEngineLifecycle.beginGeneration(expectedGeneration)
         activeMicPublishTask?.cancel()
@@ -1962,7 +1976,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     try await room.localParticipant.setMicrophone(
                         enabled: willEnableMic,
                         captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                        publishOptions: microphonePublishOptions(from: audioProcessingConfig)
                     )
                     guard opGeneration == connectionGeneration else { return }
                     if willEnableMic {
@@ -2036,7 +2050,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     try await room.localParticipant.setMicrophone(
                         enabled: shouldEnableMic,
                         captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                        publishOptions: microphonePublishOptions(from: audioProcessingConfig)
                     )
                     guard opGeneration == connectionGeneration else { return }
                     if shouldEnableMic {
@@ -2099,7 +2113,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                publishOptions: microphonePublishOptions(from: audioProcessingConfig)
             )
             if enable {
                 LiveKitAudioRackBridge.shared.healthTracker.recordInputCallback()
@@ -2264,7 +2278,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             _ = try? await activeRoom.localParticipant.setMicrophone(
                 enabled: true,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                publishOptions: microphonePublishOptions(from: audioProcessingConfig)
             )
             LiveKitAudioRackBridge.shared.healthTracker.recordInputCallback()
             lastPublishedAudioConfig = audioProcessingConfig
@@ -3013,7 +3027,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
 
-        let policyCeiling = activePolicyCeilingBps
         try await audioRepublishCoordinator.republishIfNeeded(
             target: normalized,
             expectedGeneration: expectedGeneration,
@@ -3030,10 +3043,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 try await room.localParticipant.setMicrophone(
                     enabled: true,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: target),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
-                        from: target,
-                        policyCeilingBps: policyCeiling
-                    )
+                    publishOptions: self.microphonePublishOptions(from: target)
                 )
             }
         )
@@ -3578,7 +3588,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 _ = try? await activeRoom.localParticipant.setMicrophone(
                     enabled: true,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                    publishOptions: microphonePublishOptions(from: audioProcessingConfig)
                 )
             }
             throw Self.mapMicrophoneErrorIfNeeded(error)
@@ -3632,7 +3642,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 _ = try? await activeRoom.localParticipant.setMicrophone(
                     enabled: true,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
+                    publishOptions: microphonePublishOptions(from: audioProcessingConfig)
                 )
             }
         }
@@ -3969,20 +3979,69 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     // MARK: - Media QoS Sampling
 
+    private func microphonePublishOptions(from config: AudioProcessingConfig) -> AudioPublishOptions {
+        LiveKitAudioProfileMapper.makeMicrophonePublishOptions(
+            from: config,
+            policyCeilingBps: activePolicyCeilingBps,
+            uplink: microphoneUplink,
+            nowNs: mumboMonotonicNowNs()
+        )
+    }
+
+    private func observeMicrophoneUplink(in room: Room) {
+        guard audioProcessingConfig.supportsMicrophoneAdaptation else { return }
+        // A hot capture track may still be sending silence. Only assess
+        // feedback during periods when the local speech gate can transmit.
+        let bridge = LiveKitAudioRackBridge.shared
+        let input = bridge.inputLevelSnapshot()
+        let talking = resolveLocalTalkingState(
+            in: room,
+            inputSnap: input,
+            isProcessorActive: !bridge.isSafeModeEnabled && input.hasProcessedFrames
+        )
+        guard talking == .talking, room.connectionState == .connected, !isIdleHardwareMuted,
+              let publication = room.localParticipant.audioTracks.first(where: { $0.source == .microphone }),
+              !publication.isMuted, let stats = publication.track?.statistics,
+              let outbound = stats.outboundRtpStream.first(where: { $0.kind == "audio" && $0.active != false }),
+              let sent = outbound.packetsSent, let remoteID = outbound.remoteId,
+              let remote = stats.remoteInboundRtpStream.first(where: { $0.id == remoteID }),
+              remote.localId == nil || remote.localId == outbound.id,
+              remote.kind == nil || remote.kind == "audio",
+              let loss = remote.fractionLost, let rtt = remote.roundTripTime else {
+            microphoneUplink.resetFeedback()
+            return
+        }
+        let report = MicrophoneUplinkPolicy.Report(
+            streamID: "\(publication.sid.stringValue)/\(outbound.id)",
+            sent: sent,
+            polledAtUs: outbound.timestamp,
+            receivedAtUs: remote.timestamp,
+            loss: loss,
+            rttSeconds: rtt
+        )
+        let ceiling = LiveKitAudioProfileMapper.effectiveBitrateBps(
+            for: audioProcessingConfig,
+            policyCeilingBps: activePolicyCeilingBps
+        )
+        microphoneUplink.observe(report, ceiling: ceiling, nowNs: mumboMonotonicNowNs())
+    }
+
     private func startQoSSamplingLoop() {
         stopQoSSamplingLoop()
         guard let room, case .connected = connectionState else { return }
+        let generation = connectionGeneration
         _ = sampleAndStoreMediaQoS(in: room)
         qosSamplingTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.qosSamplingInterval)
                 guard !Task.isCancelled,
-                      let self,
+                      let self, self.connectionGeneration == generation,
                       let activeRoom = self.room,
                       case .connected = self.connectionState
                 else {
                     break
                 }
+                self.observeMicrophoneUplink(in: activeRoom)
                 _ = self.sampleAndStoreMediaQoS(in: activeRoom)
             }
         }
@@ -5234,6 +5293,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         // Generation isolation: ignore disconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
         connectionGeneration &+= 1
+        microphoneUplink = MicrophoneUplinkPolicy()
         let expectedGeneration = connectionGeneration
         audioEngineLifecycle.beginGeneration(expectedGeneration)
         audioEngineLifecycle.scheduleDisable(generation: expectedGeneration, reason: "remote_disconnect")
@@ -5310,6 +5370,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         // Generation isolation: ignore reconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
         guard mediaPlaneState != .sdkReconnecting else { return }
+        microphoneUplink = MicrophoneUplinkPolicy()
         beginReconnectBackgroundTask()
         mediaPlaneState = .sdkReconnecting
         onSDKReconnecting?()
@@ -6254,6 +6315,11 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
+        // Track statistics are off by default in LiveKit Swift. Enable them
+        // only on the microphone, without polling every room subscription.
+        if publication.source == .microphone, let track = publication.track as? LocalAudioTrack {
+            Task { await track.set(reportStatistics: true) }
+        }
         notifyParticipantsChanged(from: room)
     }
 

@@ -243,9 +243,11 @@ public sealed class UserProfileTests
         Assert.Null(UserProfileValidation.FormatStrongETag("   "));
 
         var segments = UserProfileValidation.SplitBioSegments("Visit https://mumbo.example.test/docs and mailto:team@mumbo.example.test.");
-        Assert.Equal(4, segments.Count);
+        Assert.Equal(5, segments.Count);
         Assert.Equal("https://mumbo.example.test/docs", segments[1].SafeLink?.ToString());
         Assert.Equal("mailto:team@mumbo.example.test", segments[3].SafeLink?.ToString());
+        Assert.Equal(".", segments[4].Text);
+        Assert.Null(segments[4].SafeLink);
     }
 
     [Fact]
