@@ -461,6 +461,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursors", s.handleListChannelReadCursors)
+	mux.HandleFunc("GET /api/v1/direct-messages", s.handleListDirectConversations)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
