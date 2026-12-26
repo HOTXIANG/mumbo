@@ -23,6 +23,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -92,6 +94,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -112,6 +115,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -147,6 +151,9 @@ import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
@@ -368,10 +375,12 @@ fun ChannelTreeScreen(
         val metrics = NeoMumbleTokens.metricsFor(isSplitLayout)
         val parentWidthPx = with(density) { containerMaxWidth.toPx() }
         val parentHeightPx = with(density) { maxHeight.toPx() }
+        val chromeBackdrop = rememberMochiBackdrop(background = palette.background)
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            // NeoMumble top glass capsule toolbar
-            NeoChannelTopBar(
+        CompositionLocalProvider(LocalMochiBackdrop provides chromeBackdrop) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // NeoMumble top glass capsule toolbar (sibling outside mochiBackdropSource)
+                NeoChannelTopBar(
                 serverName = state.serverInfo?.name ?: state.activeBookmark?.name ?: "Channels",
                 connectionState = state.connectionState,
                 channelCount = state.channels.size,
@@ -462,7 +471,8 @@ fun ChannelTreeScreen(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .mochiBackdropSource(chromeBackdrop),
                 ) {
                     ChannelListPane(
                         state = state,
@@ -647,7 +657,8 @@ fun ChannelTreeScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .mochiBackdropSource(chromeBackdrop),
                 ) {
                     when (state.activeTab) {
                         ChannelTab.CHANNELS -> {
@@ -824,26 +835,31 @@ fun ChannelTreeScreen(
                 }
             }
         }
+        }
 
-        // Bottom floating dual-tab capsule (compact mode only)
+        // Bottom floating dual-tab capsule (compact mode only; sibling outside mochiBackdropSource)
         if (!isSplitLayout) {
-            FloatingGlassTabCapsule(
-                activeTab = state.activeTab,
-                onSelectTab = onSelectTab,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp),
-            )
+            CompositionLocalProvider(LocalMochiBackdrop provides chromeBackdrop) {
+                FloatingGlassTabCapsule(
+                    activeTab = state.activeTab,
+                    onSelectTab = onSelectTab,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp),
+                )
+            }
         }
 
         // Floating draggable Push-to-Talk button (releases immediately on pause/stop/dispose)
         if (state.activeChannelId != null && state.transmitMode == TransmitMode.PTT) {
-            FloatingDraggablePttButton(
-                isPressed = state.isPttPressed,
-                onPressedChange = onPttPressedChange,
-                parentWidthPx = parentWidthPx,
-                parentHeightPx = parentHeightPx,
-            )
+            CompositionLocalProvider(LocalMochiBackdrop provides chromeBackdrop) {
+                FloatingDraggablePttButton(
+                    isPressed = state.isPttPressed,
+                    onPressedChange = onPttPressedChange,
+                    parentWidthPx = parentWidthPx,
+                    parentHeightPx = parentHeightPx,
+                )
+            }
         }
     }
 
@@ -1124,20 +1140,28 @@ private fun NeoChannelTopBar(
         }
 
         // Apple `#610` concentric 3-button voice pill `[Deafen | Mute | Leave]` (`36dp` height,
-        // `18dp` radius, `36dp` slot width) + overflow `More` glass button.
+        // `18dp` G2 continuous radius, `36dp` slot width) + overflow `More` glass button.
         val toolbarSlots = resolveToolbarControlOrder(isInChannel = isInChannel)
-        val pillShape = RoundedCornerShape(NeoMumbleTokens.ToolbarPillRadius)
+        val reducedMotion = rememberMochiReducedMotion()
+        val moreInteraction = remember { MutableInteractionSource() }
+        val isMorePressed by moreInteraction.collectIsPressedAsState()
+        val morePressScale by animateFloatAsState(
+            targetValue = if (isMorePressed && !reducedMotion) 0.94f else 1f,
+            animationSpec = resolveLiquidGlassSpringSpec(
+                token = if (isMorePressed) LiquidGlassMotionToken.PRESS_DOWN else LiquidGlassMotionToken.PRESS_RELEASE,
+                reducedMotion = reducedMotion,
+            ),
+            label = "toolbarMoreScale",
+        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Surface(
-                shape = pillShape,
-                color = palette.glassElevated,
+            MochiStaticGlassChrome(
+                fallbackColor = palette.glassElevated,
+                cornerRadius = NeoMumbleTokens.ToolbarPillRadius,
                 border = palette.glassBorderStroke(),
-                modifier = Modifier
-                    .height(NeoMumbleTokens.ToolbarPillHeight)
-                    .neoGlassShadow(palette, pillShape),
+                modifier = Modifier.height(NeoMumbleTokens.ToolbarPillHeight),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1178,7 +1202,7 @@ private fun NeoChannelTopBar(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
-                                        .clip(CircleShape)
+                                        .clip(g2CapsuleShape())
                                         .clickable(onClick = onLeaveChannel)
                                         .semantics {
                                             contentDescription = "Leave Voice Channel"
@@ -1198,16 +1222,20 @@ private fun NeoChannelTopBar(
             }
 
             Box {
-                Surface(
-                    shape = CircleShape,
-                    color = palette.glassElevated,
+                MochiStaticGlassCapsule(
+                    fallbackColor = palette.glassElevated,
                     border = palette.glassBorderStroke(),
+                    interactionSource = moreInteraction,
                     modifier = Modifier
                         .size(NeoMumbleTokens.ToolbarPillHeight)
-                        .neoGlassShadow(palette, CircleShape),
+                        .graphicsLayer {
+                            scaleX = morePressScale
+                            scaleY = morePressScale
+                        },
                 ) {
                     IconButton(
                         onClick = { onMoreMenuChange(true) },
+                        interactionSource = moreInteraction,
                         modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
                     ) {
                         Icon(
@@ -1652,18 +1680,7 @@ private fun ChannelListPane(
 }
 
 @Composable
-private fun rememberReducedMotionEnabled(): Boolean {
-    val context = LocalContext.current
-    return remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            ) == 0f
-        }.getOrDefault(false)
-    }
-}
+private fun rememberReducedMotionEnabled(): Boolean = rememberMochiReducedMotion()
 
 /**
  * Replicates `docs/ui-reference/channel-switch-transition/README.md`:

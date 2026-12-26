@@ -152,7 +152,11 @@ fun MumboScrollEdgeOverlay(
     if (clampedTop <= 0.001f && clampedBottom <= 0.001f) return
 
     val density = LocalDensity.current
-    val useApi31Blur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val reducedTransparency = LocalReducedTransparency.current
+    val useApi31Blur = resolveScrollEdgeUsesBlur(
+        sdkInt = Build.VERSION.SDK_INT,
+        reducedTransparency = reducedTransparency,
+    )
     val blurRadiusPx = with(density) { NeoMumbleTokens.ScrollEdgeMaxBlurDp.toPx() }
 
     Box(modifier = modifier) {

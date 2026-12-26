@@ -1,14 +1,15 @@
 [versions]
 agp = "8.13.2"
-kotlin = "2.1.21"
+kotlin = "2.3.21"
 kotlinxSerialization = "1.8.1"
 kotlinxCoroutines = "1.10.2"
 okhttp = "4.12.0"
 livekitAndroid = "2.32.0"
 coreKtx = "1.15.0"
-activityCompose = "1.10.0"
+activityCompose = "1.10.1"
 lifecycle = "2.8.7"
-composeBom = "2025.02.00"
+composeBom = "2026.02.00"
+mochiCompose = "0.7.0"
 junit = "4.13.2"
 
 [libraries]
@@ -34,6 +35,7 @@ kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 okhttp-mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "okhttp" }
 livekit-android = { group = "io.livekit", name = "livekit-android", version.ref = "livekitAndroid" }
+mochi-compose = { group = "io.github.feice11", name = "mochi-compose", version.ref = "mochiCompose" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
