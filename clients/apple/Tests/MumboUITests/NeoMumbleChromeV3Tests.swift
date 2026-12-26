@@ -89,7 +89,12 @@ final class NeoMumbleChromeV3Tests: XCTestCase {
         XCTAssertTrue(state.shouldShowBar)
         XCTAssertFalse(state.isFocused)
 
+        // Pulling up past dismiss threshold hides an empty revealed search bar.
+        state.handlePullOffset(-SidebarSearchState.pullDismissThreshold)
+        XCTAssertFalse(state.shouldShowBar)
+
         // Losing focus while empty collapses search bar back to zero height.
+        state.handlePullOffset(SidebarSearchState.pullRevealThreshold)
         state.handleFocusChanged(false)
         XCTAssertFalse(state.shouldShowBar)
 
@@ -98,9 +103,10 @@ final class NeoMumbleChromeV3Tests: XCTestCase {
         XCTAssertTrue(state.shouldShowBar)
         XCTAssertTrue(state.isFocused)
 
-        // Non-empty query keeps search bar pinned even when unfocused.
+        // Non-empty query keeps search bar pinned even when unfocused or pulled up.
         state.handleQueryChanged("ops")
         state.handleFocusChanged(false)
+        state.handlePullOffset(-SidebarSearchState.pullDismissThreshold)
         XCTAssertTrue(state.shouldShowBar)
 
         // Clearing query while unfocused collapses cleanly.
@@ -120,10 +126,19 @@ final class NeoMumbleChromeV3Tests: XCTestCase {
     // MARK: - #472 Minimal Titlebar Preservation & Icon-Only Hangup
 
     func testMacToolbarLayoutPreservesThreeButtonMinimalChrome() {
-        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.mute, .deafen, .leave])
-        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false), [.mute, .deafen])
-        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true), [.mute, .deafen, .leave])
-        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: true), [.mute, .deafen, .leave, .more])
+        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.deafen, .mute, .leave])
+        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false), [.deafen, .mute])
+        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true), [.deafen, .mute, .leave])
+        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: true), [.deafen, .mute, .leave, .more])
+    }
+
+    func testMacToolbarPillConcentricGeometry() {
+        let r = MumboMacToolbarLayout.pillRadius
+        XCTAssertEqual(r, MumboMacToolbarLayout.pillHeight / 2)
+        XCTAssertEqual(MumboMacToolbarLayout.buttonCenterX(at: 0), r)
+        XCTAssertEqual(MumboMacToolbarLayout.buttonCenterX(at: 1) - MumboMacToolbarLayout.buttonCenterX(at: 0), r * 2)
+        XCTAssertEqual(MumboMacToolbarLayout.buttonCenterX(at: 2) - MumboMacToolbarLayout.buttonCenterX(at: 1), r * 2)
+        XCTAssertEqual(MumboMacToolbarLayout.pillWidth(itemCount: 3) - MumboMacToolbarLayout.buttonCenterX(at: 2), r)
     }
 
     func testIconOnlyHangupRemovesRedCapsuleBackground() throws {

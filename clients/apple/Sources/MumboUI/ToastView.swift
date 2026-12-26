@@ -25,31 +25,21 @@ public struct ToastView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: iconName)
                 .foregroundStyle(iconColor)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
 
             Text(toast.message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.leading)
-
-            Spacer(minLength: 0)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .padding(.horizontal, 16)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+        .modifier(ToastGlassCapsuleModifier())
         .frame(maxWidth: maxBannerWidth)
-        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .contentShape(Capsule())
         .padding(.horizontal, 16)
         .padding(.top, 8)
     }
@@ -68,5 +58,38 @@ public struct ToastView: View {
         case .success: return .green
         case .info: return .blue
         }
+    }
+}
+
+private struct ToastGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(0.14) : .black.opacity(0.30),
+                    radius: 14,
+                    x: 0,
+                    y: 4
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
     }
 }

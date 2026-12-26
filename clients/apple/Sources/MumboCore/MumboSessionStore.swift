@@ -365,6 +365,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var serverLatencyMs: Int?
     private var channelSwitchGeneration: UInt64 = 0
     private var activeSwitchTask: Task<Bool, Never>?
+    private var activeSwitchProgressTask: Task<Void, Never>?
     private var activeBackgroundRefreshTask: Task<Void, Never>?
     @Published public private(set) var resolvedIdentity: MumboResolvedIdentitySummary?
     @Published public private(set) var isCredentialStoreLocked: Bool = false
@@ -2777,6 +2778,8 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func cancelActiveChannelSwitch() {
+        activeSwitchProgressTask?.cancel()
+        activeSwitchProgressTask = nil
         activeSwitchTask?.cancel()
         activeSwitchTask = nil
         activeBackgroundRefreshTask?.cancel()
@@ -2814,6 +2817,8 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         // Cancel any superseded switch immediately (latest-wins monotonic generation).
+        activeSwitchProgressTask?.cancel()
+        activeSwitchProgressTask = nil
         activeSwitchTask?.cancel()
         activeBackgroundRefreshTask?.cancel()
         activeBackgroundRefreshTask = nil
@@ -2851,6 +2856,8 @@ public final class MumboSessionStore: ObservableObject {
             }
             defer {
                 if self.channelSwitchGeneration == generation {
+                    self.activeSwitchProgressTask?.cancel()
+                    self.activeSwitchProgressTask = nil
                     self.activeSwitchTask = nil
                 }
             }
@@ -2886,6 +2893,12 @@ public final class MumboSessionStore: ObservableObject {
                     return false
                 }
 
+                self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                    to: .requestingToken,
+                    progress: 0.28,
+                    generation: generation
+                )
+
                 let targetDeafened = self.isDeafened
                 let targetMuted = self.transmitMode == .ptt ? true : (targetDeafened ? true : self.isMuted)
 
@@ -2919,7 +2932,8 @@ public final class MumboSessionStore: ObservableObject {
 
                 // Advance UI phase before initiating media transport handoff.
                 self.channelSwitchTransition = self.channelSwitchTransition.advance(
-                    to: .connectingMedia,
+                    to: .requestingToken,
+                    progress: 0.40,
                     generation: generation
                 )
 
@@ -2945,13 +2959,53 @@ public final class MumboSessionStore: ObservableObject {
                     serverTiming: tokenResult.serverTiming
                 )
 
+                self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                    to: .connectingMedia,
+                    progress: 0.50,
+                    generation: generation
+                )
+
+                // Step smoothly through intermediate milestones during the opaque LiveKit room handshake
+                // so the progress bar glides forward instead of parking flat at 55%.
+                self.activeSwitchProgressTask?.cancel()
+                let progressMilestones: [Double] = [0.57, 0.64, 0.70, 0.76, 0.81, 0.85, 0.88, 0.90, 0.92, 0.93]
+                let progressTask = Task { @MainActor [weak self] in
+                    for milestone in progressMilestones {
+                        try? await Task.sleep(nanoseconds: 110_000_000)
+                        guard let self,
+                              !Task.isCancelled,
+                              self.channelSwitchGeneration == generation,
+                              self.channelSwitchTransition.isSwitching else {
+                            return
+                        }
+                        self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                            to: .connectingMedia,
+                            progress: milestone,
+                            generation: generation
+                        )
+                    }
+                }
+                self.activeSwitchProgressTask = progressTask
+
                 // Preserve activeChannelID continuity during warm same-server switches;
                 // only clear/assign after connect succeeds (or on rollback if disconnected).
-                try await self.voiceTransport.switchChannel(
-                    using: tokenResponse,
-                    preserveAudioSession: canUseWarmSwitch,
-                    preserveParticipantAudioSettings: true
-                )
+                do {
+                    try await self.voiceTransport.switchChannel(
+                        using: tokenResponse,
+                        preserveAudioSession: canUseWarmSwitch,
+                        preserveParticipantAudioSettings: true
+                    )
+                } catch {
+                    progressTask.cancel()
+                    if self.channelSwitchGeneration == generation {
+                        self.activeSwitchProgressTask = nil
+                    }
+                    throw error
+                }
+                progressTask.cancel()
+                if self.channelSwitchGeneration == generation {
+                    self.activeSwitchProgressTask = nil
+                }
 
                 guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
                     return false
@@ -2959,6 +3013,7 @@ public final class MumboSessionStore: ObservableObject {
 
                 self.channelSwitchTransition = self.channelSwitchTransition.advance(
                     to: .finalizing,
+                    progress: 0.96,
                     generation: generation
                 )
 

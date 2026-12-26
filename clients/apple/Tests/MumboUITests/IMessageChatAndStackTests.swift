@@ -382,7 +382,12 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertFalse(MumboComposerLayout.showsEmbeddedSendButton(canSubmit: false))
         XCTAssertTrue(MumboComposerLayout.showsEmbeddedSendButton(canSubmit: true))
         XCTAssertEqual(MumboChatStyle.composerEmbeddedSendButtonSize, 28)
-        XCTAssertEqual(MumboChatStyle.composerPlusButtonSize, 34)
+        XCTAssertEqual(MumboChatStyle.composerPlusButtonSize, 36)
+        XCTAssertEqual(MumboChatStyle.composerButtonSize, MumboChatStyle.composerFieldCornerRadius * 2)
+        XCTAssertEqual(
+            MumboChatStyle.composerSendButtonInset,
+            MumboChatStyle.composerFieldCornerRadius - (MumboChatStyle.composerEmbeddedSendButtonSize / 2)
+        )
         XCTAssertLessThan(MumboChatStyle.composerEmbeddedSendButtonSize, MumboChatStyle.composerFieldCornerRadius * 2)
 
         // "Send File" partitions raster images from unsupported non-image files cleanly.

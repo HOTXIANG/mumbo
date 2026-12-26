@@ -3,10 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APPLE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${APPLE_DIR}/../.." && pwd)"
+PACKAGER="${REPO_ROOT}/scripts/package-macos-dmg.sh"
 APP_DIR="${APPLE_DIR}/.build/Mumbo.app"
-CONTENTS_DIR="${APP_DIR}/Contents"
-MACOS_DIR="${CONTENTS_DIR}/MacOS"
-RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 NO_OPEN=0
 NEW_INSTANCE=0
@@ -42,60 +41,19 @@ done
 cd "${APPLE_DIR}"
 swift build --product MumboApp
 
-BIN_PATH="$(swift build --show-bin-path)/MumboApp"
-if [[ ! -x "${BIN_PATH}" ]]; then
-  echo "Expected MumboApp binary at ${BIN_PATH}" >&2
+BIN_DIR="$(swift build --show-bin-path)"
+if [[ ! -x "${BIN_DIR}/MumboApp" ]]; then
+  echo "Expected MumboApp binary at ${BIN_DIR}/MumboApp" >&2
   exit 1
 fi
 
-rm -rf "${APP_DIR}"
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
-
-cp "${BIN_PATH}" "${MACOS_DIR}/MumboApp"
-chmod +x "${MACOS_DIR}/MumboApp"
-
-# Copy SwiftPM resource bundles (e.g. MumboApple_MumboUI.bundle) into Contents/Resources.
-BIN_DIR="$(dirname "${BIN_PATH}")"
-for bundle in "${BIN_DIR}"/*.bundle; do
-  if [[ -d "${bundle}" ]]; then
-    cp -R "${bundle}" "${RESOURCES_DIR}/"
-  fi
-done
-
-cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleDisplayName</key>
-  <string>Mumbo</string>
-  <key>CFBundleExecutable</key>
-  <string>MumboApp</string>
-  <key>CFBundleIdentifier</key>
-  <string>cn.hotxiang.mumbo</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>Mumbo</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>Mumbo needs microphone access so you can speak in voice channels.</string>
-</dict>
-</plist>
-EOF
-
-codesign --force --deep --sign - "${APP_DIR}"
+"${PACKAGER}" \
+  --mode app-only \
+  --single-arch \
+  --bin-dir "${BIN_DIR}" \
+  --output-dir "${APPLE_DIR}/.build" \
+  --bundle-id cn.hotxiang.mumbo \
+  --ad-hoc
 echo "Packaged and signed ${APP_DIR}"
 
 if [[ "${NO_OPEN}" -eq 0 ]]; then
