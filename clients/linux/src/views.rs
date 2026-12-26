@@ -3250,6 +3250,8 @@ pub fn build_main_window(app: &adw::Application) {
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
         ctx_close.attachment_cache.clear_for_disconnect();
+        ctx_close.texture_cache.clear_for_disconnect();
+        clear_corner_tail_cache();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
             mw.window.close();
@@ -4119,6 +4121,8 @@ fn wire_signals(
         cancel_typing_timers(&ctx_c);
         ctx_c.typing_emitter.borrow_mut().on_disconnect();
         ctx_c.attachment_cache.clear_for_disconnect();
+        ctx_c.texture_cache.clear_for_disconnect();
+        clear_corner_tail_cache();
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
@@ -6353,6 +6357,22 @@ fn patch_channel_tree_speaking_leaf(
             p.is_speaking
         };
         let key = (ch_id.to_string(), p.identity.clone());
+        let mut user_muted = false;
+        // Keep cached leaf state in sync so the next full snapshot sees no stale diff.
+        for (ch_s, _, part_list) in &mut cache.key.channels {
+            if ch_s.channel_id == ch_id {
+                for (ps, pl) in part_list {
+                    if ps.identity == p.identity {
+                        pl.is_speaking = speaking;
+                        pl.is_muted = p.is_muted;
+                        pl.is_deafened = p.is_deafened;
+                        user_muted = pl.user_muted;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
         if let Some(handles) = cache.participants.get(&key) {
             apply_speaking_avatar_classes(&handles.avatar_widget, handles.has_avatar, speaking);
             if p.is_deafened {
@@ -6360,23 +6380,13 @@ fn patch_channel_tree_speaking_leaf(
                     .state_icon
                     .set_icon_name(Some("audio-volume-muted-symbolic"));
                 handles.state_icon.set_visible(true);
-            } else if p.is_muted {
+            } else if p.is_muted || user_muted {
                 handles
                     .state_icon
                     .set_icon_name(Some("microphone-disabled-symbolic"));
                 handles.state_icon.set_visible(true);
-            }
-        }
-        // Keep cached leaf state in sync so the next full snapshot sees no stale diff.
-        for (ch_s, _, part_list) in &mut cache.key.channels {
-            if ch_s.channel_id == ch_id {
-                for (ps, pl) in part_list {
-                    if ps.identity == p.identity {
-                        pl.is_speaking = speaking;
-                        break;
-                    }
-                }
-                break;
+            } else {
+                handles.state_icon.set_visible(false);
             }
         }
     }
@@ -7255,9 +7265,9 @@ fn apply_channel_leaf_handles(
 fn apply_participant_leaf_handles(handles: &ParticipantRowHandles, leaf: &ParticipantRowLeafKey) {
     apply_speaking_avatar_classes(&handles.avatar_widget, handles.has_avatar, leaf.is_speaking);
     if leaf.user_volume_pct != 100 {
-        handles
-            .volume_pill
-            .set_text(&format_volume_percent(leaf.user_volume_pct as f32 / 100.0));
+        handles.volume_pill.set_text(&format_volume_percent(
+            f64::from(leaf.user_volume_pct) / 100.0,
+        ));
         handles.volume_pill.set_visible(true);
     } else {
         handles.volume_pill.set_visible(false);
@@ -8435,8 +8445,7 @@ fn build_timeline_render_keys(
                 let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
                 let cap =
                     resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count)
-                        .label()
-                        .map(str::to_string);
+                        .label();
                 (cap, String::new(), false, false, String::new())
             } else {
                 (None, String::new(), false, false, String::new())
@@ -8470,8 +8479,7 @@ fn build_timeline_render_keys(
                 let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
                 let cap =
                     resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count)
-                        .label()
-                        .map(str::to_string);
+                        .label();
                 (cap, String::new(), false, false, String::new())
             }
         };
@@ -8724,7 +8732,7 @@ fn build_message_footer(
             if let Some(caption_text) =
                 resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count).label()
             {
-                let caption = gtk::Label::new(Some(caption_text));
+                let caption = gtk::Label::new(Some(&caption_text));
                 caption.add_css_class("mumbo-delivery-caption");
                 caption.set_halign(gtk::Align::End);
                 caption.set_margin_end(TAIL_WIDTH);
@@ -8787,7 +8795,7 @@ fn build_message_footer(
             if let Some(caption_text) =
                 resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count).label()
             {
-                let caption = gtk::Label::new(Some(caption_text));
+                let caption = gtk::Label::new(Some(&caption_text));
                 caption.add_css_class("mumbo-delivery-caption");
                 caption.set_halign(gtk::Align::End);
                 caption.set_margin_end(TAIL_WIDTH);
@@ -12968,6 +12976,12 @@ fn open_direct_message_view(ctx: &Rc<UiContext>, peer_identity: &str, display_na
     } else {
         return;
     };
+    ctx.attachment_cache.clear_for_channel_switch();
+    ctx.texture_cache.clear_for_channel_switch();
+    clear_corner_tail_cache();
+    ctx.timeline_cache.borrow_mut().keys.clear();
+    ctx.timeline_cache.borrow_mut().rows.clear();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
     apply_snapshot(ctx, snap);
 }
 
@@ -12982,6 +12996,12 @@ fn close_direct_message_view(ctx: &Rc<UiContext>) {
     } else {
         return;
     };
+    ctx.attachment_cache.clear_for_channel_switch();
+    ctx.texture_cache.clear_for_channel_switch();
+    clear_corner_tail_cache();
+    ctx.timeline_cache.borrow_mut().keys.clear();
+    ctx.timeline_cache.borrow_mut().rows.clear();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
     apply_snapshot(ctx, snap);
 }
 
