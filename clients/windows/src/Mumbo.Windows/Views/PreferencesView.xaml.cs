@@ -830,6 +830,7 @@ public sealed partial class PreferencesView : UserControl
         {
             _isUpdatingControls = false;
         }
+    }
 
     /// <summary>Applies a notification preferences snapshot without firing <see cref="NotificationPreferencesChanged"/>.</summary>
     public void SetNotificationPreferences(NotificationPreferencesSnapshot snapshot)
