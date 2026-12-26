@@ -17,11 +17,12 @@ import (
 
 // StoreOptions configures TTL, quota, and clock behavior for attachment stores.
 type StoreOptions struct {
-	OrphanTTL        time.Duration
-	RetentionTTL     time.Duration
-	MaxTotalBytes    int64
-	MaxUploaderBytes int64
-	Now              func() time.Time
+	OrphanTTL         time.Duration
+	RetentionTTL      time.Duration
+	MaxTotalBytes     int64
+	MaxUploaderBytes  int64
+	LiveVideoMaxBytes int64
+	Now               func() time.Time
 }
 
 type usageEntry struct {
@@ -46,6 +47,7 @@ func metaChargedBytes(meta Metadata) int64 {
 	if !meta.Encrypted && !isDedupedThumb(meta) {
 		total += max(meta.ThumbSizeBytes, int64(0))
 	}
+	total += max(meta.LiveVideoSizeBytes, int64(0))
 	return total
 }
 
@@ -54,7 +56,43 @@ func putChargedBytes(meta Metadata, original, thumb []byte) int64 {
 	if !isEncryptedWithoutThumb(meta, thumb) && !shouldDedupeThumb(meta, original, thumb) {
 		total += int64(len(thumb))
 	}
+	total += max(meta.LiveVideoSizeBytes, int64(0))
 	return total
+}
+
+func applyLiveVideoMetadata(meta *Metadata, video ProcessedLiveVideo) {
+	meta.MediaKind = MediaKindLivePhoto
+	meta.LiveVideoMIMEType = video.MIMEType
+	meta.LiveVideoSizeBytes = video.SizeBytes
+	meta.LiveVideoETag = video.ETag
+	meta.LiveVideoDurationMS = video.DurationMS
+}
+
+func validateLiveVideoAttach(meta Metadata, video ProcessedLiveVideo, now time.Time, retentionTTL time.Duration) error {
+	if isExpiredAt(meta, now, retentionTTL) {
+		return ErrExpired
+	}
+	if len(video.Data) == 0 {
+		return ErrInvalidVideo
+	}
+	if meta.Encrypted && video.MIMEType != EncryptedMIMEType {
+		return ErrE2EEPlaintextForbidden
+	}
+	if !meta.Encrypted && video.MIMEType == EncryptedMIMEType {
+		return ErrLiveVideoNotAllowed
+	}
+	return nil
+}
+
+type bytesReadSeekCloser struct {
+	*bytes.Reader
+}
+
+func (bytesReadSeekCloser) Close() error { return nil }
+
+type limitReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func checkQuotaLocked(opts StoreOptions, totalBytes int64, perUploader map[string]int64, usage map[string]usageEntry, id, uploader string, needed int64) error {
@@ -125,6 +163,9 @@ func (o StoreOptions) normalized() StoreOptions {
 	if o.OrphanTTL <= 0 {
 		o.OrphanTTL = DefaultOrphanTTL
 	}
+	if o.LiveVideoMaxBytes <= 0 {
+		o.LiveVideoMaxBytes = DefaultLiveVideoMaxBytes
+	}
 	if o.Now == nil {
 		o.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -182,7 +223,8 @@ func accumulateMetaStats(stats *Stats, meta Metadata, dedupAware bool) {
 	if !meta.Encrypted && (!dedupAware || !isDedupedThumb(meta)) {
 		thumbBytes = max(meta.ThumbSizeBytes, int64(0))
 	}
-	itemTotal := origBytes + thumbBytes
+	liveVideoBytes := max(meta.LiveVideoSizeBytes, int64(0))
+	itemTotal := origBytes + thumbBytes + liveVideoBytes
 	stats.OriginalBytes += origBytes
 	stats.ThumbBytes += thumbBytes
 	stats.TotalBytes += itemTotal
@@ -211,6 +253,12 @@ var (
 	_ SweepBytesCleaner   = (*MemoryStore)(nil)
 	_ SweepBytesCleaner   = (*LocalDiskStore)(nil)
 	_ SweepBytesCleaner   = (*ObjectStore)(nil)
+	_ LiveVideoStore      = (*MemoryStore)(nil)
+	_ LiveVideoStore      = (*LocalDiskStore)(nil)
+	_ LiveVideoStore      = (*ObjectStore)(nil)
+	_ RangeOpener         = (*MemoryStore)(nil)
+	_ RangeOpener         = (*LocalDiskStore)(nil)
+	_ RangeOpener         = (*ObjectStore)(nil)
 )
 
 func validateBindCompatibility(meta Metadata, req BindRequest, now time.Time, retentionTTL time.Duration) error {
@@ -246,9 +294,10 @@ type MemoryStore struct {
 }
 
 type memoryRecord struct {
-	meta     Metadata
-	original []byte
-	thumb    []byte
+	meta      Metadata
+	original  []byte
+	thumb     []byte
+	liveVideo []byte
 }
 
 // NewMemoryStore constructs an in-memory AttachmentStore.
@@ -307,6 +356,40 @@ func (s *MemoryStore) Put(_ context.Context, meta Metadata, original, thumb []by
 	return meta, nil
 }
 
+// PutLiveVideo attaches a Live Photo companion video blob under an existing canonical attachment ID.
+func (s *MemoryStore) PutLiveVideo(_ context.Context, id string, video ProcessedLiveVideo) (Metadata, error) {
+	if !IsValidID(id) {
+		return Metadata{}, ErrInvalidID
+	}
+	now := s.opts.Now()
+	liveCopy := append([]byte(nil), video.Data...)
+	video.Data = liveCopy
+	if video.SizeBytes <= 0 {
+		video.SizeBytes = int64(len(liveCopy))
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[id]
+	if !ok {
+		return Metadata{}, ErrNotFound
+	}
+	if err := validateLiveVideoAttach(rec.meta, video, now, s.opts.RetentionTTL); err != nil {
+		return Metadata{}, err
+	}
+	baseMeta := rec.meta
+	baseMeta.LiveVideoSizeBytes = 0
+	needed := metaChargedBytes(baseMeta) + video.SizeBytes
+	if err := checkQuotaLocked(s.opts, s.totalBytes, s.perUploaderBytes, s.usage, id, rec.meta.UploaderIdentity, needed); err != nil {
+		return Metadata{}, err
+	}
+	applyLiveVideoMetadata(&rec.meta, video)
+	rec.liveVideo = liveCopy
+	s.records[id] = rec
+	setUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, rec.meta.UploaderIdentity, needed)
+	return rec.meta, nil
+}
+
 // SetRetentionTTL updates the referenced attachment retention TTL safely at runtime.
 func (s *MemoryStore) SetRetentionTTL(ttl time.Duration) {
 	s.mu.Lock()
@@ -356,13 +439,58 @@ func (s *MemoryStore) Open(_ context.Context, id string, variant Variant) (Metad
 		return Metadata{}, nil, ErrExpired
 	}
 	data := rec.original
-	if variant == VariantThumb {
+	switch variant {
+	case VariantThumb:
 		if rec.meta.Encrypted {
 			return Metadata{}, nil, ErrVariantUnavailable
 		}
 		data = rec.thumb
+	case VariantLiveVideo:
+		if len(rec.liveVideo) == 0 {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
+		data = rec.liveVideo
 	}
-	return rec.meta, io.NopCloser(bytes.NewReader(data)), nil
+	return rec.meta, bytesReadSeekCloser{bytes.NewReader(data)}, nil
+}
+
+// OpenRange returns attachment metadata and a reader covering inclusive byte range [start, end].
+func (s *MemoryStore) OpenRange(_ context.Context, id string, variant Variant, start, end int64) (Metadata, io.ReadCloser, int64, error) {
+	if !IsValidID(id) {
+		return Metadata{}, nil, 0, ErrInvalidID
+	}
+	now := s.opts.Now()
+	s.mu.RLock()
+	rec, ok := s.records[id]
+	retentionTTL := s.opts.RetentionTTL
+	s.mu.RUnlock()
+	if !ok {
+		return Metadata{}, nil, 0, ErrNotFound
+	}
+	if isExpiredAt(rec.meta, now, retentionTTL) {
+		return Metadata{}, nil, 0, ErrExpired
+	}
+	data := rec.original
+	switch variant {
+	case VariantThumb:
+		if rec.meta.Encrypted {
+			return Metadata{}, nil, 0, ErrVariantUnavailable
+		}
+		data = rec.thumb
+	case VariantLiveVideo:
+		if len(rec.liveVideo) == 0 {
+			return Metadata{}, nil, 0, ErrVariantUnavailable
+		}
+		data = rec.liveVideo
+	}
+	total := int64(len(data))
+	if start < 0 || start >= total || end < start {
+		return rec.meta, nil, total, ErrRangeNotSatisfiable
+	}
+	if end >= total {
+		end = total - 1
+	}
+	return rec.meta, bytesReadSeekCloser{bytes.NewReader(data[start : end+1])}, total, nil
 }
 
 func (s *MemoryStore) ValidateForMessage(_ context.Context, req BindRequest) error {
@@ -708,6 +836,57 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 	return meta, nil
 }
 
+// PutLiveVideo attaches a Live Photo companion video blob under an existing canonical attachment ID.
+func (s *LocalDiskStore) PutLiveVideo(_ context.Context, id string, video ProcessedLiveVideo) (Metadata, error) {
+	livePath, err := s.safeShardedPath(id, ".live")
+	if err != nil {
+		return Metadata{}, err
+	}
+	if video.SizeBytes <= 0 {
+		video.SizeBytes = int64(len(video.Data))
+	}
+	now := s.opts.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta, metaPath, err := s.locateMetaLocked(id)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if err := validateLiveVideoAttach(meta, video, now, s.opts.RetentionTTL); err != nil {
+		return Metadata{}, err
+	}
+	baseMeta := meta
+	baseMeta.LiveVideoSizeBytes = 0
+	needed := metaChargedBytes(baseMeta) + video.SizeBytes
+	if err := checkQuotaLocked(s.opts, s.totalBytes, s.perUploaderBytes, s.usage, id, meta.UploaderIdentity, needed); err != nil {
+		return Metadata{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(livePath), 0o700); err != nil {
+		return Metadata{}, fmt.Errorf("create attachment shard directory: %w", err)
+	}
+	hadPrevious := meta.LiveVideoSizeBytes > 0
+	if err := atomicWriteFile(livePath, video.Data); err != nil {
+		return Metadata{}, err
+	}
+	applyLiveVideoMetadata(&meta, video)
+	encodedMeta, err := json.Marshal(meta)
+	if err != nil {
+		if !hadPrevious {
+			_ = os.Remove(livePath)
+		}
+		return Metadata{}, fmt.Errorf("marshal attachment metadata: %w", err)
+	}
+	if err := atomicWriteFile(metaPath, encodedMeta); err != nil {
+		if !hadPrevious {
+			_ = os.Remove(livePath)
+		}
+		return Metadata{}, err
+	}
+	setUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, meta.UploaderIdentity, needed)
+	return meta, nil
+}
+
 func (s *LocalDiskStore) readMetaLocked(id string) (Metadata, error) {
 	meta, _, err := s.locateMetaLocked(id)
 	return meta, err
@@ -828,11 +1007,55 @@ func (s *LocalDiskStore) Open(_ context.Context, id string, variant Variant) (Me
 		}
 		// Deduplicated thumbnails (e.g. WebP pass-through) omit .thumb on disk.
 	}
+	if variant == VariantLiveVideo {
+		if meta.LiveVideoSizeBytes <= 0 {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
+		f, err := s.openBlobLocked(id, ".live")
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return Metadata{}, nil, ErrVariantUnavailable
+			}
+			return Metadata{}, nil, err
+		}
+		return meta, f, nil
+	}
 	f, err := s.openBlobLocked(id, ".orig")
 	if err != nil {
 		return Metadata{}, nil, err
 	}
 	return meta, f, nil
+}
+
+// OpenRange returns attachment metadata and a reader covering inclusive byte range [start, end].
+func (s *LocalDiskStore) OpenRange(ctx context.Context, id string, variant Variant, start, end int64) (Metadata, io.ReadCloser, int64, error) {
+	meta, rc, err := s.Open(ctx, id, variant)
+	if err != nil {
+		return Metadata{}, nil, 0, err
+	}
+	f, ok := rc.(*os.File)
+	if !ok {
+		_ = rc.Close()
+		return Metadata{}, nil, 0, errors.New("unexpected non-file reader")
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return Metadata{}, nil, 0, err
+	}
+	total := fi.Size()
+	if start < 0 || start >= total || end < start {
+		_ = f.Close()
+		return meta, nil, total, ErrRangeNotSatisfiable
+	}
+	if end >= total {
+		end = total - 1
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		_ = f.Close()
+		return Metadata{}, nil, total, err
+	}
+	return meta, limitReadCloser{Reader: io.LimitReader(f, end-start+1), Closer: f}, total, nil
 }
 
 func (s *LocalDiskStore) ValidateForMessage(_ context.Context, req BindRequest) error {
@@ -914,7 +1137,7 @@ func (s *LocalDiskStore) deleteLockedWithBytes(id string) (int64, error) {
 		}
 	}
 	var freed int64
-	for _, suffix := range []string{".meta.json", ".orig", ".thumb"} {
+	for _, suffix := range []string{".meta.json", ".orig", ".thumb", ".live"} {
 		shardedPath, err := s.safeShardedPath(id, suffix)
 		if err != nil {
 			return 0, err
@@ -1158,6 +1381,47 @@ func (s *ObjectStore) Put(ctx context.Context, meta Metadata, original, thumb []
 	return meta, nil
 }
 
+// PutLiveVideo attaches a Live Photo companion video blob under an existing canonical attachment ID.
+func (s *ObjectStore) PutLiveVideo(ctx context.Context, id string, video ProcessedLiveVideo) (Metadata, error) {
+	if !IsValidID(id) {
+		return Metadata{}, ErrInvalidID
+	}
+	if video.SizeBytes <= 0 {
+		video.SizeBytes = int64(len(video.Data))
+	}
+	meta, err := s.loadMeta(ctx, id)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if err := validateLiveVideoAttach(meta, video, s.opts.Now(), s.RetentionTTL()); err != nil {
+		return Metadata{}, err
+	}
+	liveKey, err := s.objectKey(id, ".live")
+	if err != nil {
+		return Metadata{}, err
+	}
+	metaKey, _ := s.objectKey(id, ".meta.json")
+	hadPrevious := meta.LiveVideoSizeBytes > 0
+	if err := s.backend.PutObject(ctx, liveKey, video.Data, video.MIMEType); err != nil {
+		return Metadata{}, err
+	}
+	applyLiveVideoMetadata(&meta, video)
+	encodedMeta, err := json.Marshal(meta)
+	if err != nil {
+		if !hadPrevious {
+			_ = s.backend.DeleteObject(ctx, liveKey)
+		}
+		return Metadata{}, fmt.Errorf("marshal attachment metadata: %w", err)
+	}
+	if err := s.backend.PutObject(ctx, metaKey, encodedMeta, "application/json"); err != nil {
+		if !hadPrevious {
+			_ = s.backend.DeleteObject(ctx, liveKey)
+		}
+		return Metadata{}, err
+	}
+	return meta, nil
+}
+
 func (s *ObjectStore) loadMeta(ctx context.Context, id string) (Metadata, error) {
 	metaKey, err := s.objectKey(id, ".meta.json")
 	if err != nil {
@@ -1196,11 +1460,17 @@ func (s *ObjectStore) Open(ctx context.Context, id string, variant Variant) (Met
 		return Metadata{}, nil, err
 	}
 	suffix := ".orig"
-	if variant == VariantThumb {
+	switch variant {
+	case VariantThumb:
 		if meta.Encrypted {
 			return Metadata{}, nil, ErrVariantUnavailable
 		}
 		suffix = ".thumb"
+	case VariantLiveVideo:
+		if meta.LiveVideoSizeBytes <= 0 {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
+		suffix = ".live"
 	}
 	key, err := s.objectKey(id, suffix)
 	if err != nil {
@@ -1208,9 +1478,87 @@ func (s *ObjectStore) Open(ctx context.Context, id string, variant Variant) (Met
 	}
 	rc, err := s.backend.GetObject(ctx, key)
 	if err != nil {
+		if variant == VariantLiveVideo && errors.Is(err, ErrNotFound) {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
 		return Metadata{}, nil, err
 	}
 	return meta, rc, nil
+}
+
+// OpenRange streams an inclusive byte range [start, end] using RangeObjectBackend when
+// implemented, or falls back to bounded in-memory buffering capped by opts.LiveVideoMaxBytes.
+func (s *ObjectStore) OpenRange(ctx context.Context, id string, variant Variant, start, end int64) (Metadata, io.ReadCloser, int64, error) {
+	meta, err := s.GetMetadata(ctx, id)
+	if err != nil {
+		return Metadata{}, nil, 0, err
+	}
+	suffix := ".orig"
+	expectedSize := meta.SizeBytes
+	switch variant {
+	case VariantThumb:
+		if meta.Encrypted {
+			return Metadata{}, nil, 0, ErrVariantUnavailable
+		}
+		suffix = ".thumb"
+		expectedSize = meta.ThumbSizeBytes
+	case VariantLiveVideo:
+		if meta.LiveVideoSizeBytes <= 0 {
+			return Metadata{}, nil, 0, ErrVariantUnavailable
+		}
+		suffix = ".live"
+		expectedSize = meta.LiveVideoSizeBytes
+	}
+	if start < 0 || (end >= 0 && end < start) {
+		return meta, nil, expectedSize, ErrRangeNotSatisfiable
+	}
+	key, err := s.objectKey(id, suffix)
+	if err != nil {
+		return Metadata{}, nil, 0, err
+	}
+	if rb, ok := s.backend.(RangeObjectBackend); ok {
+		rc, total, err := rb.GetObjectRange(ctx, key, start, end)
+		if err != nil {
+			if variant == VariantLiveVideo && errors.Is(err, ErrNotFound) {
+				return Metadata{}, nil, 0, ErrVariantUnavailable
+			}
+			return Metadata{}, nil, total, err
+		}
+		if total <= 0 && expectedSize > 0 {
+			total = expectedSize
+		}
+		return meta, rc, total, nil
+	}
+
+	// Fallback for custom ObjectBackend implementations without RangeObjectBackend:
+	// bounded in-memory buffering capped by LiveVideoMaxBytes (default 15 MiB).
+	capBytes := s.opts.LiveVideoMaxBytes
+	if capBytes <= 0 {
+		capBytes = DefaultLiveVideoMaxBytes
+	}
+	rc, err := s.backend.GetObject(ctx, key)
+	if err != nil {
+		if variant == VariantLiveVideo && errors.Is(err, ErrNotFound) {
+			return Metadata{}, nil, 0, ErrVariantUnavailable
+		}
+		return Metadata{}, nil, 0, err
+	}
+	defer func() { _ = rc.Close() }()
+	buf, err := io.ReadAll(io.LimitReader(rc, capBytes+1))
+	if err != nil {
+		return Metadata{}, nil, 0, err
+	}
+	if int64(len(buf)) > capBytes {
+		return Metadata{}, nil, 0, ErrTooLarge
+	}
+	total := int64(len(buf))
+	if start >= total {
+		return meta, nil, total, ErrRangeNotSatisfiable
+	}
+	if end >= total {
+		end = total - 1
+	}
+	return meta, bytesReadSeekCloser{bytes.NewReader(buf[start : end+1])}, total, nil
 }
 
 func (s *ObjectStore) ValidateForMessage(ctx context.Context, req BindRequest) error {
@@ -1264,7 +1612,7 @@ func (s *ObjectStore) BindMessage(ctx context.Context, req BindRequest) error {
 }
 
 func (s *ObjectStore) Delete(ctx context.Context, id string) error {
-	for _, suffix := range []string{".meta.json", ".orig", ".thumb"} {
+	for _, suffix := range []string{".meta.json", ".orig", ".thumb", ".live"} {
 		key, err := s.objectKey(id, suffix)
 		if err != nil {
 			return err

@@ -48,6 +48,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/direct-messages/{identity}/read-cursor":     {},
 	"/api/v1/attachments":                                {},
 	"/api/v1/attachments/{id}":                           {},
+	"/api/v1/attachments/{id}/live-video":                {},
 	"/api/v1/loopback/session":                           {},
 	"/api/v1/loopback/session/{session_id}":              {},
 	"/api/v1/users/{id}/profile":                         {},

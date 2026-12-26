@@ -5,14 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -52,6 +56,8 @@ type ProcessedImage struct {
 	Thumb         []byte
 	ETag          string
 	ThumbETag     string
+	IsHDR         bool
+	HDRFormat     string
 }
 
 // ProcessImage sniffs magic bytes to validate PNG/JPEG/WebP/GIF, enforces byte and
@@ -180,6 +186,19 @@ func processPNG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 
 func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 	orientation := readJPEGExifOrientation(raw)
+
+	// Detect and sanitize HDR Gain-Map JPEGs (ISO 21496-1 / Ultra HDR / Apple Gain Map)
+	// while keeping orientation == 1 so no EXIF Orientation tag is needed or leaked.
+	if orientation == 1 {
+		hdrImg, handled, err := processHDRGainMapJPEG(raw, opts)
+		if err != nil {
+			return ProcessedImage{}, err
+		}
+		if handled {
+			return hdrImg, nil
+		}
+	}
+
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return ProcessedImage{}, fmt.Errorf("%w: %v", ErrInvalidImage, err)
@@ -656,4 +675,711 @@ func bilerp(c00, c10, c01, c11 color.NRGBA, wx, wy float64) color.NRGBA {
 func computeETag(data []byte) string {
 	sum := sha256.Sum256(data)
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+const (
+	jpegXMPSignature         = "http://ns.adobe.com/xap/1.0/\x00"
+	jpegExtendedXMPSignature = "http://ns.adobe.com/xmp/extension/\x00"
+	jpegExifSignature        = "Exif\x00\x00"
+	jpegICCSignature         = "ICC_PROFILE\x00"
+	jpegMPFSignature         = "MPF\x00"
+	jpegISO21496Signature    = "urn:iso:std:iso:ts:21496:-1\x00"
+)
+
+var allowedHDRXMPNamespaces = map[string]string{
+	"adobe:ns:meta/": "x",
+	"http://www.w3.org/1999/02/22-rdf-syntax-ns#":     "rdf",
+	"http://ns.adobe.com/hdr-gain-map/1.0/":           "hdrgm",
+	"http://ns.apple.com/HDRGainMap/1.0/":             "HDRGainMap",
+	"http://ns.google.com/photos/1.0/container/":      "Container",
+	"http://ns.google.com/photos/1.0/container/item/": "Item",
+}
+
+type jpegSegment struct {
+	marker       byte
+	start        int // offset of 0xFF marker byte
+	payloadStart int // offset right after 2-byte length
+	end          int // end offset of segment
+	payload      []byte
+}
+
+type mpfEntry struct {
+	attr   uint32
+	size   uint32
+	offset uint32
+	dep1   uint16
+	dep2   uint16
+}
+
+type mpfInfo struct {
+	byteOrder    binary.ByteOrder
+	version      [4]byte
+	entries      []mpfEntry
+	tiffStart    int // offset of II/MM header within raw JPEG bytes
+	segmentIndex int
+}
+
+// scanJPEGFrame parses header segments of a single JPEG image starting at start
+// and returns its segments before SOS, the offset of the SOS marker, and the
+// exclusive end offset immediately after EOI (0xFF 0xD9).
+func scanJPEGFrame(raw []byte, start int) (segs []jpegSegment, sosOffset int, eoiEnd int, err error) {
+	if start+4 > len(raw) || raw[start] != 0xff || raw[start+1] != 0xd8 {
+		return nil, 0, 0, fmt.Errorf("%w: missing JPEG SOI", ErrInvalidImage)
+	}
+	pos := start + 2
+	for pos < len(raw) {
+		markerStart := pos
+		for pos < len(raw) && raw[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(raw) {
+			return nil, 0, 0, fmt.Errorf("%w: truncated JPEG marker", ErrInvalidImage)
+		}
+		marker := raw[pos]
+		pos++
+		if marker == 0x00 {
+			return nil, 0, 0, fmt.Errorf("%w: unexpected stuffed byte in JPEG header", ErrInvalidImage)
+		}
+		if marker == 0xd9 {
+			return segs, -1, pos, nil
+		}
+		if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 {
+			continue
+		}
+		if marker == 0xda {
+			// Start of scan: find EOI across entropy data (and any progressive scans).
+			end, ok := findJPEGEOI(raw, markerStart)
+			if !ok {
+				return nil, 0, 0, fmt.Errorf("%w: missing JPEG EOI", ErrInvalidImage)
+			}
+			return segs, markerStart, end, nil
+		}
+		if pos+2 > len(raw) {
+			return nil, 0, 0, fmt.Errorf("%w: truncated JPEG segment length", ErrInvalidImage)
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(raw) {
+			return nil, 0, 0, fmt.Errorf("%w: invalid JPEG segment length", ErrInvalidImage)
+		}
+		payloadStart := pos + 2
+		segEnd := pos + segLen
+		segs = append(segs, jpegSegment{
+			marker:       marker,
+			start:        markerStart,
+			payloadStart: payloadStart,
+			end:          segEnd,
+			payload:      raw[payloadStart:segEnd],
+		})
+		pos = segEnd
+	}
+	return nil, 0, 0, fmt.Errorf("%w: truncated JPEG stream", ErrInvalidImage)
+}
+
+func findJPEGEOI(raw []byte, sosStart int) (int, bool) {
+	pos := sosStart
+	for pos < len(raw) {
+		if raw[pos] != 0xff {
+			pos++
+			continue
+		}
+		for pos < len(raw) && raw[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(raw) {
+			return 0, false
+		}
+		marker := raw[pos]
+		pos++
+		switch {
+		case marker == 0x00:
+			// Byte-stuffed 0xFF within entropy data.
+			continue
+		case marker >= 0xd0 && marker <= 0xd7:
+			// Restart marker (no length field).
+			continue
+		case marker == 0xd9:
+			return pos, true
+		case marker == 0xda || marker == 0xc4 || marker == 0xdb || marker == 0xdd ||
+			(marker >= 0xc0 && marker <= 0xcf) || (marker >= 0xe0 && marker <= 0xef) || marker == 0xfe:
+			if pos+2 > len(raw) {
+				return 0, false
+			}
+			segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+			if segLen < 2 || pos+segLen > len(raw) {
+				return 0, false
+			}
+			pos += segLen
+		}
+	}
+	return 0, false
+}
+
+func parseMPFSegment(raw []byte, seg jpegSegment, segIdx int) (mpfInfo, bool) {
+	if seg.marker != 0xe2 || len(seg.payload) < 4+8 || !bytes.HasPrefix(seg.payload, []byte(jpegMPFSignature)) {
+		return mpfInfo{}, false
+	}
+	tiff := seg.payload[4:]
+	var bo binary.ByteOrder
+	switch {
+	case tiff[0] == 'I' && tiff[1] == 'I':
+		bo = binary.LittleEndian
+	case tiff[0] == 'M' && tiff[1] == 'M':
+		bo = binary.BigEndian
+	default:
+		return mpfInfo{}, false
+	}
+	if bo.Uint16(tiff[2:4]) != 0x002a {
+		return mpfInfo{}, false
+	}
+	ifdOff := uint64(bo.Uint32(tiff[4:8]))
+	tiffLen := uint64(len(tiff))
+	if ifdOff < 8 || ifdOff+2 > tiffLen {
+		return mpfInfo{}, false
+	}
+	count := uint64(bo.Uint16(tiff[ifdOff : ifdOff+2]))
+	entriesStart := ifdOff + 2
+	if count > (tiffLen-entriesStart)/12 {
+		return mpfInfo{}, false
+	}
+
+	info := mpfInfo{
+		byteOrder:    bo,
+		version:      [4]byte{'0', '1', '0', '0'},
+		tiffStart:    seg.payloadStart + 4,
+		segmentIndex: segIdx,
+	}
+	var numImages uint32
+	var mpEntryBytes []byte
+	for i := uint64(0); i < count; i++ {
+		off := entriesStart + i*12
+		tag := bo.Uint16(tiff[off : off+2])
+		fieldType := bo.Uint16(tiff[off+2 : off+4])
+		valCount := bo.Uint32(tiff[off+4 : off+8])
+		switch tag {
+		case 0xb000: // MPFVersion
+			if valCount == 4 {
+				copy(info.version[:], tiff[off+8:off+12])
+			}
+		case 0xb001: // NumberOfImages
+			if fieldType == 4 && valCount == 1 {
+				numImages = bo.Uint32(tiff[off+8 : off+12])
+			}
+		case 0xb002: // MPEntry
+			total := uint64(valCount)
+			if total < 16 || total%16 != 0 {
+				return mpfInfo{}, false
+			}
+			valOff := uint64(bo.Uint32(tiff[off+8 : off+12]))
+			if valOff > tiffLen || total > tiffLen-valOff {
+				return mpfInfo{}, false
+			}
+			mpEntryBytes = tiff[valOff : valOff+total]
+		}
+	}
+	if numImages < 2 || len(mpEntryBytes) < int(numImages)*16 {
+		return mpfInfo{}, false
+	}
+	if numImages > 16 {
+		return mpfInfo{}, false
+	}
+	info.entries = make([]mpfEntry, numImages)
+	for i := uint32(0); i < numImages; i++ {
+		base := int(i) * 16
+		info.entries[i] = mpfEntry{
+			attr:   bo.Uint32(mpEntryBytes[base : base+4]),
+			size:   bo.Uint32(mpEntryBytes[base+4 : base+8]),
+			offset: bo.Uint32(mpEntryBytes[base+8 : base+12]),
+			dep1:   bo.Uint16(mpEntryBytes[base+12 : base+14]),
+			dep2:   bo.Uint16(mpEntryBytes[base+14 : base+16]),
+		}
+	}
+	return info, true
+}
+
+func buildMPFSegment(bo binary.ByteOrder, version [4]byte, entries []mpfEntry) []byte {
+	// Payload layout:
+	//   4B "MPF\x00"
+	//   8B TIFF header ("II"/"MM", 0x002a, IFD offset 8)
+	//   2B entry count (3)
+	//   36B IFD entries (0xB000, 0xB001, 0xB002)
+	//   4B next IFD offset (0)
+	//   N*16B MPEntry array
+	mpEntrySize := len(entries) * 16
+	payloadLen := 4 + 8 + 2 + 36 + 4 + mpEntrySize
+	segLen := payloadLen + 2
+	out := make([]byte, 2+segLen)
+	out[0] = 0xff
+	out[1] = 0xe2
+	binary.BigEndian.PutUint16(out[2:4], uint16(segLen))
+	copy(out[4:8], jpegMPFSignature)
+
+	tiff := out[8:]
+	if bo == binary.LittleEndian {
+		tiff[0], tiff[1] = 'I', 'I'
+	} else {
+		bo = binary.BigEndian
+		tiff[0], tiff[1] = 'M', 'M'
+	}
+	bo.PutUint16(tiff[2:4], 0x002a)
+	bo.PutUint32(tiff[4:8], 8)
+
+	bo.PutUint16(tiff[8:10], 3) // 3 IFD tags
+	// Tag 0xB000: MPFVersion (UNDEFINED, count=4, inline)
+	bo.PutUint16(tiff[10:12], 0xb000)
+	bo.PutUint16(tiff[12:14], 7)
+	bo.PutUint32(tiff[14:18], 4)
+	copy(tiff[18:22], version[:])
+	// Tag 0xB001: NumberOfImages (LONG, count=1, inline)
+	bo.PutUint16(tiff[22:24], 0xb001)
+	bo.PutUint16(tiff[24:26], 4)
+	bo.PutUint32(tiff[26:30], 1)
+	bo.PutUint32(tiff[30:34], uint32(len(entries)))
+	// Tag 0xB002: MPEntry (UNDEFINED, count=N*16, offset=50)
+	bo.PutUint16(tiff[34:36], 0xb002)
+	bo.PutUint16(tiff[36:38], 7)
+	bo.PutUint32(tiff[38:42], uint32(mpEntrySize))
+	bo.PutUint32(tiff[42:46], 50)
+	// Next IFD offset = 0
+	bo.PutUint32(tiff[46:50], 0)
+
+	for i, e := range entries {
+		base := 50 + i*16
+		bo.PutUint32(tiff[base:base+4], e.attr)
+		bo.PutUint32(tiff[base+4:base+8], e.size)
+		bo.PutUint32(tiff[base+8:base+12], e.offset)
+		bo.PutUint16(tiff[base+12:base+14], e.dep1)
+		bo.PutUint16(tiff[base+14:base+16], e.dep2)
+	}
+	return out
+}
+
+func isValidICCProfileSegment(payload []byte) bool {
+	if len(payload) <= len(jpegICCSignature)+2 || !bytes.HasPrefix(payload, []byte(jpegICCSignature)) {
+		return false
+	}
+	seq := payload[len(jpegICCSignature)]
+	count := payload[len(jpegICCSignature)+1]
+	return seq >= 1 && count >= 1 && seq <= count
+}
+
+func isHDRGainMapXMP(xmlBytes []byte) bool {
+	return bytes.Contains(xmlBytes, []byte("hdrgm:")) ||
+		bytes.Contains(xmlBytes, []byte("http://ns.adobe.com/hdr-gain-map/1.0/")) ||
+		bytes.Contains(xmlBytes, []byte("HDRGainMap")) ||
+		bytes.Contains(xmlBytes, []byte("http://ns.apple.com/HDRGainMap/1.0/"))
+}
+
+func sanitizeHDRGainMapXMP(xmlBytes []byte, newGainMapLen int) ([]byte, bool) {
+	if !isHDRGainMapXMP(xmlBytes) {
+		return nil, false
+	}
+	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
+	var (
+		out         bytes.Buffer
+		skipDepth   int
+		hasHDRProp  bool
+		elemStack   []string
+		inGainMapEl bool
+	)
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		if skipDepth > 0 {
+			switch tok.(type) {
+			case xml.StartElement:
+				skipDepth++
+			case xml.EndElement:
+				skipDepth--
+			}
+			continue
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			prefix, ok := allowedHDRXMPNamespaces[t.Name.Space]
+			if !ok {
+				skipDepth = 1
+				continue
+			}
+			qname := prefix + ":" + t.Name.Local
+			if prefix == "hdrgm" || prefix == "HDRGainMap" {
+				hasHDRProp = true
+			}
+			if prefix == "Container" && t.Name.Local == "Item" {
+				for _, a := range t.Attr {
+					if a.Name.Space == "http://ns.google.com/photos/1.0/container/item/" &&
+						a.Name.Local == "Semantic" && a.Value == "GainMap" {
+						inGainMapEl = true
+					}
+				}
+			}
+
+			out.WriteByte('<')
+			out.WriteString(qname)
+			for _, a := range t.Attr {
+				if a.Name.Space == "xmlns" {
+					if nsPrefix, allowed := allowedHDRXMPNamespaces[a.Value]; allowed {
+						out.WriteString(" xmlns:")
+						out.WriteString(nsPrefix)
+						out.WriteString(`="`)
+						_ = xml.EscapeText(&out, []byte(a.Value))
+						out.WriteByte('"')
+					}
+					continue
+				}
+				attrPrefix, allowed := allowedHDRXMPNamespaces[a.Name.Space]
+				if !allowed {
+					continue
+				}
+				if attrPrefix == "hdrgm" || attrPrefix == "HDRGainMap" {
+					hasHDRProp = true
+				}
+				val := a.Value
+				if inGainMapEl && newGainMapLen > 0 && attrPrefix == "Item" && a.Name.Local == "Length" {
+					val = strconv.Itoa(newGainMapLen)
+				}
+				out.WriteByte(' ')
+				out.WriteString(attrPrefix)
+				out.WriteByte(':')
+				out.WriteString(a.Name.Local)
+				out.WriteString(`="`)
+				_ = xml.EscapeText(&out, []byte(val))
+				out.WriteByte('"')
+			}
+			out.WriteByte('>')
+			elemStack = append(elemStack, qname)
+			inGainMapEl = false
+
+		case xml.EndElement:
+			prefix, ok := allowedHDRXMPNamespaces[t.Name.Space]
+			if !ok || len(elemStack) == 0 {
+				continue
+			}
+			qname := prefix + ":" + t.Name.Local
+			last := elemStack[len(elemStack)-1]
+			elemStack = elemStack[:len(elemStack)-1]
+			if last != qname {
+				return nil, false
+			}
+			out.WriteString("</")
+			out.WriteString(qname)
+			out.WriteByte('>')
+
+		case xml.CharData:
+			if len(elemStack) > 0 {
+				_ = xml.EscapeText(&out, t)
+			}
+		}
+	}
+
+	if len(elemStack) != 0 || !hasHDRProp {
+		return nil, false
+	}
+	res := out.Bytes()
+	if len(res)+len(jpegXMPSignature)+2 > 65535 {
+		return nil, false
+	}
+	return res, true
+}
+
+func writeJPEGSegment(dst *bytes.Buffer, marker byte, payload []byte) bool {
+	segLen := len(payload) + 2
+	if segLen > 65535 {
+		return false
+	}
+	dst.WriteByte(0xff)
+	dst.WriteByte(marker)
+	var lb [2]byte
+	binary.BigEndian.PutUint16(lb[:], uint16(segLen))
+	dst.Write(lb[:])
+	dst.Write(payload)
+	return true
+}
+
+func isSecondaryFrameClean(segs []jpegSegment) bool {
+	for _, seg := range segs {
+		switch seg.marker {
+		case 0xe0, 0xee:
+			continue
+		case 0xe1:
+			if bytes.HasPrefix(seg.payload, []byte(jpegXMPSignature)) {
+				if isHDRGainMapXMP(seg.payload[len(jpegXMPSignature):]) {
+					// Still verify whether non-HDR tags exist inside this XMP.
+					if sanitized, ok := sanitizeHDRGainMapXMP(seg.payload[len(jpegXMPSignature):], 0); ok {
+						if bytes.Equal(sanitized, seg.payload[len(jpegXMPSignature):]) {
+							continue
+						}
+					}
+				}
+			}
+			return false
+		case 0xe2:
+			if isValidICCProfileSegment(seg.payload) || bytes.HasPrefix(seg.payload, []byte(jpegISO21496Signature)) {
+				continue
+			}
+			return false
+		case 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xef, 0xfe:
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeSecondaryJPEG(frame []byte) ([]byte, bool, error) {
+	segs, sosOff, eoiEnd, err := scanJPEGFrame(frame, 0)
+	if err != nil || sosOff < 0 {
+		return nil, false, fmt.Errorf("%w: invalid secondary gain-map jpeg", ErrInvalidImage)
+	}
+	hasHDR := false
+	for _, seg := range segs {
+		if seg.marker == 0xe1 && bytes.HasPrefix(seg.payload, []byte(jpegXMPSignature)) && isHDRGainMapXMP(seg.payload[len(jpegXMPSignature):]) {
+			hasHDR = true
+		}
+		if seg.marker == 0xe2 && bytes.HasPrefix(seg.payload, []byte(jpegISO21496Signature)) {
+			hasHDR = true
+		}
+	}
+	if isSecondaryFrameClean(segs) && eoiEnd == len(frame) {
+		return frame, hasHDR, nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(frame))
+	out.Write([]byte{0xff, 0xd8})
+	for _, seg := range segs {
+		switch seg.marker {
+		case 0xe0, 0xee:
+			writeJPEGSegment(&out, seg.marker, seg.payload)
+		case 0xe1:
+			if bytes.HasPrefix(seg.payload, []byte(jpegXMPSignature)) {
+				if sanitized, ok := sanitizeHDRGainMapXMP(seg.payload[len(jpegXMPSignature):], 0); ok {
+					payload := make([]byte, len(jpegXMPSignature)+len(sanitized))
+					copy(payload, jpegXMPSignature)
+					copy(payload[len(jpegXMPSignature):], sanitized)
+					writeJPEGSegment(&out, 0xe1, payload)
+				}
+			}
+		case 0xe2:
+			if isValidICCProfileSegment(seg.payload) || bytes.HasPrefix(seg.payload, []byte(jpegISO21496Signature)) {
+				writeJPEGSegment(&out, 0xe2, seg.payload)
+			}
+		case 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xef, 0xfe:
+			// Strip Exif/IPTC/COM/unknown APP segments.
+		default:
+			// Core JPEG segments (DQT, DHT, SOF, DRI, etc.).
+			out.Write(frame[seg.start:seg.end])
+		}
+	}
+	out.Write(frame[sosOff:eoiEnd])
+	return out.Bytes(), hasHDR, nil
+}
+
+func processHDRGainMapJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, bool, error) {
+	segs, sosOff, primaryEOI, err := scanJPEGFrame(raw, 0)
+	if err != nil || sosOff < 0 {
+		return ProcessedImage{}, false, nil
+	}
+
+	var (
+		hasMPF     bool
+		mpf        mpfInfo
+		primaryHDR bool
+	)
+	for i, seg := range segs {
+		switch seg.marker {
+		case 0xe1:
+			if bytes.HasPrefix(seg.payload, []byte(jpegXMPSignature)) && isHDRGainMapXMP(seg.payload[len(jpegXMPSignature):]) {
+				primaryHDR = true
+			}
+		case 0xe2:
+			if bytes.HasPrefix(seg.payload, []byte(jpegISO21496Signature)) {
+				primaryHDR = true
+			}
+			if !hasMPF {
+				if parsed, ok := parseMPFSegment(raw, seg, i); ok {
+					mpf = parsed
+					hasMPF = true
+				}
+			}
+		}
+	}
+	if !hasMPF {
+		return ProcessedImage{}, false, nil
+	}
+
+	// Locate and validate secondary frames referenced by MPF.
+	secFrames := make([][]byte, 0, len(mpf.entries)-1)
+	anySecondaryHDR := false
+	for i := 1; i < len(mpf.entries); i++ {
+		entry := mpf.entries[i]
+		secStart := mpf.tiffStart + int(entry.offset)
+		if entry.offset == 0 || secStart < primaryEOI || secStart+4 > len(raw) {
+			return ProcessedImage{}, false, nil
+		}
+		if raw[secStart] != 0xff || raw[secStart+1] != 0xd8 || raw[secStart+2] != 0xff {
+			return ProcessedImage{}, false, nil
+		}
+		var secEnd int
+		if entry.size > 0 {
+			if int64(secStart)+int64(entry.size) > int64(len(raw)) {
+				return ProcessedImage{}, false, fmt.Errorf("%w: truncated secondary gain-map frame", ErrInvalidImage)
+			}
+			secEnd = secStart + int(entry.size)
+		} else {
+			_, _, end, serr := scanJPEGFrame(raw, secStart)
+			if serr != nil {
+				return ProcessedImage{}, false, fmt.Errorf("%w: corrupt secondary gain-map frame", ErrInvalidImage)
+			}
+			secEnd = end
+		}
+
+		// Validate secondary frame dimensions & decodeability (pixel-bomb guard).
+		secRaw := raw[secStart:secEnd]
+		secCfg, cerr := jpeg.DecodeConfig(bytes.NewReader(secRaw))
+		if cerr != nil {
+			if primaryHDR {
+				return ProcessedImage{}, false, fmt.Errorf("%w: invalid secondary gain-map jpeg: %v", ErrInvalidImage, cerr)
+			}
+			return ProcessedImage{}, false, nil
+		}
+		if derr := validateDimensions(secCfg.Width, secCfg.Height, opts); derr != nil {
+			return ProcessedImage{}, false, derr
+		}
+		if _, derr := jpeg.Decode(bytes.NewReader(secRaw)); derr != nil {
+			if primaryHDR {
+				return ProcessedImage{}, false, fmt.Errorf("%w: corrupt secondary gain-map jpeg: %v", ErrInvalidImage, derr)
+			}
+			return ProcessedImage{}, false, nil
+		}
+
+		sanitizedSec, secHDR, serr := sanitizeSecondaryJPEG(secRaw)
+		if serr != nil {
+			return ProcessedImage{}, false, serr
+		}
+		if secHDR {
+			anySecondaryHDR = true
+		}
+		secFrames = append(secFrames, sanitizedSec)
+	}
+
+	if !primaryHDR && !anySecondaryHDR {
+		return ProcessedImage{}, false, nil
+	}
+
+	// Validate primary frame dimensions and decode it once for the SDR thumbnail.
+	primaryRaw := raw[:primaryEOI]
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(primaryRaw))
+	if err != nil {
+		return ProcessedImage{}, false, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+	}
+	if err := validateDimensions(cfg.Width, cfg.Height, opts); err != nil {
+		return ProcessedImage{}, false, err
+	}
+	img, err := jpeg.Decode(bytes.NewReader(primaryRaw))
+	if err != nil {
+		return ProcessedImage{}, false, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+	}
+
+	// Build sanitized primary JPEG header while preserving ICC, ISO 21496-1,
+	// sanitized HDR XMP, and a placeholder MPF segment of exact final length.
+	newGainMapLen := len(secFrames[0])
+	var primaryBuf bytes.Buffer
+	primaryBuf.Grow(primaryEOI)
+	primaryBuf.Write([]byte{0xff, 0xd8})
+
+	mpfSegStart := -1
+	mpfTIFFStart := -1
+	placeholderEntries := make([]mpfEntry, len(mpf.entries))
+	copy(placeholderEntries, mpf.entries)
+	mpfPlaceholder := buildMPFSegment(mpf.byteOrder, mpf.version, placeholderEntries)
+
+	for i, seg := range segs {
+		switch seg.marker {
+		case 0xe0, 0xee:
+			// Preserve JFIF (APP0) and Adobe color transform (APP14).
+			writeJPEGSegment(&primaryBuf, seg.marker, seg.payload)
+		case 0xe1:
+			// Strip Exif\x00\x00 and Extended XMP completely; sanitize HDR gain-map XMP only.
+			if bytes.HasPrefix(seg.payload, []byte(jpegXMPSignature)) {
+				if sanitized, ok := sanitizeHDRGainMapXMP(seg.payload[len(jpegXMPSignature):], newGainMapLen); ok {
+					payload := make([]byte, len(jpegXMPSignature)+len(sanitized))
+					copy(payload, jpegXMPSignature)
+					copy(payload[len(jpegXMPSignature):], sanitized)
+					writeJPEGSegment(&primaryBuf, 0xe1, payload)
+				}
+			}
+		case 0xe2:
+			if i == mpf.segmentIndex {
+				mpfSegStart = primaryBuf.Len()
+				mpfTIFFStart = mpfSegStart + 8
+				primaryBuf.Write(mpfPlaceholder)
+			} else if isValidICCProfileSegment(seg.payload) || bytes.HasPrefix(seg.payload, []byte(jpegISO21496Signature)) {
+				writeJPEGSegment(&primaryBuf, 0xe2, seg.payload)
+			}
+		case 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xef, 0xfe:
+			// Strip IPTC (APP13), COM (0xFFFE), and unknown APP segments.
+		default:
+			// Preserve core JPEG segments (DQT, DHT, SOF*, DRI, DAC, etc.).
+			primaryBuf.Write(raw[seg.start:seg.end])
+		}
+	}
+	primaryBuf.Write(raw[sosOff:primaryEOI])
+
+	if mpfSegStart < 0 {
+		return ProcessedImage{}, false, nil
+	}
+
+	newPrimaryBytes := primaryBuf.Bytes()
+	newPrimaryLen := len(newPrimaryBytes)
+
+	// Recompute exact MPF offsets relative to mpfTIFFStart.
+	recomputed := make([]mpfEntry, len(mpf.entries))
+	copy(recomputed, mpf.entries)
+	recomputed[0].size = uint32(newPrimaryLen)
+	recomputed[0].offset = 0
+	curOffset := newPrimaryLen
+	for i, sec := range secFrames {
+		recomputed[i+1].size = uint32(len(sec))
+		recomputed[i+1].offset = uint32(curOffset - mpfTIFFStart)
+		curOffset += len(sec)
+	}
+	rebuiltMPF := buildMPFSegment(mpf.byteOrder, mpf.version, recomputed)
+	copy(newPrimaryBytes[mpfSegStart:mpfSegStart+len(rebuiltMPF)], rebuiltMPF)
+
+	var finalBuf bytes.Buffer
+	finalBuf.Grow(curOffset)
+	finalBuf.Write(newPrimaryBytes)
+	for _, sec := range secFrames {
+		finalBuf.Write(sec)
+	}
+	origBytes := finalBuf.Bytes()
+
+	// Generate aspect-preserving SDR thumbnail bounded by opts.ThumbMaxDimension.
+	thumbImg := resizeImage(img, opts.ThumbMaxDimension)
+	var thumbBuf bytes.Buffer
+	if err := jpeg.Encode(&thumbBuf, thumbImg, &jpeg.Options{Quality: DefaultThumbJPEGQuality}); err != nil {
+		return ProcessedImage{}, false, fmt.Errorf("%w: failed to encode hdr jpeg thumbnail: %v", ErrInvalidImage, err)
+	}
+	thumbBytes := thumbBuf.Bytes()
+	tb := thumbImg.Bounds()
+
+	return ProcessedImage{
+		MIMEType:      "image/jpeg",
+		ThumbMIMEType: "image/jpeg",
+		Width:         cfg.Width,
+		Height:        cfg.Height,
+		ThumbWidth:    tb.Dx(),
+		ThumbHeight:   tb.Dy(),
+		Original:      origBytes,
+		Thumb:         thumbBytes,
+		ETag:          computeETag(origBytes),
+		ThumbETag:     computeETag(thumbBytes),
+		IsHDR:         true,
+		HDRFormat:     HDRFormatGainMapJPEG,
+	}, true, nil
 }
