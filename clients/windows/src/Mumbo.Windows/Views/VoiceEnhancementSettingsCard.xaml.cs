@@ -32,7 +32,7 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
     private readonly SolidColorBrush _badgeIndigoFg = new(global::Windows.UI.Color.FromArgb(0xFF, 0x5E, 0x5C, 0xE6));
     private readonly SolidColorBrush _badgeIndigoBg = new(global::Windows.UI.Color.FromArgb(0x29, 0x5E, 0x5C, 0xE6));
     private readonly SolidColorBrush _badgeRedFg = new(global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A));
-    private readonly SolidColorBrush _dotIdleBrush = new(global::Windows.UI.Color.FromArgb(0x4D, 0x8E, 0x8E, 0x93));
+    private readonly SolidColorBrush _dotIdleBrush = new(global::Windows.UI.Color.FromArgb(0xFF, 0x98, 0x98, 0x9D));
     private readonly SolidColorBrush _dotSelectedBrush = new(global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF));
     private readonly SolidColorBrush _rowIdleBg = new(global::Windows.UI.Color.FromArgb(0x0A, 0x8E, 0x8E, 0x93));
     private readonly SolidColorBrush _rowIdleBorder = new(global::Windows.UI.Color.FromArgb(0x18, 0x8E, 0x8E, 0x93));

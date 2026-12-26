@@ -34,6 +34,9 @@ public sealed partial class MainWindow
                 new("b", "Community", "https://community.example.test", "guest", "Guest"),
             });
             await Frame("welcome");
+            var add = (Button)WelcomeView.FindName("AddFavouriteButton");
+            if (add.TransformToVisual(RootGrid).TransformPoint(default).X + add.ActualWidth > RootGrid.ActualWidth)
+                throw new InvalidOperationException("Favourite actions clipped");
             var nav = (ComboBox)WelcomeView.FindName("CompactNavigation");
             nav.SelectedIndex = 1;
             await Frame("quick");
@@ -50,7 +53,7 @@ public sealed partial class MainWindow
             LayoutConnectedPanes();
             ConnectionStatusText.Text = "Guest · Studio";
             HeaderLatencyText.Text = "28 ms";
-            HeaderLatencyDot.Fill = new SolidColorBrush(Microsoft.UI.Colors.MediumSeaGreen);
+
             static Channel ChannelFor(string name, string? parent, int limit = 0) =>
                 new(name, parent, name, "", 0, limit, name, "");
             ChannelNode[] tree = [new(ChannelFor("Root", null), [
@@ -69,16 +72,17 @@ public sealed partial class MainWindow
             BottomChannelNameText.Text = "Not in a voice channel";
             MessagesPane.SetHeader("Root");
             MessagesPane.SetConnected(false);
+            HeaderLatencyDot.Fill = new SolidColorBrush(Microsoft.UI.Colors.MediumSeaGreen);
             await Frame("unjoined");
 
             LeaveVoiceButton.Visibility = Visibility.Visible;
             LeaveVoiceButton.IsEnabled = true;
             BottomChannelNameText.Text = "#Voice Test";
-            BottomVoiceDot.Fill = HeaderLatencyDot.Fill;
+            BottomVoiceDot.Fill = new SolidColorBrush(Microsoft.UI.Colors.MediumSeaGreen);
             MessagesPane.SetHeader(voice);
             MessagesPane.SetConnected(true);
-            await Frame("joined-empty");
-            var now = DateTimeOffset.Now;
+
+            var now = new DateTimeOffset(DateTime.Today.AddHours(7).AddMinutes(46));
             ChatMessage[] messages = [
                 new("1", voice, "guest", "Guest", "12" + new string('3', 146), now.AddMinutes(-7)),
                 new("2", voice, "guest", "Guest", "111111111", now.AddSeconds(-5)),
@@ -97,15 +101,26 @@ public sealed partial class MainWindow
                 await Frame($"chat-{theme}");
             }
 
-            MessagesPane.LoadAttachmentBytesAsync = (id, _, _) =>
-                File.ReadAllBytesAsync(Path.Combine(ReviewDir, $"chat-{id}.png"));
-            MessagesPane.AppendMessage(new ChatMessage("4", voice, "guest", "Guest", "", now, AttachmentIds: ["Light", "Dark"]), "guest");
+            const string light = "att_00000000000000000000000000000001";
+            const string dark = "att_00000000000000000000000000000002";
+            MessagesPane.SetAnimationsEnabled(true);
+            MessagesPane.LoadAttachmentBytesAsync = (id, _, ct) =>
+                File.ReadAllBytesAsync(Path.Combine(ReviewDir, id == light ? "chat-Light.png" : "chat-Dark.png"), ct);
+            MessagesPane.AppendMessage(new ChatMessage("4", voice, "guest", "Guest", "", now, AttachmentIds: [light, dark]), "guest");
             await Task.Delay(700);
             var stack = Descendant<PhotoStackControl>(MessagesPane) ?? throw new InvalidOperationException("Missing photo stack");
-            stack.Focus(FocusState.Keyboard);
+            stack.Focus(FocusState.Programmatic);
+            var deck = (Canvas)stack.FindName("StackDeckCanvas");
+            var cards = deck.Children.OfType<Border>().Where(b => b.Child is Grid).ToArray();
+            if (cards.Length != 2 || cards.Any(b => Descendant<Image>(b)?.Source is not BitmapImage))
+                throw new InvalidOperationException("Missing decoded photo");
+            stack.ApplyTopCardDrag(120);
             await Frame("photos");
+            stack.ApplyTopCardDrag(0);
             Invoke((Button)stack.FindName("StackNextButton"));
             await Frame("next");
+            if (!((TextBlock)stack.FindName("StackCounterText")).Text.StartsWith("2", StringComparison.Ordinal))
+                throw new InvalidOperationException("Photo did not advance");
             Invoke((Button)stack.FindName("SwitchToGridButton"));
             await Frame("grid");
 
@@ -116,7 +131,8 @@ public sealed partial class MainWindow
             await Task.Delay(700);
             var card = (VoiceEnhancementSettingsCard)prefs.FindName("VoiceEnhancementCard");
             var scroll = (ScrollViewer)prefs.FindName("PreferenceScroll");
-            scroll.ChangeView(null, scroll.VerticalOffset + card.TransformToVisual(scroll).TransformPoint(default).Y, null, true);
+            var heading = (TextBlock)prefs.FindName("VoiceHeading");
+            scroll.ChangeView(null, scroll.VerticalOffset + heading.TransformToVisual(scroll).TransformPoint(default).Y - 4, null, true);
             await Frame("audio");
             var picker = (ComboBox)card.FindName("TierPicker");
             picker.SelectedIndex = 0;

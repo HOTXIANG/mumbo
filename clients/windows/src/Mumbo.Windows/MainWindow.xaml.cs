@@ -811,6 +811,8 @@ public sealed partial class MainWindow : Window
             ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
             : string.Empty;
 
+        var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
+            ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
         DeafenButton.IsChecked = deafened;
         DeafenButton.IsEnabled = !serverDeafened;
         DeafenIcon.Glyph = deafened ? "\uE74F" : "\uE767";
@@ -818,7 +820,7 @@ public sealed partial class MainWindow : Window
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
             : (deafened
                 ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticRed(theme))
-                : NeoMumbleThemeHelper.CreateVoiceStatusBrush(VoiceStatusVisualState.Idle, theme));
+                : controlInk);
         ToolTipService.SetToolTip(
             DeafenButton,
             serverDeafened ? "Server Deafened" : (deafened ? "Undeafen" : "Deafen"));
@@ -828,7 +830,9 @@ public sealed partial class MainWindow : Window
         MuteIcon.Glyph = muted ? "\uEC54" : "\uE720";
         MuteIcon.Foreground = (serverMuted || serverDeafened)
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
-            : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme));
+            : muted || deafened
+                ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme))
+                : controlInk;
         ToolTipService.SetToolTip(
             MuteButton,
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));

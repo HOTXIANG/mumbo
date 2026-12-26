@@ -10,14 +10,14 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF161618" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#CC1C1C1E" />
+                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF1F2020" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF272828" />
                     <SolidColorBrush x:Key="PrefCardBrush" Color="#B31E1E22" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#6626262B" />
                     <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PrefDividerBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#A68E8E93" />
+                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF0A84FF" />
                     <SolidColorBrush x:Key="PrefAccentIndigoBrush" Color="#FF5E5CE6" />
                     <SolidColorBrush x:Key="PrefGreenBrush" Color="#FF30D158" />
@@ -103,7 +103,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="ProfileTabIcon" Glyph="&#xE77B;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -118,7 +118,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="AudioTabIcon" Glyph="&#xE9D9;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="AudioTabLabel" Text="Audio" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AudioTabLabel" Text="Audio" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -133,7 +133,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="RackTabIcon" Glyph="&#xE9E9;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="RackTabLabel" Text="Audio Rack" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="RackTabLabel" Text="Audio Rack" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -148,7 +148,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="AccountTabIcon" Glyph="&#xE8D7;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="AccountTabLabel" Text="Account" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AccountTabLabel" Text="Account" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -163,7 +163,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="AppearanceTabIcon" Glyph="&#xE790;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="AppearanceTabLabel" Text="Appearance" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AppearanceTabLabel" Text="Appearance" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -178,7 +178,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="NotificationsTabIcon" Glyph="&#xEA8F;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -193,7 +193,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="LoggingTabIcon" Glyph="&#xEBE8;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -208,7 +208,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="AdvancedTabIcon" Glyph="&#xE713;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="AdvancedTabLabel" Text="Advanced" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AdvancedTabLabel" Text="Advanced" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
 
@@ -223,7 +223,7 @@
                                     BorderBrush="Transparent">
                                 <StackPanel Spacing="4" HorizontalAlignment="Center">
                                     <FontIcon x:Name="AboutTabIcon" Glyph="&#xE946;" FontSize="20" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
@@ -1412,7 +1412,7 @@
 
                     <!-- Voice AI 3A & BVC Settings (Apple #428 parity) -->
                     <StackPanel Spacing="9">
-                        <TextBlock Text="Voice AI &amp; Background Voice Cancellation"
+                        <TextBlock x:Name="VoiceHeading" Text="Voice AI &amp; Background Voice Cancellation"
                                    FontSize="14" FontWeight="SemiBold" Margin="10,0,0,0" TextWrapping="Wrap" />
                         <views:VoiceEnhancementSettingsCard x:Name="VoiceEnhancementCard" />
                     </StackPanel>

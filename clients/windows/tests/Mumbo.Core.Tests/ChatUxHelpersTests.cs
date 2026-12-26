@@ -29,6 +29,16 @@ public sealed class ChatUxHelpersTests
     // -------------------------------------------------------------------------
 
     [Fact]
+    public void SenderGroupsBreakBeforeTheNextTimeSeparator()
+    {
+        var first = Msg("a", "guest", "First", 0);
+        var next = Msg("b", "guest", "Next", 7);
+        Assert.True(BubbleGroupingHelper.ShouldJoinGroup(first, Msg("c", "guest", "Boundary", 5)));
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, next));
+        Assert.False(BubbleGroupingHelper.ShouldShowTimeSeparator(first, next));
+    }
+
+    [Fact]
     public void ComputeGroupPositions_GroupsSameSenderAndBreaksOnSenderSystemOrGap()
     {
         var messages = new List<ChatMessage>

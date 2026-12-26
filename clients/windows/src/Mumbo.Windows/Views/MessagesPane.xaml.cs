@@ -757,7 +757,6 @@ public sealed partial class MessagesPane : UserControl
 
     private void RebuildMessageList(bool animateLastMessage = false)
     {
-        _animationsEnabled = ReadOsAnimationsEnabled();
         DisposePhotoStacks();
         MessagesListPanel.Children.Clear();
 
@@ -919,7 +918,7 @@ public sealed partial class MessagesPane : UserControl
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
         double topMargin = position is BubbleGroupPosition.First or BubbleGroupPosition.Single ? 2.0 : 0.0;
-        double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 4.0 : 0.0;
+        double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 9.0 : 0.0;
 
         if (hasText)
         {
@@ -933,7 +932,7 @@ public sealed partial class MessagesPane : UserControl
                 tailOnRight,
                 isLocal,
                 isFailed);
-            if (isLocal)
+            if (isLocal && !showTail)
             {
                 bubbleElement.Shadow = new ThemeShadow();
                 bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
