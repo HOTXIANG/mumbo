@@ -6,28 +6,40 @@ import { test } from "node:test";
 
 import {
   BLANK_AREA_INTERACTIVE_SELECTOR,
+  CHAT_HOVER_BUBBLE_MAX_WIDTH_RATIO,
+  CHAT_HOVER_TIMESTAMP_DELAY_MS,
   IMESSAGE_BUBBLE_METRICS,
   IMESSAGE_PHOTO_STACK_METRICS,
+  INITIAL_WHEEL_FLIP_STATE,
+  QUICK_LOOK_METRICS,
   bubbleShowsTail,
+  clampContextMenuPosition,
   clampStackIndex,
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
   computeBubblePosition,
   computeEffectiveShowsTail,
+  computeQuickLookFrameSize,
   computeQuickLookMorphOrigin,
+  computeScrollEdgeOpacities,
   cycleStackIndex,
   formatTimeSeparatorLabel,
+  formatUnreadBadgeCount,
   getBubbleCornerRadii,
   getPhotoStackLayerTransform,
   getVisibleStackLayers,
+  nextStackInteractionLockAfterDragEnd,
+  reducePhotoStackWheelFlip,
+  sampleCornerPatchGradient,
+  shouldAllowTimelineSwipeStart,
   shouldBlockQuickLookSpaceKey,
   shouldBlurOnBlankAreaClick,
   shouldCommitStackSwipe,
+  shouldEngageStackDrag,
   shouldHandleGalleryKey,
   shouldInsertTimeSeparator,
   shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
-  formatUnreadBadgeCount,
   validateSendFileSelection,
 } from "../src/app/imessage.ts";
 import { groupChatMessages } from "../src/app/state.ts";
@@ -229,11 +241,16 @@ test("Photo Stack bounds clamping, shrinking arrays, layer transforms, and swipe
     scale: 1,
   });
 
-  // Swipe commit & timestamp collision guard
+  // Swipe commit & timestamp collision guard (unified 0.9 Photo Stack ratio)
+  assert.equal(IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio, 0.9);
   assert.equal(shouldCommitStackSwipe(-60, 10), 1);
   assert.equal(shouldCommitStackSwipe(60, 10), -1);
   assert.equal(shouldCommitStackSwipe(-30, 0), 0);
-  assert.equal(shouldCommitStackSwipe(-60, 60), 0);
+  assert.equal(shouldCommitStackSwipe(-60, 60), 1);
+  assert.equal(shouldCommitStackSwipe(-50, 60), 0);
+  assert.equal(shouldEngageStackDrag(10, 10), true);
+  assert.equal(shouldEngageStackDrag(8, 12), false);
+  assert.equal(shouldEngageStackDrag(4, 0), false);
 
   assert.equal(shouldTrackTimestampSwipe(-25, 4, false), true);
   assert.equal(shouldTrackTimestampSwipe(-25, 4, true), false);
@@ -527,4 +544,169 @@ test("Issue #556 eager .original UI invariants: non-nested Retry pill, badge tok
   const whiteContrastDark = 1.05 / (overBlack + 0.05);
   assert.ok(whiteContrastLight >= 4.5, `Expected >= 4.5:1 over light bg, got ${whiteContrastLight.toFixed(2)}`);
   assert.ok(whiteContrastDark >= 4.5, `Expected >= 4.5:1 over dark bg, got ${whiteContrastDark.toFixed(2)}`);
+});
+
+test("Issue #617: scroll-edge opacity math, Photo Stack wheel flip/lock, corner tail sampler, context menu, and Quick Look bounds", () => {
+  // 1. Soft scroll-edge opacity strictly 0 at exact top/bottom and empty states.
+  assert.deepEqual(
+    computeScrollEdgeOpacities({ scrollTop: 50, scrollHeight: 500, clientHeight: 200, hasContent: false }),
+    { topEdgeOpacity: 0, bottomEdgeOpacity: 0, hasOverflow: false },
+  );
+  assert.deepEqual(
+    computeScrollEdgeOpacities({ scrollTop: 0, scrollHeight: 200, clientHeight: 200, hasContent: true }),
+    { topEdgeOpacity: 0, bottomEdgeOpacity: 0, hasOverflow: false },
+  );
+  const atTop = computeScrollEdgeOpacities({ scrollTop: 2, scrollHeight: 500, clientHeight: 200 });
+  assert.equal(atTop.topEdgeOpacity, 0);
+  assert.equal(atTop.bottomEdgeOpacity, 1);
+  assert.equal(atTop.hasOverflow, true);
+  const atBottom = computeScrollEdgeOpacities({ scrollTop: 298, scrollHeight: 500, clientHeight: 200 });
+  assert.equal(atBottom.topEdgeOpacity, 1);
+  assert.equal(atBottom.bottomEdgeOpacity, 0);
+  const mid = computeScrollEdgeOpacities({ scrollTop: 20, scrollHeight: 500, clientHeight: 200 });
+  assert.equal(mid.topEdgeOpacity, 0.5);
+  assert.equal(mid.bottomEdgeOpacity, 1);
+
+  // 2. Wheel-flip accumulation, cooldown, direction reversal, and idle reset.
+  let ws = INITIAL_WHEEL_FLIP_STATE;
+  const vert = reducePhotoStackWheelFlip(ws, { deltaX: 5, deltaY: 20, nowMs: 100 });
+  assert.equal(vert.consumed, false);
+  assert.equal(vert.step, 0);
+
+  const first = reducePhotoStackWheelFlip(ws, { deltaX: 24, deltaY: 2, nowMs: 100 });
+  assert.equal(first.consumed, true);
+  assert.equal(first.step, 0);
+  ws = first.state;
+
+  const second = reducePhotoStackWheelFlip(ws, { deltaX: 24, deltaY: 1, nowMs: 140 });
+  assert.equal(second.step, 1);
+  ws = second.state;
+
+  // Cooldown blocks rapid duplicate flips.
+  const cooled = reducePhotoStackWheelFlip(ws, { deltaX: 80, deltaY: 0, nowMs: 250 });
+  assert.equal(cooled.consumed, true);
+  assert.equal(cooled.step, 0);
+
+  // After cooldown, negative flick flips backwards by 1.
+  const back = reducePhotoStackWheelFlip(ws, { deltaX: -50, deltaY: 0, nowMs: 500 });
+  assert.equal(back.step, -1);
+
+  // 3. Drag-end interaction lock preserves lock when pointer stays hovered.
+  assert.equal(nextStackInteractionLockAfterDragEnd(true), true);
+  assert.equal(nextStackInteractionLockAfterDragEnd(false), false);
+
+  // 4. Start-point-latched swipe arbitration deconflicted from text selection & Photo Stack.
+  assert.equal(
+    shouldAllowTimelineSwipeStart({
+      isStackDragging: false,
+      isStackInteractionLocked: false,
+      startedInPhotoStack: false,
+      hasActiveTextSelection: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAllowTimelineSwipeStart({
+      isStackDragging: false,
+      isStackInteractionLocked: false,
+      startedInPhotoStack: true,
+      hasActiveTextSelection: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAllowTimelineSwipeStart({
+      isStackDragging: false,
+      isStackInteractionLocked: false,
+      startedInPhotoStack: false,
+      hasActiveTextSelection: true,
+    }),
+    false,
+  );
+
+  // 5. Corner color patch sampling (2x2 image: top red, bottom blue).
+  const rgba2x2 = new Uint8ClampedArray([
+    200, 10, 20, 255, 200, 10, 20, 255,
+    10, 40, 220, 255, 10, 40, 220, 255,
+  ]);
+  assert.deepEqual(sampleCornerPatchGradient(rgba2x2, 2, 2), {
+    topColor: "rgb(200, 10, 20)",
+    bottomColor: "rgb(10, 40, 220)",
+  });
+  const transparent = new Uint8ClampedArray(16);
+  assert.equal(sampleCornerPatchGradient(transparent, 2, 2), null);
+
+  // 6. Viewport-clamped context menu positioning.
+  assert.deepEqual(clampContextMenuPosition(990, 750, 180, 110, 1000, 800, 8), {
+    left: 812,
+    top: 682,
+  });
+  assert.deepEqual(clampContextMenuPosition(-20, 2, 180, 110, 1000, 800, 8), {
+    left: 8,
+    top: 8,
+  });
+
+  // 7. Quick Look frame bounds [360x280, 78vw x 78vh] and 0.78 morph origin factor.
+  assert.equal(QUICK_LOOK_METRICS.minWidthPx, 360);
+  assert.equal(QUICK_LOOK_METRICS.minHeightPx, 280);
+  assert.equal(QUICK_LOOK_METRICS.maxViewportFraction, 0.78);
+  assert.deepEqual(computeQuickLookFrameSize(2000, 1000, 1280, 800), { width: 998, height: 499 });
+  assert.deepEqual(computeQuickLookFrameSize(500, 400, 1280, 800), { width: 500, height: 400 });
+  assert.deepEqual(computeQuickLookFrameSize(120, 80, 1280, 800), { width: 420, height: 280 });
+  assert.deepEqual(computeQuickLookFrameSize(0, 0, 1280, 800), { width: 640, height: 480 });
+  const morph78 = computeQuickLookMorphOrigin(
+    { left: 100, top: 200, width: 200, height: 150 },
+    { width: 1000, height: 800 },
+  );
+  assert.ok(morph78);
+  assert.equal(morph78.scale, 0.24);
+
+  // 8. Hover timestamp dwell & max bubble width constants.
+  assert.equal(CHAT_HOVER_TIMESTAMP_DELAY_MS, 80);
+  assert.equal(CHAT_HOVER_BUBBLE_MAX_WIDTH_RATIO, 0.9);
+});
+
+test("Issue #617 static parity invariants: scroll-edge overlays, photo stack menu/tail, Quick Look fallback, hover dwell", () => {
+  const photoStackSrc = readFileSync(join(WEB_ROOT, "src/app/PhotoStackView.tsx"), "utf8");
+  const gallerySrc = readFileSync(join(WEB_ROOT, "src/app/ImageGalleryModal.tsx"), "utf8");
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  const channelTreeSrc = readFileSync(join(WEB_ROOT, "src/app/ChannelTreePane.tsx"), "utf8");
+  const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+
+  assert.ok(photoStackSrc.includes("onWheel={handleWheel}"));
+  assert.ok(photoStackSrc.includes("nextStackInteractionLockAfterDragEnd(isPointerHoveredRef.current)"));
+  assert.ok(photoStackSrc.includes("SinglePhotoTail"));
+  assert.ok(photoStackSrc.includes("Copy Image"));
+  assert.ok(photoStackSrc.includes("Open in Quick Look"));
+  assert.ok(photoStackSrc.includes("Show as Grid"));
+  assert.ok(photoStackSrc.includes("Show as Stack"));
+
+  assert.ok(gallerySrc.includes("computeQuickLookFrameSize"));
+  assert.ok(gallerySrc.includes('getCachedAttachmentUrl(currentId, "thumb")'));
+
+  assert.ok(chatSrc.includes("activeDragSwipeAllowedRef"));
+  assert.ok(chatSrc.includes("useLayoutEffect"));
+  assert.ok(chatSrc.includes("CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX"));
+  assert.ok(chatSrc.includes("chat-sender-btn"));
+  assert.ok(chatSrc.includes("ScrollEdgeOverlays"));
+  assert.ok(channelTreeSrc.includes("pull_dismiss"));
+  assert.ok(channelTreeSrc.includes("ScrollEdgeOverlays"));
+
+  for (const hostClass of [
+    ".chat-scroll-host",
+    ".channel-list-scroll-host",
+    ".welcome-sidebar-host",
+    ".move-picker-scroll-host",
+    ".prefs-body-host",
+    ".mixer-sidebar-scroll-host",
+    ".mixer-detail-scroll-host",
+    ".golive-body-host",
+  ]) {
+    assert.ok(cssSrc.includes(hostClass), `Missing scroll-edge host CSS for ${hostClass}`);
+  }
+  assert.ok(cssSrc.includes("backdrop-filter: blur(10px)"));
+  assert.ok(cssSrc.includes("prefers-reduced-transparency: reduce"));
+  assert.ok(cssSrc.includes("transition-delay: 80ms"));
+  assert.ok(cssSrc.includes("max-width: 90%"));
+  assert.ok(cssSrc.includes("scrollbar-width: none"));
 });

@@ -25,6 +25,22 @@ export const IMESSAGE_BUBBLE_METRICS = Object.freeze({
   typingDotStaggerSec: 0.16,
   typingDotCycleSec: 0.96,
   scrollToBottomButtonSizePx: 36,
+  hoverTimestampDelayMs: 80,
+  hoverBubbleMaxWidthRatio: 0.9,
+});
+
+export const CHAT_HOVER_TIMESTAMP_DELAY_MS = IMESSAGE_BUBBLE_METRICS.hoverTimestampDelayMs;
+export const CHAT_HOVER_BUBBLE_MAX_WIDTH_RATIO = IMESSAGE_BUBBLE_METRICS.hoverBubbleMaxWidthRatio;
+
+export const SCROLL_EDGE_EPSILON_PX = 2;
+export const SCROLL_EDGE_FADE_SPAN_PX = 36;
+
+export const QUICK_LOOK_METRICS = Object.freeze({
+  minWidthPx: 360,
+  minHeightPx: 280,
+  maxViewportFraction: 0.78,
+  fallbackWidthPx: 640,
+  fallbackHeightPx: 480,
 });
 
 export const IMESSAGE_PHOTO_STACK_METRICS = Object.freeze({
@@ -38,7 +54,11 @@ export const IMESSAGE_PHOTO_STACK_METRICS = Object.freeze({
   ] as const),
   layerScales: Object.freeze([1.0, 0.96, 0.92, 0.88] as const),
   swipeCommitThresholdPx: 48,
-  swipeAxisRatio: 1.4,
+  swipeAxisRatio: 0.9,
+  timestampSwipeAxisRatio: 1.4,
+  wheelFlipThresholdPx: 42,
+  wheelFlipCooldownMs: 260,
+  wheelFlipIdleResetMs: 180,
   stackCornerRadiusPx: 18,
   stackCardMaxWidthPx: 248,
   stackCardMaxHeightPx: 212,
@@ -287,12 +307,120 @@ export function shouldCommitStackSwipe(
   thresholdPx: number = IMESSAGE_PHOTO_STACK_METRICS.swipeCommitThresholdPx,
 ): -1 | 0 | 1 {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 0;
-  if (Math.abs(dx) <= Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio) {
+  if (Math.abs(dx) < Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio) {
     return 0;
   }
   if (dx <= -thresholdPx) return 1;
   if (dx >= thresholdPx) return -1;
   return 0;
+}
+
+/**
+ * Determines whether the Photo Stack drag gesture should engage based on the
+ * unified axis ratio shared with `shouldCommitStackSwipe`.
+ */
+export function shouldEngageStackDrag(dx: number, dy: number, minDistancePx = 6): boolean {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
+  return (
+    Math.abs(dx) > minDistancePx &&
+    Math.abs(dx) >= Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio
+  );
+}
+
+/**
+ * After drag end/cancel, preserve the interaction lock whenever the pointer
+ * remains hovered inside the Photo Stack so outer timeline swipes stay blocked.
+ */
+export function nextStackInteractionLockAfterDragEnd(isPointerHovered: boolean): boolean {
+  return Boolean(isPointerHovered);
+}
+
+export interface WheelFlipAccumulatorState {
+  accumulatedX: number;
+  lastEventAtMs: number;
+  lastFlipAtMs: number;
+}
+
+export const INITIAL_WHEEL_FLIP_STATE: Readonly<WheelFlipAccumulatorState> = Object.freeze({
+  accumulatedX: 0,
+  lastEventAtMs: 0,
+  lastFlipAtMs: -Infinity,
+});
+
+export interface PhotoStackWheelFlipResult {
+  state: WheelFlipAccumulatorState;
+  step: -1 | 0 | 1;
+  consumed: boolean;
+}
+
+/**
+ * Pure horizontal trackpad/wheel card-flip reducer for `.chat-photo-stack`.
+ * Accumulates horizontal-dominant deltas, enforces idle reset & direction reversal
+ * reset, and emits at most 1 card step per cooldown window so a single flick flips
+ * exactly 1 card smoothly.
+ */
+export function reducePhotoStackWheelFlip(
+  state: WheelFlipAccumulatorState,
+  input: {
+    deltaX: number;
+    deltaY: number;
+    nowMs: number;
+    thresholdPx?: number;
+    cooldownMs?: number;
+    idleResetMs?: number;
+  },
+): PhotoStackWheelFlipResult {
+  const { deltaX, deltaY, nowMs } = input;
+  const thresholdPx = input.thresholdPx ?? IMESSAGE_PHOTO_STACK_METRICS.wheelFlipThresholdPx;
+  const cooldownMs = input.cooldownMs ?? IMESSAGE_PHOTO_STACK_METRICS.wheelFlipCooldownMs;
+  const idleResetMs = input.idleResetMs ?? IMESSAGE_PHOTO_STACK_METRICS.wheelFlipIdleResetMs;
+
+  if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY) || !Number.isFinite(nowMs)) {
+    return { state, step: 0, consumed: false };
+  }
+  if (Math.abs(deltaX) <= Math.abs(deltaY) || deltaX === 0) {
+    return { state, step: 0, consumed: false };
+  }
+
+  // Always consume horizontal-dominant wheel events on the stack so the timeline doesn't scroll sideways.
+  if (nowMs - state.lastFlipAtMs < cooldownMs) {
+    return {
+      state: {
+        accumulatedX: 0,
+        lastEventAtMs: nowMs,
+        lastFlipAtMs: state.lastFlipAtMs,
+      },
+      step: 0,
+      consumed: true,
+    };
+  }
+
+  const idleExpired = state.lastEventAtMs > 0 && nowMs - state.lastEventAtMs > idleResetMs;
+  const reversed = state.accumulatedX !== 0 && Math.sign(deltaX) !== Math.sign(state.accumulatedX);
+  const baseAccum = idleExpired || reversed ? 0 : state.accumulatedX;
+  const nextAccum = baseAccum + deltaX;
+
+  if (Math.abs(nextAccum) >= thresholdPx) {
+    return {
+      state: {
+        accumulatedX: 0,
+        lastEventAtMs: nowMs,
+        lastFlipAtMs: nowMs,
+      },
+      step: nextAccum > 0 ? 1 : -1,
+      consumed: true,
+    };
+  }
+
+  return {
+    state: {
+      accumulatedX: nextAccum,
+      lastEventAtMs: nowMs,
+      lastFlipAtMs: state.lastFlipAtMs,
+    },
+    step: 0,
+    consumed: true,
+  };
 }
 
 export function shouldTrackTimestampSwipe(
@@ -303,7 +431,170 @@ export function shouldTrackTimestampSwipe(
 ): boolean {
   if (isStackDragging || isPointerInsideStack) return false;
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
-  return dx < 0 && Math.abs(dx) > Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio;
+  return dx < 0 && Math.abs(dx) > Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.timestampSwipeAxisRatio;
+}
+
+/**
+ * Start-point-latched swipe arbitration deconflicted from Photo Stack drags,
+ * hovered Photo Stacks, and active text selection.
+ */
+export function shouldAllowTimelineSwipeStart(params: {
+  isStackDragging: boolean;
+  isStackInteractionLocked: boolean;
+  startedInPhotoStack: boolean;
+  hasActiveTextSelection: boolean;
+}): boolean {
+  if (params.isStackDragging) return false;
+  if (params.isStackInteractionLocked) return false;
+  if (params.startedInPhotoStack) return false;
+  if (params.hasActiveTextSelection) return false;
+  return true;
+}
+
+/**
+ * Soft scroll-edge blur/fade opacity math (`#549` parity).
+ * Strictly returns `0` at exact top (`scrollTop <= 2`) or bottom
+ * (`scrollHeight - scrollTop - clientHeight <= 2`) and when `hasContent` is false.
+ */
+export function computeScrollEdgeOpacities(metrics: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  hasContent?: boolean;
+  epsilonPx?: number;
+  fadeSpanPx?: number;
+}): { topEdgeOpacity: number; bottomEdgeOpacity: number; hasOverflow: boolean } {
+  if (metrics.hasContent === false) {
+    return { topEdgeOpacity: 0, bottomEdgeOpacity: 0, hasOverflow: false };
+  }
+  const { scrollTop, scrollHeight, clientHeight } = metrics;
+  if (
+    !Number.isFinite(scrollTop) ||
+    !Number.isFinite(scrollHeight) ||
+    !Number.isFinite(clientHeight) ||
+    clientHeight <= 0
+  ) {
+    return { topEdgeOpacity: 0, bottomEdgeOpacity: 0, hasOverflow: false };
+  }
+  const epsilon = metrics.epsilonPx ?? SCROLL_EDGE_EPSILON_PX;
+  const span = Math.max(1, metrics.fadeSpanPx ?? SCROLL_EDGE_FADE_SPAN_PX);
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  if (maxScroll <= epsilon) {
+    return { topEdgeOpacity: 0, bottomEdgeOpacity: 0, hasOverflow: false };
+  }
+
+  const topDist = Math.max(0, scrollTop);
+  const bottomDist = Math.max(0, maxScroll - topDist);
+  const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+  const topEdgeOpacity =
+    topDist <= epsilon ? 0 : round3(Math.min(1, (topDist - epsilon) / span));
+  const bottomEdgeOpacity =
+    bottomDist <= epsilon ? 0 : round3(Math.min(1, (bottomDist - epsilon) / span));
+
+  return {
+    topEdgeOpacity,
+    bottomEdgeOpacity,
+    hasOverflow: true,
+  };
+}
+
+/**
+ * Samples the bottom corner `min(16, width) × min(16, height)` RGBA patch
+ * (matching Apple's `MumboImageCornerColorSampler`) and splits it into top/bottom
+ * halves for vertical single-image bubble tail gradient fill.
+ */
+export function sampleCornerPatchGradient(
+  pixels: ArrayLike<number>,
+  width: number,
+  height: number,
+  options: { isSelf?: boolean; rtl?: boolean } = {},
+): { topColor: string; bottomColor: string } | null {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (pixels.length < w * h * 4) return null;
+
+  const patchW = Math.min(16, w);
+  const patchH = Math.min(16, h);
+  const isSelf = options.isSelf ?? false;
+  const rtl = options.rtl ?? false;
+  const onRightEdge = rtl ? !isSelf : isSelf;
+  const startX = onRightEdge ? w - patchW : 0;
+  const startY = h - patchH;
+  const splitY = Math.max(1, Math.floor(patchH / 2));
+
+  let topR = 0;
+  let topG = 0;
+  let topB = 0;
+  let topCount = 0;
+  let botR = 0;
+  let botG = 0;
+  let botB = 0;
+  let botCount = 0;
+
+  for (let py = 0; py < patchH; py += 1) {
+    const y = startY + py;
+    for (let px = 0; px < patchW; px += 1) {
+      const x = startX + px;
+      const idx = (y * w + x) * 4;
+      const a = pixels[idx + 3] ?? 0;
+      if (a < 16) continue;
+      const r = pixels[idx] ?? 0;
+      const g = pixels[idx + 1] ?? 0;
+      const b = pixels[idx + 2] ?? 0;
+      if (py < splitY) {
+        topR += r;
+        topG += g;
+        topB += b;
+        topCount += 1;
+      } else {
+        botR += r;
+        botG += g;
+        botB += b;
+        botCount += 1;
+      }
+    }
+  }
+
+  if (topCount === 0 && botCount === 0) return null;
+  const top = topCount > 0
+    ? [Math.round(topR / topCount), Math.round(topG / topCount), Math.round(topB / topCount)]
+    : [Math.round(botR / botCount), Math.round(botG / botCount), Math.round(botB / botCount)];
+  const bot = botCount > 0
+    ? [Math.round(botR / botCount), Math.round(botG / botCount), Math.round(botB / botCount)]
+    : top;
+
+  return {
+    topColor: `rgb(${top[0]}, ${top[1]}, ${top[2]})`,
+    bottomColor: `rgb(${bot[0]}, ${bot[1]}, ${bot[2]})`,
+  };
+}
+
+export function clampContextMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1024;
+  const safeVh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 768;
+  const maxLeft = Math.max(margin, safeVw - menuWidth - margin);
+  const maxTop = Math.max(margin, safeVh - menuHeight - margin);
+  return {
+    left: Math.round(Math.max(margin, Math.min(maxLeft, Number.isFinite(x) ? x : margin))),
+    top: Math.round(Math.max(margin, Math.min(maxTop, Number.isFinite(y) ? y : margin))),
+  };
 }
 
 /**
@@ -471,6 +762,58 @@ export interface QuickLookMorphOrigin {
   scale: number;
 }
 
+/**
+ * Computes the proportional Quick Look preview frame bounds clamped to
+ * `[360×280, floor(viewport * 0.78)]`, matching Apple `MacQuickLookPanelController`.
+ * Preserves aspect ratio and never upscales past 1× unless below minimum bounds.
+ */
+export function computeQuickLookFrameSize(
+  naturalWidth: number | null | undefined,
+  naturalHeight: number | null | undefined,
+  viewportWidth: number,
+  viewportHeight: number,
+): { width: number; height: number } {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1280;
+  const safeVh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 800;
+  const maxW = Math.max(1, Math.floor(safeVw * QUICK_LOOK_METRICS.maxViewportFraction));
+  const maxH = Math.max(1, Math.floor(safeVh * QUICK_LOOK_METRICS.maxViewportFraction));
+  const effMinW = Math.min(QUICK_LOOK_METRICS.minWidthPx, maxW);
+  const effMinH = Math.min(QUICK_LOOK_METRICS.minHeightPx, maxH);
+
+  if (
+    typeof naturalWidth !== "number" ||
+    typeof naturalHeight !== "number" ||
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0
+  ) {
+    return {
+      width: Math.max(effMinW, Math.min(QUICK_LOOK_METRICS.fallbackWidthPx, maxW)),
+      height: Math.max(effMinH, Math.min(QUICK_LOOK_METRICS.fallbackHeightPx, maxH)),
+    };
+  }
+
+  const nw = naturalWidth;
+  const nh = naturalHeight;
+  const fitScale = Math.min(1.0, maxW / nw, maxH / nh);
+  let width = Math.round(nw * fitScale);
+  let height = Math.round(nh * fitScale);
+
+  if (width < effMinW || height < effMinH) {
+    const targetUpScale = Math.max(effMinW / nw, effMinH / nh);
+    const maxAllowedScale = Math.min(maxW / nw, maxH / nh);
+    const scale = Math.min(targetUpScale, maxAllowedScale);
+    width = Math.round(nw * scale);
+    height = Math.round(nh * scale);
+  }
+
+  return {
+    width: Math.max(effMinW, Math.min(maxW, width)),
+    height: Math.max(effMinH, Math.min(maxH, height)),
+  };
+}
+
 export function computeQuickLookMorphOrigin(
   sourceRect: RectLike | null | undefined,
   viewport: { width: number; height: number },
@@ -493,8 +836,8 @@ export function computeQuickLookMorphOrigin(
   const vpCenterX = viewport.width / 2;
   const vpCenterY = viewport.height / 2;
   const rawScale = Math.min(
-    sourceRect.width / Math.max(1, viewport.width * 0.72),
-    sourceRect.height / Math.max(1, viewport.height * 0.72),
+    sourceRect.width / Math.max(1, viewport.width * QUICK_LOOK_METRICS.maxViewportFraction),
+    sourceRect.height / Math.max(1, viewport.height * QUICK_LOOK_METRICS.maxViewportFraction),
   );
   const scale = Math.max(0.18, Math.min(0.95, rawScale));
   return {

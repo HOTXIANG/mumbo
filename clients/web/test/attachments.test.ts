@@ -1645,11 +1645,22 @@ test("Controller loads live_video, fails closed on E2EE, transitions 410 to expi
     );
     assert.equal(await controller.joinChannel("root"), true);
 
-    // Load & release live_video URL cleanly.
+    // Load & release live_video URL cleanly (single consumer).
     const liveUrl = await controller.loadLiveVideoUrl(ATT_1);
     assert.equal(liveUrl, "blob:live-1");
     controller.releaseLiveVideoUrl(ATT_1);
     assert.ok(revokedUrls.includes("blob:live-1"));
+
+    // Ref-counted leases: unhover/unmount release MUST NOT revoke while another consumer (e.g. modal) is active.
+    const hoverUrl = await controller.loadLiveVideoUrl(ATT_1);
+    const modalUrl = await controller.loadLiveVideoUrl(ATT_1);
+    assert.equal(hoverUrl, "blob:live-2");
+    assert.equal(modalUrl, "blob:live-2");
+    controller.releaseLiveVideoUrl(ATT_1);
+    assert.equal(revokedUrls.includes("blob:live-2"), false);
+    assert.equal(controller.getCachedAttachmentUrl(ATT_1, "live_video"), "blob:live-2");
+    controller.releaseLiveVideoUrl(ATT_1);
+    assert.ok(revokedUrls.includes("blob:live-2"));
 
     // Load HTTP Range slice (206 Partial Content).
     const slice = await controller.loadLiveVideoRange(ATT_1, "bytes=0-3");
@@ -1679,10 +1690,10 @@ test("Controller loads live_video, fails closed on E2EE, transitions 410 to expi
 
     // Disconnect revokes cached URLs.
     expiredMode = false;
-    const liveUrl2 = await controller.loadLiveVideoUrl(ATT_1);
-    assert.equal(liveUrl2, "blob:live-2");
+    const liveUrl3 = await controller.loadLiveVideoUrl(ATT_1);
+    assert.equal(liveUrl3, "blob:live-3");
     await controller.disconnectServer();
-    assert.ok(revokedUrls.includes("blob:live-2"));
+    assert.ok(revokedUrls.includes("blob:live-3"));
   } finally {
     controller.dispose();
   }

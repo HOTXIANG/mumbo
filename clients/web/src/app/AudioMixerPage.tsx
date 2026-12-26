@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   MIXER_SIDEBAR_BREAKPOINT_PX,
   VOLUME_MAX,
@@ -8,6 +8,7 @@ import {
 } from "./state.ts";
 import type { MixerTrackId, MixerTrackState, WebAppViewState } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
   IconAlert,
   IconChevronLeft,
@@ -59,6 +60,16 @@ export function AudioMixerPage({
   const [wideLayout, setWideLayout] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= MIXER_SIDEBAR_BREAKPOINT_PX : true,
   );
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const detailRef = useRef<HTMLDivElement | null>(null);
+  const { edges: sidebarEdges } = useScrollEdges(sidebarRef, {
+    hasContent: state.mixerTracks.length > 0,
+    deps: [wideLayout, state.mixerTracks.length],
+  });
+  const { edges: detailEdges } = useScrollEdges(detailRef, {
+    hasContent: true,
+    deps: [state.selectedMixerTrackId, wideLayout],
+  });
 
   useEffect(() => {
     const onResize = () => setWideLayout(window.innerWidth >= MIXER_SIDEBAR_BREAKPOINT_PX);
@@ -128,11 +139,13 @@ export function AudioMixerPage({
       )}
 
       <div class={`mixer-body${wideLayout ? " wide" : " compact"}`}>
-        <aside
-          class={wideLayout ? "mixer-track-sidebar" : "mixer-track-strip"}
-          role="tablist"
-          aria-label="Mixer tracks"
-        >
+        <div class={`scroll-edge-host ${wideLayout ? "mixer-sidebar-scroll-host" : "mixer-strip-scroll-host"}`}>
+          <aside
+            ref={sidebarRef}
+            class={wideLayout ? "mixer-track-sidebar" : "mixer-track-strip"}
+            role="tablist"
+            aria-label="Mixer tracks"
+          >
           {state.mixerTracks.map((track) => {
             const isSelected = track.id === selectedTrack.id;
             const trackLevel = computeMixerTrackDisplayLevel(track, rawInputLevel);
@@ -174,9 +187,12 @@ export function AudioMixerPage({
               </button>
             );
           })}
-        </aside>
+          </aside>
+          {wideLayout && <ScrollEdgeOverlays edges={sidebarEdges} />}
+        </div>
 
-        <div class="mixer-detail">
+        <div class="scroll-edge-host mixer-detail-scroll-host">
+          <div ref={detailRef} class="mixer-detail">
           <section class="mixer-card">
             <div class="mixer-card-header">
               <div>
@@ -276,6 +292,8 @@ export function AudioMixerPage({
                 : "Native Web Audio processing bus ready. Local monitor never transmits to the voice channel."}
             </p>
           </section>
+          </div>
+          <ScrollEdgeOverlays edges={detailEdges} />
         </div>
       </div>
 

@@ -41,6 +41,9 @@
   --accent-red: #ff453a;
   --accent-red-light: #d70015;
   --accent-purple: #8e7fff;
+  --self-accent: #0070b8;
+  --unread-badge-bg: #d70015;
+  --unread-badge-shadow: 0 2px 6px rgba(215, 0, 21, 0.34);
 
   /* Light defaults (overridden in dark mode) */
   --bg-canvas: #f2f2f7;
@@ -170,6 +173,9 @@
     --status-red: var(--accent-red);
     --hangup-icon-color: #ff453a;
     --talking-name-color: var(--accent-green);
+    --self-accent: #64d2ff;
+    --unread-badge-bg: #d93025;
+    --unread-badge-shadow: 0 2px 6px rgba(217, 48, 37, 0.42);
 
     --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     --bubble-self-tail-color: #0570f5;
@@ -259,6 +265,9 @@
   --status-red: var(--accent-red);
   --hangup-icon-color: #ff453a;
   --talking-name-color: var(--accent-green);
+  --self-accent: #64d2ff;
+  --unread-badge-bg: #d93025;
+  --unread-badge-shadow: 0 2px 6px rgba(217, 48, 37, 0.42);
 
   --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
   --bubble-self-tail-color: #0570f5;
@@ -316,6 +325,9 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
+  --self-accent: #0070b8;
+  --unread-badge-bg: #d70015;
+  --unread-badge-shadow: 0 2px 6px rgba(215, 0, 21, 0.34);
 }
 
 *,
@@ -664,18 +676,20 @@ textarea:focus-visible {
 .toolbar-pill-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--radius-capsule);
+  gap: 0;
+  padding: 0;
+  height: 36px;
+  border-radius: 18px;
   background: var(--glass-clear-bg);
   box-shadow: var(--glass-shadow-subtle);
+  overflow: hidden;
 }
 
 .toolbar-icon-btn {
-  width: var(--toolbar-btn-w);
-  height: var(--toolbar-btn-h);
+  width: 36px;
+  height: 36px;
   border: none;
-  border-radius: var(--radius-capsule);
+  border-radius: 18px;
   background: transparent;
   cursor: pointer;
   display: inline-flex;
@@ -839,6 +853,14 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: var(--row-gap);
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.channel-list::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .channel-row {
@@ -1407,8 +1429,26 @@ textarea:focus-visible {
   color: var(--text-primary);
 }
 
+.chat-sender-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.chat-sender-btn:hover {
+  background: var(--glass-bg-elevated);
+}
+
+.chat-sender-btn:focus-visible {
+  outline: 2px solid var(--self-accent);
+  outline-offset: 2px;
+}
+
 .chat-group.self .chat-sender-name {
-  color: var(--accent-blue);
+  color: var(--self-accent);
 }
 
 .chat-sender.friend .chat-sender-name {
@@ -1434,6 +1474,10 @@ textarea:focus-visible {
   line-height: 1.42;
   white-space: pre-wrap;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  max-width: 100%;
+  transition: max-width 0.16s ease 80ms;
   -webkit-backdrop-filter: var(--chat-glass-blur);
   backdrop-filter: var(--chat-glass-blur);
 }
@@ -3454,8 +3498,10 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  max-width: 100%;
-  max-height: 100%;
+  min-width: min(360px, 78vw);
+  min-height: min(280px, 78vh);
+  max-width: 78vw;
+  max-height: 78vh;
   cursor: zoom-in;
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
@@ -4807,7 +4853,7 @@ textarea:focus-visible {
   stroke-width: 1;
 }
 
-/* Hover / focus / swipe per-message timestamp reveal */
+/* Hover / focus / swipe per-message timestamp reveal (80ms dwell, 90% max bubble cap) */
 .chat-hover-time {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -4816,17 +4862,27 @@ textarea:focus-visible {
   color: var(--text-tertiary);
   white-space: nowrap;
   opacity: 0;
-  transition: opacity 0.16s ease;
+  transition: opacity 0.16s ease 0ms;
   pointer-events: none;
   user-select: none;
   flex-shrink: 0;
   margin-bottom: 3px;
 }
 
+.chat-item:hover .chat-bubble,
+.chat-item:focus-within .chat-bubble {
+  max-width: 90%;
+}
+
 .chat-item:hover .chat-hover-time,
-.chat-item:focus-within .chat-hover-time,
+.chat-item:focus-within .chat-hover-time {
+  opacity: 1;
+  transition-delay: 80ms;
+}
+
 .chat-scroll.revealing-timestamps .chat-hover-time {
   opacity: 1;
+  transition-delay: 0ms;
 }
 
 .chat-meta.self {
@@ -4956,7 +5012,7 @@ textarea:focus-visible {
   height: 18px;
   padding: 0 5px;
   border-radius: var(--radius-capsule);
-  background: var(--accent-blue);
+  background: var(--unread-badge-bg);
   color: #ffffff;
   font-size: 10px;
   font-weight: 700;
@@ -4964,15 +5020,44 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 6px rgba(0, 122, 255, 0.36);
+  box-shadow: var(--unread-badge-shadow);
 }
 
 /* Frameless Single Photo & Fanned Photo Stack / Grid */
+.chat-single-photo {
+  position: relative;
+  display: inline-flex;
+}
+
 .chat-single-photo .chat-attachment-card {
   border: 0.75px solid var(--photo-inner-stroke);
   background: transparent;
   box-shadow: var(--chat-attachment-shadow);
   border-radius: 16px;
+}
+
+.chat-single-photo.has-tail .chat-attachment-card {
+  overflow: visible;
+}
+
+.chat-single-photo.has-tail .chat-attachment-open-btn {
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.chat-single-photo-tail-fill {
+  fill: var(--chat-attachment-bg);
+}
+
+.chat-single-photo-tail-stroke {
+  stroke: var(--photo-inner-stroke);
+  stroke-width: 0.75;
+}
+
+.chat-photo-context-menu {
+  position: fixed;
+  z-index: 65;
+  min-width: 176px;
 }
 
 .chat-photo-stack-wrap {
@@ -5468,7 +5553,7 @@ textarea:focus-visible {
   height: 18px;
   padding: 0 5px;
   border-radius: var(--radius-capsule);
-  background: var(--accent-blue-hover);
+  background: var(--unread-badge-bg);
   color: #ffffff;
   font-size: 10.5px;
   font-weight: 700;
@@ -5476,6 +5561,7 @@ textarea:focus-visible {
   text-align: center;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+  box-shadow: var(--unread-badge-shadow);
 }
 
 .chat-delivery-read {
@@ -6854,7 +6940,156 @@ textarea:focus-visible {
   }
 
   .apple-switch-track,
-  .apple-switch-thumb {
+  .apple-switch-thumb,
+  .scroll-edge-overlay,
+  .chat-bubble,
+  .chat-hover-time {
     transition: none !important;
+  }
+}
+
+/* ==========================================================================
+   Soft Scroll-Edge Blur / Fade Overlays (#549 / #617 Parity)
+   Dynamic scroll-position-gated backdrop-filter + gradient mask overlays.
+   Opacity is strictly 0 at exact top/bottom edge and hidden when empty.
+   ========================================================================== */
+
+.scroll-edge-host {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+}
+
+.scroll-edge-overlay {
+  position: absolute;
+  inset-inline: 0;
+  height: var(--scroll-edge-h, 28px);
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0;
+  transition: opacity 0.16s ease-out;
+  will-change: opacity;
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+  backdrop-filter: blur(10px) saturate(140%);
+}
+
+.scroll-edge-overlay.top {
+  top: 0;
+  background: linear-gradient(
+    to bottom,
+    var(--scroll-edge-tint, var(--bg-pane)) 0%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 48%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 48%,
+    transparent 100%
+  );
+}
+
+.scroll-edge-overlay.bottom {
+  bottom: 0;
+  background: linear-gradient(
+    to top,
+    var(--scroll-edge-tint, var(--bg-pane)) 0%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to top,
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 48%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to top,
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 48%,
+    transparent 100%
+  );
+}
+
+.chat-scroll-host {
+  --scroll-edge-tint: var(--bg-chat);
+}
+
+.channel-list-scroll-host {
+  --scroll-edge-tint: var(--bg-pane);
+}
+
+.welcome-sidebar-host {
+  --scroll-edge-tint: var(--glass-bg);
+  overflow: hidden;
+}
+
+.welcome-sidebar-host > .welcome-sidebar {
+  flex: 1;
+  min-height: 0;
+}
+
+.move-picker-scroll-host {
+  --scroll-edge-tint: var(--bg-chat);
+  flex: 0 1 auto;
+  max-height: 280px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-glass);
+  overflow: hidden;
+}
+
+.move-picker-scroll-host > .move-picker-list {
+  border: none;
+  border-radius: 0;
+  flex: 1;
+}
+
+.prefs-body-host {
+  --scroll-edge-tint: var(--glass-bg-elevated);
+}
+
+.mixer-sidebar-scroll-host {
+  --scroll-edge-tint: var(--bg-pane);
+  flex: 0 0 228px;
+  width: 228px;
+}
+
+.mixer-sidebar-scroll-host > .mixer-track-sidebar {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+.mixer-strip-scroll-host {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
+.mixer-detail-scroll-host {
+  --scroll-edge-tint: var(--bg-canvas);
+}
+
+.golive-body-host {
+  --scroll-edge-tint: var(--glass-bg-elevated);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .scroll-edge-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .scroll-edge-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }

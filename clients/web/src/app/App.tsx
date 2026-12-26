@@ -498,6 +498,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
             <button
               type="button"
+              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
+              onClick={() => void controller.toggleDeafened()}
+              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
+              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
+              aria-pressed={state.isDeafened}
+            >
+              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
+            </button>
+
+            <button
+              type="button"
               class={`toolbar-icon-btn${
                 state.isDeafened ? " state-deafened" : state.isMuted ? " state-muted" : ""
               }`}
@@ -507,17 +518,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               aria-pressed={state.isMuted}
             >
               {state.isMuted || state.isDeafened ? <IconMicOff /> : <IconMic />}
-            </button>
-
-            <button
-              type="button"
-              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
-              onClick={() => void controller.toggleDeafened()}
-              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
-              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
-              aria-pressed={state.isDeafened}
-            >
-              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
             </button>
 
             {inVoice && (

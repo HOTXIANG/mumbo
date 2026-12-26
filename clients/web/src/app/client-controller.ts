@@ -210,6 +210,7 @@ export class MumboWebClientController {
   >();
   private readonly canceledPendingIds = new Set<string>();
   private readonly inflightAttachmentLoads = new Map<string, Promise<string | null>>();
+  private readonly liveVideoConsumerCounts = new Map<string, number>();
   private readonly prefetchedDimensionsById = new Map<string, { width: number; height: number }>();
   private readonly userAvatarCache = new Map<
     string,
@@ -2342,6 +2343,14 @@ export class MumboWebClientController {
    */
   markAttachmentExpired(attachmentId: string): void {
     if (!isValidAttachmentId(attachmentId)) return;
+    this.liveVideoConsumerCounts.delete(
+      buildAttachmentCacheKey({
+        serverUrl: this.state.serverUrl,
+        identity: this.state.identity,
+        attachmentId,
+        variant: "live_video",
+      }),
+    );
     this.attachmentCache.deleteAllVariants(this.state.serverUrl, this.state.identity, attachmentId);
     this.prefetchedDimensionsById.delete(attachmentId);
     this.originalDownloadQueue.markExpired(attachmentId);
@@ -2375,7 +2384,30 @@ export class MumboWebClientController {
     if (this.disposed || !isValidAttachmentId(attachmentId)) return null;
     if (this.state.originalDownloadStatesById[attachmentId]?.status === "expired") return null;
     if (this.isLiveVideoBlockedByE2EE(attachmentId)) return null;
-    return this.loadAttachmentPreviewUrl(attachmentId, "live_video", options);
+    const cacheKey = buildAttachmentCacheKey({
+      serverUrl: this.state.serverUrl,
+      identity: this.state.identity,
+      attachmentId,
+      variant: "live_video",
+    });
+    const expectedEpoch = this.attachmentEpoch;
+    this.liveVideoConsumerCounts.set(cacheKey, (this.liveVideoConsumerCounts.get(cacheKey) ?? 0) + 1);
+    const url = await this.loadAttachmentPreviewUrl(attachmentId, "live_video", options);
+    if (!url) {
+      if (this.attachmentEpoch === expectedEpoch) {
+        const nextCount = (this.liveVideoConsumerCounts.get(cacheKey) ?? 1) - 1;
+        if (nextCount <= 0) {
+          this.liveVideoConsumerCounts.delete(cacheKey);
+        } else {
+          this.liveVideoConsumerCounts.set(cacheKey, nextCount);
+        }
+      }
+      return null;
+    }
+    if (this.attachmentEpoch !== expectedEpoch) {
+      return null;
+    }
+    return url;
   }
 
   /**
@@ -2446,16 +2478,28 @@ export class MumboWebClientController {
   }
 
   /**
-   * Deterministically evicts and revokes the cached `live_video` object URL for an attachment.
+   * Releases one consumer lease on the cached `live_video` object URL for an attachment.
+   * Only evicts and revokes the underlying `blob:` URL once the final active consumer releases it.
    */
   releaseLiveVideoUrl(attachmentId: string): void {
     if (!isValidAttachmentId(attachmentId)) return;
-    this.attachmentCache.delete({
+    const scope = {
       serverUrl: this.state.serverUrl,
       identity: this.state.identity,
       attachmentId,
-      variant: "live_video",
-    });
+      variant: "live_video" as const,
+    };
+    const cacheKey = buildAttachmentCacheKey(scope);
+    const current = this.liveVideoConsumerCounts.get(cacheKey);
+    if (current === undefined || current <= 0) {
+      return;
+    }
+    if (current > 1) {
+      this.liveVideoConsumerCounts.set(cacheKey, current - 1);
+      return;
+    }
+    this.liveVideoConsumerCounts.delete(cacheKey);
+    this.attachmentCache.delete(scope);
   }
 
   async downloadAttachmentFile(
@@ -2550,6 +2594,7 @@ export class MumboWebClientController {
     this.attachmentEpoch += 1;
     this.originalDownloadQueue.clearForChannelSwitch();
     this.inflightAttachmentLoads.clear();
+    this.liveVideoConsumerCounts.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
     this.patch({
@@ -5043,6 +5088,7 @@ export class MumboWebClientController {
       this.originalDownloadQueue.clearForChannelSwitch();
     }
     this.inflightAttachmentLoads.clear();
+    this.liveVideoConsumerCounts.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
     if (clearMetadata) {

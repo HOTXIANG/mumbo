@@ -1,4 +1,4 @@
-import { useEffect } from "preact/hooks";
+import { useEffect, useRef } from "preact/hooks";
 import {
   SUPPORTED_BITRATE_TIERS_BPS,
   clampBitrateBps,
@@ -21,6 +21,7 @@ import {
 } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
 import { LoopbackPanel } from "./LoopbackPanel.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
   IconAlert,
   IconClose,
@@ -99,6 +100,12 @@ export function PreferencesModal({
   onOpenMixer,
   onClose,
 }: PreferencesModalProps) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const { edges: bodyEdges } = useScrollEdges(bodyRef, {
+    hasContent: true,
+    deps: [state.preferencesTab],
+  });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -186,7 +193,8 @@ export function PreferencesModal({
           </button>
         </header>
 
-        <div class="prefs-body">
+        <div class="scroll-edge-host prefs-body-host">
+          <div ref={bodyRef} class="prefs-body">
           {state.preferencesTab === "general" ? (
             <div class="prefs-section-stack" role="tabpanel" aria-label="General preferences">
               <section class="prefs-card">
@@ -613,6 +621,8 @@ export function PreferencesModal({
               </section>
             </div>
           )}
+          </div>
+          <ScrollEdgeOverlays edges={bodyEdges} />
         </div>
       </div>
     </div>

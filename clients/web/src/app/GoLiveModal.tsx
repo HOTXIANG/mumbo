@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { LiveStreamPreset, ScreenSharePreset } from "../index.ts";
 import {
   DEFAULT_MAX_CONCURRENT_STREAMS,
@@ -20,6 +20,7 @@ import {
   IconShieldCheck,
   IconStop,
 } from "./Icons.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 
 interface GoLiveModalProps {
   state: WebAppViewState;
@@ -83,6 +84,11 @@ export function GoLiveModal({
   const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[channelId]).length;
   const session = state.ephemeralWhipSession;
   const allowScreenShare = channel?.allow_screen_share !== false;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const { edges: bodyEdges } = useScrollEdges(bodyRef, {
+    hasContent: true,
+    deps: [state.goLiveTab, session?.ingressId],
+  });
 
   // Always wipe transient UI secrets on unmount.
   useEffect(() => {
@@ -241,7 +247,8 @@ export function GoLiveModal({
           </button>
         </div>
 
-        <div class="golive-body">
+        <div class="scroll-edge-host golive-body-host">
+          <div ref={bodyRef} class="golive-body">
           {state.goLiveTab === "screen_share" ? (
             <div class="golive-panel" role="tabpanel" aria-label="Quick Share">
               <div class="golive-e2ee-ok-banner">
@@ -533,6 +540,8 @@ export function GoLiveModal({
               </div>
             </div>
           )}
+          </div>
+          <ScrollEdgeOverlays edges={bodyEdges} />
         </div>
 
         <footer class="golive-footer">

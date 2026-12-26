@@ -3,7 +3,10 @@ import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
   DIRECT_MESSAGE_UI_STYLE,
   INITIAL_SIDEBAR_SEARCH_STATE,
+  SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX,
   SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
+  SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS,
+  SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
   canMoveParticipant,
@@ -26,6 +29,7 @@ import {
   shouldBlurOnBlankAreaClick,
 } from "./imessage.ts";
 import { ReaderAvatar } from "./ReadReceiptComponents.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
   IconBan,
   IconBroadcast,
@@ -211,22 +215,43 @@ export function ChannelTreePane({
       wheelPullAccumRef.current = 0;
       return;
     }
-    if (e.deltaY < 0) {
-      wheelPullAccumRef.current += Math.abs(e.deltaY);
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (e.deltaY === 0) return;
+
+    const resetTimer = () => {
       if (wheelPullResetTimerRef.current !== null) {
         clearTimeout(wheelPullResetTimerRef.current);
       }
       wheelPullResetTimerRef.current = setTimeout(() => {
         wheelPullAccumRef.current = 0;
         wheelPullResetTimerRef.current = null;
-      }, 450);
-      if (wheelPullAccumRef.current >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
-        const offset = wheelPullAccumRef.current;
+      }, SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS);
+    };
+
+    if (e.deltaY < 0) {
+      // Direction reversal resets accumulator before accumulating pull-down reveal.
+      if (wheelPullAccumRef.current < 0) wheelPullAccumRef.current = 0;
+      wheelPullAccumRef.current += Math.abs(e.deltaY);
+      resetTimer();
+      if (wheelPullAccumRef.current >= SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX) {
+        const offset = Math.max(wheelPullAccumRef.current, SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX);
         wheelPullAccumRef.current = 0;
-        setSearchState((prev) => reduceSidebarSearchState(prev, { type: "pull", offsetPx: offset }));
+        setSearchState((prev) =>
+          reduceSidebarSearchState(prev, { type: "pull", offsetPx: offset, nowMs }),
+        );
       }
     } else if (e.deltaY > 0) {
-      wheelPullAccumRef.current = 0;
+      // Pull-up-to-hide when search bar is revealed and query is empty.
+      if (wheelPullAccumRef.current > 0) wheelPullAccumRef.current = 0;
+      wheelPullAccumRef.current -= Math.abs(e.deltaY);
+      resetTimer();
+      if (Math.abs(wheelPullAccumRef.current) >= SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
+        const offset = wheelPullAccumRef.current;
+        wheelPullAccumRef.current = 0;
+        setSearchState((prev) =>
+          reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: offset, nowMs }),
+        );
+      }
     }
   };
 
@@ -247,9 +272,17 @@ export function ChannelTreePane({
       return;
     }
     const deltaY = e.touches[0].clientY - touchStartYRef.current;
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (deltaY >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
       touchStartYRef.current = null;
-      setSearchState((prev) => reduceSidebarSearchState(prev, { type: "pull", offsetPx: deltaY }));
+      setSearchState((prev) =>
+        reduceSidebarSearchState(prev, { type: "pull", offsetPx: deltaY, nowMs }),
+      );
+    } else if (deltaY <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
+      touchStartYRef.current = null;
+      setSearchState((prev) =>
+        reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: deltaY, nowMs }),
+      );
     }
   };
 
@@ -306,6 +339,10 @@ export function ChannelTreePane({
   const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
   const totalDmUnread = sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer);
   const totalDmUnreadBadge = formatUnreadBadgeCount(totalDmUnread);
+  const { edges: channelListEdges } = useScrollEdges(channelListRef, {
+    hasContent: tree.length > 0 || state.directConversations.length > 0,
+    deps: [tree.length, state.participants.length, state.directConversations.length, state.directSectionCollapsed, state.collapsedChannelIds.length],
+  });
 
   // Build searchable candidate list for "+ New Direct Message" picker (excluding self).
   const pickerUsers = (() => {
@@ -737,17 +774,18 @@ export function ChannelTreePane({
         </div>
       </div>
 
-      <div
-        ref={channelListRef}
-        class="channel-list"
-        role="tree"
-        aria-label="Channel tree"
-        onWheel={handleWheelReveal}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
-      >
+      <div class="scroll-edge-host channel-list-scroll-host">
+        <div
+          ref={channelListRef}
+          class="channel-list"
+          role="tree"
+          aria-label="Channel tree"
+          onWheel={handleWheelReveal}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
+        >
         {tree.length === 0 ? (
           <div class="chat-empty">
             <p>{hasQuery ? "No matching channels." : "No channels available."}</p>
@@ -901,6 +939,8 @@ export function ChannelTreePane({
             </div>
           )}
         </section>
+        </div>
+        <ScrollEdgeOverlays edges={channelListEdges} />
       </div>
 
       {dmPickerOpen && (
