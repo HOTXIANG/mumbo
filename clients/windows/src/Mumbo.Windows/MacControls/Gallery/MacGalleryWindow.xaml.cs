@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Color = global::Windows.UI.Color;
@@ -33,6 +32,7 @@ public sealed partial class MacGalleryWindow : Window
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(DragStrip);
+        AppWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Tall;
 
         _scale = double.TryParse(Environment.GetEnvironmentVariable("MUMBO_GALLERY_SCALE"), NumberStyles.Float, CultureInfo.InvariantCulture, out double scale)
             ? Math.Clamp(scale, 0.5, 4)
@@ -48,7 +48,6 @@ public sealed partial class MacGalleryWindow : Window
         double pixels = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0 * _scale;
         AppWindow.ResizeClient(new global::Windows.Graphics.SizeInt32((int)(SceneWidth * pixels), (int)(SceneHeight * pixels)));
 
-        AddThemeButton();
         FillSidebar();
         FillTimeline();
 
@@ -73,26 +72,8 @@ public sealed partial class MacGalleryWindow : Window
         };
     }
 
-    private void AddThemeButton()
-    {
-        var sun = new MacIcon { Data = (string)Application.Current.Resources["MacIconSun"], Width = 16, Height = 16 };
-        var button = new Button
-        {
-            Style = (Style)Application.Current.Resources["MacPlainButtonStyle"],
-            Width = 32,
-            Height = 32,
-            Margin = new Thickness(0, 8, 150, 0),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Top,
-            Content = sun,
-        };
-        AutomationProperties.SetName(button, "Switch between light and dark");
-        ToolTipService.SetToolTip(button, "浅色 / 深色");
-        button.Click += (_, _) =>
-            Host.RequestedTheme = Host.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
-        Grid.SetColumn(button, 2);
-        Scene.Children.Add(button);
-    }
+    private void ThemeButton_Click(object sender, RoutedEventArgs e) =>
+        Host.RequestedTheme = Host.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
 
     private void FillSidebar()
     {

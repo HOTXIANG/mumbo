@@ -21,15 +21,17 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $Exe = (Resolve-Path $Exe).Path
 
-# A larger desktop leaves room for the window at 2x.
-foreach ($size in @(@(2560, 1600), @(2560, 1440), @(1920, 1440), @(1920, 1200), @(1920, 1080))) {
-    try { Set-DisplayResolution -Width $size[0] -Height $size[1] -Force; break } catch { Write-Host "No $($size -join 'x'): $_" }
+# A larger desktop leaves room for the window at 2x. Unsupported sizes only print a message, so check each one.
+foreach ($size in @(@(2560, 1600), @(2560, 1440), @(1920, 1440), @(1920, 1200), @(1920, 1080), @(1600, 1200))) {
+    try { Set-DisplayResolution -Width $size[0] -Height $size[1] -Force | Out-Null } catch { Write-Host "No $($size -join 'x'): $_" }
+    Start-Sleep 1
+    if ((Get-CimInstance Win32_VideoController | Select-Object -First 1).CurrentHorizontalResolution -eq $size[0]) { break }
 }
 Start-Sleep 2
 $screen = Get-CimInstance Win32_VideoController | Select-Object -First 1 CurrentHorizontalResolution, CurrentVerticalResolution
 Write-Host "Desktop: $screen"
 $scale = if ($screen.CurrentHorizontalResolution -ge 1840 -and $screen.CurrentVerticalResolution -ge 1400) { '2' }
-         elseif ($screen.CurrentVerticalResolution -ge 1060) { '1.5' } else { '1' }
+         elseif ($screen.CurrentVerticalResolution -ge 1060) { '1.4' } else { '1' }
 
 $states = @(
     @{ Name = 'light'; Theme = 'light'; Draft = '' },

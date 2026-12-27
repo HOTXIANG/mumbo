@@ -38,6 +38,18 @@
                 <mac:MacIcon Data="{StaticResource MacIconHash}" Width="15" Height="15" Foreground="{ThemeResource MacSecondaryLabelBrush}" VerticalAlignment="Center" />
                 <TextBlock x:Name="ChannelTitle" Style="{StaticResource MacBodyTextStyle}" FontWeight="SemiBold" VerticalAlignment="Center" />
             </StackPanel>
+            <Button Grid.Column="2"
+                    Style="{StaticResource MacPlainButtonStyle}"
+                    Width="32"
+                    Height="32"
+                    Margin="0,8,150,0"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Click="ThemeButton_Click"
+                    AutomationProperties.Name="Switch between light and dark"
+                    ToolTipService.ToolTip="浅色 / 深色">
+                <mac:MacIcon Data="{StaticResource MacIconSun}" Width="16" Height="16" Foreground="{ThemeResource MacLabelBrush}" />
+            </Button>
         </Grid>
     </Grid>
 </Window>
