@@ -37,6 +37,30 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null,
     [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null);
 
+/// <summary>Channel lock classification matching Apple <c>MumboChannelLockState</c>.</summary>
+public enum ChannelLockState
+{
+    Open = 0,
+    PasswordProtected = 1,
+    Restricted = 2,
+}
+
+/// <summary>
+/// Pure sidebar display and interaction classification derived from ACL state and tree structure.
+/// Matches Apple <c>MumboChannelPresentationKind</c>; requires no separate server-side category entity.
+/// </summary>
+public enum ChannelPresentationKind
+{
+    /// <summary>Enterable channel without a password (<see cref="ChannelLockState.Open"/>).</summary>
+    Channel = 0,
+    /// <summary>Enterable channel requiring a password (<see cref="ChannelLockState.PasswordProtected"/>).</summary>
+    PasswordChannel = 1,
+    /// <summary>Non-enterable parent node (<see cref="ChannelLockState.Restricted"/> with children), styled as a category/folder.</summary>
+    CategoryFolder = 2,
+    /// <summary>Non-enterable leaf node (<see cref="ChannelLockState.Restricted"/> without children), styled as restricted.</summary>
+    RestrictedChannel = 3,
+}
+
 /// <summary>Channel model matching protocol/openapi.yaml and core/mumbo-core.</summary>
 public sealed record Channel(
     [property: JsonPropertyName("id")] string Id,
@@ -53,7 +77,38 @@ public sealed record Channel(
     [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
     [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
-    [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null);
+    [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null,
+    [property: JsonPropertyName("has_password")] bool? HasPassword = null)
+{
+    /// <summary>Whether this channel requires a password to join.</summary>
+    [JsonIgnore]
+    public bool IsPasswordProtected => HasPassword == true;
+
+    /// <summary>
+    /// Evaluated lock classification matching Apple <c>MumboChannel.lockState</c>.
+    /// Missing permissions (<see langword="null"/>) stay enterable to prevent false lockouts,
+    /// and <see cref="ChannelLockState.Restricted"/> takes precedence over password protection.
+    /// </summary>
+    [JsonIgnore]
+    public ChannelLockState LockState =>
+        MyPermissions?.Enter == false
+            ? ChannelLockState.Restricted
+            : (IsPasswordProtected ? ChannelLockState.PasswordProtected : ChannelLockState.Open);
+
+    /// <summary>Whether the caller is allowed to enter this channel based on evaluated ACL permissions.</summary>
+    [JsonIgnore]
+    public bool IsEnterable => LockState != ChannelLockState.Restricted;
+
+    /// <summary>Pure sidebar display classification derived from <see cref="LockState"/> and child presence.</summary>
+    public ChannelPresentationKind GetPresentationKind(bool hasChildren) => LockState switch
+    {
+        ChannelLockState.Restricted => hasChildren
+            ? ChannelPresentationKind.CategoryFolder
+            : ChannelPresentationKind.RestrictedChannel,
+        ChannelLockState.PasswordProtected => ChannelPresentationKind.PasswordChannel,
+        _ => ChannelPresentationKind.Channel,
+    };
+}
 
 /// <summary>Effective ACL permissions for the caller on a channel (matching protocol/openapi.yaml).</summary>
 public sealed record EffectivePermissions(
@@ -170,7 +225,16 @@ public sealed record ApiErrorEnvelope(
 /// <summary>Recursive channel tree node returned by mumbo_core_build_channel_tree_json.</summary>
 public sealed record ChannelNode(
     [property: JsonPropertyName("channel")] Channel Channel,
-    [property: JsonPropertyName("children")] IReadOnlyList<ChannelNode> Children);
+    [property: JsonPropertyName("children")] IReadOnlyList<ChannelNode> Children)
+{
+    /// <summary>Pure sidebar display classification derived from <see cref="Channel.LockState"/> and child presence.</summary>
+    [JsonIgnore]
+    public ChannelPresentationKind PresentationKind => Channel.GetPresentationKind(Children.Count > 0);
+
+    /// <summary>Whether the caller can enter this node directly.</summary>
+    [JsonIgnore]
+    public bool IsEnterable => Channel.IsEnterable;
+}
 
 /// <summary>Flattened channel entry paired with its tree depth (0 for root-level nodes).</summary>
 public sealed record FlatChannelEntry(
