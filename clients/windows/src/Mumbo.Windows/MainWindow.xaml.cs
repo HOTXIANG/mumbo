@@ -49,6 +49,8 @@ public sealed partial class MainWindow : Window
 
     private AudioPluginRackState _audioRackState;
     private AudioAppearancePreferences _appearancePrefs;
+    private readonly ServerLatencyBoard _serverLatency = new();
+    private bool _welcomePingsFresh;
 
     private PreferencesWindow? _preferencesWindow;
     private AudioMixerWindow? _audioMixerWindow;
@@ -214,6 +216,7 @@ public sealed partial class MainWindow : Window
     {
         ServerBookmark bookmark = _session.Bookmarks.FirstOrDefault() ?? ServerBookmark.CreateDefault();
         WelcomeView.SetQuickConnectDefaults(bookmark.BaseUrl, bookmark.DisplayName);
+        WelcomeView.SetMicrophoneCalibrated(_appearancePrefs.VadOnboardingCompleted);
         SyncWelcomeServers();
     }
 
@@ -222,6 +225,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.ConnectServerRequested += WelcomeView_ConnectServerRequested;
         WelcomeView.QuickConnectRequested += WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested += WelcomeView_AddFavouriteRequested;
+        WelcomeView.RefreshPingRequested += WelcomeView_RefreshPingRequested;
         WelcomeView.EditFavouriteRequested += WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested += WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested += WelcomeView_DeleteRecentRequested;
@@ -318,6 +322,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.ConnectServerRequested -= WelcomeView_ConnectServerRequested;
         WelcomeView.QuickConnectRequested -= WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested -= WelcomeView_AddFavouriteRequested;
+        WelcomeView.RefreshPingRequested -= WelcomeView_RefreshPingRequested;
         WelcomeView.EditFavouriteRequested -= WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested -= WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested -= WelcomeView_DeleteRecentRequested;
@@ -863,6 +868,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            _welcomePingsFresh = false;
             string? inboxScopeKey = _session.GetDirectInboxScopeKey();
             if (!string.IsNullOrEmpty(inboxScopeKey))
             {
@@ -1667,18 +1673,34 @@ public sealed partial class MainWindow : Window
     private void SyncWelcomeServers()
     {
         var items = _session.Bookmarks
-            .Select(b => new WelcomeServerItem(
-                Bookmark: b,
-                LatencyMs: _session.ActiveBookmark is not null
-                    && string.Equals(_session.ActiveBookmark.Id, b.Id, StringComparison.Ordinal)
-                    ? _session.LatencyMs
-                    : null))
+            .Select(b => (Bookmark: b, Ping: _serverLatency.GetResult(b)))
+            .Select(x => new WelcomeServerItem(
+                Bookmark: x.Bookmark,
+                LatencyMs: x.Ping?.RttMs,
+                PingFailed: x.Ping?.Failed == true))
             .ToList();
 
         WelcomeView.SetFavouriteServers(items);
 
         WelcomeView.SetRecentServers(_recentStore.Load());
+
+        // Measure once per visit to Welcome; later calls only probe servers that were added or moved.
+        bool refresh = !_welcomePingsFresh;
+        _welcomePingsFresh = true;
+        ProbeWelcomeServers(refresh);
     }
+
+    private void ProbeWelcomeServers(bool refresh) =>
+        _ = _serverLatency.ProbeAsync(_session.Bookmarks, refresh, (bookmark, result) =>
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_isClosed)
+                {
+                    WelcomeView.UpdateServerPing(bookmark.Id, result.RttMs, result.Failed);
+                }
+            }));
+
+    private void WelcomeView_RefreshPingRequested(object? sender, EventArgs e) => ProbeWelcomeServers(refresh: true);
 
     private void SyncToastBanner()
     {
@@ -3305,7 +3327,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _appearancePrefs = AudioAppearancePreferences.CreateDefault();
+        // The microphone calibration itself is kept, so the setup hint must not come back.
+        _appearancePrefs = AudioAppearancePreferences.CreateDefault() with
+        {
+            VadOnboardingCompleted = _appearancePrefs.VadOnboardingCompleted,
+        };
         _audioRackState = AudioPluginRackState.CreateDefault();
 
         try
@@ -3782,6 +3808,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void MarkVadOnboardingCompleted()
+    {
+        if (_appearancePrefs.VadOnboardingCompleted)
+        {
+            return;
+        }
+
+        _appearancePrefs = _appearancePrefs with { VadOnboardingCompleted = true };
+        WelcomeView.SetMicrophoneCalibrated(true);
+        _preferencesWindow?.View.SetAppearancePreferences(_appearancePrefs);
+        _audioRackStore.SaveAppearance(_appearancePrefs);
+    }
+
     private async Task ShowVadOnboardingDialogAsync()
     {
         if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
@@ -3812,6 +3851,7 @@ public sealed partial class MainWindow : Window
             {
                 _session.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold);
                 _preferencesWindow?.View.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold, dialog.SilenceHoldMs);
+                MarkVadOnboardingCompleted();
                 ToastBanner.Show(ToastKind.Success, "Microphone calibrated", "Updated VAD thresholds.");
             }
         }

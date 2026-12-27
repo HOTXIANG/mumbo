@@ -28,7 +28,8 @@ public sealed record WelcomeServerItem(
     long? LatencyMs = null,
     int? UserCount = null,
     int? MaxUsers = null,
-    string? DefaultChannel = null);
+    string? DefaultChannel = null,
+    bool PingFailed = false);
 
 /// <summary>
 /// Apple/NeoMumble-inspired Welcome screen replicating <c>WelcomeView.swift</c> and
@@ -65,6 +66,7 @@ public sealed partial class WelcomeView : UserControl
 
     private readonly List<WelcomeServerItem> _favourites = [];
     private readonly List<WelcomeServerItem> _recents = [];
+    private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _pingVisuals = new(StringComparer.Ordinal);
     private bool _sectionSeeded;
     private bool _isBusy;
 
@@ -91,6 +93,9 @@ public sealed partial class WelcomeView : UserControl
 
     /// <summary>Raised when the user requests to add a new favourite server.</summary>
     public event EventHandler? AddFavouriteRequested;
+
+    /// <summary>Raised when the user asks to measure the saved servers again.</summary>
+    public event EventHandler? RefreshPingRequested;
 
     /// <summary>Raised when the user requests to edit an existing favourite server.</summary>
     public event EventHandler<ServerBookmark>? EditFavouriteRequested;
@@ -205,6 +210,33 @@ public sealed partial class WelcomeView : UserControl
         RebuildFavouriteCards();
     }
 
+    /// <summary>Updates the ping of one saved server in place, keeping focus and open menus.</summary>
+    public void UpdateServerPing(string bookmarkId, long? latencyMs, bool pingFailed)
+    {
+        int index = _favourites.FindIndex(i => string.Equals(i.Bookmark.Id, bookmarkId, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            return;
+        }
+
+        WelcomeServerItem item = _favourites[index] with { LatencyMs = latencyMs, PingFailed = pingFailed };
+        _favourites[index] = item;
+        if (_pingVisuals.TryGetValue(bookmarkId, out List<Action<WelcomeServerItem>>? visuals))
+        {
+            visuals.ForEach(apply => apply(item));
+        }
+    }
+
+    /// <summary>Shows the microphone setup as recommended until the user has calibrated it once.</summary>
+    public void SetMicrophoneCalibrated(bool calibrated)
+    {
+        Visibility recommended = calibrated ? Visibility.Collapsed : Visibility.Visible;
+        AudioSetupDot.Visibility = recommended;
+        VadRecommendedPill.Visibility = recommended;
+        VadOnboardingTitle.Text = calibrated ? "Show VAD Tutorial Again" : "Set Up Microphone";
+        AutomationProperties.SetName(VadOnboardingButton, VadOnboardingTitle.Text);
+    }
+
     /// <summary>Replaces the recent connections list from plain <see cref="ServerBookmark"/> models.</summary>
     public void SetRecentServers(IEnumerable<ServerBookmark> bookmarks)
     {
@@ -274,7 +306,7 @@ public sealed partial class WelcomeView : UserControl
             buttons[i].FontWeight = i == index ? FontWeights.SemiBold : FontWeights.Normal;
         }
 
-        AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RefreshPingButton.Visibility = AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         RebuildRecentCards();
@@ -305,6 +337,11 @@ public sealed partial class WelcomeView : UserControl
         RecentPanel.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
         AddFavouriteButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
         AddFavouriteButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        RefreshPingButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
+        RefreshPingButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        VadRecommendedText.Foreground = new SolidColorBrush(isLight
+            ? Color.FromArgb(0xFF, 0x4B, 0x49, 0xC8)
+            : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
         FavouritesEmptyCard.Background = isLight ? LightSubtleBg : DarkSubtleBg;
         FavouritesEmptyCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
     }
@@ -312,6 +349,8 @@ public sealed partial class WelcomeView : UserControl
     private void RebuildFavouriteCards()
     {
         FavouritesListPanel.Children.Clear();
+        _pingVisuals.Clear();
+        RefreshPingButton.IsEnabled = _favourites.Count > 0;
         bool hasItems = _favourites.Count > 0;
         FavouritesEmptyCard.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
         FavouritesCount.Text = _favourites.Count.ToString(CultureInfo.InvariantCulture);
@@ -367,6 +406,7 @@ public sealed partial class WelcomeView : UserControl
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        var statusDot = new Ellipse { Width = 10, Height = 10 };
         FrameworkElement leading = isRecent
             ? new FontIcon
             {
@@ -375,13 +415,7 @@ public sealed partial class WelcomeView : UserControl
                 Width = 24,
                 Foreground = isLight ? BlueLight : BlueDark,
             }
-            : new Ellipse
-            {
-                Width = 10,
-                Height = 10,
-                Fill = GetLatencyBrush(item.LatencyMs, isLight),
-                Opacity = item.LatencyMs is null ? 0.45 : 1.0,
-            };
+            : statusDot;
         leading.VerticalAlignment = VerticalAlignment.Center;
         row.Children.Add(leading);
 
@@ -403,19 +437,18 @@ public sealed partial class WelcomeView : UserControl
         Grid.SetColumn(info, 1);
         row.Children.Add(info);
 
-        if (item.LatencyMs is not null)
+        if (!isRecent)
         {
             var latency = new TextBlock
             {
-                Text = WorkspaceFormatting.FormatLatencyLabel(item.LatencyMs),
                 FontSize = 12,
                 FontWeight = FontWeights.Medium,
                 FontFamily = MonoFontFamily,
-                Foreground = GetLatencyBrush(item.LatencyMs, isLight),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             Grid.SetColumn(latency, 2);
             row.Children.Add(latency);
+            BindPing(item, statusDot, latency, tintLabel: true);
         }
 
         var chevron = new FontIcon
@@ -450,19 +483,12 @@ public sealed partial class WelcomeView : UserControl
 
     private Grid BuildSavedServerRow(WelcomeServerItem item)
     {
-        bool isLight = ActualTheme == ElementTheme.Light;
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Children.Add(new Ellipse
-        {
-            Width = 8,
-            Height = 8,
-            Fill = GetLatencyBrush(item.LatencyMs, isLight),
-            Opacity = item.LatencyMs is null ? 0.45 : 1.0,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
+        var statusDot = new Ellipse { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(statusDot);
         var name = new TextBlock
         {
             Text = item.Bookmark.Name,
@@ -471,25 +497,46 @@ public sealed partial class WelcomeView : UserControl
         };
         Grid.SetColumn(name, 1);
         row.Children.Add(name);
-        if (item.LatencyMs is not null)
+        var latency = new TextBlock
         {
-            var latency = new TextBlock
-            {
-                Text = WorkspaceFormatting.FormatLatencyLabel(item.LatencyMs),
-                FontSize = 11,
-                Foreground = SystemGray,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            Grid.SetColumn(latency, 2);
-            row.Children.Add(latency);
-        }
-
+            FontSize = 11,
+            Foreground = SystemGray,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(latency, 2);
+        row.Children.Add(latency);
+        BindPing(item, statusDot, latency, tintLabel: false);
         return row;
     }
 
-    private static SolidColorBrush GetLatencyBrush(long? latencyMs, bool isLight) =>
-        WorkspaceFormatting.GetLatencyTier(latencyMs) switch
+    /// <summary>Shows the item's ping now and registers the visuals for <see cref="UpdateServerPing"/>.</summary>
+    private void BindPing(WelcomeServerItem item, Ellipse dot, TextBlock label, bool tintLabel)
+    {
+        void Apply(WelcomeServerItem current)
         {
+            SolidColorBrush brush = GetPingBrush(current, ActualTheme == ElementTheme.Light);
+            dot.Fill = brush;
+            dot.Opacity = current.LatencyMs is null && !current.PingFailed ? 0.45 : 1.0;
+            label.Text = WorkspaceFormatting.FormatPingLabel(current.LatencyMs, current.PingFailed);
+            if (tintLabel)
+            {
+                label.Foreground = brush;
+            }
+        }
+
+        Apply(item);
+        if (!_pingVisuals.TryGetValue(item.Bookmark.Id, out List<Action<WelcomeServerItem>>? visuals))
+        {
+            _pingVisuals[item.Bookmark.Id] = visuals = [];
+        }
+
+        visuals.Add(Apply);
+    }
+
+    private static SolidColorBrush GetPingBrush(WelcomeServerItem item, bool isLight) =>
+        WorkspaceFormatting.GetLatencyTier(item.LatencyMs) switch
+        {
+            _ when item.PingFailed => isLight ? RedLight : RedDark,
             LatencyTier.Good => isLight ? GreenLight : GreenDark,
             LatencyTier.Fair => isLight ? YellowLight : YellowDark,
             LatencyTier.Poor => isLight ? RedLight : RedDark,
@@ -545,6 +592,11 @@ public sealed partial class WelcomeView : UserControl
     private void OnAddFavouriteClicked(object sender, RoutedEventArgs e)
     {
         AddFavouriteRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnRefreshPingClicked(object sender, RoutedEventArgs e)
+    {
+        RefreshPingRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnQuickConnectClicked(object sender, RoutedEventArgs e)

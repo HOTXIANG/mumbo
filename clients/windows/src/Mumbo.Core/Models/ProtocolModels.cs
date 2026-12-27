@@ -1677,6 +1677,10 @@ public static class WorkspaceFormatting
     public static string FormatLatencyLabel(long? latencyMs) =>
         latencyMs is >= 0 ? $"{latencyMs.Value} ms" : "—";
 
+    /// <summary>Welcome card label: measured ping, "Offline", or an ellipsis while the first probe runs.</summary>
+    public static string FormatPingLabel(long? latencyMs, bool pingFailed) =>
+        pingFailed ? "Offline" : latencyMs is null ? "…" : FormatLatencyLabel(latencyMs);
+
     public static string FormatUserCountPill(int count, int maxUsers)
     {
         int safeCount = Math.Max(0, count);

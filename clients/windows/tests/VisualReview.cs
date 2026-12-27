@@ -33,6 +33,8 @@ public sealed partial class MainWindow
                 new("a", "Studio", "https://studio.example.test", "guest", "Guest"),
                 new("b", "Community", "https://community.example.test", "guest", "Guest"),
             });
+            WelcomeView.UpdateServerPing("a", 28, false);
+            WelcomeView.UpdateServerPing("b", null, true);
             await Frame("welcome");
             var add = (Button)WelcomeView.FindName("AddFavouriteButton");
             if (add.TransformToVisual(RootGrid).TransformPoint(default).X + add.ActualWidth > RootGrid.ActualWidth)
