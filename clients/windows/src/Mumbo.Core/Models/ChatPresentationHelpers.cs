@@ -1998,7 +1998,7 @@ public static class DirectMessageUiTokens
     public const double EmptyStateAvatarSize = 56.0;
 
     // WCAG AA semantic palette (>= 4.5:1 verified)
-    public static readonly (byte A, byte R, byte G, byte B) UnreadBadgeFill = (0xFF, 0x1D, 0x4E, 0xD8); // #1D4ED8 (6.70:1 vs white)
+    public static readonly (byte A, byte R, byte G, byte B) UnreadBadgeFill = (0xFF, 0xD7, 0x00, 0x15); // #D70015 (5.38:1 vs white, matches MumboAccentPalette.UnreadBadgeRedLight / UnreadBadgeRedDark)
     public static readonly (byte A, byte R, byte G, byte B) BackCapsuleBgLight = (0xFF, 0xDD, 0xEA, 0xF7); // #DDEAF7
     public static readonly (byte A, byte R, byte G, byte B) BackCapsuleFgLight = (0xFF, 0x1D, 0x4E, 0xD8); // #1D4ED8 (5.48:1)
     public static readonly (byte A, byte R, byte G, byte B) BackCapsuleBgDark = (0xFF, 0x1F, 0x35, 0x4D); // #1F354D
