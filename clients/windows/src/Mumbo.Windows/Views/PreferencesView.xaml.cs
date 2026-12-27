@@ -614,9 +614,6 @@ public sealed partial class PreferencesView : UserControl
             VadHoldSlider.Value = safeHold;
 
             UpdateVadNumericReadouts();
-        ApplyUpdateLocalization();
-        UpdateChannelComboBox.SelectedIndex = 0;
-        RenderUpdateChannelBadge(UpdateChannel.Stable);
             UpdateVadDetectionModeVisuals();
             UpdateVadMeterVisuals();
         }
@@ -1925,9 +1922,6 @@ public sealed partial class PreferencesView : UserControl
         }
 
         UpdateVadNumericReadouts();
-        ApplyUpdateLocalization();
-        UpdateChannelComboBox.SelectedIndex = 0;
-        RenderUpdateChannelBadge(UpdateChannel.Stable);
         UpdateVadMeterVisuals();
         RaiseVadThresholdsChanged();
     }
@@ -1957,9 +1951,6 @@ public sealed partial class PreferencesView : UserControl
         }
 
         UpdateVadNumericReadouts();
-        ApplyUpdateLocalization();
-        UpdateChannelComboBox.SelectedIndex = 0;
-        RenderUpdateChannelBadge(UpdateChannel.Stable);
         UpdateVadMeterVisuals();
         RaiseVadThresholdsChanged();
     }
@@ -1973,9 +1964,6 @@ public sealed partial class PreferencesView : UserControl
 
         _vadHoldMilliseconds = Math.Clamp((int)Math.Round(e.NewValue), 0, 300);
         UpdateVadNumericReadouts();
-        ApplyUpdateLocalization();
-        UpdateChannelComboBox.SelectedIndex = 0;
-        RenderUpdateChannelBadge(UpdateChannel.Stable);
         RaiseVadThresholdsChanged();
     }
 
