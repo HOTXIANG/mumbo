@@ -2928,6 +2928,198 @@
         }
       }
     }
+  },
+  "Active backend: Apple system VPIO (may duck other apps)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Active backend: Apple system VPIO (may duck other apps)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "当前后端：Apple 系统 VPIO（可能压低其他应用音量）"
+        }
+      }
+    }
+  },
+  "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "当前后端：混合模式（软件 + Apple VPIO，可能压低其他应用音量）"
+        }
+      }
+    }
+  },
+  "Active backend: Processing bypassed" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Active backend: Processing bypassed"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "当前后端：处理已旁路"
+        }
+      }
+    }
+  },
+  "Active backend: Waiting for active capture" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Active backend: Waiting for active capture"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "当前后端：等待采集启动"
+        }
+      }
+    }
+  },
+  "Active backend: WebRTC software AEC3 (non-ducking)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Active backend: WebRTC software AEC3 (non-ducking)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "当前后端：WebRTC 软件 AEC3（不压低其他应用音量）"
+        }
+      }
+    }
+  },
+  "Bypassed (Hi-Res / Music Hi-Fi)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Bypassed (Hi-Res / Music Hi-Fi)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "已旁路（高解析度 / 音乐 Hi-Fi）"
+        }
+      }
+    }
+  },
+  "Configured: Apple system VPIO (may duck other apps when connected)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Configured: Apple system VPIO (may duck other apps when connected)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "已配置：Apple 系统 VPIO（连接后可能压低其他应用音量）"
+        }
+      }
+    }
+  },
+  "Configured: WebRTC software AEC3 (non-ducking when connected)" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Configured: WebRTC software AEC3 (non-ducking when connected)"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "已配置：WebRTC 软件 AEC3（连接后不压低其他应用音量）"
+        }
+      }
+    }
+  },
+  "Non-Ducking Desktop Voice Mode" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Non-Ducking Desktop Voice Mode"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "非压低桌面语音模式"
+        }
+      }
+    }
+  },
+  "Uses Apple system Voice Processing I/O (VPIO). May duck other apps' audio (games, music, browsers) while in voice chat." : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Uses Apple system Voice Processing I/O (VPIO). May duck other apps' audio (games, music, browsers) while in voice chat."
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "使用 Apple 系统语音处理 I/O（VPIO）。语音通话期间可能会压低其他应用（游戏、音乐、浏览器）的音量。"
+        }
+      }
+    }
+  },
+  "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Turn off to use Apple system VPIO (ducks other apps)." : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Turn off to use Apple system VPIO (ducks other apps)."
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "使用应用内 WebRTC 软件 AEC3 与降噪，保持其他应用原始音量。关闭后将使用 Apple 系统 VPIO（会压低其他应用音量）。"
+        }
+      }
+    }
+  },
+  "Voice Processing Backend" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Voice Processing Backend"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "语音处理后端"
+        }
+      }
+    }
   }
   },
   "version" : "1.0"

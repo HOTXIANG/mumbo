@@ -477,6 +477,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
+        static let nonDuckingVoiceModeEnabled = "mumbo.prefs.nonDuckingVoiceModeEnabled"
         static let voiceEnhancementTier = "mumbo.prefs.voiceEnhancementTier.v1"
         static let voiceModelMirrorURL = "mumbo.prefs.voiceModelMirrorURL.v1"
         static let autoGainControlEnabled = "mumbo.prefs.autoGainControlEnabled"
@@ -670,6 +671,12 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(voiceProcessingEnabled, forKey: Keys.voiceProcessingEnabled) }
     }
 
+    /// When enabled, prefers non-ducking desktop voice mode (in-app WebRTC software AEC3/NS/HPF)
+    /// and disallows Apple system VPIO. Defaults to `true` on macOS, `false` on iOS/iPadOS.
+    @Published public var nonDuckingVoiceModeEnabled: Bool {
+        didSet { userDefaults.set(nonDuckingVoiceModeEnabled, forKey: Keys.nonDuckingVoiceModeEnabled) }
+    }
+
     /// Persisted 5-tier on-device voice enhancement preference (ADR 0006, default `.standard`).
     /// Never stores biometric voiceprint vectors.
     @Published public var voiceEnhancementTier: VoiceEnhancementTier {
@@ -720,7 +727,8 @@ public final class MumboPreferencesStore: ObservableObject {
             targetBitrateBps: audioBitrateBps,
             hiResAudioEnabled: hiResAudioEnabled,
             voiceProcessingEnabled: voiceProcessingEnabled,
-            voiceEnhancementTier: voiceEnhancementTier
+            voiceEnhancementTier: voiceEnhancementTier,
+            preferNonDuckingVoiceMode: nonDuckingVoiceModeEnabled
         )
     }
 
@@ -969,6 +977,8 @@ public final class MumboPreferencesStore: ObservableObject {
         self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
+        self.nonDuckingVoiceModeEnabled = userDefaults.object(forKey: Keys.nonDuckingVoiceModeEnabled) as? Bool
+            ?? UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
         self.voiceEnhancementTier = userDefaults.string(forKey: Keys.voiceEnhancementTier)
             .flatMap(VoiceEnhancementTier.init(rawValue:)) ?? .standard
         self.voiceModelMirrorURL = (userDefaults.string(forKey: Keys.voiceModelMirrorURL) ?? "")
