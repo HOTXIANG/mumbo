@@ -107,9 +107,11 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushPillBgLight = BrushFromArgb(0x16, 0, 0, 0);
     private SolidColorBrush BrushPillBg => ActualTheme == ElementTheme.Light ? BrushPillBgLight : BrushPillBgDark;
     private static readonly SolidColorBrush BrushPillBgDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
-    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
-    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
+    // Unread badge colors: Light & Dark #D70015 (5.38:1 vs #FFFFFF) match MumboAccentPalette.UnreadBadgeRedLight / UnreadBadgeRedDark.
+    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(
+        0xFF, MumboAccentPalette.UnreadBadgeRedLight.R, MumboAccentPalette.UnreadBadgeRedLight.G, MumboAccentPalette.UnreadBadgeRedLight.B);
+    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(
+        0xFF, MumboAccentPalette.UnreadBadgeRedDark.R, MumboAccentPalette.UnreadBadgeRedDark.G, MumboAccentPalette.UnreadBadgeRedDark.B);
     private static readonly SolidColorBrush BrushMentionBadgeBg = BrushFromArgb(
         MentionUiTokens.BadgeFill.A, MentionUiTokens.BadgeFill.R, MentionUiTokens.BadgeFill.G, MentionUiTokens.BadgeFill.B);
     private static readonly SolidColorBrush BrushDmUnreadBg = BrushFromArgb(
@@ -1124,12 +1126,13 @@ public sealed partial class ChannelTreePane : UserControl
 
         if (!_isDirectSectionExpanded && totalUnread > 0)
         {
+            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(totalUnread);
             var collapsedBadge = new Border
             {
-                Padding = new Thickness(6, 1, 6, 1),
-                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
-                MinHeight = DirectMessageUiTokens.BadgeHeight,
-                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Padding = new Thickness(padX, 0, padX, 0),
+                MinWidth = minSize,
+                MinHeight = minSize,
+                CornerRadius = new CornerRadius(minSize * 0.5),
                 Background = BrushDmUnreadBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -1263,12 +1266,13 @@ public sealed partial class ChannelTreePane : UserControl
         });
         if (!isIgnored && conv.UnreadCount > 0)
         {
+            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(conv.UnreadCount);
             var badge = new Border
             {
-                Padding = new Thickness(5, 1, 5, 1),
-                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
-                MinHeight = DirectMessageUiTokens.BadgeHeight,
-                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Padding = new Thickness(padX, 0, padX, 0),
+                MinWidth = minSize,
+                MinHeight = minSize,
+                CornerRadius = new CornerRadius(minSize * 0.5),
                 Background = BrushDmUnreadBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
