@@ -383,5 +383,156 @@ final class MacReferenceScreenshotHarnessTests: XCTestCase {
             expectError: true
         )
     }
+
+    // 7. LiveAppKitFocusProbe invokes finishLaunching once per process and before activation completes.
+    func testLiveAppKitFocusProbeFinishLaunchingIsIdempotentAcrossCaptures() {
+        var didFinish = false
+        var calls: [String] = []
+        var sawFlagSetInsideFinishLaunching = false
+
+        func makeProbe() -> LiveAppKitFocusProbe {
+            LiveAppKitFocusProbe(
+                hooks: .init(
+                    isAppActive: { false },
+                    isWindowKey: { false },
+                    windowNumber: { 101 },
+                    isAppRunning: { false },
+                    setRegularActivationPolicy: { calls.append("setRegularActivationPolicy") },
+                    finishLaunching: {
+                        sawFlagSetInsideFinishLaunching = didFinish
+                        calls.append("finishLaunching")
+                    },
+                    activateIgnoringOtherApps: { calls.append("activateIgnoringOtherApps") },
+                    makeKeyAndOrderFront: { calls.append("makeKeyAndOrderFront") },
+                    makeMain: { calls.append("makeMain") },
+                    nextEvent: { _ in nil },
+                    sendEvent: { _ in },
+                    updateWindows: { calls.append("updateWindows") }
+                ),
+                hasFinishedLaunching: { didFinish },
+                markFinishedLaunching: { didFinish = true }
+            )
+        }
+
+        let firstProbe = makeProbe()
+        firstProbe.setRegularActivationPolicy()
+        let secondProbe = makeProbe()
+        secondProbe.setRegularActivationPolicy()
+
+        XCTAssertTrue(didFinish)
+        XCTAssertTrue(sawFlagSetInsideFinishLaunching)
+        XCTAssertEqual(
+            calls,
+            [
+                "setRegularActivationPolicy",
+                "finishLaunching",
+                "setRegularActivationPolicy"
+            ]
+        )
+    }
+
+    // 8. LiveAppKitFocusProbe skips finishLaunching when NSApp is already running.
+    func testLiveAppKitFocusProbeSkipsFinishLaunchingWhenAppIsAlreadyRunning() {
+        var didFinish = false
+        var finishLaunchingCount = 0
+        var setPolicyCount = 0
+
+        let probe = LiveAppKitFocusProbe(
+            hooks: .init(
+                isAppActive: { true },
+                isWindowKey: { true },
+                windowNumber: { 102 },
+                isAppRunning: { true },
+                setRegularActivationPolicy: { setPolicyCount += 1 },
+                finishLaunching: { finishLaunchingCount += 1 },
+                activateIgnoringOtherApps: {},
+                makeKeyAndOrderFront: {},
+                makeMain: {},
+                nextEvent: { _ in nil },
+                sendEvent: { _ in },
+                updateWindows: {}
+            ),
+            hasFinishedLaunching: { didFinish },
+            markFinishedLaunching: { didFinish = true }
+        )
+
+        probe.setRegularActivationPolicy()
+
+        XCTAssertEqual(setPolicyCount, 1)
+        XCTAssertEqual(finishLaunchingCount, 0)
+        XCTAssertFalse(didFinish)
+    }
+
+    // 9. LiveAppKitFocusProbe.waitStep drains pending AppKit events, waits for deadline events, and updates windows.
+    func testLiveAppKitFocusProbeWaitStepPumpsAppKitEventsAndUpdatesWindows() throws {
+        func makeEvent(_ subtype: Int16) throws -> NSEvent {
+            try XCTUnwrap(
+                NSEvent.otherEvent(
+                    with: .applicationDefined,
+                    location: .zero,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: 1,
+                    context: nil,
+                    subtype: subtype,
+                    data1: 0,
+                    data2: 0
+                )
+            )
+        }
+
+        let e1 = try makeEvent(1)
+        let e2 = try makeEvent(2)
+        let e3 = try makeEvent(3)
+
+        var immediateQueue: [NSEvent] = [e1, e2]
+        var deadlineQueue: [NSEvent] = [e3]
+        var sentSubtypes: [Int16] = []
+        var updateWindowsCount = 0
+        var nonNilDeadlineCount = 0
+
+        let probe = LiveAppKitFocusProbe(
+            hooks: .init(
+                isAppActive: { true },
+                isWindowKey: { true },
+                windowNumber: { 103 },
+                isAppRunning: { false },
+                setRegularActivationPolicy: {},
+                finishLaunching: {},
+                activateIgnoringOtherApps: {},
+                makeKeyAndOrderFront: {},
+                makeMain: {},
+                nextEvent: { until in
+                    if until == nil {
+                        return immediateQueue.isEmpty ? nil : immediateQueue.removeFirst()
+                    }
+                    nonNilDeadlineCount += 1
+                    return deadlineQueue.isEmpty ? nil : deadlineQueue.removeFirst()
+                },
+                sendEvent: { event in
+                    sentSubtypes.append(event.subtype.rawValue)
+                },
+                updateWindows: {
+                    updateWindowsCount += 1
+                }
+            ),
+            hasFinishedLaunching: { true },
+            markFinishedLaunching: {}
+        )
+
+        // Zero duration drains pending queue without waiting on a deadline.
+        probe.waitStep(duration: 0)
+        XCTAssertEqual(sentSubtypes, [1, 2])
+        XCTAssertEqual(nonNilDeadlineCount, 0)
+        XCTAssertEqual(updateWindowsCount, 1)
+
+        // Positive duration delivers deadline events, then drains and updates windows until nil.
+        sentSubtypes.removeAll()
+        updateWindowsCount = 0
+        probe.waitStep(duration: 0.05)
+        XCTAssertEqual(sentSubtypes, [3])
+        XCTAssertEqual(nonNilDeadlineCount, 2)
+        XCTAssertEqual(updateWindowsCount, 2)
+    }
 }
 #endif

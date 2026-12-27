@@ -125,45 +125,116 @@ protocol FocusProbe: AnyObject {
     func waitStep(duration: TimeInterval)
 }
 
-/// Live AppKit focus probe driving `NSApp`, `NSWindow`, and `RunLoop.main`.
+/// Live AppKit focus probe driving `NSApp`, `NSWindow`, and AppKit event pumping.
 @MainActor
 final class LiveAppKitFocusProbe: FocusProbe {
-    private let window: NSWindow
+    /// Injectable hooks enabling offline unit tests for launch idempotency and event pumping
+    /// without mutating process-global `NSApp` state.
+    struct Hooks {
+        var isAppActive: () -> Bool
+        var isWindowKey: () -> Bool
+        var windowNumber: () -> Int
+        var isAppRunning: () -> Bool
+        var setRegularActivationPolicy: () -> Void
+        var finishLaunching: () -> Void
+        var activateIgnoringOtherApps: () -> Void
+        var makeKeyAndOrderFront: () -> Void
+        var makeMain: () -> Void
+        var nextEvent: (_ until: Date?) -> NSEvent?
+        var sendEvent: (NSEvent) -> Void
+        var updateWindows: () -> Void
+    }
+
+    private static var didFinishLaunching = false
+
+    private let hooks: Hooks
+    private let hasFinishedLaunching: () -> Bool
+    private let markFinishedLaunching: () -> Void
 
     init(window: NSWindow) {
-        self.window = window
+        self.hooks = Hooks(
+            isAppActive: { NSApp.isActive },
+            isWindowKey: { window.isKeyWindow },
+            windowNumber: { window.windowNumber },
+            isAppRunning: { NSApp.isRunning },
+            setRegularActivationPolicy: {
+                if NSApp.activationPolicy() != .regular {
+                    _ = NSApp.setActivationPolicy(.regular)
+                }
+            },
+            finishLaunching: { NSApp.finishLaunching() },
+            activateIgnoringOtherApps: { NSApp.activate(ignoringOtherApps: true) },
+            makeKeyAndOrderFront: { window.makeKeyAndOrderFront(nil) },
+            makeMain: { window.makeMain() },
+            nextEvent: { until in
+                NSApp.nextEvent(matching: .any, until: until, inMode: .default, dequeue: true)
+            },
+            sendEvent: { event in NSApp.sendEvent(event) },
+            updateWindows: { NSApp.updateWindows() }
+        )
+        self.hasFinishedLaunching = { Self.didFinishLaunching }
+        self.markFinishedLaunching = { Self.didFinishLaunching = true }
+    }
+
+    init(
+        hooks: Hooks,
+        hasFinishedLaunching: @escaping () -> Bool,
+        markFinishedLaunching: @escaping () -> Void
+    ) {
+        self.hooks = hooks
+        self.hasFinishedLaunching = hasFinishedLaunching
+        self.markFinishedLaunching = markFinishedLaunching
     }
 
     var isAppActive: Bool {
-        NSApp.isActive
+        hooks.isAppActive()
     }
 
     var isWindowKey: Bool {
-        window.isKeyWindow
+        hooks.isWindowKey()
     }
 
     var windowNumber: Int {
-        window.windowNumber
+        hooks.windowNumber()
     }
 
     func setRegularActivationPolicy() {
-        _ = NSApp.setActivationPolicy(.regular)
+        hooks.setRegularActivationPolicy()
+        if !hooks.isAppRunning() && !hasFinishedLaunching() {
+            markFinishedLaunching()
+            hooks.finishLaunching()
+        }
     }
 
     func activateIgnoringOtherApps() {
-        NSApp.activate(ignoringOtherApps: true)
+        hooks.activateIgnoringOtherApps()
     }
 
     func makeKeyAndOrderFront() {
-        window.makeKeyAndOrderFront(nil)
+        hooks.makeKeyAndOrderFront()
     }
 
     func makeMain() {
-        window.makeMain()
+        hooks.makeMain()
     }
 
     func waitStep(duration: TimeInterval) {
-        RunLoop.main.run(until: Date().addingTimeInterval(max(0, duration)))
+        let clamped = max(0, duration)
+        let deadline = Date().addingTimeInterval(clamped)
+        while true {
+            while let event = hooks.nextEvent(nil) {
+                hooks.sendEvent(event)
+            }
+            hooks.updateWindows()
+            if deadline.timeIntervalSinceNow <= 0 {
+                break
+            }
+            if let event = hooks.nextEvent(deadline) {
+                hooks.sendEvent(event)
+            } else {
+                break
+            }
+        }
     }
 }
 
