@@ -8412,3 +8412,60 @@ textarea:focus-visible {
     outline-offset: 1px;
   }
 }
+
+/* ==========================================================================
+   Bubbleless Emoji-Only Chat Messages (#842; Apple benchmark #834)
+   Zero background, border, shadow, tail, or backdrop-filter (scroll-perf red line).
+   ========================================================================== */
+
+.chat-group.self .chat-bubble.chat-emoji-only,
+.chat-group.peer .chat-bubble.chat-emoji-only,
+.chat-bubble.chat-emoji-only {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 2px 0;
+  margin-block: 2px;
+  border-radius: 0;
+  transition: none;
+}
+
+.chat-bubble.chat-emoji-only.single-large {
+  font-size: 56px;
+  line-height: 1.08;
+}
+
+.chat-bubble.chat-emoji-only.multi-medium {
+  font-size: 40px;
+  line-height: 1.1;
+}
+
+/* Preserve the exact 7px tail-width spine gutter without double-indenting. */
+.chat-item.self.has-emoji-only,
+.chat-item.peer.has-emoji-only {
+  padding-inline: 0;
+}
+
+.chat-item.self .chat-bubble.chat-emoji-only {
+  margin-inline-end: 7px;
+  text-align: end;
+}
+
+.chat-item.peer .chat-bubble.chat-emoji-only {
+  margin-inline-start: 7px;
+  text-align: start;
+}
+
+.chat-item.self.has-emoji-only .chat-meta {
+  padding-inline-end: 7px;
+}
+
+.chat-item.peer.has-emoji-only .chat-meta {
+  padding-inline-start: 7px;
+}
+
+.chat-group.self .chat-item.self .chat-bubble.chat-emoji-only:not(.pm):not(.friend):not(.failed) .chat-edited-badge,
+.chat-item.peer .chat-bubble.chat-emoji-only .chat-edited-badge {
+  color: var(--text-secondary);
+  vertical-align: middle;
+}
