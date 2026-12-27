@@ -71,6 +71,8 @@ pub struct EffectivePermissions {
     pub write_acl: bool,
     #[serde(default)]
     pub manage_messages: bool,
+    #[serde(default)]
+    pub create_invite: bool,
 }
 
 /// Channel model matching `protocol/openapi.yaml`.

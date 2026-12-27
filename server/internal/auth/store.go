@@ -36,6 +36,7 @@ type Store interface {
 	ListInvites(ctx context.Context, includeRevoked bool) ([]InviteRecord, error)
 	UpdateInvite(ctx context.Context, inviteID string, expectedVersion int64, fn func(*InviteRecord) error) (InviteRecord, error)
 	DeleteInvite(ctx context.Context, inviteID string, expectedVersion int64) (InviteRecord, error)
+	RevokeChannelInvites(ctx context.Context, channelID, revokedBy string, now time.Time) ([]string, error)
 	ConsumeInviteByCodeHash(ctx context.Context, codeHash string, now time.Time) (InviteRecord, error)
 }
 
@@ -497,6 +498,43 @@ func (s *LocalStore) DeleteInvite(_ context.Context, inviteID string, expectedVe
 		return InviteRecord{}, err
 	}
 	return cloneInvite(inv), nil
+}
+
+func (s *LocalStore) RevokeChannelInvites(_ context.Context, channelID, revokedBy string, now time.Time) ([]string, error) {
+	if channelID == "" {
+		return nil, nil
+	}
+	now = now.UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var prev []InviteRecord
+	for id, inv := range s.invites {
+		if inv.ChannelID != channelID || inv.RevokedAt != nil {
+			continue
+		}
+		prev = append(prev, inv)
+		revokedAt := now
+		inv.RevokedAt = &revokedAt
+		inv.RevokedBy = revokedBy
+		inv.UpdatedAt = now
+		inv.Version++
+		s.invites[id] = inv
+	}
+	if len(prev) == 0 {
+		return nil, nil
+	}
+	if err := s.persistLocked(); err != nil {
+		for _, inv := range prev {
+			s.invites[inv.ID] = inv
+		}
+		return nil, err
+	}
+	ids := make([]string, len(prev))
+	for i, inv := range prev {
+		ids[i] = inv.ID
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 func (s *LocalStore) ConsumeInviteByCodeHash(_ context.Context, codeHash string, now time.Time) (InviteRecord, error) {
