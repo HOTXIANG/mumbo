@@ -247,6 +247,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
     }
+    public private(set) var audioProcessingBackendStatus: AudioProcessingBackendStatus? {
+        didSet {
+            guard audioProcessingBackendStatus != oldValue else { return }
+            onStateChange?()
+        }
+    }
     private var preferredPostVADAGCEnabled: Bool = true
     public private(set) var e2eeState: MumboE2EEState = .disabled {
         didSet {
@@ -1199,6 +1205,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     }
 
                     self.lastPublishedAudioConfig = effectiveConfig
+                    self.refreshAudioProcessingBackendStatus()
                     self.recordSwitchDiagnostics(
                         AudioEngineSwitchDiagnostics(
                             mode: isSameOriginWarmSwitch ? .warm : .cold,
@@ -1309,6 +1316,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.activePolicyCeilingBps = nil
             self.microphoneUplink = MicrophoneUplinkPolicy()
             self.baseChannelAudioProcessingConfig = .preset(.voice)
+            self.audioProcessingBackendStatus = nil
             self.configuredChannelMediaACL = .audioOnly
             self.sfuChannelMediaACL = nil
             self.isScreenShareEnabled = false
@@ -1369,6 +1377,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         audioRepublishCoordinator.reset()
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
+        audioProcessingBackendStatus = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false
@@ -3018,6 +3027,19 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return
         }
 
+        let allowPlatformVPIO = !normalized.preferNonDuckingVoiceMode
+        _ = await audioEngineLifecycle.applyPlatformVoiceProcessingPolicy(
+            generation: connectionGeneration,
+            allowPlatformVoiceProcessing: allowPlatformVPIO
+        )
+        guard self.room === room, case .connected = connectionState else {
+            audioProcessingBackendStatus = nil
+            return
+        }
+        if let expectedGeneration, expectedGeneration != audioRepublishCoordinator.generation {
+            return
+        }
+
         detachNoiseCancellationProcessor()
         attachNoiseCancellationProcessorIfNeeded()
 
@@ -3049,7 +3071,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         )
 
+        refreshAudioProcessingBackendStatus()
         onStateChange?()
+    }
+
+    /// Refreshes the live resolved audio processing backend readback strictly while connected.
+    private func refreshAudioProcessingBackendStatus() {
+        guard room != nil, case .connected = connectionState else {
+            audioProcessingBackendStatus = nil
+            return
+        }
+        audioProcessingBackendStatus = audioEngineLifecycle.readAudioProcessingBackendStatus()
     }
 
     /// Registers an optional client-side `NoiseCancellationProvider` plugin.
@@ -3507,7 +3539,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             _ = try? await activeRoom.localParticipant.setMicrophone(enabled: false)
         }
 
-        let profileConfig = AudioProcessingConfig.preset(session.audioProfile)
+        var profileConfig = AudioProcessingConfig.preset(session.audioProfile)
+        profileConfig.preferNonDuckingVoiceMode = audioProcessingConfig.preferNonDuckingVoiceMode
         let pubOptions = RoomOptions(
             defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: profileConfig),
             defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: profileConfig),
@@ -5320,6 +5353,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         audioRepublishCoordinator.reset()
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
+        audioProcessingBackendStatus = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false

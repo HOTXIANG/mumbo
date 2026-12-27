@@ -752,6 +752,21 @@ public struct PreferencesView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                #if os(macOS)
+                Toggle(l10n("Non-Ducking Desktop Voice Mode"), isOn: $preferences.nonDuckingVoiceModeEnabled)
+                    .disabled(preferences.hiResAudioEnabled || !preferences.voiceProcessingEnabled)
+                Text(l10n(nonDuckingVoiceModeDescription))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                LabeledContent(l10n("Voice Processing Backend")) {
+                    Text(l10n(audioProcessingBackendStatusLabel))
+                        .font(.caption2)
+                        .foregroundStyle(isUnexpectedPlatformVPIOActive ? Color.orange : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+                #endif
+
                 Toggle("Auto Gain Control", isOn: $preferences.autoGainControlEnabled)
                     .disabled(isPostVADAGCBypassed)
                 Text(autoGainControlDescription)
@@ -817,6 +832,57 @@ public struct PreferencesView: View {
             return "Automatically bypassed in Music Hi-Fi / Hi-Res Audio mode to preserve dynamic range."
         }
         return "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold or pumps during silence."
+    }
+
+    private var nonDuckingVoiceModeDescription: String {
+        if preferences.nonDuckingVoiceModeEnabled {
+            return "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Turn off to use Apple system VPIO (ducks other apps)."
+        }
+        return "Uses Apple system Voice Processing I/O (VPIO). May duck other apps' audio (games, music, browsers) while in voice chat."
+    }
+
+    private var isUnexpectedPlatformVPIOActive: Bool {
+        guard !isPostVADAGCBypassed,
+              preferences.nonDuckingVoiceModeEnabled,
+              let status = store.audioProcessingBackendStatus else {
+            return false
+        }
+        return status.usesPlatformVPIO
+    }
+
+    private var audioProcessingBackendStatusLabel: String {
+        Self.audioProcessingBackendStatusLabel(
+            status: store.audioProcessingBackendStatus,
+            isHiResOrMusicHiFi: isPostVADAGCBypassed,
+            preferNonDuckingVoiceMode: preferences.nonDuckingVoiceModeEnabled
+        )
+    }
+
+    static func audioProcessingBackendStatusLabel(
+        status: AudioProcessingBackendStatus?,
+        isHiResOrMusicHiFi: Bool,
+        preferNonDuckingVoiceMode: Bool
+    ) -> String {
+        if isHiResOrMusicHiFi {
+            return "Bypassed (Hi-Res / Music Hi-Fi)"
+        }
+        if let status {
+            switch status.resolvedSummary {
+            case .hybridSoftwareAndPlatform:
+                return "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)"
+            case .platformVPIO:
+                return "Active backend: Apple system VPIO (may duck other apps)"
+            case .softwareAEC3:
+                return "Active backend: WebRTC software AEC3 (non-ducking)"
+            case .bypassed:
+                return "Active backend: Processing bypassed"
+            case .unknown:
+                return "Active backend: Waiting for active capture"
+            }
+        }
+        return preferNonDuckingVoiceMode
+            ? "Configured: WebRTC software AEC3 (non-ducking when connected)"
+            : "Configured: Apple system VPIO (may duck other apps when connected)"
     }
 
     private var microphoneMeterStatusLabel: String {
