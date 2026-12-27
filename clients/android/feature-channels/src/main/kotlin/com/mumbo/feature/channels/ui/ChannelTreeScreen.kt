@@ -549,6 +549,8 @@ fun ChannelTreeScreen(
     onOpenDirectConversation: ((peerIdentity: String, displayName: String?) -> Unit)? = null,
     onCloseDirectConversation: (() -> Unit)? = null,
     onSendDirectMessage: ((body: String, mentionIdentities: List<String>) -> Unit)? = null,
+    onEditChatMessage: ((channelId: String, messageId: String, body: String, mentionIdentities: List<String>, mentionAll: Boolean, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
+    onEditDirectMessage: ((peerIdentity: String, messageId: String, body: String, mentionIdentities: List<String>, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
     onToggleDmSectionExpanded: (() -> Unit)? = null,
     onSetNotifyChatMention: ((Boolean) -> Unit)? = null,
     onToggleIgnoreUser: ((String) -> Unit)? = null,
@@ -891,6 +893,20 @@ fun ChannelTreeScreen(
                                     }
                                 }
                             },
+                            onEditMessage = if (onEditChatMessage != null && activeChatChannelId != null) {
+                                { messageId, body, mentions, mentionAll, onResult ->
+                                    onEditChatMessage(activeChatChannelId, messageId, body, mentions, mentionAll, onResult)
+                                }
+                            } else {
+                                null
+                            },
+                            onEditDirectMessage = if (onEditDirectMessage != null && activeDirectPeerId != null) {
+                                { messageId, body, mentions, onResult ->
+                                    onEditDirectMessage(activeDirectPeerId, messageId, body, mentions, onResult)
+                                }
+                            } else {
+                                null
+                            },
                             bottomInsetForTabs = false,
                             pendingAttachments = state.pendingAttachments,
                             attachmentMetadataById = state.attachmentMetadataById,
@@ -1075,6 +1091,20 @@ fun ChannelTreeScreen(
                                                 onSendChatMessage(body)
                                             }
                                         }
+                                    },
+                                    onEditMessage = if (onEditChatMessage != null && activeChatChannelId != null) {
+                                        { messageId, body, mentions, mentionAll, onResult ->
+                                            onEditChatMessage(activeChatChannelId, messageId, body, mentions, mentionAll, onResult)
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onEditDirectMessage = if (onEditDirectMessage != null && activeDirectPeerId != null) {
+                                        { messageId, body, mentions, onResult ->
+                                            onEditDirectMessage(activeDirectPeerId, messageId, body, mentions, onResult)
+                                        }
+                                    } else {
+                                        null
                                     },
                                     bottomInsetForTabs = true,
                                     pendingAttachments = state.pendingAttachments,

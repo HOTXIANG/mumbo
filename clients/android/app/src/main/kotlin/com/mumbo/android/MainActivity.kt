@@ -321,6 +321,25 @@ class MainActivity : ComponentActivity() {
                         onSendDirectMessage = { body, mentions ->
                             viewModel.sendDirectMessage(body, mentions)
                         },
+                        onEditChatMessage = { channelId, messageId, body, mentions, mentionAll, onResult ->
+                            viewModel.editChannelMessage(
+                                channelId = channelId,
+                                messageId = messageId,
+                                rawBody = body,
+                                mentionIdentities = mentions,
+                                mentionAll = mentionAll,
+                                onResult = onResult,
+                            )
+                        },
+                        onEditDirectMessage = { peerIdentity, messageId, body, mentions, onResult ->
+                            viewModel.editDirectMessage(
+                                peerIdentity = peerIdentity,
+                                messageId = messageId,
+                                rawBody = body,
+                                mentionIdentities = mentions,
+                                onResult = onResult,
+                            )
+                        },
                         onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
                         onSetNotifyChatMention = viewModel::setNotifyChatMention,
                         onToggleIgnoreUser = viewModel::toggleIgnoreUser,
