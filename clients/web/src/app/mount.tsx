@@ -29,6 +29,7 @@ export function mountMumboWebApp(container: HTMLElement): () => void {
   };
 
   render(<App controller={controller} onRefreshQoS={refreshQoS} />, container);
+  controller.scheduleDeferredUpdateCheck();
 
   return () => {
     render(null, container);

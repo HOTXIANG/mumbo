@@ -33,6 +33,7 @@ public sealed partial class MainWindow
                 new("a", "Studio", "https://studio.example.test", "guest", "Guest"),
                 new("b", "Community", "https://community.example.test", "guest", "Guest"),
             });
+            await Frame("welcome-probing");
             WelcomeView.UpdateServerPing("a", 28, false);
             WelcomeView.UpdateServerPing("b", null, true);
             await Frame("welcome");
@@ -105,7 +106,8 @@ public sealed partial class MainWindow
 
             var timeline = (StackPanel)MessagesPane.FindName("MessagesListPanel");
             var row = timeline.Children.OfType<Grid>().First();
-            var bubble = row.Children.OfType<StackPanel>().Single();
+            var bubble = row.Children.OfType<StackPanel>().SingleOrDefault()
+                ?? row.Children.OfType<Border>().Select(b => b.Child).OfType<StackPanel>().Single();
             var timestamp = row.Children.OfType<TextBlock>().Single();
             MessagesPane.UpdateTimestampHover(bubble, timestamp, row.ActualWidth, true);
             await Frame("hover");

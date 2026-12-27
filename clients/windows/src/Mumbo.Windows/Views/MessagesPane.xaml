@@ -482,6 +482,62 @@
                                    VerticalAlignment="Center" />
                     </StackPanel>
 
+                    <!-- Static Tier 3 Edit Banner (matches docs/ui-reference/message-actions/README.md §2, zero live blur shaders) -->
+                    <Border x:Name="EditBannerBorder"
+                            CornerRadius="12"
+                            Padding="12,7,8,7"
+                            BorderThickness="0.75"
+                            Background="#1FFF9500"
+                            BorderBrush="#47FF9500"
+                            Visibility="Collapsed">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="EditBannerAccentBar"
+                                    Grid.Column="0"
+                                    Width="2.5"
+                                    CornerRadius="1.25"
+                                    Background="#FFFF9500"
+                                    VerticalAlignment="Stretch" />
+                            <StackPanel Grid.Column="1"
+                                        Spacing="1"
+                                        VerticalAlignment="Center">
+                                <TextBlock x:Name="EditBannerTitleText"
+                                           Text="Editing message"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="#FFFF9500" />
+                                <TextBlock x:Name="EditBannerPreviewText"
+                                           Text=""
+                                           FontSize="12"
+                                           MaxLines="1"
+                                           TextTrimming="CharacterEllipsis"
+                                           Foreground="{ThemeResource PaneSecondaryTextBrush}" />
+                            </StackPanel>
+                            <Button x:Name="EditBannerCancelButton"
+                                    Grid.Column="2"
+                                    Width="24"
+                                    Height="24"
+                                    Padding="0"
+                                    CornerRadius="12"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    AutomationProperties.Name="Cancel edit"
+                                    ToolTipService.ToolTip="Cancel edit"
+                                    Click="EditBannerCancelButton_Click">
+                                <FontIcon Glyph="&#xE711;"
+                                          FontSize="10"
+                                          Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
+                        </Grid>
+                    </Border>
+
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -629,7 +685,9 @@
                                          VerticalAlignment="Center"
                                          TextChanged="ComposerTextBox_TextChanged"
                                          LostFocus="ComposerTextBox_LostFocus"
-                                         PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
+                                         PreviewKeyDown="ComposerTextBox_PreviewKeyDown"
+                                         TextCompositionStarted="ComposerTextBox_TextCompositionStarted"
+                                         TextCompositionEnded="ComposerTextBox_TextCompositionEnded">
                                     <TextBox.Resources>
                                         <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
                                         <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />

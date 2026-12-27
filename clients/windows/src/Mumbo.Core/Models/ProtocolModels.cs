@@ -37,6 +37,30 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null,
     [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null);
 
+/// <summary>Channel lock classification matching Apple <c>MumboChannelLockState</c>.</summary>
+public enum ChannelLockState
+{
+    Open = 0,
+    PasswordProtected = 1,
+    Restricted = 2,
+}
+
+/// <summary>
+/// Pure sidebar display and interaction classification derived from ACL state and tree structure.
+/// Matches Apple <c>MumboChannelPresentationKind</c>; requires no separate server-side category entity.
+/// </summary>
+public enum ChannelPresentationKind
+{
+    /// <summary>Enterable channel without a password (<see cref="ChannelLockState.Open"/>).</summary>
+    Channel = 0,
+    /// <summary>Enterable channel requiring a password (<see cref="ChannelLockState.PasswordProtected"/>).</summary>
+    PasswordChannel = 1,
+    /// <summary>Non-enterable parent node (<see cref="ChannelLockState.Restricted"/> with children), styled as a category/folder.</summary>
+    CategoryFolder = 2,
+    /// <summary>Non-enterable leaf node (<see cref="ChannelLockState.Restricted"/> without children), styled as restricted.</summary>
+    RestrictedChannel = 3,
+}
+
 /// <summary>Channel model matching protocol/openapi.yaml and core/mumbo-core.</summary>
 public sealed record Channel(
     [property: JsonPropertyName("id")] string Id,
@@ -53,7 +77,38 @@ public sealed record Channel(
     [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
     [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
-    [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null);
+    [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null,
+    [property: JsonPropertyName("has_password")] bool HasPassword = false)
+{
+    /// <summary>Whether this channel requires a password to join.</summary>
+    [JsonIgnore]
+    public bool IsPasswordProtected => HasPassword;
+
+    /// <summary>
+    /// Evaluated lock classification matching Apple <c>MumboChannel.lockState</c>.
+    /// Missing permissions (<see langword="null"/>) stay enterable to prevent false lockouts,
+    /// and <see cref="ChannelLockState.Restricted"/> takes precedence over password protection.
+    /// </summary>
+    [JsonIgnore]
+    public ChannelLockState LockState =>
+        MyPermissions?.Enter == false
+            ? ChannelLockState.Restricted
+            : (IsPasswordProtected ? ChannelLockState.PasswordProtected : ChannelLockState.Open);
+
+    /// <summary>Whether the caller is allowed to enter this channel based on evaluated ACL permissions.</summary>
+    [JsonIgnore]
+    public bool IsEnterable => LockState != ChannelLockState.Restricted;
+
+    /// <summary>Pure sidebar display classification derived from <see cref="LockState"/> and child presence.</summary>
+    public ChannelPresentationKind GetPresentationKind(bool hasChildren) => LockState switch
+    {
+        ChannelLockState.Restricted => hasChildren
+            ? ChannelPresentationKind.CategoryFolder
+            : ChannelPresentationKind.RestrictedChannel,
+        ChannelLockState.PasswordProtected => ChannelPresentationKind.PasswordChannel,
+        _ => ChannelPresentationKind.Channel,
+    };
+}
 
 /// <summary>Effective ACL permissions for the caller on a channel (matching protocol/openapi.yaml).</summary>
 public sealed record EffectivePermissions(
@@ -65,7 +120,8 @@ public sealed record EffectivePermissions(
     [property: JsonPropertyName("screen_share_audio")] bool ScreenShareAudio = false,
     [property: JsonPropertyName("camera")] bool Camera = false,
     [property: JsonPropertyName("write_acl")] bool WriteAcl = false,
-    [property: JsonPropertyName("move")] bool Move = false);
+    [property: JsonPropertyName("move")] bool Move = false,
+    [property: JsonPropertyName("create_invite")] bool CreateInvite = false);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(
@@ -169,7 +225,16 @@ public sealed record ApiErrorEnvelope(
 /// <summary>Recursive channel tree node returned by mumbo_core_build_channel_tree_json.</summary>
 public sealed record ChannelNode(
     [property: JsonPropertyName("channel")] Channel Channel,
-    [property: JsonPropertyName("children")] IReadOnlyList<ChannelNode> Children);
+    [property: JsonPropertyName("children")] IReadOnlyList<ChannelNode> Children)
+{
+    /// <summary>Pure sidebar display classification derived from <see cref="Channel.LockState"/> and child presence.</summary>
+    [JsonIgnore]
+    public ChannelPresentationKind PresentationKind => Channel.GetPresentationKind(Children.Count > 0);
+
+    /// <summary>Whether the caller can enter this node directly.</summary>
+    [JsonIgnore]
+    public bool IsEnterable => Channel.IsEnterable;
+}
 
 /// <summary>Flattened channel entry paired with its tree depth (0 for root-level nodes).</summary>
 public sealed record FlatChannelEntry(
@@ -249,7 +314,183 @@ public sealed record ChatMessage(
     long? Seq = null,
     IReadOnlyList<string>? MentionIdentities = null,
     bool MentionAll = false,
-    bool IsDirectMessage = false);
+    bool IsDirectMessage = false,
+    DateTimeOffset? EditedAt = null,
+    DateTimeOffset? DeletedAt = null);
+
+/// <summary>Action resolved for composer arrow-up / escape keys under strict precedence.</summary>
+public enum ComposerQuickEditKeyAction
+{
+    PassThrough = 0,
+    EditLastMessage = 1,
+    CancelEdit = 2,
+}
+
+/// <summary>
+/// Pure, testable Telegram-style composer Up-Arrow quick-edit and Escape precedence rules
+/// matching the Apple benchmark (<c>docs/ui-reference/message-actions/README.md</c>).
+/// </summary>
+public static class ComposerQuickEditResolver
+{
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="message"/> represents a server-confirmed
+    /// message rather than a local optimistic echo.
+    /// </summary>
+    public static bool IsServerConfirmed(ChatMessage? message)
+    {
+        if (message is null)
+        {
+            return false;
+        }
+
+        if (message.Seq is > 0)
+        {
+            return true;
+        }
+
+        string id = message.Id?.Trim() ?? string.Empty;
+        if (id.Length == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(message.ClientMsgId)
+            && string.Equals(id, message.ClientMsgId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (id.StartsWith("local-", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("optimistic-", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("temp-", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Scans <paramref name="messages"/> newest-to-oldest and returns the latest server-confirmed,
+    /// non-system, non-deleted, non-whitespace message authored by <paramref name="localIdentity"/>.
+    /// Works identically for channels and 1:1 direct messages.
+    /// </summary>
+    public static ChatMessage? FindLatestEditableMessage(
+        IReadOnlyList<ChatMessage>? messages,
+        string? localIdentity)
+    {
+        if (messages is null || messages.Count == 0 || string.IsNullOrWhiteSpace(localIdentity))
+        {
+            return null;
+        }
+
+        string local = localIdentity.Trim();
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            ChatMessage candidate = messages[i];
+            if (candidate.IsSystem || candidate.DeletedAt is not null)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(candidate.Body))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(candidate.SenderIdentity)
+                || !string.Equals(candidate.SenderIdentity.Trim(), local, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!IsServerConfirmed(candidate))
+            {
+                continue;
+            }
+
+            return candidate;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when submitting <paramref name="draftText"/> would leave
+    /// <paramref name="target"/>'s trimmed body unchanged (ordinal comparison).
+    /// </summary>
+    public static bool IsNoOpEdit(ChatMessage target, string? draftText)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return string.Equals(
+            (draftText ?? string.Empty).Trim(),
+            (target.Body ?? string.Empty).Trim(),
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Resolves Up-Arrow precedence: IME &gt; @mention autocomplete &gt; Up-Arrow quick edit &gt; normal caret movement.
+    /// </summary>
+    public static ComposerQuickEditKeyAction ResolveArrowUpAction(
+        bool isImeComposing,
+        bool isMentionPopoverOpen,
+        bool isComposerEmpty,
+        bool hasPendingAttachments,
+        bool isReplying,
+        bool isAlreadyEditing,
+        bool hasEditableMessage)
+    {
+        if (isImeComposing
+            || isMentionPopoverOpen
+            || !isComposerEmpty
+            || hasPendingAttachments
+            || isReplying
+            || isAlreadyEditing
+            || !hasEditableMessage)
+        {
+            return ComposerQuickEditKeyAction.PassThrough;
+        }
+
+        return ComposerQuickEditKeyAction.EditLastMessage;
+    }
+
+    /// <summary>
+    /// Resolves Escape precedence: IME &gt; @mention autocomplete &gt; cancel edit (keeps focus) &gt; pass-through.
+    /// </summary>
+    public static ComposerQuickEditKeyAction ResolveEscapeAction(
+        bool isImeComposing,
+        bool isMentionPopoverOpen,
+        bool isEditingMessage)
+    {
+        if (isImeComposing || isMentionPopoverOpen || !isEditingMessage)
+        {
+            return ComposerQuickEditKeyAction.PassThrough;
+        }
+
+        return ComposerQuickEditKeyAction.CancelEdit;
+    }
+
+    /// <summary>Compares two optional mention identity lists using normalized ordinal equality.</summary>
+    public static bool MentionsEqual(IReadOnlyList<string>? left, IReadOnlyList<string>? right)
+    {
+        IReadOnlyList<string> normLeft = MentionTokenizer.NormalizeMentionIdentities(left) ?? [];
+        IReadOnlyList<string> normRight = MentionTokenizer.NormalizeMentionIdentities(right) ?? [];
+        if (normLeft.Count != normRight.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < normLeft.Count; i++)
+        {
+            if (!string.Equals(normLeft[i], normRight[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
 
 /// <summary>Image/Live Photo attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
 public enum AttachmentVariant
@@ -460,6 +701,18 @@ public sealed record CreateMessageRequest(
     [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
     [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false);
 
+/// <summary>
+/// Request payload for <c>PATCH /api/v1/channels/{id}/messages/{messageId}</c>
+/// or <c>PATCH /api/v1/direct-messages/{identity}/messages/{messageId}</c>.
+/// Optional fields serialize only when non-null so omitted fields preserve server state,
+/// while an explicit empty <c>[]</c> for <see cref="MentionIdentities"/> clears mentions.
+/// </summary>
+public sealed record UpdateMessageRequest(
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("format"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Format = null,
+    [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
+    [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? MentionAll = null);
+
 /// <summary>Persisted message DTO matching <c>protocol/openapi.yaml</c>.</summary>
 public sealed record MessageDto(
     [property: JsonPropertyName("id")] string Id,
@@ -477,16 +730,18 @@ public sealed record MessageDto(
     [property: JsonPropertyName("tree_root_id")] string? TreeRootId = null,
     [property: JsonPropertyName("attachment_ids")] IReadOnlyList<string>? AttachmentIds = null,
     [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
-    [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false)
+    [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false,
+    [property: JsonPropertyName("edited_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? EditedAt = null,
+    [property: JsonPropertyName("deleted_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DeletedAt = null)
 {
     public override string ToString()
     {
         if (string.Equals(Scope, "direct", StringComparison.OrdinalIgnoreCase))
         {
-            return $"MessageDto {{ Scope = direct, Seq = {Seq}, HasBody = {!string.IsNullOrEmpty(Body)}, Attachments = {AttachmentIds?.Count ?? 0} }}";
+            return $"MessageDto {{ Scope = direct, Seq = {Seq}, HasBody = {!string.IsNullOrEmpty(Body)}, Attachments = {AttachmentIds?.Count ?? 0}, Edited = {EditedAt is not null}, Deleted = {DeletedAt is not null} }}";
         }
 
-        return $"MessageDto {{ Id = {Id}, Seq = {Seq}, Scope = {Scope}, ChannelId = {ChannelId}, Mentions = {MentionIdentities?.Count ?? 0}, MentionAll = {MentionAll} }}";
+        return $"MessageDto {{ Id = {Id}, Seq = {Seq}, Scope = {Scope}, ChannelId = {ChannelId}, Mentions = {MentionIdentities?.Count ?? 0}, MentionAll = {MentionAll}, Edited = {EditedAt is not null}, Deleted = {DeletedAt is not null} }}";
     }
 }
 

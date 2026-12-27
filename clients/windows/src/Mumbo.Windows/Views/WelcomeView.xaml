@@ -113,16 +113,15 @@
                     </Button>
                     <Button
                         x:Name="AddFavouriteButton"
-                        Padding="12,6"
+                        ToolTipService.ToolTip="Add a favourite server"
+                        AutomationProperties.Name="Add Server"
+                        Padding="10,6"
                         CornerRadius="12"
                         Background="#14FFFFFF"
                         BorderBrush="#1FFFFFFF"
                         BorderThickness="1"
                         Click="OnAddFavouriteClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE710;" FontSize="12" Foreground="#FF0A84FF" />
-                            <TextBlock Text="Add" FontSize="12" FontWeight="SemiBold" />
-                        </StackPanel>
+                        <FontIcon Glyph="&#xE710;" FontSize="12" />
                     </Button>
                     </StackPanel>
                 </Grid>

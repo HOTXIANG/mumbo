@@ -26,9 +26,9 @@ use crate::attachments::{
     build_multipart_upload_body, generate_multipart_boundary, is_iso_bmff_video,
     is_valid_attachment_id, normalize_image_mime_type, normalize_live_video_mime_type,
     AttachmentDownloadResult, AttachmentResponse, AttachmentVariant, CreateMessageRequest,
-    MessageDto, MessageListResponse, MessageMutationResponse, MAX_ATTACHMENTS_PER_MESSAGE,
-    MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_LIVE_VIDEO_BYTES, MAX_LIVE_VIDEO_DOWNLOAD_BYTES,
-    MAX_UPLOAD_BYTES,
+    MessageDto, MessageFormat, MessageListResponse, MessageMutationResponse,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_LIVE_VIDEO_BYTES,
+    MAX_LIVE_VIDEO_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES,
 };
 
 fn default_true() -> bool {
@@ -144,6 +144,8 @@ pub struct EffectivePermissions {
     pub write_acl: bool,
     #[serde(default, rename = "move")]
     pub move_perm: bool,
+    #[serde(default)]
+    pub create_invite: bool,
 }
 
 impl EffectivePermissions {
@@ -397,7 +399,57 @@ pub const SSE_EVENT_CHANNEL_UPDATED: &str = "channel_updated";
 pub const SSE_EVENT_CHANNEL_DELETED: &str = "channel_deleted";
 pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
 pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
+pub const SSE_EVENT_MESSAGE_UPDATED: &str = "message_updated";
+pub const SSE_EVENT_MESSAGE_EDITED_ALIAS: &str = "message_edited";
 pub const SSE_EVENT_DIRECT_MESSAGE_CREATED: &str = DIRECT_MESSAGE_CREATED_EVENT_TYPE;
+pub const SSE_EVENT_DIRECT_MESSAGE_UPDATED: &str = "direct_message_updated";
+pub const SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS: &str = "direct_message_edited";
+pub const MAX_MESSAGE_BODY_BYTES: usize = 4096;
+
+/// Request payload for `PATCH /api/v1/channels/{id}/messages/{messageId}` and
+/// `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}` matching
+/// `protocol/openapi.yaml` (`UpdateMessageRequest`).
+///
+/// Omitted optional fields (`None`) preserve existing server values;
+/// `mention_identities: Some(vec![])` explicitly clears mentions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMessageRequest {
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<MessageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_identities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_all: Option<bool>,
+}
+
+/// Ephemeral private SSE event delivered exclusively to DM participants when a
+/// direct message is edited. Always carries `id == 0` and redacts `identity`
+/// and `message` in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageUpdatedEvent {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub identity: String,
+    pub message: ChatMessage,
+}
+
+impl fmt::Debug for DirectMessageUpdatedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectMessageUpdatedEvent")
+            .field("id", &self.id)
+            .field("timestamp", &self.timestamp)
+            .field("event_type", &self.event_type)
+            .field("identity", &"<redacted>")
+            .field("message", &"<redacted>")
+            .finish()
+    }
+}
 pub const SSE_EVENT_READ_CURSOR_UPDATED: &str = "read_cursor_updated";
 pub const SSE_EVENT_TYPING_UPDATED: &str = TYPING_UPDATED_EVENT_TYPE;
 pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
@@ -654,8 +706,16 @@ pub enum DecodedSseEvent {
         channel_id: String,
         message: MessageDto,
     },
+    MessageUpdated {
+        id: u64,
+        channel_id: String,
+        message: MessageDto,
+    },
     DirectMessageCreated {
         event: DirectMessageCreatedEvent,
+    },
+    DirectMessageUpdated {
+        event: DirectMessageUpdatedEvent,
     },
     ReadCursorUpdated {
         event: ReadCursorUpdatedEvent,
@@ -896,7 +956,7 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                 participants,
             })
         }
-        SSE_EVENT_MESSAGE_CREATED => {
+        SSE_EVENT_MESSAGE_CREATED | SSE_EVENT_MESSAGE_UPDATED | SSE_EVENT_MESSAGE_EDITED_ALIAS => {
             let msg_val = payload.get("message")?;
             let message: MessageDto = serde_json::from_value(msg_val.clone()).ok()?;
             let channel_id = payload
@@ -922,11 +982,19 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                         .and_then(|s| s.trim().parse::<u64>().ok())
                 })
                 .unwrap_or(0);
-            Some(DecodedSseEvent::MessageCreated {
-                id,
-                channel_id,
-                message,
-            })
+            if event_type == SSE_EVENT_MESSAGE_CREATED {
+                Some(DecodedSseEvent::MessageCreated {
+                    id,
+                    channel_id,
+                    message,
+                })
+            } else {
+                Some(DecodedSseEvent::MessageUpdated {
+                    id,
+                    channel_id,
+                    message,
+                })
+            }
         }
         SSE_EVENT_DIRECT_MESSAGE_CREATED => {
             let mut event: DirectMessageCreatedEvent = serde_json::from_value(payload).ok()?;
@@ -946,6 +1014,25 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             event.id = 0;
             event.message.mention_all = false;
             Some(DecodedSseEvent::DirectMessageCreated { event })
+        }
+        SSE_EVENT_DIRECT_MESSAGE_UPDATED | SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS => {
+            let mut event: DirectMessageUpdatedEvent = serde_json::from_value(payload).ok()?;
+            if event.message.scope != mumbo_core::MessageScope::Direct {
+                return None;
+            }
+            if event.message.sender_identity.trim().is_empty()
+                || event
+                    .message
+                    .recipient_identity
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                return None;
+            }
+            // Private ephemeral DM edit frames never carry @all and never advance Last-Event-ID.
+            event.id = 0;
+            event.message.mention_all = false;
+            Some(DecodedSseEvent::DirectMessageUpdated { event })
         }
         SSE_EVENT_READ_CURSOR_UPDATED => {
             let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
@@ -1006,7 +1093,9 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
 pub fn should_advance_public_event_id(event: &DecodedSseEvent) -> bool {
     !matches!(
         event,
-        DecodedSseEvent::DirectMessageCreated { .. } | DecodedSseEvent::TypingUpdated { .. }
+        DecodedSseEvent::DirectMessageCreated { .. }
+            | DecodedSseEvent::DirectMessageUpdated { .. }
+            | DecodedSseEvent::TypingUpdated { .. }
     )
 }
 
@@ -1232,8 +1321,15 @@ impl SseEventReader {
     fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
         let decoded = decode_sse_frame(&frame);
         let may_advance_id = decoded.as_ref().is_none_or(should_advance_public_event_id)
-            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED)
-            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_TYPING_UPDATED);
+            && !matches!(
+                frame.event.as_deref().map(str::trim),
+                Some(
+                    SSE_EVENT_DIRECT_MESSAGE_CREATED
+                        | SSE_EVENT_DIRECT_MESSAGE_UPDATED
+                        | SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS
+                        | SSE_EVENT_TYPING_UPDATED
+                )
+            );
         // Only advance the cursor for truncated EOF frames (missing terminating
         // blank line) when the payload actually decoded cleanly, so reconnect
         // replays any cut-off event. Ephemeral private DM events never advance it.
@@ -2723,6 +2819,53 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
+    /// `PATCH /api/v1/channels/{id}/messages/{messageId}` (author-only edit).
+    pub fn update_channel_message(
+        &self,
+        bearer_token: &str,
+        channel_id: &str,
+        message_id: &str,
+        request: &UpdateMessageRequest,
+    ) -> Result<MessageMutationResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_channel = channel_id.trim();
+        let trimmed_msg = message_id.trim();
+        if trimmed_channel.is_empty() || has_ctl_char(trimmed_channel) {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if request.body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(ApiError::InvalidArgument(format!(
+                "message body must not exceed {MAX_MESSAGE_BODY_BYTES} UTF-8 bytes"
+            )));
+        }
+
+        let encoded_ch = percent_encode_path_segment(trimmed_channel);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PATCH".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded_ch}/messages/{encoded_msg}",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
     /// `GET /api/v1/channels/{id}/messages` with optional bearer JWT and pagination.
     pub fn list_channel_messages(
         &self,
@@ -2987,6 +3130,59 @@ impl MumboApiClient {
         let resp = self.transport.send(&HttpRequest {
             method: "POST".to_string(),
             url: format!("{}/api/v1/direct-messages/{encoded}", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}` (author-only edit, `Cache-Control: no-store`).
+    /// Fails closed client-side when `request.mention_all` is `Some(true)`.
+    pub fn update_direct_message(
+        &self,
+        bearer_token: &str,
+        peer_identity: &str,
+        message_id: &str,
+        request: &UpdateMessageRequest,
+    ) -> Result<MessageMutationResponse, ApiError> {
+        if request.mention_all == Some(true) {
+            return Err(ApiError::InvalidArgument(
+                "@all mentions are forbidden in direct messages".to_string(),
+            ));
+        }
+        let trimmed_peer = peer_identity.trim();
+        let trimmed_msg = message_id.trim();
+        if trimmed_peer.is_empty() || has_ctl_char(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if request.body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(ApiError::InvalidArgument(format!(
+                "message body must not exceed {MAX_MESSAGE_BODY_BYTES} UTF-8 bytes"
+            )));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded_peer = percent_encode_path_segment(trimmed_peer);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PATCH".to_string(),
+            url: format!(
+                "{}/api/v1/direct-messages/{encoded_peer}/messages/{encoded_msg}",
+                self.base_url
+            ),
             headers: vec![
                 ("Authorization".to_string(), auth_header),
                 ("Cache-Control".to_string(), "no-store".to_string()),

@@ -3,11 +3,14 @@ import type { LiveStream, VideoQoSSnapshot } from "../index.ts";
 import {
   formatLivePresetLabel,
   formatLiveStreamSourceTag,
+  formatSplitNodeBadgeLabel,
   getActiveLiveStreams,
   getChannelMaxConcurrentStreams,
 } from "./state.ts";
 import type { WebAppViewState } from "./state.ts";
 import {
+  IconAlert,
+  IconBranch,
   IconBroadcast,
   IconClose,
   IconFullscreen,
@@ -30,6 +33,7 @@ interface LiveStageViewProps {
   onSelectStream: (streamId: string) => void;
   onSetStreamAudio: (streamId: string, volume: number, muted: boolean) => void;
   onStopScreenShare: () => void;
+  onRetrySplitStream?: () => void;
   onAttachVideo: (trackSid: string, element: HTMLMediaElement) => boolean;
   onDetachVideo: (trackSid: string, element?: HTMLMediaElement) => void;
   resolveTrackSid: (streamId: string) => string | null;
@@ -115,6 +119,7 @@ export function LiveStageView({
   onSelectStream,
   onSetStreamAudio,
   onStopScreenShare,
+  onRetrySplitStream,
   onAttachVideo,
   onDetachVideo,
   resolveTrackSid,
@@ -129,8 +134,29 @@ export function LiveStageView({
 
   const channelStreams = state.liveStreamsByChannel[channelId] ?? [];
   const activeStreams = getActiveLiveStreams(channelStreams);
-  const maxStreams = getChannelMaxConcurrentStreams(state.liveConfigByChannel[channelId]);
+  const channelLiveConfig = state.liveConfigByChannel[channelId];
+  const channelRecord = state.channels.find((c) => c.id === channelId);
+  const maxStreams = getChannelMaxConcurrentStreams(channelLiveConfig);
   const visibleStreams = activeStreams.slice(0, Math.max(maxStreams, state.subscribedStreamIds.length));
+
+  const isJoinedChannel = state.joinedChannelId === channelId;
+  const isSplitChannel = Boolean(
+    (isJoinedChannel && state.isStreamRoomSplit) ||
+      channelLiveConfig?.streamSplit ||
+      channelRecord?.stream_split,
+  );
+  const voiceNodeRegion =
+    (isJoinedChannel ? state.activeVoiceNodeRegion : null) ??
+    channelRecord?.voice_node_region ??
+    null;
+  const streamNodeRegion =
+    (isJoinedChannel ? state.activeStreamNodeRegion : null) ??
+    channelLiveConfig?.streamNodeRegion ??
+    channelRecord?.stream_node_region ??
+    null;
+  const splitBadgeLabel = isSplitChannel ? formatSplitNodeBadgeLabel(streamNodeRegion) : null;
+  const splitStreamError =
+    isJoinedChannel && state.splitStreamStatus === "failed" ? state.splitStreamError : null;
 
   const subscribedInChannel = visibleStreams.filter((s) =>
     state.subscribedStreamIds.includes(s.stream_id),
@@ -142,7 +168,7 @@ export function LiveStageView({
     null;
 
   const isLocalBroadcastInChannel =
-    state.isScreenSharing && state.joinedChannelId === channelId;
+    state.isScreenSharing && isJoinedChannel;
 
   useEffect(() => {
     if (!showStatsHud || !isWatchingAny) return;
@@ -151,9 +177,51 @@ export function LiveStageView({
     return () => clearInterval(timer);
   }, [showStatsHud, isWatchingAny, onRefreshVideoQoS]);
 
-  if (visibleStreams.length === 0 && !isLocalBroadcastInChannel) {
+  if (visibleStreams.length === 0 && !isLocalBroadcastInChannel && !splitStreamError) {
     return null;
   }
+
+  const renderSplitBadge = (isError = false) => {
+    if (!splitBadgeLabel) return null;
+    return (
+      <span
+        class={`split-node-badge${isError ? " error" : ""}`}
+        aria-label={isError ? `${splitBadgeLabel} unavailable` : splitBadgeLabel}
+      >
+        {isError ? <IconAlert size={11} /> : <IconBranch size={11} />}
+        <span>{splitBadgeLabel}</span>
+      </span>
+    );
+  };
+
+  const renderSplitErrorBanner = () => {
+    if (!splitStreamError) return null;
+    return (
+      <div class="split-stream-error-banner" role="alert">
+        <span class="split-stream-error-icon" aria-hidden="true">
+          <IconAlert size={16} />
+        </span>
+        <div class="split-stream-error-body">
+          <div class="split-stream-error-title-row">
+            <strong>Live-Stream node unavailable</strong>
+            {renderSplitBadge(true)}
+          </div>
+          <p class="split-stream-error-copy">
+            Voice remains connected. {splitStreamError}
+          </p>
+        </div>
+        {onRetrySplitStream && (
+          <button
+            type="button"
+            class="split-stream-retry-btn"
+            onClick={onRetrySplitStream}
+          >
+            Retry
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const handleTogglePip = async () => {
     const el = videoRef.current;
@@ -198,19 +266,22 @@ export function LiveStageView({
   if (!isWatchingAny) {
     return (
       <section class="live-stage-shell" aria-label={`Live streams in ${channelName}`}>
-        <div class="live-ondemand-shelf">
-          <div class="live-ondemand-header">
-            <div class="live-ondemand-title-group">
-              <span class="live-badge-pill" aria-label={visibleStreams.length === 1 ? "1 live stream active" : `${visibleStreams.length} live streams active`}>
-                <span class="live-badge-dot" aria-hidden="true" />
-                {visibleStreams.length > 1 ? `LIVE ${visibleStreams.length}` : "LIVE"}
-              </span>
-              <strong>
-                {visibleStreams.length > 0
-                  ? `${visibleStreams.length} live in ${channelName}`
-                  : `Sharing screen in ${channelName}`}
-              </strong>
-            </div>
+        {renderSplitErrorBanner()}
+        {(visibleStreams.length > 0 || isLocalBroadcastInChannel) && (
+          <div class="live-ondemand-shelf">
+            <div class="live-ondemand-header">
+              <div class="live-ondemand-title-group">
+                <span class="live-badge-pill" aria-label={visibleStreams.length === 1 ? "1 live stream active" : `${visibleStreams.length} live streams active`}>
+                  <span class="live-badge-dot" aria-hidden="true" />
+                  {visibleStreams.length > 1 ? `LIVE ${visibleStreams.length}` : "LIVE"}
+                </span>
+                <strong>
+                  {visibleStreams.length > 0
+                    ? `${visibleStreams.length} live in ${channelName}`
+                    : `Sharing screen in ${channelName}`}
+                </strong>
+                {renderSplitBadge(Boolean(splitStreamError))}
+              </div>
 
             <div class="live-ondemand-actions">
               {visibleStreams.length > 0 && (
@@ -258,7 +329,8 @@ export function LiveStageView({
               })}
             </div>
           )}
-        </div>
+          </div>
+        )}
       </section>
     );
   }
@@ -278,6 +350,7 @@ export function LiveStageView({
 
   return (
     <section class="live-stage-shell" aria-label={`Active live stage in ${channelName}`}>
+      {renderSplitErrorBanner()}
       {isLocalBroadcastInChannel && (
         <div class="live-local-share-bar" role="status">
           <span class="live-badge-pill">
@@ -332,6 +405,7 @@ export function LiveStageView({
                 ? `${activeQos.width}×${activeQos.height}`
                 : formatLivePresetLabel(primaryStream.preset)}
             </span>
+            {renderSplitBadge(Boolean(splitStreamError))}
           </div>
 
           {/* Top-right frosted controls pill */}
@@ -435,6 +509,18 @@ export function LiveStageView({
                   <span>{activeQos?.layer ?? "—"}</span>
                 </div>
               </div>
+              {(voiceNodeRegion || streamNodeRegion || isSplitChannel) && (
+                <div class="live-stats-hud-row">
+                  <div>
+                    <label>VOICE NODE</label>
+                    <span>{voiceNodeRegion ?? "default"}</span>
+                  </div>
+                  <div>
+                    <label>STREAM NODE</label>
+                    <span>{streamNodeRegion ?? (isSplitChannel ? "split" : "shared")}</span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

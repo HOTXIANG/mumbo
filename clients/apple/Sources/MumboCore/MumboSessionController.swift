@@ -76,6 +76,31 @@ public final class MumboSessionController {
     public let diagnosticsLogBuffer: MumboDiagnosticsLogBuffer
     public var audioRackAdapter: (any MumboAudioRackMCPAdapter)?
     public let reconnectPolicy: MumboReconnectPolicy
+
+    // Canonical Client MCP v2 state
+    private var channelChatRecords: [MCPMessageRecord] = []
+    private var directMessageRecordsByPeer: [String: [MCPMessageRecord]] = [:]
+    private var directPeerReceiptsByPeer: [String: String] = [:]
+    private var channelTypersByID: [String: Set<String>] = [:]
+    private var directTypersByPeer: [String: Set<String>] = [:]
+    private var channelReadCursorsByID: [String: String] = [:]
+    private var directReadCursorsByPeer: [String: String] = [:]
+    private var channelUnreadCounts: [String: Int] = [:]
+    private var channelUnreadMentionCounts: [String: Int] = [:]
+    private var directUnreadCounts: [String: Int] = [:]
+    private var pendingNotificationDestinationJSON: JSONValue?
+    private var socialRelationsByIdentity: [String: MCPSocialRelation] = [:]
+    public private(set) var ignoredIdentities: Set<String> = []
+    public private(set) var pinnedChannelIDs: Set<String> = []
+    public private(set) var hiddenChannelIDs: Set<String> = []
+    public private(set) var showHiddenChannels: Bool = false
+    public private(set) var voiceAIState = MCPVoiceAIState()
+    private var mcpLoopbackGain: Double = 1.0
+    public private(set) var stageLayoutMode: String = "hidden"
+    public private(set) var focusedStreamID: String?
+    private var liveStageStreamsByID: [String: MCPLiveStageStream] = [:]
+    private var nextDirectMessageID: UInt64 = 1
+
     private var recoveryMachine: MumboConnectionRecoveryMachine
     private var networkPathGate = MumboNetworkPathRecoveryGate(minTriggerIntervalSeconds: 1.0)
     private let nowProvider: @Sendable () -> Date
@@ -96,6 +121,7 @@ public final class MumboSessionController {
     private weak var boundStore: MumboSessionStore?
     private var storeBinding: AnyCancellable?
     private var loopbackBinding: AnyCancellable?
+    private var extendedStoreBindings: Set<AnyCancellable> = []
 
     public init(
         platform: String = "apple",
@@ -256,10 +282,13 @@ public final class MumboSessionController {
     }
 
     /// Keeps this controller synchronized with a live `MumboSessionStore` for
-    /// `apiClient`, `serverInfo`, `channels`, `selectedChannelID`, and `identity`.
-    public func bind(to store: MumboSessionStore) {
+    /// `apiClient`, `serverInfo`, `channels`, `selectedChannelID`, `identity`,
+    /// DMs, unread/mention counts, social preferences, channel pin/hide preferences,
+    /// loopback status, Live Stage, and Voice AI / ducking / TTS preferences.
+    public func bind(to store: MumboSessionStore, preferences: MumboPreferencesStore? = nil) {
         unbindStore()
         boundStore = store
+        let resolvedPreferences = preferences ?? store.preferences
         storeBinding = Publishers.CombineLatest(
             Publishers.CombineLatest4(
                 store.$apiClient,
@@ -297,6 +326,157 @@ public final class MumboSessionController {
             guard let self, let store else { return }
             self.updateLoopbackStatus(store.loopbackStatus)
         }
+
+        // Initial synchronous snapshot of live v2 state.
+        syncDirectMessages(
+            directMessagesByPeer: store.directMessagesByPeer,
+            directPeerReceiptsByPeer: store.directPeerReceiptsByPeer
+        )
+        syncUnreadCounts(
+            unreadCountsByChannel: store.unreadCountsByChannel,
+            unreadMentionCountsByChannel: store.unreadMentionCountsByChannel,
+            directUnreadCountsByPeer: store.directUnreadCountsByPeer,
+            pendingDestination: store.pendingNotificationDestination
+        )
+        syncTyping(
+            channelTyping: store.typingParticipantsByChannel,
+            directTyping: store.directTypingParticipantsByPeer
+        )
+        syncSocialPreferences(
+            socialPreferences: store.participantSocialPreferences,
+            ignoredIDs: store.ignoredParticipantIDs
+        )
+        syncChannelPreferences(
+            pinnedIDs: store.pinnedChannelIDs,
+            hiddenIDs: store.hiddenChannelIDs,
+            showHidden: store.showHiddenChannels,
+            store: store
+        )
+        syncLiveStage(
+            layoutMode: store.stageLayoutMode,
+            focusedTrackID: store.focusedStageTrackID,
+            liveStreamsByChannel: store.liveStreamsByChannel
+        )
+        syncVoiceAI(
+            tier: resolvedPreferences.voiceEnhancementTier,
+            voiceProcessingEnabled: resolvedPreferences.voiceProcessingEnabled,
+            nonDuckingVoiceModeEnabled: resolvedPreferences.nonDuckingVoiceModeEnabled,
+            prioritySpeakerDuckingEnabled: resolvedPreferences.prioritySpeakerDuckingEnabled,
+            prioritySpeakerDuckFactor: resolvedPreferences.prioritySpeakerDuckFactor,
+            ttsEnabled: resolvedPreferences.ttsEnabled
+        )
+
+        // Use CombineLatest emitted values directly because @Published fires in willSet.
+        Publishers.CombineLatest(
+            store.$directMessagesByPeer,
+            store.$directPeerReceiptsByPeer
+        )
+        .dropFirst()
+        .sink { [weak self] messagesByPeer, receiptsByPeer in
+            self?.syncDirectMessages(
+                directMessagesByPeer: messagesByPeer,
+                directPeerReceiptsByPeer: receiptsByPeer
+            )
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest4(
+            store.$unreadCountsByChannel,
+            store.$unreadMentionCountsByChannel,
+            store.$directUnreadCountsByPeer,
+            store.$pendingNotificationDestination
+        )
+        .dropFirst()
+        .sink { [weak self] chUnread, chMention, dmUnread, destination in
+            self?.syncUnreadCounts(
+                unreadCountsByChannel: chUnread,
+                unreadMentionCountsByChannel: chMention,
+                directUnreadCountsByPeer: dmUnread,
+                pendingDestination: destination
+            )
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest(
+            store.$typingParticipantsByChannel,
+            store.$directTypingParticipantsByPeer
+        )
+        .dropFirst()
+        .sink { [weak self] channelTyping, directTyping in
+            self?.syncTyping(channelTyping: channelTyping, directTyping: directTyping)
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest(
+            store.$participantSocialPreferences,
+            store.$ignoredParticipantIDs
+        )
+        .dropFirst()
+        .sink { [weak self] socialPrefs, ignoredIDs in
+            self?.syncSocialPreferences(
+                socialPreferences: socialPrefs,
+                ignoredIDs: ignoredIDs
+            )
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest3(
+            store.$pinnedChannelIDs,
+            store.$hiddenChannelIDs,
+            store.$showHiddenChannels
+        )
+        .dropFirst()
+        .sink { [weak self, weak store] pinnedIDs, hiddenIDs, showHidden in
+            self?.syncChannelPreferences(
+                pinnedIDs: pinnedIDs,
+                hiddenIDs: hiddenIDs,
+                showHidden: showHidden,
+                store: store
+            )
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest3(
+            store.$stageLayoutMode,
+            store.$focusedStageTrackID,
+            store.$liveStreamsByChannel
+        )
+        .dropFirst()
+        .sink { [weak self] layoutMode, focusedTrackID, streamsByChannel in
+            self?.syncLiveStage(
+                layoutMode: layoutMode,
+                focusedTrackID: focusedTrackID,
+                liveStreamsByChannel: streamsByChannel
+            )
+        }
+        .store(in: &extendedStoreBindings)
+
+        Publishers.CombineLatest(
+            Publishers.CombineLatest3(
+                resolvedPreferences.$voiceEnhancementTier,
+                resolvedPreferences.$voiceProcessingEnabled,
+                resolvedPreferences.$nonDuckingVoiceModeEnabled
+            ),
+            Publishers.CombineLatest3(
+                resolvedPreferences.$prioritySpeakerDuckingEnabled,
+                resolvedPreferences.$prioritySpeakerDuckFactor,
+                resolvedPreferences.$ttsEnabled
+            )
+        )
+        .dropFirst()
+        .sink { [weak self] left, right in
+            let (tier, voiceProcessingEnabled, nonDuckingVoiceModeEnabled) = left
+            let (duckingEnabled, duckFactor, ttsEnabled) = right
+            self?.syncVoiceAI(
+                tier: tier,
+                voiceProcessingEnabled: voiceProcessingEnabled,
+                nonDuckingVoiceModeEnabled: nonDuckingVoiceModeEnabled,
+                prioritySpeakerDuckingEnabled: duckingEnabled,
+                prioritySpeakerDuckFactor: duckFactor,
+                ttsEnabled: ttsEnabled
+            )
+        }
+        .store(in: &extendedStoreBindings)
     }
 
     public func unbindStore() {
@@ -304,6 +484,7 @@ public final class MumboSessionController {
         storeBinding = nil
         loopbackBinding?.cancel()
         loopbackBinding = nil
+        extendedStoreBindings.removeAll()
         boundStore = nil
     }
 
@@ -312,6 +493,7 @@ public final class MumboSessionController {
     public func updateLoopbackStatus(_ status: MumboLoopbackStatus) {
         let previous = loopbackStatus
         loopbackStatus = status
+        mcpLoopbackGain = Self.clampDouble(status.gain, min: 0.0, max: 2.0, fallback: mcpLoopbackGain)
         if previous.mode != status.mode
             || previous.isActive != status.isActive
             || previous.activeSessionID != status.activeSessionID {
@@ -327,6 +509,256 @@ public final class MumboSessionController {
                 ]
             )
         }
+    }
+
+    private func syncDirectMessages(
+        directMessagesByPeer: [String: [MumboChatMessage]],
+        directPeerReceiptsByPeer receiptsByPeer: [String: MumboPeerReadReceipt]
+    ) {
+        var nextRecords: [String: [MCPMessageRecord]] = [:]
+        for (peer, messages) in directMessagesByPeer {
+            nextRecords[peer] = messages.map { msg in
+                MCPMessageRecord(
+                    id: msg.serverMessageID ?? msg.id.uuidString,
+                    numericID: nil,
+                    scope: "direct",
+                    channelID: nil,
+                    peerIdentity: peer,
+                    sender: msg.senderID,
+                    text: msg.isDeleted ? "" : msg.body,
+                    transportMode: nil,
+                    replyToID: msg.replyToID,
+                    attachmentIDs: msg.isDeleted ? [] : msg.attachmentIDs,
+                    mentionAll: false,
+                    mentionIdentities: [],
+                    mentionedMe: false,
+                    reactionsByEmoji: [:],
+                    syncedReactions: msg.reactions.map {
+                        MCPReactionSummary(emoji: $0.emoji, count: $0.count, reactedByMe: $0.reactedByMe)
+                    },
+                    editedAtMs: msg.editedAt.map { Self.epochMilliseconds($0) },
+                    deleted: msg.isDeleted,
+                    deletedAtMs: msg.deletedAt.map { Self.epochMilliseconds($0) },
+                    timestampMs: Self.epochMilliseconds(msg.sentAt),
+                    timestampISO8601: isoFormatter.string(from: msg.sentAt)
+                )
+            }
+        }
+        directMessageRecordsByPeer = nextRecords
+        var nextReceipts: [String: String] = [:]
+        for (peer, receipt) in receiptsByPeer {
+            nextReceipts[peer] = receipt.lastReadMessageID
+        }
+        directPeerReceiptsByPeer = nextReceipts
+    }
+
+    private func syncUnreadCounts(
+        unreadCountsByChannel: [String: Int],
+        unreadMentionCountsByChannel: [String: Int],
+        directUnreadCountsByPeer: [String: Int],
+        pendingDestination: MumboNotificationDestination?
+    ) {
+        channelUnreadCounts = unreadCountsByChannel
+        channelUnreadMentionCounts = unreadMentionCountsByChannel
+        directUnreadCounts = directUnreadCountsByPeer
+        if let destination = pendingDestination {
+            switch destination {
+            case let .channel(channelID):
+                pendingNotificationDestinationJSON = .object([
+                    "scope": .string("channel"),
+                    "channel_id": .string(channelID)
+                ])
+            case let .directMessage(peerIdentity, displayName):
+                pendingNotificationDestinationJSON = .object([
+                    "scope": .string("direct"),
+                    "peer_identity": .string(peerIdentity),
+                    "display_name": .string(displayName)
+                ])
+            }
+        } else {
+            pendingNotificationDestinationJSON = nil
+        }
+    }
+
+    private func syncTyping(
+        channelTyping: [String: [TypingParticipant]],
+        directTyping: [String: [TypingParticipant]]
+    ) {
+        var nextChannel: [String: Set<String>] = [:]
+        for (channelID, participants) in channelTyping {
+            let ids = Set(participants.map(\.identity))
+            if !ids.isEmpty {
+                nextChannel[channelID] = ids
+            }
+        }
+        channelTypersByID = nextChannel
+
+        var nextDirect: [String: Set<String>] = [:]
+        for (peer, participants) in directTyping {
+            let ids = Set(participants.map(\.identity))
+            if !ids.isEmpty {
+                nextDirect[peer] = ids
+            }
+        }
+        directTypersByPeer = nextDirect
+    }
+
+    private func syncSocialPreferences(
+        socialPreferences: [String: ParticipantSocialPreference],
+        ignoredIDs: Set<String>
+    ) {
+        var allIDs = Set(socialPreferences.keys)
+        allIDs.formUnion(ignoredIDs)
+        var nextRelations: [String: MCPSocialRelation] = [:]
+        var nextIgnored = Set<String>()
+        for targetID in allIDs {
+            let pref = socialPreferences[targetID] ?? .default
+            let isFriend = pref.isFriend
+            let isIgnored = pref.isIgnored || ignoredIDs.contains(targetID)
+            let note = pref.note
+            let existingAlias = socialRelationsByIdentity[targetID]?.alias
+            if isIgnored {
+                nextIgnored.insert(targetID)
+            }
+            nextRelations[targetID] = MCPSocialRelation(
+                identity: targetID,
+                isFriend: isFriend,
+                isIgnored: isIgnored,
+                alias: existingAlias,
+                note: note
+            )
+        }
+        socialRelationsByIdentity = nextRelations
+        ignoredIdentities = nextIgnored
+    }
+
+    private func syncChannelPreferences(
+        pinnedIDs: Set<String>,
+        hiddenIDs: Set<String>,
+        showHidden: Bool,
+        store: MumboSessionStore?
+    ) {
+        var pinned = pinnedIDs
+        var hidden = hiddenIDs
+        if let store {
+            for ch in store.channels {
+                if store.isChannelPinned(ch.id) {
+                    pinned.insert(ch.id)
+                }
+                if store.isChannelHidden(ch.id) {
+                    hidden.insert(ch.id)
+                }
+            }
+        }
+        pinnedChannelIDs = pinned
+        hiddenChannelIDs = hidden
+        showHiddenChannels = showHidden
+    }
+
+    private func syncLiveStage(
+        layoutMode: LiveStageLayoutMode,
+        focusedTrackID: String?,
+        liveStreamsByChannel: [String: [LiveStream]]
+    ) {
+        switch layoutMode {
+        case .hidden:
+            stageLayoutMode = "hidden"
+        case .inline:
+            stageLayoutMode = "grid"
+        case .theatre, .fullscreen, .pip:
+            stageLayoutMode = "spotlight"
+        }
+        focusedStreamID = focusedTrackID
+        var nextStreams: [String: MCPLiveStageStream] = [:]
+        for (_, streams) in liveStreamsByChannel {
+            for stream in streams {
+                // Security invariant: never project or expose WHIP stream keys or ingest URLs.
+                let mappedStatus: String
+                switch stream.status {
+                case .live:
+                    mappedStatus = "live"
+                case .pending, .buffering:
+                    mappedStatus = "pending"
+                case .ending, .error:
+                    mappedStatus = "ended"
+                }
+                nextStreams[stream.streamID] = MCPLiveStageStream(
+                    id: stream.streamID,
+                    participantIdentity: stream.participantIdentity,
+                    source: stream.source.rawValue,
+                    title: stream.displayTitle,
+                    status: mappedStatus
+                )
+            }
+        }
+        liveStageStreamsByID = nextStreams
+    }
+
+    public func syncVoiceAI(from preferences: MumboPreferencesStore) {
+        syncVoiceAI(
+            tier: preferences.voiceEnhancementTier,
+            voiceProcessingEnabled: preferences.voiceProcessingEnabled,
+            nonDuckingVoiceModeEnabled: preferences.nonDuckingVoiceModeEnabled,
+            prioritySpeakerDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
+            prioritySpeakerDuckFactor: preferences.prioritySpeakerDuckFactor,
+            ttsEnabled: preferences.ttsEnabled
+        )
+    }
+
+    private func syncVoiceAI(
+        tier: VoiceEnhancementTier,
+        voiceProcessingEnabled: Bool,
+        nonDuckingVoiceModeEnabled: Bool,
+        prioritySpeakerDuckingEnabled: Bool,
+        prioritySpeakerDuckFactor: Double,
+        ttsEnabled: Bool
+    ) {
+        let mappedTier: String
+        let mappedBVC: String
+        let rnnoiseEnabled: Bool
+        switch tier {
+        case .off:
+            mappedTier = "off"
+            mappedBVC = "off"
+            rnnoiseEnabled = false
+        case .standard:
+            mappedTier = "standard"
+            mappedBVC = "off"
+            rnnoiseEnabled = true
+        case .studioAI:
+            mappedTier = "enhanced"
+            mappedBVC = "low"
+            rnnoiseEnabled = false
+        case .voiceLockBVC:
+            mappedTier = "enhanced"
+            mappedBVC = "medium"
+            rnnoiseEnabled = false
+        case .voiceIsolationProTSE:
+            mappedTier = "ultra"
+            mappedBVC = "high"
+            rnnoiseEnabled = false
+        }
+        let aecMode: String
+        if !voiceProcessingEnabled {
+            aecMode = "off"
+        } else if nonDuckingVoiceModeEnabled {
+            aecMode = "software_aec3"
+        } else {
+            aecMode = "system"
+        }
+        let duckFactor = Self.clampDouble(prioritySpeakerDuckFactor, min: 0.0, max: 1.0, fallback: 0.35)
+        let runtimeActive = mappedTier != "off" || rnnoiseEnabled
+        voiceAIState = MCPVoiceAIState(
+            tier: mappedTier,
+            bvcLevel: mappedBVC,
+            aecMode: aecMode,
+            rnnoiseEnabled: rnnoiseEnabled,
+            priorityDuckingEnabled: prioritySpeakerDuckingEnabled,
+            duckFactor: duckFactor,
+            ttsEnabled: ttsEnabled,
+            runtimeActive: runtimeActive,
+            fallbackReason: voiceAIState.fallbackReason
+        )
     }
 
     public func syncFromStore(
@@ -1511,28 +1943,908 @@ public final class MumboSessionController {
         )
     }
 
-    public func sendChat(channelID: String?, text: String, sender: String?, transportMode: String) -> [String: JSONValue] {
+    public func sendChat(
+        channelID: String?,
+        text: String,
+        sender: String?,
+        transportMode: String,
+        replyToID: String? = nil,
+        attachmentIDs: [String] = [],
+        mentionAll: Bool = false,
+        mentionIdentities: [String] = []
+    ) -> [String: JSONValue] {
         let resolvedChannel = channelID.flatMap { $0.isEmpty ? nil : $0 } ?? selectedChannelID ?? "root"
-        let resolvedSender = sender.flatMap { $0.isEmpty ? nil : $0 } ?? identity ?? "local-user"
-        let msg: [String: JSONValue] = [
-            "id": .int(Int(nextChatID)),
-            "channel_id": .string(resolvedChannel),
-            "sender": .string(resolvedSender),
-            "text": .string(text),
-            "transport_mode": .string(transportMode),
-            "timestamp": .string(isoFormatter.string(from: Date()))
-        ]
+        let currentActor = currentActorIdentity()
+        let resolvedSender = sender.flatMap { $0.isEmpty ? nil : $0 } ?? currentActor
+        let now = nowProvider()
+        let tsMs = Self.epochMilliseconds(now)
+        let tsISO = isoFormatter.string(from: now)
+        let numericID = Int(nextChatID)
+        let cleanedReply = replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMentions = mentionIdentities
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let mentionedMe = mentionAll || normalizedMentions.contains(currentActor)
+        let record = MCPMessageRecord(
+            id: String(numericID),
+            numericID: numericID,
+            scope: "channel",
+            channelID: resolvedChannel,
+            peerIdentity: nil,
+            sender: resolvedSender,
+            text: text,
+            transportMode: transportMode,
+            replyToID: (cleanedReply?.isEmpty == false) ? cleanedReply : nil,
+            attachmentIDs: attachmentIDs,
+            mentionAll: mentionAll,
+            mentionIdentities: normalizedMentions,
+            mentionedMe: mentionedMe,
+            reactionsByEmoji: [:],
+            syncedReactions: nil,
+            editedAtMs: nil,
+            deleted: false,
+            deletedAtMs: nil,
+            timestampMs: tsMs,
+            timestampISO8601: tsISO
+        )
         nextChatID += 1
+        if channelChatRecords.count >= Self.maxEventLogCapacity {
+            channelChatRecords.removeFirst()
+        }
+        channelChatRecords.append(record)
+        let msg = record.toJSONDictionary(currentIdentity: currentActor)
         if chatMessages.count >= Self.maxEventLogCapacity {
             chatMessages.removeFirst()
         }
         chatMessages.append(msg)
+        if resolvedSender != currentActor && resolvedChannel != selectedChannelID {
+            channelUnreadCounts[resolvedChannel, default: 0] += 1
+            if mentionedMe {
+                channelUnreadMentionCounts[resolvedChannel, default: 0] += 1
+            }
+        }
         recordEvent(
             type: "chat_sent",
             summary: resolvedChannel,
-            data: ["channel_id": .string(resolvedChannel), "transport_mode": .string(transportMode)]
+            data: [
+                "channel_id": .string(resolvedChannel),
+                "transport_mode": .string(transportMode),
+                "message_id": .string(record.id)
+            ]
         )
         return msg
+    }
+
+    // MARK: - Canonical Client MCP v2 State & Mutations
+
+    public var totalDMCount: Int {
+        directMessageRecordsByPeer.values.reduce(0) { $0 + $1.count }
+    }
+
+    public var totalUnreadCount: Int {
+        channelUnreadCounts.values.reduce(0, +) + directUnreadCounts.values.reduce(0, +)
+    }
+
+    public var totalUnreadMentionCount: Int {
+        channelUnreadMentionCounts.values.reduce(0, +)
+    }
+
+    public var totalUnreadBadgeCount: Int {
+        totalUnreadMentionCount + directUnreadCounts.values.reduce(0, +)
+    }
+
+    public func currentActorIdentity() -> String {
+        if let id = identity?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id
+        }
+        return "local"
+    }
+
+    public func sendDirectMessage(
+        peerIdentity: String,
+        text: String,
+        sender: String? = nil,
+        replyToID: String? = nil,
+        attachmentIDs: [String] = []
+    ) -> JSONValue {
+        let currentActor = currentActorIdentity()
+        let resolvedSender = sender.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? currentActor
+        let now = nowProvider()
+        let tsMs = Self.epochMilliseconds(now)
+        let tsISO = isoFormatter.string(from: now)
+        let cleanedReply = replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = MCPMessageRecord(
+            id: "dm-\(nextDirectMessageID)",
+            numericID: nil,
+            scope: "direct",
+            channelID: nil,
+            peerIdentity: peerIdentity,
+            sender: resolvedSender,
+            text: text,
+            transportMode: nil,
+            replyToID: (cleanedReply?.isEmpty == false) ? cleanedReply : nil,
+            attachmentIDs: attachmentIDs,
+            mentionAll: false,
+            mentionIdentities: [],
+            mentionedMe: false,
+            reactionsByEmoji: [:],
+            syncedReactions: nil,
+            editedAtMs: nil,
+            deleted: false,
+            deletedAtMs: nil,
+            timestampMs: tsMs,
+            timestampISO8601: tsISO
+        )
+        nextDirectMessageID += 1
+        var list = directMessageRecordsByPeer[peerIdentity] ?? []
+        if list.count >= Self.maxEventLogCapacity {
+            list.removeFirst()
+        }
+        list.append(record)
+        directMessageRecordsByPeer[peerIdentity] = list
+        if resolvedSender != currentActor {
+            directUnreadCounts[peerIdentity, default: 0] += 1
+        }
+        let dmCount = totalDMCount
+        // Security invariant: never include DM message body in event summary/data.
+        recordEvent(
+            type: "dm_sent",
+            summary: peerIdentity,
+            data: [
+                "peer_identity": .string(peerIdentity),
+                "message_id": .string(record.id),
+                "attachment_count": .int(attachmentIDs.count)
+            ]
+        )
+        return .object([
+            "message": .object(record.toJSONDictionary(currentIdentity: currentActor)),
+            "dm_count": .int(dmCount)
+        ])
+    }
+
+    public func listDirectMessages(peerIdentity: String? = nil, limit: Int = 50) -> JSONValue {
+        let clampedLimit = max(1, min(limit, 200))
+        let currentActor = currentActorIdentity()
+        if let peer = peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines), !peer.isEmpty {
+            let messages = directMessageRecordsByPeer[peer] ?? []
+            let tail = Array(messages.suffix(clampedLimit))
+            var result: [String: JSONValue] = [
+                "peer_identity": .string(peer),
+                "messages": .array(tail.map { .object($0.toJSONDictionary(currentIdentity: currentActor)) }),
+                "count": .int(tail.count),
+                "unread_count": .int(directUnreadCounts[peer] ?? 0)
+            ]
+            if let peerLastRead = directPeerReceiptsByPeer[peer] {
+                result["peer_last_read_id"] = .string(peerLastRead)
+            }
+            return .object(result)
+        }
+        let peers = Set(directMessageRecordsByPeer.keys)
+            .union(directUnreadCounts.keys)
+            .union(directPeerReceiptsByPeer.keys)
+            .sorted()
+        let conversations: [JSONValue] = peers.map { peer in
+            let messages = directMessageRecordsByPeer[peer] ?? []
+            var item: [String: JSONValue] = [
+                "peer_identity": .string(peer),
+                "message_count": .int(messages.count),
+                "unread_count": .int(directUnreadCounts[peer] ?? 0)
+            ]
+            if let last = messages.last {
+                item["last_message_id"] = .string(last.id)
+                item["last_timestamp_ms"] = .int(Int(clamping: last.timestampMs))
+            }
+            if let peerLastRead = directPeerReceiptsByPeer[peer] {
+                item["peer_last_read_id"] = .string(peerLastRead)
+            }
+            return .object(item)
+        }
+        return .object([
+            "conversations": .array(conversations),
+            "count": .int(conversations.count)
+        ])
+    }
+
+    public func directMessagesResourceJSON() -> JSONValue {
+        let currentActor = currentActorIdentity()
+        let conversations = listDirectMessages(peerIdentity: nil, limit: 200).objectValue?["conversations"] ?? .array([])
+        var messagesByPeer: [String: JSONValue] = [:]
+        for peer in directMessageRecordsByPeer.keys.sorted() {
+            let msgs = directMessageRecordsByPeer[peer] ?? []
+            messagesByPeer[peer] = .array(msgs.map { .object($0.toJSONDictionary(currentIdentity: currentActor)) })
+        }
+        var activeTypers: [String: JSONValue] = [:]
+        for peer in directTypersByPeer.keys.sorted() {
+            let typers = (directTypersByPeer[peer] ?? []).sorted()
+            if !typers.isEmpty {
+                activeTypers[peer] = .array(typers.map(JSONValue.string))
+            }
+        }
+        return .object([
+            "conversations": conversations,
+            "messages_by_peer": .object(messagesByPeer),
+            "active_dm_typers": .object(activeTypers),
+            "total_dm_count": .int(totalDMCount)
+        ])
+    }
+
+    public func editMessage(
+        scope: String,
+        messageID: String,
+        text: String,
+        channelID: String?,
+        peerIdentity: String?
+    ) throws -> JSONValue {
+        let currentActor = currentActorIdentity()
+        let editedAtMs = Self.epochMilliseconds(nowProvider())
+        if scope == "channel" {
+            guard let chID = channelID?.trimmingCharacters(in: .whitespacesAndNewlines), !chID.isEmpty else {
+                throw MCPToolError.message("channel_id is required when scope is 'channel'")
+            }
+            guard let idx = channelChatRecords.firstIndex(where: { $0.channelID == chID && $0.matchesID(messageID) }) else {
+                throw MCPToolError.message("message not found")
+            }
+            if channelChatRecords[idx].deleted {
+                throw MCPToolError.message("cannot edit a deleted message")
+            }
+            channelChatRecords[idx].text = text
+            channelChatRecords[idx].editedAtMs = editedAtMs
+            let dict = channelChatRecords[idx].toJSONDictionary(currentIdentity: currentActor)
+            syncChannelChatLegacyMirror(updatedRecord: channelChatRecords[idx], dict: dict)
+            // Security invariant: never include message body in event summary/data.
+            recordEvent(
+                type: "message_edited",
+                summary: "channel:\(chID)",
+                data: ["scope": .string("channel"), "channel_id": .string(chID), "message_id": .string(channelChatRecords[idx].id)]
+            )
+            return .object(["message": .object(dict)])
+        } else if scope == "direct" {
+            guard let peer = peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines), !peer.isEmpty else {
+                throw MCPToolError.message("peer_identity is required when scope is 'direct'")
+            }
+            guard var list = directMessageRecordsByPeer[peer],
+                  let idx = list.firstIndex(where: { $0.matchesID(messageID) })
+            else {
+                throw MCPToolError.message("message not found")
+            }
+            if list[idx].deleted {
+                throw MCPToolError.message("cannot edit a deleted message")
+            }
+            list[idx].text = text
+            list[idx].editedAtMs = editedAtMs
+            directMessageRecordsByPeer[peer] = list
+            let dict = list[idx].toJSONDictionary(currentIdentity: currentActor)
+            recordEvent(
+                type: "message_edited",
+                summary: "direct:\(peer)",
+                data: ["scope": .string("direct"), "peer_identity": .string(peer), "message_id": .string(list[idx].id)]
+            )
+            return .object(["message": .object(dict)])
+        } else {
+            throw MCPToolError.message("scope must be 'channel' or 'direct'")
+        }
+    }
+
+    public func deleteMessage(
+        scope: String,
+        messageID: String,
+        channelID: String?,
+        peerIdentity: String?
+    ) throws -> JSONValue {
+        let currentActor = currentActorIdentity()
+        let deletedAtMs = Self.epochMilliseconds(nowProvider())
+        if scope == "channel" {
+            guard let chID = channelID?.trimmingCharacters(in: .whitespacesAndNewlines), !chID.isEmpty else {
+                throw MCPToolError.message("channel_id is required when scope is 'channel'")
+            }
+            guard let idx = channelChatRecords.firstIndex(where: { $0.channelID == chID && $0.matchesID(messageID) }) else {
+                throw MCPToolError.message("message not found")
+            }
+            channelChatRecords[idx].applyTombstone(deletedAtMs: deletedAtMs)
+            let dict = channelChatRecords[idx].toJSONDictionary(currentIdentity: currentActor)
+            syncChannelChatLegacyMirror(updatedRecord: channelChatRecords[idx], dict: dict)
+            recordEvent(
+                type: "message_deleted",
+                summary: "channel:\(chID)",
+                data: ["scope": .string("channel"), "channel_id": .string(chID), "message_id": .string(channelChatRecords[idx].id)]
+            )
+            return .object([
+                "message": .object(dict),
+                "deleted": .bool(true)
+            ])
+        } else if scope == "direct" {
+            guard let peer = peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines), !peer.isEmpty else {
+                throw MCPToolError.message("peer_identity is required when scope is 'direct'")
+            }
+            guard var list = directMessageRecordsByPeer[peer],
+                  let idx = list.firstIndex(where: { $0.matchesID(messageID) })
+            else {
+                throw MCPToolError.message("message not found")
+            }
+            list[idx].applyTombstone(deletedAtMs: deletedAtMs)
+            directMessageRecordsByPeer[peer] = list
+            let dict = list[idx].toJSONDictionary(currentIdentity: currentActor)
+            recordEvent(
+                type: "message_deleted",
+                summary: "direct:\(peer)",
+                data: ["scope": .string("direct"), "peer_identity": .string(peer), "message_id": .string(list[idx].id)]
+            )
+            return .object([
+                "message": .object(dict),
+                "deleted": .bool(true)
+            ])
+        } else {
+            throw MCPToolError.message("scope must be 'channel' or 'direct'")
+        }
+    }
+
+    public func toggleReaction(
+        scope: String,
+        messageID: String,
+        emoji: String,
+        action: String,
+        actor: String?,
+        channelID: String?,
+        peerIdentity: String?
+    ) throws -> JSONValue {
+        guard !emoji.isEmpty, !emoji.contains("/"), !emoji.contains("\\") else {
+            throw MCPToolError.message("emoji must be non-empty and must not contain '/' or '\\'")
+        }
+        guard action == "add" || action == "remove" else {
+            throw MCPToolError.message("action must be 'add' or 'remove'")
+        }
+        let currentActor = currentActorIdentity()
+        let resolvedActor = actor.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? currentActor
+
+        if scope == "channel" {
+            guard let chID = channelID?.trimmingCharacters(in: .whitespacesAndNewlines), !chID.isEmpty else {
+                throw MCPToolError.message("channel_id is required when scope is 'channel'")
+            }
+            guard let idx = channelChatRecords.firstIndex(where: { $0.channelID == chID && $0.matchesID(messageID) }) else {
+                throw MCPToolError.message("message not found")
+            }
+            if channelChatRecords[idx].deleted {
+                throw MCPToolError.message("cannot react to a deleted message")
+            }
+            channelChatRecords[idx].updateReaction(emoji: emoji, actor: resolvedActor, add: action == "add", currentIdentity: currentActor)
+            let dict = channelChatRecords[idx].toJSONDictionary(currentIdentity: currentActor)
+            syncChannelChatLegacyMirror(updatedRecord: channelChatRecords[idx], dict: dict)
+            return .object([
+                "message_id": .string(channelChatRecords[idx].id),
+                "scope": .string("channel"),
+                "emoji": .string(emoji),
+                "action": .string(action),
+                "reactions": channelChatRecords[idx].reactionsJSON(currentIdentity: currentActor)
+            ])
+        } else if scope == "direct" {
+            guard let peer = peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines), !peer.isEmpty else {
+                throw MCPToolError.message("peer_identity is required when scope is 'direct'")
+            }
+            guard var list = directMessageRecordsByPeer[peer],
+                  let idx = list.firstIndex(where: { $0.matchesID(messageID) })
+            else {
+                throw MCPToolError.message("message not found")
+            }
+            if list[idx].deleted {
+                throw MCPToolError.message("cannot react to a deleted message")
+            }
+            list[idx].updateReaction(emoji: emoji, actor: resolvedActor, add: action == "add", currentIdentity: currentActor)
+            directMessageRecordsByPeer[peer] = list
+            return .object([
+                "message_id": .string(list[idx].id),
+                "scope": .string("direct"),
+                "emoji": .string(emoji),
+                "action": .string(action),
+                "reactions": list[idx].reactionsJSON(currentIdentity: currentActor)
+            ])
+        } else {
+            throw MCPToolError.message("scope must be 'channel' or 'direct'")
+        }
+    }
+
+    public func setTyping(
+        scope: String,
+        targetID: String,
+        isTyping: Bool,
+        identity actorIdentity: String?
+    ) throws -> JSONValue {
+        guard scope == "channel" || scope == "direct" else {
+            throw MCPToolError.message("scope must be 'channel' or 'direct'")
+        }
+        let resolvedActor = actorIdentity.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? currentActorIdentity()
+
+        let activeTypers: [String]
+        if scope == "channel" {
+            var set = channelTypersByID[targetID] ?? []
+            if isTyping {
+                set.insert(resolvedActor)
+            } else {
+                set.remove(resolvedActor)
+            }
+            if set.isEmpty {
+                channelTypersByID.removeValue(forKey: targetID)
+            } else {
+                channelTypersByID[targetID] = set
+            }
+            activeTypers = set.sorted()
+        } else {
+            var set = directTypersByPeer[targetID] ?? []
+            if isTyping {
+                set.insert(resolvedActor)
+            } else {
+                set.remove(resolvedActor)
+            }
+            if set.isEmpty {
+                directTypersByPeer.removeValue(forKey: targetID)
+            } else {
+                directTypersByPeer[targetID] = set
+            }
+            activeTypers = set.sorted()
+        }
+        return .object([
+            "scope": .string(scope),
+            "target_id": .string(targetID),
+            "identity": .string(resolvedActor),
+            "is_typing": .bool(isTyping),
+            "active_typers": .array(activeTypers.map(JSONValue.string))
+        ])
+    }
+
+    public func markRead(
+        scope: String,
+        targetID: String,
+        lastReadMessageID: String
+    ) throws -> JSONValue {
+        guard scope == "channel" || scope == "direct" else {
+            throw MCPToolError.message("scope must be 'channel' or 'direct'")
+        }
+        let currentActor = currentActorIdentity()
+        let resultCursor: String
+        let unreadCount: Int
+        let unreadMentionCount: Int
+
+        if scope == "channel" {
+            let msgs = channelChatRecords.filter { $0.channelID == targetID }
+            resultCursor = Self.advanceReadCursor(
+                current: channelReadCursorsByID[targetID],
+                requested: lastReadMessageID,
+                messages: msgs
+            )
+            channelReadCursorsByID[targetID] = resultCursor
+            if let cursorIdx = msgs.firstIndex(where: { $0.matchesID(resultCursor) }) {
+                let after = msgs[(cursorIdx + 1)...].filter { $0.sender != currentActor }
+                unreadCount = after.count
+                unreadMentionCount = after.filter(\.mentionedMe).count
+            } else {
+                unreadCount = 0
+                unreadMentionCount = 0
+            }
+            if unreadCount == 0 {
+                channelUnreadCounts.removeValue(forKey: targetID)
+                channelUnreadMentionCounts.removeValue(forKey: targetID)
+            } else {
+                channelUnreadCounts[targetID] = unreadCount
+                if unreadMentionCount == 0 {
+                    channelUnreadMentionCounts.removeValue(forKey: targetID)
+                } else {
+                    channelUnreadMentionCounts[targetID] = unreadMentionCount
+                }
+            }
+        } else {
+            let msgs = directMessageRecordsByPeer[targetID] ?? []
+            resultCursor = Self.advanceReadCursor(
+                current: directReadCursorsByPeer[targetID],
+                requested: lastReadMessageID,
+                messages: msgs
+            )
+            directReadCursorsByPeer[targetID] = resultCursor
+            if let cursorIdx = msgs.firstIndex(where: { $0.matchesID(resultCursor) }) {
+                unreadCount = msgs[(cursorIdx + 1)...].filter { $0.sender != currentActor }.count
+            } else {
+                unreadCount = 0
+            }
+            unreadMentionCount = 0
+            if unreadCount == 0 {
+                directUnreadCounts.removeValue(forKey: targetID)
+            } else {
+                directUnreadCounts[targetID] = unreadCount
+            }
+        }
+        return .object([
+            "scope": .string(scope),
+            "target_id": .string(targetID),
+            "last_read_message_id": .string(resultCursor),
+            "unread_count": .int(unreadCount),
+            "unread_mention_count": .int(unreadMentionCount)
+        ])
+    }
+
+    public func setSocialRelation(
+        identity targetIdentity: String,
+        isFriend: Bool?,
+        isIgnored: Bool?,
+        updateAlias: Bool,
+        alias: String?,
+        updateNote: Bool,
+        note: String?
+    ) -> JSONValue {
+        var entry = socialRelationsByIdentity[targetIdentity] ?? MCPSocialRelation(identity: targetIdentity)
+        if let isFriend {
+            entry.isFriend = isFriend
+        }
+        if let isIgnored {
+            entry.isIgnored = isIgnored
+        }
+        if updateAlias {
+            let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.alias = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        if updateNote {
+            let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.note = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        socialRelationsByIdentity[targetIdentity] = entry
+        if entry.isIgnored {
+            ignoredIdentities.insert(targetIdentity)
+        } else {
+            ignoredIdentities.remove(targetIdentity)
+        }
+        return entry.jsonValue()
+    }
+
+    public func setChannelPreference(
+        channelID: String?,
+        pinned: Bool?,
+        hidden: Bool?,
+        showHiddenChannels newShowHidden: Bool?
+    ) throws -> JSONValue {
+        if (pinned != nil || hidden != nil) && (channelID == nil || channelID?.isEmpty == true) {
+            throw MCPToolError.message("channel_id is required when setting pinned or hidden")
+        }
+        if let chID = channelID, !chID.isEmpty {
+            guard channels.contains(where: { $0.id == chID }) else {
+                throw MCPToolError.message("unknown channel_id: \(chID)")
+            }
+            if let pinned {
+                if pinned {
+                    pinnedChannelIDs.insert(chID)
+                } else {
+                    pinnedChannelIDs.remove(chID)
+                }
+            }
+            if let hidden {
+                if hidden {
+                    hiddenChannelIDs.insert(chID)
+                } else {
+                    hiddenChannelIDs.remove(chID)
+                }
+            }
+        }
+        if let newShowHidden {
+            showHiddenChannels = newShowHidden
+        }
+        return channelPreferencesJSON()
+    }
+
+    public func channelPreferencesJSON() -> JSONValue {
+        .object([
+            "pinned_channel_ids": .array(pinnedChannelIDs.sorted().map(JSONValue.string)),
+            "hidden_channel_ids": .array(hiddenChannelIDs.sorted().map(JSONValue.string)),
+            "show_hidden_channels": .bool(showHiddenChannels)
+        ])
+    }
+
+    public func socialResourceJSON() -> JSONValue {
+        let relations = socialRelationsByIdentity.keys.sorted().compactMap { key in
+            socialRelationsByIdentity[key]?.jsonValue()
+        }
+        return .object([
+            "relations": .array(relations),
+            "pinned_channel_ids": .array(pinnedChannelIDs.sorted().map(JSONValue.string)),
+            "hidden_channel_ids": .array(hiddenChannelIDs.sorted().map(JSONValue.string)),
+            "show_hidden_channels": .bool(showHiddenChannels)
+        ])
+    }
+
+    public func voiceAIJSON() -> JSONValue {
+        voiceAIState.jsonValue()
+    }
+
+    public func setVoiceAI(
+        tier: String?,
+        bvcLevel: String?,
+        aecMode: String?,
+        rnnoiseEnabled: Bool?,
+        priorityDuckingEnabled: Bool?,
+        duckFactor: Double?,
+        ttsEnabled: Bool?
+    ) throws -> JSONValue {
+        let validTiers: Set<String> = ["off", "standard", "enhanced", "ultra"]
+        let validBVC: Set<String> = ["off", "low", "medium", "high"]
+        let validAEC: Set<String> = ["software_aec3", "system", "off"]
+        if let tier, !validTiers.contains(tier) {
+            throw MCPToolError.message("tier must be one of: off, standard, enhanced, ultra")
+        }
+        if let bvcLevel, !validBVC.contains(bvcLevel) {
+            throw MCPToolError.message("bvc_level must be one of: off, low, medium, high")
+        }
+        if let aecMode, !validAEC.contains(aecMode) {
+            throw MCPToolError.message("aec_mode must be one of: software_aec3, system, off")
+        }
+        var next = voiceAIState
+        if let tier { next.tier = tier }
+        if let bvcLevel { next.bvcLevel = bvcLevel }
+        if let aecMode { next.aecMode = aecMode }
+        if let rnnoiseEnabled { next.rnnoiseEnabled = rnnoiseEnabled }
+        if let priorityDuckingEnabled { next.priorityDuckingEnabled = priorityDuckingEnabled }
+        if let duckFactor {
+            next.duckFactor = Self.clampDouble(duckFactor, min: 0.0, max: 1.0, fallback: next.duckFactor)
+        }
+        if let ttsEnabled { next.ttsEnabled = ttsEnabled }
+        next.runtimeActive = (next.tier != "off" || next.rnnoiseEnabled)
+        voiceAIState = next
+        recordEvent(
+            type: "voice_ai_updated",
+            summary: next.tier,
+            data: [
+                "tier": .string(next.tier),
+                "bvc_level": .string(next.bvcLevel),
+                "aec_mode": .string(next.aecMode),
+                "rnnoise_enabled": .bool(next.rnnoiseEnabled),
+                "runtime_active": .bool(next.runtimeActive)
+            ]
+        )
+        return voiceAIState.jsonValue()
+    }
+
+    public func setLoopback(mode: String, gain: Double?) throws -> JSONValue {
+        guard let parsedMode = MumboLoopbackMode(rawValue: mode) else {
+            throw MCPToolError.message("mode must be one of: off, local, server")
+        }
+        let resolvedGain = gain.map {
+            Self.clampDouble($0, min: 0.0, max: 2.0, fallback: mcpLoopbackGain)
+        } ?? mcpLoopbackGain
+        mcpLoopbackGain = resolvedGain
+        let outputMuted = boundStore?.isLoopbackOutputMuted ?? isDeafened
+        let isActive = parsedMode != .off
+        loopbackStatus = MumboLoopbackStatus(
+            mode: parsedMode,
+            isActive: isActive,
+            gain: resolvedGain,
+            isOutputMuted: outputMuted,
+            isUplinkPaused: loopbackStatus.isUplinkPaused,
+            activeSessionID: loopbackStatus.activeSessionID,
+            audioLevel: loopbackStatus.audioLevel,
+            audioProfile: loopbackStatus.audioProfile,
+            telemetry: loopbackStatus.telemetry,
+            serverDisabledReason: loopbackStatus.serverDisabledReason,
+            errorMessage: loopbackStatus.errorMessage
+        )
+        // Security invariant: never log tokens or session secrets.
+        recordEvent(
+            type: "loopback_updated",
+            summary: parsedMode.rawValue,
+            data: [
+                "mode": .string(parsedMode.rawValue),
+                "gain": .double(resolvedGain),
+                "is_active": .bool(isActive),
+                "output_muted": .bool(outputMuted)
+            ]
+        )
+        return loopbackV2JSON()
+    }
+
+    public func loopbackV2JSON() -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "mode": .string(loopbackStatus.mode.rawValue),
+            "gain": .double(mcpLoopbackGain),
+            "is_active": .bool(loopbackStatus.mode != .off),
+            "output_muted": .bool(boundStore?.isLoopbackOutputMuted ?? isDeafened)
+        ]
+        if let rtt = loopbackStatus.telemetry?.rttMs {
+            obj["latency_ms"] = .double(rtt)
+        }
+        return .object(obj)
+    }
+
+    public func voiceAIResourceJSON() -> JSONValue {
+        .object([
+            "voice_ai": voiceAIState.jsonValue(),
+            "loopback": loopbackV2JSON()
+        ])
+    }
+
+    public func setLiveStage(
+        layoutMode: String?,
+        updateFocusedStreamID: Bool,
+        focusedStreamID newFocusedStreamID: String?,
+        simulateStream: [String: JSONValue]?
+    ) throws -> JSONValue {
+        var nextLayout = stageLayoutMode
+        if let layoutMode {
+            let validLayouts: Set<String> = ["hidden", "grid", "spotlight"]
+            guard validLayouts.contains(layoutMode) else {
+                throw MCPToolError.message("layout_mode must be one of: hidden, grid, spotlight")
+            }
+            nextLayout = layoutMode
+        }
+        var nextFocused = focusedStreamID
+        if updateFocusedStreamID {
+            let trimmed = newFocusedStreamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            nextFocused = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+
+        var nextStreams = liveStageStreamsByID
+        if let sim = simulateStream {
+            guard let action = sim["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let streamID = sim["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !streamID.isEmpty
+            else {
+                throw MCPToolError.message("simulate_stream requires action and non-empty id")
+            }
+            switch action {
+            case "remove":
+                nextStreams.removeValue(forKey: streamID)
+                if nextFocused == streamID {
+                    nextFocused = nil
+                }
+            case "upsert":
+                let existing = nextStreams[streamID]
+                let source = sim["source"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? existing?.source
+                    ?? "screen_share"
+                guard source == "screen_share" || source == "whip" else {
+                    throw MCPToolError.message("simulate_stream.source must be 'screen_share' or 'whip'")
+                }
+                let status = sim["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? existing?.status
+                    ?? "live"
+                guard status == "live" || status == "pending" || status == "ended" else {
+                    throw MCPToolError.message("simulate_stream.status must be 'live', 'pending', or 'ended'")
+                }
+                let participantIdentity = sim["participant_identity"]?.stringValue
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                    ?? existing?.participantIdentity
+                    ?? currentActorIdentity()
+                let title = sim["title"]?.stringValue
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                    ?? existing?.title
+                    ?? streamID
+                // Security invariant: NEVER store or return WHIP stream keys or ingest URLs.
+                nextStreams[streamID] = MCPLiveStageStream(
+                    id: streamID,
+                    participantIdentity: participantIdentity,
+                    source: source,
+                    title: title,
+                    status: status
+                )
+            default:
+                throw MCPToolError.message("simulate_stream.action must be 'upsert' or 'remove'")
+            }
+        }
+
+        stageLayoutMode = nextLayout
+        focusedStreamID = nextFocused
+        liveStageStreamsByID = nextStreams
+        recordEvent(
+            type: "live_stage_updated",
+            summary: stageLayoutMode,
+            data: [
+                "layout_mode": .string(stageLayoutMode),
+                "stream_count": .int(liveStageStreamsByID.count)
+            ]
+        )
+        return liveStageJSON()
+    }
+
+    public func liveStageJSON() -> JSONValue {
+        let streams = liveStageStreamsByID.keys.sorted().compactMap { key in
+            liveStageStreamsByID[key]?.jsonValue()
+        }
+        var obj: [String: JSONValue] = [
+            "layout_mode": .string(stageLayoutMode),
+            "streams": .array(streams),
+            "stream_count": .int(streams.count)
+        ]
+        if let focusedStreamID {
+            obj["focused_stream_id"] = .string(focusedStreamID)
+        }
+        return .object(obj)
+    }
+
+    public func unreadSummaryJSON() -> JSONValue {
+        let channelKeys = Set(channelUnreadCounts.keys).union(channelUnreadMentionCounts.keys).sorted()
+        var channelUnreadsObj: [String: JSONValue] = [:]
+        for chID in channelKeys {
+            let unread = channelUnreadCounts[chID] ?? 0
+            let mention = channelUnreadMentionCounts[chID] ?? 0
+            if unread > 0 || mention > 0 {
+                channelUnreadsObj[chID] = .object([
+                    "unread_count": .int(unread),
+                    "unread_mention_count": .int(mention)
+                ])
+            }
+        }
+        var dmUnreadsObj: [String: JSONValue] = [:]
+        for peer in directUnreadCounts.keys.sorted() {
+            let count = directUnreadCounts[peer] ?? 0
+            if count > 0 {
+                dmUnreadsObj[peer] = .int(count)
+            }
+        }
+        var obj: [String: JSONValue] = [
+            "total_unread_count": .int(totalUnreadCount),
+            "total_unread_mention_count": .int(totalUnreadMentionCount),
+            "channel_unreads": .object(channelUnreadsObj),
+            "dm_unreads": .object(dmUnreadsObj)
+        ]
+        if let pendingNotificationDestinationJSON {
+            obj["pending_notification_destination"] = pendingNotificationDestinationJSON
+        }
+        return .object(obj)
+    }
+
+    private func syncChannelChatLegacyMirror(updatedRecord: MCPMessageRecord, dict: [String: JSONValue]) {
+        if let mirrorIdx = chatMessages.firstIndex(where: { existing in
+            if let existingID = existing["id"]?.stringValue {
+                return updatedRecord.matchesID(existingID)
+            }
+            if let existingInt = existing["id"]?.intValue {
+                return updatedRecord.matchesID(String(existingInt))
+            }
+            return false
+        }) {
+            chatMessages[mirrorIdx] = dict
+        }
+    }
+
+    private static func epochMilliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+    }
+
+    private static func clampDouble(_ value: Double, min lower: Double, max upper: Double, fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return Swift.max(lower, Swift.min(upper, value))
+    }
+
+    private static func advanceReadCursor(
+        current: String?,
+        requested: String,
+        messages: [MCPMessageRecord]
+    ) -> String {
+        guard let current, !current.isEmpty else { return requested }
+        let currentIdx = messages.firstIndex(where: { $0.matchesID(current) })
+        let requestedIdx = messages.firstIndex(where: { $0.matchesID(requested) })
+        if let cIdx = currentIdx, let rIdx = requestedIdx {
+            return rIdx >= cIdx ? requested : current
+        }
+        if requestedIdx != nil {
+            return requested
+        }
+        if currentIdx != nil {
+            return current
+        }
+        if let cNum = extractTrailingUInt64(current), let rNum = extractTrailingUInt64(requested) {
+            return rNum >= cNum ? requested : current
+        }
+        return requested
+    }
+
+    private static func extractTrailingUInt64(_ raw: String) -> UInt64? {
+        if let direct = UInt64(raw) { return direct }
+        let digits = raw.reversed().prefix(while: { $0.isNumber }).reversed()
+        return digits.isEmpty ? nil : UInt64(String(digits))
     }
 
     public func setParticipantAudio(participantID: String, localMuted: Bool?, localVolume: Double?) -> [String: JSONValue] {
@@ -1625,8 +2937,273 @@ public final class MumboSessionController {
             "channel_count": .int(channels.count),
             "participant_count": .int(participants.count),
             "chat_count": .int(chatMessages.count),
+            "dm_count": .int(totalDMCount),
+            "total_unread_count": .int(totalUnreadCount),
+            "total_unread_mention_count": .int(totalUnreadMentionCount),
+            "loopback_mode": .string(loopbackStatus.mode.rawValue),
+            "stage_layout_mode": .string(stageLayoutMode),
+            "voice_ai_tier": .string(voiceAIState.tier),
             "bookmark_count": .int(bookmarks.count),
             "event_count": .int(eventLog.count)
+        ])
+    }
+}
+
+public enum MCPToolError: Error, LocalizedError, Equatable, Sendable {
+    case message(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .message(msg):
+            return msg
+        }
+    }
+}
+
+public struct MCPReactionSummary: Equatable, Sendable {
+    public let emoji: String
+    public let count: Int
+    public let reactedByMe: Bool
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "emoji": .string(emoji),
+            "count": .int(count),
+            "reacted_by_me": .bool(reactedByMe)
+        ])
+    }
+}
+
+private struct MCPMessageRecord: Equatable, Sendable {
+    let id: String
+    let numericID: Int?
+    let scope: String
+    let channelID: String?
+    let peerIdentity: String?
+    let sender: String
+    var text: String
+    let transportMode: String?
+    let replyToID: String?
+    var attachmentIDs: [String]
+    let mentionAll: Bool
+    let mentionIdentities: [String]
+    let mentionedMe: Bool
+    var reactionsByEmoji: [String: Set<String>]
+    var syncedReactions: [MCPReactionSummary]?
+    var editedAtMs: Int64?
+    var deleted: Bool
+    var deletedAtMs: Int64?
+    let timestampMs: Int64
+    let timestampISO8601: String
+
+    func matchesID(_ candidate: String) -> Bool {
+        if id == candidate { return true }
+        if let numericID, String(numericID) == candidate { return true }
+        return false
+    }
+
+    mutating func applyTombstone(deletedAtMs nowMs: Int64) {
+        if !deleted {
+            deleted = true
+            deletedAtMs = nowMs
+        }
+        text = ""
+        attachmentIDs = []
+    }
+
+    mutating func updateReaction(emoji: String, actor: String, add: Bool, currentIdentity: String) {
+        if let existing = syncedReactions {
+            // Materialize synced summaries before applying local actor toggle.
+            var materialized: [String: Set<String>] = [:]
+            for item in existing {
+                var actors = Set<String>()
+                var remaining = item.count
+                if item.reactedByMe {
+                    actors.insert(currentIdentity)
+                    remaining -= 1
+                }
+                var i = 0
+                while remaining > 0 {
+                    let placeholder = "__peer_\(i)"
+                    i += 1
+                    if placeholder != currentIdentity && placeholder != actor {
+                        actors.insert(placeholder)
+                        remaining -= 1
+                    }
+                }
+                if !actors.isEmpty {
+                    materialized[item.emoji] = actors
+                }
+            }
+            reactionsByEmoji = materialized
+            syncedReactions = nil
+        }
+
+        var actors = reactionsByEmoji[emoji] ?? []
+        if add {
+            actors.insert(actor)
+        } else {
+            actors.remove(actor)
+        }
+        if actors.isEmpty {
+            reactionsByEmoji.removeValue(forKey: emoji)
+        } else {
+            reactionsByEmoji[emoji] = actors
+        }
+    }
+
+    func reactionsJSON(currentIdentity: String) -> JSONValue {
+        if let syncedReactions {
+            let sorted = syncedReactions.sorted { $0.emoji < $1.emoji }
+            return .array(sorted.map { $0.jsonValue() })
+        }
+        let sortedEmojis = reactionsByEmoji.keys.sorted()
+        let items: [JSONValue] = sortedEmojis.compactMap { emoji in
+            guard let actors = reactionsByEmoji[emoji], !actors.isEmpty else { return nil }
+            return MCPReactionSummary(
+                emoji: emoji,
+                count: actors.count,
+                reactedByMe: actors.contains(currentIdentity)
+            ).jsonValue()
+        }
+        return .array(items)
+    }
+
+    func toJSONDictionary(currentIdentity: String) -> [String: JSONValue] {
+        var obj: [String: JSONValue] = [
+            "id": numericID.map(JSONValue.int) ?? .string(id),
+            "scope": .string(scope),
+            "sender": .string(sender),
+            "text": .string(text),
+            "attachment_ids": .array(attachmentIDs.map(JSONValue.string)),
+            "reactions": reactionsJSON(currentIdentity: currentIdentity),
+            "deleted": .bool(deleted),
+            "timestamp_ms": .int(Int(clamping: timestampMs))
+        ]
+        if let channelID {
+            obj["channel_id"] = .string(channelID)
+        }
+        if let peerIdentity {
+            obj["peer_identity"] = .string(peerIdentity)
+        }
+        if let transportMode {
+            obj["transport_mode"] = .string(transportMode)
+        }
+        if scope == "channel" {
+            obj["timestamp"] = .string(timestampISO8601)
+        }
+        if let replyToID {
+            obj["reply_to_id"] = .string(replyToID)
+        }
+        if let editedAtMs {
+            obj["edited_at_ms"] = .int(Int(clamping: editedAtMs))
+        }
+        if let deletedAtMs {
+            obj["deleted_at_ms"] = .int(Int(clamping: deletedAtMs))
+        }
+        return obj
+    }
+}
+
+public struct MCPSocialRelation: Equatable, Sendable {
+    public let identity: String
+    public var isFriend: Bool
+    public var isIgnored: Bool
+    public var alias: String?
+    public var note: String?
+
+    public init(
+        identity: String,
+        isFriend: Bool = false,
+        isIgnored: Bool = false,
+        alias: String? = nil,
+        note: String? = nil
+    ) {
+        self.identity = identity
+        self.isFriend = isFriend
+        self.isIgnored = isIgnored
+        self.alias = alias
+        self.note = note
+    }
+
+    public func jsonValue() -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "identity": .string(identity),
+            "is_friend": .bool(isFriend),
+            "is_ignored": .bool(isIgnored)
+        ]
+        if let alias {
+            obj["alias"] = .string(alias)
+        }
+        if let note {
+            obj["note"] = .string(note)
+        }
+        return .object(obj)
+    }
+}
+
+public struct MCPVoiceAIState: Equatable, Sendable {
+    public var tier: String
+    public var bvcLevel: String
+    public var aecMode: String
+    public var rnnoiseEnabled: Bool
+    public var priorityDuckingEnabled: Bool
+    public var duckFactor: Double
+    public var ttsEnabled: Bool
+    public var runtimeActive: Bool
+    public var fallbackReason: String?
+
+    public init(
+        tier: String = "off",
+        bvcLevel: String = "off",
+        aecMode: String = "software_aec3",
+        rnnoiseEnabled: Bool = false,
+        priorityDuckingEnabled: Bool = false,
+        duckFactor: Double = 0.35,
+        ttsEnabled: Bool = false,
+        runtimeActive: Bool = false,
+        fallbackReason: String? = nil
+    ) {
+        self.tier = tier
+        self.bvcLevel = bvcLevel
+        self.aecMode = aecMode
+        self.rnnoiseEnabled = rnnoiseEnabled
+        self.priorityDuckingEnabled = priorityDuckingEnabled
+        self.duckFactor = duckFactor
+        self.ttsEnabled = ttsEnabled
+        self.runtimeActive = runtimeActive
+        self.fallbackReason = fallbackReason
+    }
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "tier": .string(tier),
+            "bvc_level": .string(bvcLevel),
+            "aec_mode": .string(aecMode),
+            "rnnoise_enabled": .bool(rnnoiseEnabled),
+            "priority_ducking_enabled": .bool(priorityDuckingEnabled),
+            "duck_factor": .double(duckFactor),
+            "tts_enabled": .bool(ttsEnabled),
+            "runtime_active": .bool(runtimeActive),
+            "fallback_reason": fallbackReason.map(JSONValue.string) ?? .null
+        ])
+    }
+}
+
+public struct MCPLiveStageStream: Equatable, Sendable {
+    public let id: String
+    public let participantIdentity: String
+    public let source: String
+    public let title: String
+    public let status: String
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "id": .string(id),
+            "participant_identity": .string(participantIdentity),
+            "source": .string(source),
+            "title": .string(title),
+            "status": .string(status)
         ])
     }
 }

@@ -16,6 +16,7 @@ import {
   INITIAL_WHEEL_FLIP_STATE,
   clampContextMenuPosition,
   clampStackIndex,
+  clipRectToViewport,
   cycleStackIndex,
   getPhotoStackLayerTransform,
   getVisibleStackLayers,
@@ -26,7 +27,11 @@ import {
   shouldCommitStackSwipe,
   shouldEngageStackDrag,
 } from "./imessage.ts";
-import type { RectLike, WheelFlipAccumulatorState } from "./imessage.ts";
+import type {
+  RectLike,
+  ThumbnailFrameRegistry,
+  WheelFlipAccumulatorState,
+} from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
@@ -47,6 +52,7 @@ export interface PhotoOpenPayload {
   attachmentId: string;
   groupIds?: readonly string[];
   originRect: RectLike | null;
+  fillsBounds?: boolean;
   triggerElement: HTMLElement | null;
 }
 
@@ -61,6 +67,7 @@ export interface PhotoStackViewProps {
   isVoiceCallActive?: boolean;
   isDeafened?: boolean;
   locale?: string;
+  thumbnailFrameRegistry?: ThumbnailFrameRegistry | null;
   onLoadAttachmentUrl?: (
     attachmentId: string,
     variant: AttachmentVariant,
@@ -156,6 +163,7 @@ function arePhotoStackPropsEqual(prev: PhotoStackViewProps, next: PhotoStackView
     prev.isVoiceCallActive !== next.isVoiceCallActive ||
     prev.isDeafened !== next.isDeafened ||
     prev.locale !== next.locale ||
+    prev.thumbnailFrameRegistry !== next.thumbnailFrameRegistry ||
     prev.attachmentIds.length !== next.attachmentIds.length
   ) {
     return false;
@@ -724,6 +732,19 @@ function useAttachmentThumbUrl(
   return { url, loading, failed };
 }
 
+function resolveLiveElementRect(el: HTMLElement | null): RectLike | null {
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const raw: RectLike = { left: r.left, top: r.top, width: r.width, height: r.height };
+  if (typeof window === "undefined") return raw;
+  return clipRectToViewport(raw, {
+    left: 0,
+    top: 0,
+    width: window.innerWidth,
+    height: window.innerHeight,
+  });
+}
+
 function SinglePhotoCard({
   attachmentId,
   metadata,
@@ -735,6 +756,7 @@ function SinglePhotoCard({
   isVoiceCallActive = false,
   isDeafened = false,
   locale,
+  thumbnailFrameRegistry,
   onLoadAttachmentUrl,
   onLoadLiveVideoUrl,
   onReleaseLiveVideoUrl,
@@ -756,6 +778,7 @@ function SinglePhotoCard({
   isVoiceCallActive?: boolean;
   isDeafened?: boolean;
   locale?: string;
+  thumbnailFrameRegistry?: ThumbnailFrameRegistry | null;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
   onLoadLiveVideoUrl?: PhotoStackViewProps["onLoadLiveVideoUrl"];
   onReleaseLiveVideoUrl?: PhotoStackViewProps["onReleaseLiveVideoUrl"];
@@ -780,6 +803,7 @@ function SinglePhotoCard({
     cacheEpoch,
     !isExpired && isVisible,
   );
+  const ownerRef = useRef<object>({});
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const displayUrl = isExpired
@@ -787,6 +811,18 @@ function SinglePhotoCard({
     : originalState.status === "ready"
       ? originalState.objectUrl
       : thumbUrl;
+
+  useEffect(() => {
+    if (!thumbnailFrameRegistry || isExpired || !displayUrl) return;
+    const owner = ownerRef.current;
+    thumbnailFrameRegistry.setResolver(attachmentId, owner, {
+      fillsBounds: showCaptionOverlay,
+      resolver: () => resolveLiveElementRect(imgRef.current ?? triggerRef.current),
+    });
+    return () => {
+      thumbnailFrameRegistry.unregisterOwner(owner);
+    };
+  }, [attachmentId, displayUrl, isExpired, showCaptionOverlay, thumbnailFrameRegistry]);
 
   useEffect(() => {
     if (!showsTail || !displayUrl) {
@@ -819,12 +855,14 @@ function SinglePhotoCard({
   const openOrHandleGate = (el: HTMLElement | null) => {
     const gate = evaluateQuickLookOpenGate(originalState);
     if (gate.kind === "allowed") {
-      const rect = el ? el.getBoundingClientRect() : null;
+      const liveEntry = thumbnailFrameRegistry?.resolve(attachmentId);
+      const originRect = liveEntry
+        ? liveEntry.rect
+        : resolveLiveElementRect(imgRef.current ?? el);
       onOpen({
         attachmentId,
-        originRect: rect
-          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-          : null,
+        originRect,
+        fillsBounds: liveEntry ? liveEntry.fillsBounds : showCaptionOverlay,
         triggerElement: el,
       });
       return;
@@ -1098,6 +1136,7 @@ function PhotoStackViewInner({
   isVoiceCallActive = false,
   isDeafened = false,
   locale,
+  thumbnailFrameRegistry,
   onLoadAttachmentUrl,
   onLoadLiveVideoUrl,
   onReleaseLiveVideoUrl,
@@ -1118,6 +1157,7 @@ function PhotoStackViewInner({
   const reducedMotion = usePrefersReducedMotion();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const isVisible = useStackVisibility(rootRef);
+  const stackOwnerRef = useRef<object>({});
   const frontCardRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const isPointerHoveredRef = useRef(false);
@@ -1151,17 +1191,24 @@ function PhotoStackViewInner({
   );
 
   const openAttachmentById = useCallback(
-    (attachmentId: string, triggerEl: HTMLElement | null, groupIds?: readonly string[]) => {
+    (
+      attachmentId: string,
+      triggerEl: HTMLElement | null,
+      groupIds?: readonly string[],
+      fallbackFillsBounds = false,
+    ) => {
       const targetState = resolveOriginalState(attachmentId, originalDownloadStatesById);
       const gate = evaluateQuickLookOpenGate(targetState);
       if (gate.kind === "allowed") {
-        const rect = triggerEl ? triggerEl.getBoundingClientRect() : null;
+        const liveEntry = thumbnailFrameRegistry?.resolve(attachmentId);
+        const originRect = liveEntry
+          ? liveEntry.rect
+          : resolveLiveElementRect(triggerEl);
         onOpen({
           attachmentId,
           ...(groupIds ? { groupIds } : {}),
-          originRect: rect
-            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-            : null,
+          originRect,
+          fillsBounds: liveEntry ? liveEntry.fillsBounds : fallbackFillsBounds,
           triggerElement: triggerEl,
         });
         return;
@@ -1174,7 +1221,13 @@ function PhotoStackViewInner({
         onEnqueueOriginal?.(attachmentId);
       }
     },
-    [onEnqueueOriginal, onOpen, onRetryOriginal, originalDownloadStatesById],
+    [
+      onEnqueueOriginal,
+      onOpen,
+      onRetryOriginal,
+      originalDownloadStatesById,
+      thumbnailFrameRegistry,
+    ],
   );
 
   const canCopyImage =
@@ -1210,6 +1263,29 @@ function PhotoStackViewInner({
   }, [activeIndex, safeIndex]);
 
   useEffect(() => {
+    if (!thumbnailFrameRegistry || count <= 1 || mode !== "stack" || !frontId || frontIsExpired) {
+      return;
+    }
+    const owner = stackOwnerRef.current;
+    const resolveFront = () => resolveLiveElementRect(frontCardRef.current);
+    thumbnailFrameRegistry.setResolver(frontId, owner, {
+      fillsBounds: true,
+      resolver: resolveFront,
+    });
+    for (const attId of attachmentIds) {
+      if (attId === frontId) continue;
+      thumbnailFrameRegistry.setResolver(attId, owner, {
+        fillsBounds: true,
+        isFallback: true,
+        resolver: resolveFront,
+      });
+    }
+    return () => {
+      thumbnailFrameRegistry.unregisterOwner(owner);
+    };
+  }, [attachmentIds, count, frontId, frontIsExpired, mode, thumbnailFrameRegistry]);
+
+  useEffect(() => {
     return () => {
       onStackDragChange?.(false);
       onStackInteractionLockChange?.(false);
@@ -1237,6 +1313,7 @@ function PhotoStackViewInner({
           isVoiceCallActive={isVoiceCallActive}
           isDeafened={isDeafened}
           locale={locale}
+          thumbnailFrameRegistry={thumbnailFrameRegistry}
           isVisible={isVisible}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
           onLoadLiveVideoUrl={onLoadLiveVideoUrl}
@@ -1260,7 +1337,7 @@ function PhotoStackViewInner({
             menu={contextMenu}
             canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
             onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
-            onOpenQuickLook={() => openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl)}
+            onOpenQuickLook={() => openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, undefined, false)}
             onClose={() => setContextMenu(null)}
           />
         )}
@@ -1297,6 +1374,7 @@ function PhotoStackViewInner({
               isVoiceCallActive={isVoiceCallActive}
               isDeafened={isDeafened}
               locale={locale}
+              thumbnailFrameRegistry={thumbnailFrameRegistry}
               onLoadAttachmentUrl={onLoadAttachmentUrl}
               onLoadLiveVideoUrl={onLoadLiveVideoUrl}
               onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
@@ -1327,7 +1405,7 @@ function PhotoStackViewInner({
             canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
             onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
             onOpenQuickLook={() =>
-              openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds)
+              openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds, true)
             }
             onToggleMode={() => setMode("stack")}
             onClose={() => setContextMenu(null)}
@@ -1355,14 +1433,14 @@ function PhotoStackViewInner({
     if (!frontId) return;
     const gate = evaluateQuickLookOpenGate(frontOriginalState);
     if (gate.kind === "allowed") {
+      const liveEntry = thumbnailFrameRegistry?.resolve(frontId);
       const el = frontCardRef.current;
-      const rect = el ? el.getBoundingClientRect() : null;
+      const originRect = liveEntry ? liveEntry.rect : resolveLiveElementRect(el);
       onOpen({
         attachmentId: frontId,
         groupIds: attachmentIds,
-        originRect: rect
-          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-          : null,
+        originRect,
+        fillsBounds: liveEntry ? liveEntry.fillsBounds : true,
         triggerElement: el,
       });
       return;
@@ -1651,7 +1729,7 @@ function PhotoStackViewInner({
           canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
           onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
           onOpenQuickLook={() =>
-            openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds)
+            openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds, true)
           }
           onToggleMode={() => {
             stackLivePlayback.stopPlayback(true);

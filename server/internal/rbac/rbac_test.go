@@ -56,17 +56,23 @@ func TestEvaluateHierarchyAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("roles map: %v", err)
 	}
-	// Built-in owner, admin, and moderator grant move; member and guest must not.
+	// Built-in owner, admin, and moderator grant move and manage_messages; member and guest must not.
 	for _, allowedRole := range []string{RoleOwner, RoleAdmin, RoleModerator} {
 		perms := Evaluate([]channel.Channel{root}, roles, nil, nil, Subject{Identity: "u-" + allowedRole, RoleIDs: []string{allowedRole}})
 		if !perms.Move {
 			t.Fatalf("expected built-in role %q to grant move permission, got %+v", allowedRole, perms)
+		}
+		if !perms.ManageMessages {
+			t.Fatalf("expected built-in role %q to grant manage_messages permission, got %+v", allowedRole, perms)
 		}
 	}
 	for _, deniedRole := range []string{RoleMember, RoleGuest} {
 		perms := Evaluate([]channel.Channel{root}, roles, nil, nil, Subject{Identity: "u-" + deniedRole, RoleIDs: []string{deniedRole}})
 		if perms.Move {
 			t.Fatalf("expected built-in role %q NOT to grant move permission, got %+v", deniedRole, perms)
+		}
+		if perms.ManageMessages {
+			t.Fatalf("expected built-in role %q NOT to grant manage_messages permission, got %+v", deniedRole, perms)
 		}
 	}
 	overrides, err := store.ListChannelOverrides(ctx)

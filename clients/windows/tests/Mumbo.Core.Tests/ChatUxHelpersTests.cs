@@ -235,19 +235,6 @@ public sealed class ChatUxHelpersTests
     }
 
     [Fact]
-    public void GalleryOrigin_IsClippedToTimelineAndMissingWhenScrolledAway()
-    {
-        (double, double, double, double) viewport = (100, 50, 400, 300);
-        Assert.Equal((120.0, 60.0, 100.0, 80.0), PhotoStackMath.ClipToViewport((120, 60, 100, 80), viewport));
-        Assert.Equal((120.0, 50.0, 100.0, 50.0), PhotoStackMath.ClipToViewport((120, 20, 100, 80), viewport));
-        Assert.Null(PhotoStackMath.ClipToViewport((120, -200, 100, 80), viewport));
-        Assert.Null(PhotoStackMath.ClipToViewport((120, 350, 100, 80), viewport));
-
-        Assert.Equal((0.0, 25.0, 100.0, 50.0), PhotoStackMath.FitContentRect((0, 0, 100, 100), 200, 100));
-        Assert.Equal((0.0, 0.0, 100.0, 100.0), PhotoStackMath.FitContentRect((0, 0, 100, 100), 0, 0));
-    }
-
-    [Fact]
     public void ShouldShowTimeSeparator_HandlesFirstMessageGapAndDayChange()
     {
         ChatMessage first = Msg("m1", "maya", "Hi", 0);

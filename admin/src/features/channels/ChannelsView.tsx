@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { OpsAPIError, hasRole } from "../../api/client.ts";
 import type { OpsAPIClient } from "../../api/client.ts";
-import type { AdminRole, AdminRoomSummary, AudioProfile, Channel } from "../../api/types.ts";
+import type {
+  AdminRole,
+  AdminRoomSummary,
+  AudioProfile,
+  Channel,
+  MediaNode,
+} from "../../api/types.ts";
 import type { Locale } from "../../i18n/messages.ts";
 import { t } from "../../i18n/messages.ts";
 import { formatCapacityLabel } from "../rooms/roomModel.ts";
@@ -15,6 +21,7 @@ import {
   deriveChannelsFromRooms,
   filterChannelTree,
   formatAPIErrorMessage,
+  resolveEffectiveNodeIds,
   sortChannelsDeterministically,
 } from "./channelModel.ts";
 import type { ChannelEditDraft } from "./channelModel.ts";
@@ -34,6 +41,8 @@ export function ChannelsView({
 }: ChannelsViewProps) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [rooms, setRooms] = useState<AdminRoomSummary[]>([]);
+  const [mediaNodes, setMediaNodes] = useState<MediaNode[]>([]);
+  const [nodesUnavailable, setNodesUnavailable] = useState(false);
   const [fallbackFromRooms, setFallbackFromRooms] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -46,11 +55,13 @@ export function ChannelsView({
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
   const canEdit = canEditChannels(role, fallbackFromRooms);
+  const canEditNodeBindings = canEdit && hasRole(role, "admin") && !nodesUnavailable;
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     setFallbackFromRooms(false);
+    setNodesUnavailable(false);
 
     try {
       const roomsRes = await client.listRooms();
@@ -65,6 +76,21 @@ export function ChannelsView({
           setFallbackFromRooms(true);
         } else {
           throw err;
+        }
+      }
+
+      try {
+        const nodeRes = await client.listMediaNodes();
+        setMediaNodes(nodeRes.items);
+      } catch (err) {
+        if (err instanceof OpsAPIError && (err.status === 404 || err.status === 503)) {
+          setMediaNodes([]);
+          setNodesUnavailable(true);
+        } else if (err instanceof OpsAPIError && err.status === 401) {
+          return;
+        } else {
+          setMediaNodes([]);
+          setNodesUnavailable(true);
         }
       }
     } catch (err) {
@@ -117,6 +143,21 @@ export function ChannelsView({
     [sortedNodes, selectedId],
   );
 
+  const selectedResolvedNodes = useMemo(
+    () => (selectedNode ? resolveEffectiveNodeIds(selectedNode.channel, mediaNodes) : null),
+    [selectedNode, mediaNodes],
+  );
+
+  const voiceNodeOptions = useMemo(
+    () => mediaNodes.filter((n) => n.enabled && n.capabilities.includes("voice")),
+    [mediaNodes],
+  );
+
+  const streamNodeOptions = useMemo(
+    () => mediaNodes.filter((n) => n.enabled && n.capabilities.includes("stream")),
+    [mediaNodes],
+  );
+
   useEffect(() => {
     if (!selectedNode) {
       setDraft(null);
@@ -143,7 +184,9 @@ export function ChannelsView({
     setFormError(null);
     setFormSuccess(null);
 
-    const built = buildChannelUpdatePatch(selectedNode.channel, draft);
+    const built = buildChannelUpdatePatch(selectedNode.channel, draft, {
+      allowNodeBindings: canEditNodeBindings,
+    });
     if (!built.ok) {
       setFormError(t(locale, `channels.validation.${built.error}`));
       return;
@@ -250,6 +293,9 @@ export function ChannelsView({
                 const maxUsers = node.channel.max_users;
                 const isFull = maxUsers > 0 && occupancy >= maxUsers;
                 const isSelected = node.channel.id === selectedId;
+                const nodeRouting = !nodesUnavailable
+                  ? resolveEffectiveNodeIds(node.channel, mediaNodes)
+                  : null;
 
                 return (
                   <li key={node.channel.id} role="treeitem" aria-selected={isSelected}>
@@ -269,6 +315,18 @@ export function ChannelsView({
                         ) : null}
                       </div>
                       <div class="tree-row-badges">
+                        {nodeRouting?.isSplit ? (
+                          <span
+                            class="badge badge-warn"
+                            title={t(locale, "channels.badge.splitNodeDetail", {
+                              voice: nodeRouting.voiceNodeId,
+                              stream: nodeRouting.streamNodeId,
+                              liveRoom: nodeRouting.liveRoomName,
+                            })}
+                          >
+                            {t(locale, "channels.badge.splitNode")}
+                          </span>
+                        ) : null}
                         <span
                           class={
                             isFull
@@ -363,6 +421,23 @@ export function ChannelsView({
                 ) : null}
                 {selectedNode.channel.allow_video === false ? (
                   <span class="badge badge-neutral">{t(locale, "channels.badge.noVideo")}</span>
+                ) : null}
+                {selectedResolvedNodes && !nodesUnavailable ? (
+                  selectedResolvedNodes.isSplit ? (
+                    <span class="badge badge-warn mono">
+                      {t(locale, "channels.badge.splitNodeDetail", {
+                        voice: selectedResolvedNodes.voiceNodeId,
+                        stream: selectedResolvedNodes.streamNodeId,
+                        liveRoom: selectedResolvedNodes.liveRoomName,
+                      })}
+                    </span>
+                  ) : (
+                    <span class="badge badge-neutral mono">
+                      {t(locale, "channels.badge.nodeSingle", {
+                        node: selectedResolvedNodes.voiceNodeId,
+                      })}
+                    </span>
+                  )
                 ) : null}
               </div>
 
@@ -542,6 +617,75 @@ export function ChannelsView({
                       />
                     </div>
                   </div>
+
+                  <div class="form-grid">
+                    <div class="field">
+                      <label class="field-label" htmlFor="ch-voice-node">
+                        {t(locale, "channels.field.voiceNode")}
+                      </label>
+                      <select
+                        id="ch-voice-node"
+                        class="select"
+                        disabled={saving || !canEditNodeBindings}
+                        value={draft.voiceNodeId}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            voiceNodeId: (event.currentTarget as HTMLSelectElement).value,
+                          })
+                        }
+                      >
+                        <option value="">{t(locale, "channels.node.inheritDefault")}</option>
+                        {voiceNodeOptions.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name} ({n.id}){n.region ? ` · ${n.region}` : ""}
+                          </option>
+                        ))}
+                        {draft.voiceNodeId &&
+                        !voiceNodeOptions.some((n) => n.id === draft.voiceNodeId) ? (
+                          <option value={draft.voiceNodeId}>
+                            {draft.voiceNodeId}
+                          </option>
+                        ) : null}
+                      </select>
+                    </div>
+
+                    <div class="field">
+                      <label class="field-label" htmlFor="ch-stream-node">
+                        {t(locale, "channels.field.streamNode")}
+                      </label>
+                      <select
+                        id="ch-stream-node"
+                        class="select"
+                        disabled={saving || !canEditNodeBindings}
+                        value={draft.streamNodeId}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            streamNodeId: (event.currentTarget as HTMLSelectElement).value,
+                          })
+                        }
+                      >
+                        <option value="">{t(locale, "channels.node.inheritVoiceOrDefault")}</option>
+                        {streamNodeOptions.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name} ({n.id}){n.region ? ` · ${n.region}` : ""}
+                          </option>
+                        ))}
+                        {draft.streamNodeId &&
+                        !streamNodeOptions.some((n) => n.id === draft.streamNodeId) ? (
+                          <option value={draft.streamNodeId}>
+                            {draft.streamNodeId}
+                          </option>
+                        ) : null}
+                      </select>
+                    </div>
+                  </div>
+                  {nodesUnavailable ? (
+                    <p class="field-hint">{t(locale, "channels.node.unavailableHint")}</p>
+                  ) : !hasRole(role, "admin") ? (
+                    <p class="field-hint">{t(locale, "channels.node.adminOnlyHint")}</p>
+                  ) : null}
 
                   <div class="badge-group">
                     {!selectedNode.isRoot ? (

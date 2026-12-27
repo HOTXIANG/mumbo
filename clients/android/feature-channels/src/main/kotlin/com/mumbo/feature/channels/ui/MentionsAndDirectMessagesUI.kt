@@ -326,7 +326,8 @@ fun DirectAvatarWithPresence(
 }
 
 /**
- * Blue DM unread pill (`#1D4ED8`, `#FFFFFF`, `99+` cap, `6.70:1` WCAG AA contrast).
+ * Accessible red DM unread badge (`#D70015` Light 5.38:1 / `#C62828` Dark 5.62:1 vs `#FFFFFF`,
+ * `99+` cap), matching `NeoMumblePalette.unreadBadgeBackground` and Apple `#833`.
  */
 @Composable
 fun DirectUnreadBadge(
@@ -334,16 +335,18 @@ fun DirectUnreadBadge(
     modifier: Modifier = Modifier,
 ) {
     val badgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: return
+    val palette = rememberNeoMumblePalette()
+    val horizontalPadding = if (unreadCount < 10) 0.dp else 5.dp
     Surface(
         shape = CircleShape,
-        color = DirectMessageTokens.UnreadBadgeFill,
+        color = DirectMessageTokens.unreadBadgeFill(palette.isDark),
         modifier = modifier
             .widthIn(min = DirectMessageTokens.BadgeMinWidth)
             .height(DirectMessageTokens.BadgeHeight),
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 5.dp),
+            modifier = Modifier.padding(horizontal = horizontalPadding),
         ) {
             Text(
                 text = badgeText,

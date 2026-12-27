@@ -61,6 +61,8 @@ func registerMumboAdminTools(
 				"audio_profile":      map[string]any{"type": "string", "enum": []string{"voice", "low_bandwidth", "music_hifi"}},
 				"allow_screen_share": map[string]any{"type": "boolean"},
 				"allow_video":        map[string]any{"type": "boolean"},
+				"voice_node_id":      map[string]any{"type": "string"},
+				"stream_node_id":     map[string]any{"type": "string"},
 				"e2ee_enabled":       map[string]any{"type": "boolean"},
 			},
 		},
@@ -78,6 +80,8 @@ func registerMumboAdminTools(
 			AudioProfile     *string `json:"audio_profile"`
 			AllowScreenShare *bool   `json:"allow_screen_share"`
 			AllowVideo       *bool   `json:"allow_video"`
+			VoiceNodeID      *string `json:"voice_node_id"`
+			StreamNodeID     *string `json:"stream_node_id"`
 			E2EEEnabled      *bool   `json:"e2ee_enabled"`
 		}
 		if err := decodeToolArgs(args, &in); err != nil {
@@ -86,6 +90,24 @@ func registerMumboAdminTools(
 		id := strings.TrimSpace(in.ID)
 		if id == "" {
 			return ToolErrorResult("id is required"), nil
+		}
+		deps := srv.dependencies()
+		if in.VoiceNodeID != nil || in.StreamNodeID != nil {
+			var vid, sid string
+			if in.VoiceNodeID != nil {
+				vid = *in.VoiceNodeID
+			}
+			if in.StreamNodeID != nil {
+				sid = *in.StreamNodeID
+			}
+			if strings.TrimSpace(vid) != "" || strings.TrimSpace(sid) != "" {
+				if deps.Nodes == nil {
+					return ToolErrorResult("node_not_found: media node registry is not configured"), nil
+				}
+				if err := deps.Nodes.ValidateChannelBinding(vid, sid); err != nil {
+					return ToolErrorResult(err.Error()), nil
+				}
+			}
 		}
 		updated, err := store.Update(id, channel.UpdateRequest{
 			ParentID:         in.ParentID,
@@ -99,12 +121,13 @@ func registerMumboAdminTools(
 			AudioProfile:     in.AudioProfile,
 			AllowScreenShare: in.AllowScreenShare,
 			AllowVideo:       in.AllowVideo,
+			VoiceNodeID:      in.VoiceNodeID,
+			StreamNodeID:     in.StreamNodeID,
 			E2EEEnabled:      in.E2EEEnabled,
 		})
 		if err != nil {
 			return ToolErrorResult(err.Error()), nil
 		}
-		deps := srv.dependencies()
 		eventLog.Record("channel_updated", updated.ID, map[string]any{
 			"channel_id":   updated.ID,
 			"room_name":    updated.RoomName(),
@@ -1830,6 +1853,34 @@ func registerOpsTools(
 			"affected_channel_ids": affectedIDs,
 		})
 	})
+
+	// list_media_nodes (read-only, strictly redacted)
+	srv.RegisterTool(Tool{
+		Name:        "list_media_nodes",
+		Description: "List registered distributed Media Nodes with redacted credentials, capabilities, health snapshots, and bound channel counts. Never exposes api_secret or raw api_key.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties":           map[string]any{},
+		},
+	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
+		deps := srv.dependencies()
+		if deps.Nodes == nil {
+			return ToolJSONResult(map[string]any{"items": []any{}})
+		}
+		list := deps.Nodes.List()
+		items := make([]any, len(list))
+		for i, n := range list {
+			view := n.Redact()
+			if store != nil {
+				vc, sc := store.CountByNodeID(n.ID)
+				view.VoiceChannelCount = vc
+				view.StreamChannelCount = sc
+			}
+			items[i] = view
+		}
+		return ToolJSONResult(map[string]any{"items": items})
+	})
 }
 
 func registerMumboAdminResources(
@@ -1971,25 +2022,40 @@ func redactedConfigSnapshot(cfg config.Config) map[string]any {
 		livekitURL = u.String()
 	}
 	return map[string]any{
-		"server_name":           map[string]any{"value": cfg.ServerName, "source": cfg.FieldSource("MUMBO_SERVER_NAME")},
-		"server_version":        map[string]any{"value": cfg.ServerVersion, "source": cfg.FieldSource("MUMBO_SERVER_VERSION")},
-		"protocol_version":      map[string]any{"value": cfg.ProtocolVersion, "source": "default"},
-		"listen_addr":           map[string]any{"value": cfg.ListenAddr, "source": cfg.FieldSource("MUMBO_LISTEN_ADDR")},
-		"data_path":             map[string]any{"value": cfg.DataPath, "source": cfg.FieldSource("MUMBO_DATA_PATH")},
-		"token_ttl_seconds":     map[string]any{"value": int64(cfg.TokenTTL.Seconds()), "source": cfg.FieldSource("MUMBO_TOKEN_TTL")},
-		"livekit_url":           map[string]any{"value": livekitURL, "source": cfg.FieldSource("LIVEKIT_URL")},
-		"livekit_api_key":       map[string]any{"configured": strings.TrimSpace(cfg.LiveKitAPIKey) != "", "redacted": true, "source": cfg.FieldSource("LIVEKIT_API_KEY")},
-		"livekit_api_secret":    map[string]any{"configured": strings.TrimSpace(cfg.LiveKitAPISecret) != "", "redacted": true, "source": cfg.FieldSource("LIVEKIT_API_SECRET")},
-		"mcp_enabled":           map[string]any{"value": cfg.MCPEnabled, "source": cfg.FieldSource("MUMBO_MCP_ENABLED")},
-		"mcp_path":              map[string]any{"value": cfg.MCPPath, "source": cfg.FieldSource("MUMBO_MCP_PATH")},
-		"mcp_allow_debug_tools": map[string]any{"value": cfg.MCPAllowDebugTools, "source": cfg.FieldSource("MUMBO_MCP_DEBUG_TOOLS")},
-		"mcp_allow_admin_tools": map[string]any{"value": cfg.MCPAllowAdminTools, "source": cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS")},
-		"mcp_auth_token":        map[string]any{"configured": strings.TrimSpace(cfg.MCPAuthToken) != "", "redacted": true, "source": cfg.FieldSource("MUMBO_MCP_AUTH_TOKEN")},
-		"admin_enabled":         map[string]any{"value": cfg.AdminEnabled, "source": cfg.FieldSource("MUMBO_ADMIN_ENABLED")},
-		"admin_listen_addr":     map[string]any{"value": cfg.AdminListenAddr, "source": cfg.FieldSource("MUMBO_ADMIN_LISTEN_ADDR")},
-		"admin_bootstrap_token": map[string]any{"configured": strings.TrimSpace(cfg.AdminBootstrapToken) != "", "redacted": true, "source": cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN")},
-		"trusted_proxies":       map[string]any{"value": proxies, "source": cfg.FieldSource("MUMBO_TRUSTED_PROXIES")},
+		"server_name":                  map[string]any{"value": cfg.ServerName, "source": cfg.FieldSource("MUMBO_SERVER_NAME")},
+		"server_version":               map[string]any{"value": cfg.ServerVersion, "source": cfg.FieldSource("MUMBO_SERVER_VERSION")},
+		"protocol_version":             map[string]any{"value": cfg.ProtocolVersion, "source": "default"},
+		"listen_addr":                  map[string]any{"value": cfg.ListenAddr, "source": cfg.FieldSource("MUMBO_LISTEN_ADDR")},
+		"data_path":                    map[string]any{"value": cfg.DataPath, "source": cfg.FieldSource("MUMBO_DATA_PATH")},
+		"token_ttl_seconds":            map[string]any{"value": int64(cfg.TokenTTL.Seconds()), "source": cfg.FieldSource("MUMBO_TOKEN_TTL")},
+		"livekit_url":                  map[string]any{"value": livekitURL, "source": cfg.FieldSource("LIVEKIT_URL")},
+		"livekit_api_key":              map[string]any{"configured": strings.TrimSpace(cfg.LiveKitAPIKey) != "", "redacted": true, "source": cfg.FieldSource("LIVEKIT_API_KEY")},
+		"livekit_api_secret":           map[string]any{"configured": strings.TrimSpace(cfg.LiveKitAPISecret) != "", "redacted": true, "source": cfg.FieldSource("LIVEKIT_API_SECRET")},
+		"mcp_enabled":                  map[string]any{"value": cfg.MCPEnabled, "source": cfg.FieldSource("MUMBO_MCP_ENABLED")},
+		"mcp_path":                     map[string]any{"value": cfg.MCPPath, "source": cfg.FieldSource("MUMBO_MCP_PATH")},
+		"mcp_allow_debug_tools":        map[string]any{"value": cfg.MCPAllowDebugTools, "source": cfg.FieldSource("MUMBO_MCP_DEBUG_TOOLS")},
+		"mcp_allow_admin_tools":        map[string]any{"value": cfg.MCPAllowAdminTools, "source": cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS")},
+		"mcp_auth_token":               map[string]any{"configured": strings.TrimSpace(cfg.MCPAuthToken) != "", "redacted": true, "source": cfg.FieldSource("MUMBO_MCP_AUTH_TOKEN")},
+		"admin_enabled":                map[string]any{"value": cfg.AdminEnabled, "source": cfg.FieldSource("MUMBO_ADMIN_ENABLED")},
+		"admin_listen_addr":            map[string]any{"value": cfg.AdminListenAddr, "source": cfg.FieldSource("MUMBO_ADMIN_LISTEN_ADDR")},
+		"admin_bootstrap_token":        map[string]any{"configured": strings.TrimSpace(cfg.AdminBootstrapToken) != "", "redacted": true, "source": cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN")},
+		"trusted_proxies":              map[string]any{"value": proxies, "source": cfg.FieldSource("MUMBO_TRUSTED_PROXIES")},
+		"server_loopback_enabled":      map[string]any{"value": cfg.ServerLoopbackEnabled, "source": cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED")},
+		"auth_mode":                    map[string]any{"value": string(cfg.EffectiveAuthMode()), "source": cfg.FieldSource("MUMBO_AUTH_MODE")},
+		"message_retention_seconds":    map[string]any{"value": int64(cfg.MessageRetentionTTL.Seconds()), "source": cfg.FieldSource("MUMBO_MESSAGE_RETENTION_TTL")},
+		"attachment_retention_seconds": map[string]any{"value": int64(cfg.AttachmentRetentionTTL.Seconds()), "source": cfg.FieldSource("MUMBO_ATTACHMENT_RETENTION_TTL")},
+		"attachment_backend":           map[string]any{"value": cfg.EffectiveAttachmentBackend(), "source": attachmentBackendSource(cfg)},
 	}
+}
+
+func attachmentBackendSource(cfg config.Config) string {
+	if strings.TrimSpace(cfg.AttachmentS3Bucket) != "" {
+		return "env"
+	}
+	if cfg.FieldSource("MUMBO_ATTACHMENT_DIR") == "env" || cfg.FieldSource("MUMBO_DATA_PATH") == "env" {
+		return "env"
+	}
+	return "default"
 }
 
 func findMCPParticipant(ctx context.Context, rm livekit.RoomManager, roomName, identity string) (livekit.ParticipantSnapshot, error) {

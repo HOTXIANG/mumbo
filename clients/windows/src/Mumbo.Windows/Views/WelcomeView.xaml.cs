@@ -60,6 +60,10 @@ public sealed partial class WelcomeView : UserControl
     private static readonly SolidColorBrush LightRowBg = new(Color.FromArgb(0xFF, 0xE5, 0xE5, 0xEA));
     private static readonly SolidColorBrush LightGlassBorder = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
 
+    // White on this blue measures 5.2:1.
+    private static readonly SolidColorBrush SelectedNavBrush = new(Color.FromArgb(0xFF, 0x0A, 0x66, 0xD6));
+    private static readonly SolidColorBrush NavIconBrush = new(Color.FromArgb(0xFF, 0x13, 0x8B, 0xFF));
+    private static readonly SolidColorBrush WhiteBrush = new(Microsoft.UI.Colors.White);
     private static readonly SolidColorBrush TransparentBrush = new(Microsoft.UI.Colors.Transparent);
 
     private static readonly FontFamily MonoFontFamily = new("Cascadia Mono, Consolas, Courier New");
@@ -302,15 +306,45 @@ public sealed partial class WelcomeView : UserControl
         Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
         for (int i = 0; i < buttons.Length; i++)
         {
-            buttons[i].Background = i == index ? new SolidColorBrush(Color.FromArgb(52, 10, 132, 255)) : TransparentBrush;
             buttons[i].FontWeight = i == index ? FontWeights.SemiBold : FontWeights.Normal;
         }
+
+        ApplyNavigationSelection();
 
         RefreshPingButton.Visibility = AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         RebuildRecentCards();
         DetailScroll.ChangeView(null, 0, null, true);
+    }
+
+    /// <summary>The selected section is a solid accent row with white content, like a focused macOS sidebar.</summary>
+    private void ApplyNavigationSelection()
+    {
+        Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            bool selected = i == CompactNavigation.SelectedIndex;
+            buttons[i].Background = selected ? SelectedNavBrush : TransparentBrush;
+            foreach (UIElement child in ((Grid)buttons[i].Content).Children)
+            {
+                switch (child)
+                {
+                    case FontIcon icon:
+                        icon.Foreground = selected ? WhiteBrush : NavIconBrush;
+                        break;
+                    case TextBlock label when selected:
+                        label.Foreground = WhiteBrush;
+                        break;
+                    case TextBlock label:
+                        label.ClearValue(TextBlock.ForegroundProperty);
+                        break;
+                    case Border { Child: TextBlock count }:
+                        count.Foreground = selected ? WhiteBrush : SystemGray;
+                        break;
+                }
+            }
+        }
     }
 
     private void OnActualThemeChanged(FrameworkElement sender, object args)
@@ -448,7 +482,10 @@ public sealed partial class WelcomeView : UserControl
             };
             Grid.SetColumn(latency, 2);
             row.Children.Add(latency);
-            BindPing(item, statusDot, latency, tintLabel: true);
+            var probing = new ProgressRing { Width = 16, Height = 16, MinWidth = 16, MinHeight = 16 };
+            Grid.SetColumn(probing, 2);
+            row.Children.Add(probing);
+            BindPing(item, statusDot, latency, probing);
         }
 
         var chevron = new FontIcon
@@ -505,22 +542,27 @@ public sealed partial class WelcomeView : UserControl
         };
         Grid.SetColumn(latency, 2);
         row.Children.Add(latency);
-        BindPing(item, statusDot, latency, tintLabel: false);
+        BindPing(item, statusDot, latency, probing: null);
         return row;
     }
 
     /// <summary>Shows the item's ping now and registers the visuals for <see cref="UpdateServerPing"/>.</summary>
-    private void BindPing(WelcomeServerItem item, Ellipse dot, TextBlock label, bool tintLabel)
+    private void BindPing(WelcomeServerItem item, Ellipse dot, TextBlock label, ProgressRing? probing)
     {
         void Apply(WelcomeServerItem current)
         {
             SolidColorBrush brush = GetPingBrush(current, ActualTheme == ElementTheme.Light);
             dot.Fill = brush;
-            dot.Opacity = current.LatencyMs is null && !current.PingFailed ? 0.45 : 1.0;
+            bool pending = current.LatencyMs is null && !current.PingFailed;
+            dot.Opacity = pending ? 0.45 : 1.0;
             label.Text = WorkspaceFormatting.FormatPingLabel(current.LatencyMs, current.PingFailed);
-            if (tintLabel)
+            label.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
+            if (probing is not null)
             {
+                // Only the detail card tints its label and shows the spinner, as on macOS.
                 label.Foreground = brush;
+                probing.IsActive = pending;
+                probing.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
             }
         }
 

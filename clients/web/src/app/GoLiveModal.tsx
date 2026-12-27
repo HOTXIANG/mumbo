@@ -3,11 +3,13 @@ import type { LiveStreamPreset, ScreenSharePreset } from "../index.ts";
 import {
   DEFAULT_MAX_CONCURRENT_STREAMS,
   formatLivePresetLabel,
+  formatSplitNodeBadgeLabel,
   getActiveLiveStreams,
 } from "./state.ts";
 import type { GoLiveTab, WebAppViewState } from "./state.ts";
 import {
   IconAlert,
+  IconBranch,
   IconBroadcast,
   IconCheck,
   IconClock,
@@ -82,6 +84,17 @@ export function GoLiveModal({
   const whipAvailable = liveConfig?.whipAvailable ?? true;
   const maxStreams = liveConfig?.maxConcurrentStreams ?? DEFAULT_MAX_CONCURRENT_STREAMS;
   const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[channelId]).length;
+  const isSplitChannel = Boolean(
+    (channelId === state.joinedChannelId && state.isStreamRoomSplit) ||
+      liveConfig?.streamSplit ||
+      channel?.stream_split,
+  );
+  const splitRegion =
+    (channelId === state.joinedChannelId ? state.activeStreamNodeRegion : null) ??
+    liveConfig?.streamNodeRegion ??
+    channel?.stream_node_region ??
+    null;
+  const splitBadgeLabel = isSplitChannel ? formatSplitNodeBadgeLabel(splitRegion) : null;
   const session = state.ephemeralWhipSession;
   const allowScreenShare = channel?.allow_screen_share !== false;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -221,9 +234,17 @@ export function GoLiveModal({
               </span>
             </div>
           </div>
-          <span class="golive-active-pill">
-            {activeCount}/{maxStreams} active
-          </span>
+          <div class="golive-header-right">
+            {splitBadgeLabel && (
+              <span class="split-node-badge">
+                <IconBranch size={11} />
+                <span>{splitBadgeLabel}</span>
+              </span>
+            )}
+            <span class="golive-active-pill">
+              {activeCount}/{maxStreams} active
+            </span>
+          </div>
         </header>
 
         <div class="golive-tabs" role="tablist" aria-label="Broadcast source">

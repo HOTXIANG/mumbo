@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/mcp"
 	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/nodes"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
@@ -90,6 +92,7 @@ type Server struct {
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
 	mentionAllLimiter       *clientRateLimiter
+	inviteLimiter           *clientRateLimiter
 	typingLimiter           *clientRateLimiter
 	typing                  *typingRegistry
 	attachmentUploadLimiter *clientRateLimiter
@@ -99,6 +102,7 @@ type Server struct {
 	adminMutationLimiter    *clientRateLimiter
 	loopbackSessions        *loopbackSessionStore
 	liveSessions            *LiveSessionRegistry
+	nodes                   *nodes.Registry
 	logger                  *slog.Logger
 }
 
@@ -392,6 +396,9 @@ func NewHandlerWithOptions(
 		s.users = users.NewMemoryStore()
 	}
 	s.initAuthService()
+	if s.channels != nil {
+		s.channels.AddChangeListener(s.revokeInvitesOfDeletedChannel)
+	}
 	if s.agents == nil && s.rooms != nil {
 		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
 			s.agents = ad
@@ -423,6 +430,9 @@ func NewHandlerWithOptions(
 	}
 	if s.typingLimiter == nil {
 		s.typingLimiter = newClientRateLimiter(defaultTypingRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.inviteLimiter == nil {
+		s.inviteLimiter = newClientRateLimiter(inviteCreateLimit, inviteCreateWindow, nil)
 	}
 	if s.typing == nil {
 		s.typing = newTypingRegistry()
@@ -477,14 +487,23 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
 	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.handleUpdateChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
+	mux.HandleFunc("GET /api/v1/channels/{id}/invites", s.handleListChannelInvites)
+	mux.HandleFunc("POST /api/v1/channels/{id}/invites", s.handleCreateChannelInvite)
+	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.handleRevokeOwnInvite)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/participants/{identity}/move", s.rateLimitMiddleware("channel_move", s.channelMoveLimiter, s.handleMoveChannelParticipant))
+	mux.HandleFunc("POST /api/v1/channels/{id}/live/token", s.rateLimitMiddleware("live_token_mint", s.tokenLimiter, s.handleCreateChannelLiveToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/live/whip", s.handleCreateChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/live", s.handleGetChannelLive)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
+	mux.HandleFunc("GET /api/v1/channels/{id}/messages/search", s.rateLimitMiddleware("message_search", s.messageLimiter, s.handleSearchChannelMessages))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
+	mux.HandleFunc("PATCH /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_update", s.messageLimiter, s.handleUpdateChannelMessage))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_delete", s.messageLimiter, s.handleDeleteChannelMessage))
+	mux.HandleFunc("PUT /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("message_reaction_add", s.messageLimiter, s.handleAddChannelReaction))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("message_reaction_remove", s.messageLimiter, s.handleRemoveChannelReaction))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
@@ -492,7 +511,12 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/channels/{id}/typing", s.handleSetChannelTyping)
 	mux.HandleFunc("GET /api/v1/direct-messages", s.handleListDirectConversations)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
+	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/search", s.rateLimitMiddleware("direct_message_search", s.messageLimiter, s.handleSearchDirectMessages))
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("PATCH /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_update", s.messageLimiter, s.handleUpdateDirectMessage))
+	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_delete", s.messageLimiter, s.handleDeleteDirectMessage))
+	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("direct_message_reaction_add", s.messageLimiter, s.handleAddDirectReaction))
+	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("direct_message_reaction_remove", s.messageLimiter, s.handleRemoveDirectReaction))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}/typing", s.handleSetDirectTyping)
@@ -531,19 +555,133 @@ func NewHandlerWithOptions(
 			Egress:          s.egress,
 			Ingress:         s.ingress,
 			Agents:          s.agents,
+			Nodes:           s.nodes,
 			Policy:          s.policy,
 			ACL:             s.acl,
 			Audit:           s.auditStore,
 			Health:          s.health,
 			PresenceTracker: s.presence,
 			Messages:        s.messages,
+			RBAC:            s.rbac,
+			Users:           s.users,
+			SessionRevoker:  s.sessionRevoker,
+			Profiles:        s.profiles,
+			Avatars:         s.avatars,
+			Attachments:     s.attachments,
+			Retention:       s.retention,
+			RetentionCoord:  s.retentionCoord,
+			ListChannelLive: func(channelID string) any {
+				ch, err := s.channels.Get(channelID)
+				if err != nil {
+					return nil
+				}
+				voiceRT, streamRT, streamSplit, _ := s.resolveChannelNodes(ch)
+				streams := s.mergedLiveStreams(ch.ID, "")
+				displayRoom := ch.RoomName()
+				if streamSplit {
+					displayRoom = ch.LiveRoomName()
+				}
+				return channelLiveResponse{
+					ChannelID:            ch.ID,
+					RoomName:             displayRoom,
+					VoiceNodeID:          voiceRT.Node.ID,
+					StreamNodeID:         streamRT.Node.ID,
+					StreamNodeRegion:     streamRT.Node.Region,
+					StreamSplit:          streamSplit,
+					E2EEEnabled:          ch.E2EEEnabled,
+					WHIPAvailable:        streamRT.Ingress != nil && !ch.E2EEEnabled,
+					MaxConcurrentStreams: s.cfg.EffectiveLiveMaxConcurrentStreams(),
+					ActiveCount:          len(streams),
+					Streams:              streams,
+				}
+			},
+			ListAllLive: func() any {
+				items := s.mergedLiveStreams("", "")
+				if items == nil {
+					items = []presence.LiveStream{}
+				}
+				return items
+			},
+			Auth: s.auth,
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
 					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
 				}
 			},
-			WebhookDiag: webhookDiagFn,
-			StartedAt:   s.startedAt,
+			OnMessageUpdated: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageUpdated(msg, ch.RoomName())
+				}
+			},
+			OnMessageDeleted: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageDeleted(msg, ch.RoomName())
+				}
+			},
+			OnMessageReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishChannelMessageReactionsUpdated(msg, ch.RoomName(), emoji, count, actor, action)
+				}
+			},
+			OnReadCursorUpdated: func(channelID, identity, lastReadID string) {
+				ch, err := s.channels.Get(channelID)
+				if err != nil || s.messages == nil {
+					return
+				}
+				cur, err := s.messages.GetReadCursor(identity, channelID)
+				if err != nil {
+					return
+				}
+				if cur.LastReadMessageID == "" {
+					cur.LastReadMessageID = lastReadID
+				}
+				cur = s.enrichReadCursor(context.Background(), cur)
+				s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+			},
+			OnDirectMessageCreated: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageCreated(msg)
+			},
+			OnDirectMessageUpdated: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageUpdated(msg)
+			},
+			OnDirectMessageDeleted: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageDeleted(msg)
+			},
+			OnDirectReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				s.publicEvents.PublishDirectMessageReactionsUpdated(msg, emoji, count, actor, action)
+			},
+			SetChannelTyping: func(channelID, identity string, isTyping bool) (*time.Time, bool, error) {
+				ch, err := s.channels.Get(channelID)
+				if err != nil {
+					return nil, false, err
+				}
+				exp, changed := s.typing.setChannelTyping(ch.ID, identity, isTyping, time.Now().UTC())
+				if changed {
+					rp := s.resolveReaderProfile(context.Background(), identity, nil)
+					s.publicEvents.PublishChannelTypingUpdated(ch.ID, ch.RoomName(), identity, isTyping, exp, rp)
+				}
+				return exp, changed, nil
+			},
+			SetDirectTyping: func(senderIdentity, peerIdentity string, isTyping bool) (*time.Time, bool, error) {
+				sender := strings.TrimSpace(senderIdentity)
+				peer := strings.TrimSpace(peerIdentity)
+				if sender == "" || peer == "" {
+					return nil, false, message.ErrInvalidInput
+				}
+				if sender == peer {
+					return nil, false, errors.New("cannot send typing indicator to yourself")
+				}
+				exp, changed := s.typing.setDirectTyping(sender, peer, isTyping, time.Now().UTC())
+				if changed {
+					rp := s.resolveReaderProfile(context.Background(), sender, nil)
+					s.publicEvents.PublishDirectTypingUpdated(sender, peer, isTyping, exp, rp)
+				}
+				return exp, changed, nil
+			},
+			AuthMode:       string(cfg.EffectiveAuthMode()),
+			AllowAnonymous: s.auth == nil || (!s.auth.RequiresSessionForToken() && !s.auth.HasInstancePassphrase()),
+			WebhookDiag:    webhookDiagFn,
+			StartedAt:      s.startedAt,
 		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)
@@ -575,7 +713,35 @@ func NewHandlerWithOptions(
 		}
 	}
 
-	return s.loggingMiddleware(s.metricsMiddleware(mux))
+	return s.loggingMiddleware(s.metricsMiddleware(rejectMalformedReactionEmojiMiddleware(mux)))
+}
+
+// rejectMalformedReactionEmojiMiddleware rejects empty, slash-containing (including %2F),
+// backslash-containing, or malformed percent-encoded {emoji} path segments on reaction routes
+// with HTTP 400 before http.ServeMux turns %2F into a generic 404.
+func rejectMalformedReactionEmojiMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			raw := r.URL.RawPath
+			if raw == "" {
+				raw = r.URL.Path
+			}
+			if idx := strings.LastIndex(raw, "/reactions/"); idx >= 0 &&
+				(strings.HasPrefix(raw, "/api/v1/channels/") || strings.HasPrefix(raw, "/api/v1/direct-messages/")) {
+				seg := raw[idx+len("/reactions/"):]
+				if seg == "" || strings.Contains(seg, "/") {
+					writeError(w, http.StatusBadRequest, "invalid_message", "emoji path segment must be a single non-empty emoji sequence")
+					return
+				}
+				decoded, err := url.PathUnescape(seg)
+				if err != nil || strings.ContainsAny(decoded, `/\`) {
+					writeError(w, http.StatusBadRequest, "invalid_message", "emoji path segment contains invalid encoding or path separator")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) resolvedAdminUIHandler() http.Handler {
@@ -673,19 +839,25 @@ type refreshTokenRequest struct {
 }
 
 type joinTokenResponse struct {
-	URL             string                      `json:"url"`
-	Token           string                      `json:"token"`
-	ChannelID       string                      `json:"channel_id"`
-	RoomName        string                      `json:"room_name"`
-	Identity        string                      `json:"identity"`
-	DisplayName     string                      `json:"display_name"`
-	AudioProfile    channel.AudioProfile        `json:"audio_profile,omitempty"`
-	AudioPreset     *channel.AudioProfilePreset `json:"audio_preset,omitempty"`
-	E2EEEnabled     bool                        `json:"e2ee_enabled"`
-	E2EEMode        channel.E2EEMode            `json:"e2ee_mode"`
-	ExpiresAt       time.Time                   `json:"expires_at"`
-	TokenTTLSeconds int64                       `json:"token_ttl_seconds"`
-	ServerTime      time.Time                   `json:"server_time"`
+	URL              string                      `json:"url"`
+	Token            string                      `json:"token"`
+	ChannelID        string                      `json:"channel_id"`
+	RoomName         string                      `json:"room_name"`
+	Identity         string                      `json:"identity"`
+	DisplayName      string                      `json:"display_name"`
+	AudioProfile     channel.AudioProfile        `json:"audio_profile,omitempty"`
+	AudioPreset      *channel.AudioProfilePreset `json:"audio_preset,omitempty"`
+	E2EEEnabled      bool                        `json:"e2ee_enabled"`
+	E2EEMode         channel.E2EEMode            `json:"e2ee_mode"`
+	VoiceNodeID      string                      `json:"voice_node_id,omitempty"`
+	VoiceNodeRegion  string                      `json:"voice_node_region,omitempty"`
+	StreamNodeID     string                      `json:"stream_node_id,omitempty"`
+	StreamNodeRegion string                      `json:"stream_node_region,omitempty"`
+	StreamSplit      bool                        `json:"stream_split"`
+	LiveRoomName     string                      `json:"live_room_name,omitempty"`
+	ExpiresAt        time.Time                   `json:"expires_at"`
+	TokenTTLSeconds  int64                       `json:"token_ttl_seconds"`
+	ServerTime       time.Time                   `json:"server_time"`
 }
 
 type webhookAckResponse struct {
@@ -866,12 +1038,36 @@ func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+
 	var req channel.CreateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if strings.TrimSpace(req.VoiceNodeID) != "" || strings.TrimSpace(req.StreamNodeID) != "" {
+		writeError(w, http.StatusForbidden, "forbidden", "only admins may configure media node bindings")
+		return
+	}
 
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID == "" {
+		parentID = channel.RootChannelID
+	}
+	if !s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+		return
+	}
+	s.createChannel(w, r, req, "http")
+}
+
+// createChannel performs an already authorized channel creation.
+func (s *Server) createChannel(w http.ResponseWriter, r *http.Request, req channel.CreateRequest, source string) {
+	if !s.validateChannelNodeBindings(w, req.VoiceNodeID, req.StreamNodeID) {
+		return
+	}
 	ch, err := s.channels.Create(req)
 	if err != nil {
 		switch {
@@ -888,19 +1084,21 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.rooms != nil {
+	voiceRT, _, _, nodeErr := s.resolveChannelNodes(ch)
+	if nodeErr == nil && voiceRT.Rooms != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 		defer cancel()
-		if err := s.rooms.EnsureRoom(ctx, ch.RoomName(), ch.MaxUsers); err != nil {
+		if err := voiceRT.Rooms.EnsureRoom(ctx, ch.RoomName(), ch.MaxUsers); err != nil {
 			s.logger.Warn("best-effort livekit room creation failed",
 				"channel_id", ch.ID,
 				"room_name", ch.RoomName(),
+				"node_id", voiceRT.Node.ID,
 				"error", err,
 			)
 		}
 	}
 
-	s.eventLog.Record("channel_created", ch.ID, map[string]any{
+	eventMeta := map[string]any{
 		"channel_id":   ch.ID,
 		"name":         ch.Name,
 		"room_name":    ch.RoomName(),
@@ -908,13 +1106,20 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		"has_password": ch.HasPassword,
 		"e2ee_enabled": ch.E2EEEnabled,
 		"e2ee_mode":    string(ch.E2EEMode),
-		"source":       "http",
-	})
+		"source":       source,
+	}
+	if ch.VoiceNodeID != "" {
+		eventMeta["voice_node_id"] = ch.VoiceNodeID
+	}
+	if ch.StreamNodeID != "" {
+		eventMeta["stream_node_id"] = ch.StreamNodeID
+	}
+	s.eventLog.Record("channel_created", ch.ID, eventMeta)
 	writeJSON(w, http.StatusCreated, ch)
 }
 
 func channelChangedFields(req channel.UpdateRequest) []string {
-	changed := make([]string, 0, 11)
+	changed := make([]string, 0, 13)
 	if req.Name != nil {
 		changed = append(changed, "name")
 	}
@@ -948,6 +1153,12 @@ func channelChangedFields(req channel.UpdateRequest) []string {
 	if req.AllowVideo != nil {
 		changed = append(changed, "allow_video")
 	}
+	if req.VoiceNodeID != nil {
+		changed = append(changed, "voice_node_id")
+	}
+	if req.StreamNodeID != nil {
+		changed = append(changed, "stream_node_id")
+	}
 	return changed
 }
 
@@ -958,9 +1169,28 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+
 	var req channel.UpdateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	if req.ParentID != nil {
+		if parentID := strings.TrimSpace(*req.ParentID); parentID != "" &&
+			!s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+			return
+		}
+	}
+	if req.VoiceNodeID != nil || req.StreamNodeID != nil {
+		writeError(w, http.StatusForbidden, "forbidden", "only admins may update media node bindings")
 		return
 	}
 
@@ -1007,6 +1237,18 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+	s.deleteChannel(w, r, id, "http")
+}
+
+// deleteChannel performs an already authorized channel deletion.
+func (s *Server) deleteChannel(w http.ResponseWriter, r *http.Request, id, source string) {
 	existing, lookupErr := s.channels.Get(id)
 	if err := s.channels.Delete(id); err != nil {
 		switch {
@@ -1029,8 +1271,35 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.presence != nil {
 			s.presence.RemoveRoom(existing.RoomName())
+			s.presence.RemoveRoom(existing.LiveRoomName())
 		}
-		if s.rooms != nil {
+		voiceRT, streamRT, streamSplit, nodeErr := s.resolveChannelNodes(existing)
+		if nodeErr == nil {
+			if voiceRT.Rooms != nil {
+				ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
+				defer cancel()
+				if err := voiceRT.Rooms.DeleteRoom(ctx, existing.RoomName()); err != nil {
+					s.logger.Warn("best-effort livekit room deletion failed",
+						"channel_id", existing.ID,
+						"room_name", existing.RoomName(),
+						"node_id", voiceRT.Node.ID,
+						"error", err,
+					)
+				}
+			}
+			if streamSplit && streamRT.Rooms != nil {
+				liveCtx, liveCancel := context.WithTimeout(r.Context(), roomCallTimeout)
+				defer liveCancel()
+				if err := streamRT.Rooms.DeleteRoom(liveCtx, existing.LiveRoomName()); err != nil {
+					s.logger.Warn("best-effort split live room deletion failed",
+						"channel_id", existing.ID,
+						"room_name", existing.LiveRoomName(),
+						"node_id", streamRT.Node.ID,
+						"error", err,
+					)
+				}
+			}
+		} else if s.rooms != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 			defer cancel()
 			if err := s.rooms.DeleteRoom(ctx, existing.RoomName()); err != nil {
@@ -1045,7 +1314,7 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 
 	s.eventLog.Record("channel_deleted", id, map[string]any{
 		"channel_id": id,
-		"source":     "http",
+		"source":     source,
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1104,7 +1373,13 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.resolveIdentityConflict(w, r, ch, identity, &timing) {
+	voiceRT, streamRT, streamSplit, err := s.resolveChannelNodes(ch)
+	if err != nil {
+		writeNodeRegistryError(w, err)
+		return
+	}
+
+	if !s.resolveIdentityConflictWithRooms(w, r, ch, identity, voiceRT.Rooms, &timing) {
 		return
 	}
 
@@ -1117,20 +1392,23 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
+	res, ok := s.mintChannelJoinTokenWithMinter(w, ch, voiceRT.Minter, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
 	if !ok {
 		return
 	}
 
 	s.metrics.RecordTokenMint(true)
 	s.eventLog.Record("token_minted", ch.ID, map[string]any{
-		"channel_id": ch.ID,
-		"room_name":  res.RoomName,
-		"identity":   res.Identity,
-		"source":     "http",
+		"channel_id":     ch.ID,
+		"room_name":      res.RoomName,
+		"identity":       res.Identity,
+		"voice_node_id":  voiceRT.Node.ID,
+		"stream_node_id": streamRT.Node.ID,
+		"stream_split":   streamSplit,
+		"source":         "http",
 	})
 	timing.setHeader(w)
-	writeJSON(w, http.StatusOK, s.buildJoinTokenResponse(ch, res))
+	writeJSON(w, http.StatusOK, s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit))
 }
 
 func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
@@ -1166,8 +1444,19 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	voiceRT, streamRT, streamSplit, err := s.resolveChannelNodes(ch)
+	if err != nil {
+		writeNodeRegistryError(w, err)
+		return
+	}
+
 	if strings.TrimSpace(req.PreviousToken) != "" {
-		if verifier, ok := s.minter.(livekit.PreviousTokenVerifier); ok {
+		if voiceRT.PreviousVerifier != nil {
+			if err := voiceRT.PreviousVerifier.VerifyPreviousJoinToken(req.PreviousToken, identity, ch.RoomName()); err != nil {
+				writeError(w, http.StatusUnauthorized, "invalid_previous_token", "previous_token is invalid or does not match identity and channel")
+				return
+			}
+		} else if verifier, ok := s.minter.(livekit.PreviousTokenVerifier); ok {
 			if err := verifier.VerifyPreviousJoinToken(req.PreviousToken, identity, ch.RoomName()); err != nil {
 				writeError(w, http.StatusUnauthorized, "invalid_previous_token", "previous_token is invalid or does not match identity and channel")
 				return
@@ -1205,20 +1494,23 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
+	res, ok := s.mintChannelJoinTokenWithMinter(w, ch, voiceRT.Minter, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
 	if !ok {
 		return
 	}
 
 	s.metrics.RecordTokenMint(true)
 	s.eventLog.Record("token_refreshed", ch.ID, map[string]any{
-		"channel_id": ch.ID,
-		"room_name":  res.RoomName,
-		"identity":   res.Identity,
-		"source":     "http",
+		"channel_id":     ch.ID,
+		"room_name":      res.RoomName,
+		"identity":       res.Identity,
+		"voice_node_id":  voiceRT.Node.ID,
+		"stream_node_id": streamRT.Node.ID,
+		"stream_split":   streamSplit,
+		"source":         "http",
 	})
 	timing.setHeader(w)
-	writeJSON(w, http.StatusOK, s.buildJoinTokenResponse(ch, res))
+	writeJSON(w, http.StatusOK, s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit))
 }
 
 type tokenStageTiming struct {
@@ -1296,9 +1588,10 @@ func (s *Server) enforceChannelEnterACLTimed(w http.ResponseWriter, r *http.Requ
 	return perms, true
 }
 
-func (s *Server) mintChannelJoinToken(
+func (s *Server) mintChannelJoinTokenWithMinter(
 	w http.ResponseWriter,
 	ch channel.Channel,
+	minter livekit.TokenMinter,
 	userID, identity, displayName, metadata string,
 	attrs map[string]string,
 	perms acl.EffectivePermissions,
@@ -1309,6 +1602,13 @@ func (s *Server) mintChannelJoinToken(
 		if timing != nil {
 			timing.mint = time.Since(start)
 		}
+	}
+	if minter == nil {
+		s.metrics.RecordTokenMint(false)
+		finish()
+		timing.setHeader(w)
+		writeError(w, http.StatusServiceUnavailable, "token_mint_failed", "token minter is not configured")
+		return livekit.TokenResult{}, false
 	}
 	canPublishSources := perms.PublishSources()
 	canPublishVal := perms.CanPublish()
@@ -1326,7 +1626,7 @@ func (s *Server) mintChannelJoinToken(
 		}
 	}
 
-	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
+	res, err := minter.MintJoinToken(livekit.TokenRequest{
 		UserID:            userID,
 		Identity:          identity,
 		DisplayName:       displayName,
@@ -1358,6 +1658,16 @@ func (s *Server) mintChannelJoinToken(
 }
 
 func (s *Server) buildJoinTokenResponse(ch channel.Channel, res livekit.TokenResult) joinTokenResponse {
+	defaultNode := nodes.MediaNode{ID: nodes.DefaultNodeID, WSURL: s.cfg.LiveKitURL}
+	return s.buildJoinTokenResponseForNodes(ch, res, defaultNode, defaultNode, false)
+}
+
+func (s *Server) buildJoinTokenResponseForNodes(
+	ch channel.Channel,
+	res livekit.TokenResult,
+	voiceNode, streamNode nodes.MediaNode,
+	streamSplit bool,
+) joinTokenResponse {
 	serverTime := res.IssuedAt.UTC()
 	if serverTime.IsZero() {
 		serverTime = time.Now().UTC()
@@ -1375,31 +1685,45 @@ func (s *Server) buildJoinTokenResponse(ch channel.Channel, res livekit.TokenRes
 	}
 	audioProfile := channel.EffectiveAudioProfile(ch.AudioProfile)
 	audioPreset := audioProfile.Preset()
+	wsURL := strings.TrimSpace(voiceNode.WSURL)
+	if wsURL == "" {
+		wsURL = s.cfg.LiveKitURL
+	}
+	liveRoom := ""
+	if streamSplit {
+		liveRoom = ch.LiveRoomName()
+	}
 	return joinTokenResponse{
-		URL:             s.cfg.LiveKitURL,
-		Token:           res.Token,
-		ChannelID:       ch.ID,
-		RoomName:        res.RoomName,
-		Identity:        res.Identity,
-		DisplayName:     res.DisplayName,
-		AudioProfile:    audioProfile,
-		AudioPreset:     &audioPreset,
-		E2EEEnabled:     ch.E2EEEnabled,
-		E2EEMode:        ch.E2EEMode,
-		ExpiresAt:       res.ExpiresAt,
-		TokenTTLSeconds: ttlSeconds,
-		ServerTime:      serverTime,
+		URL:              wsURL,
+		Token:            res.Token,
+		ChannelID:        ch.ID,
+		RoomName:         res.RoomName,
+		Identity:         res.Identity,
+		DisplayName:      res.DisplayName,
+		AudioProfile:     audioProfile,
+		AudioPreset:      &audioPreset,
+		E2EEEnabled:      ch.E2EEEnabled,
+		E2EEMode:         ch.E2EEMode,
+		VoiceNodeID:      voiceNode.ID,
+		VoiceNodeRegion:  voiceNode.Region,
+		StreamNodeID:     streamNode.ID,
+		StreamNodeRegion: streamNode.Region,
+		StreamSplit:      streamSplit,
+		LiveRoomName:     liveRoom,
+		ExpiresAt:        res.ExpiresAt,
+		TokenTTLSeconds:  ttlSeconds,
+		ServerTime:       serverTime,
 	}
 }
 
-func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity string) bool {
+func (s *Server) isIdentityActiveInRoomWith(ctx context.Context, rooms livekit.RoomManager, roomName, identity string) bool {
 	if s.presence != nil {
 		if !s.presence.HasParticipant(roomName, identity) {
 			return false
 		}
 		// Cross-check LiveKit when a ParticipantInspector is available so stale
 		// ghost entries in local presence do not falsely trigger conflicts.
-		if inspector, ok := s.rooms.(livekit.ParticipantInspector); ok {
+		if inspector, ok := rooms.(livekit.ParticipantInspector); ok {
 			probeCtx, cancel := context.WithTimeout(ctx, s.effectiveConflictProbeTimeout())
 			defer cancel()
 			_, err := inspector.GetParticipant(probeCtx, roomName, identity)
@@ -1418,7 +1742,7 @@ func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity 
 		return true
 	}
 
-	if inspector, ok := s.rooms.(livekit.ParticipantInspector); ok {
+	if inspector, ok := rooms.(livekit.ParticipantInspector); ok {
 		probeCtx, cancel := context.WithTimeout(ctx, s.effectiveConflictProbeTimeout())
 		defer cancel()
 		_, err := inspector.GetParticipant(probeCtx, roomName, identity)
@@ -1427,7 +1751,7 @@ func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity 
 	return false
 }
 
-func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request, ch channel.Channel, identity string, timing *tokenStageTiming) bool {
+func (s *Server) resolveIdentityConflictWithRooms(w http.ResponseWriter, r *http.Request, ch channel.Channel, identity string, rooms livekit.RoomManager, timing *tokenStageTiming) bool {
 	start := time.Now()
 	finish := func() {
 		if timing != nil {
@@ -1441,7 +1765,7 @@ func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request,
 	}
 
 	roomName := ch.RoomName()
-	if !s.isIdentityActiveInRoom(r.Context(), roomName, identity) {
+	if !s.isIdentityActiveInRoomWith(r.Context(), rooms, roomName, identity) {
 		finish()
 		return true
 	}
@@ -1472,23 +1796,23 @@ func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request,
 		return false
 
 	case config.IdentityConflictPolicyTakeover:
-		if s.rooms != nil {
+		if rooms != nil {
 			kickCtx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 			defer cancel()
 
 			var kickErr error
 			if s.cfg.LiveKitTokenRevocationEnabled {
-				if revoker, ok := s.rooms.(livekit.TokenRevoker); ok {
+				if revoker, ok := rooms.(livekit.TokenRevoker); ok {
 					kickErr = revoker.RevokeParticipantTokens(kickCtx, livekit.TokenRevocationRequest{
 						RoomName:     roomName,
 						Identity:     identity,
 						RevokeBefore: time.Now().UTC().Add(-time.Second),
 					})
 				} else {
-					kickErr = s.rooms.RemoveParticipant(kickCtx, roomName, identity)
+					kickErr = rooms.RemoveParticipant(kickCtx, roomName, identity)
 				}
 			} else {
-				kickErr = s.rooms.RemoveParticipant(kickCtx, roomName, identity)
+				kickErr = rooms.RemoveParticipant(kickCtx, roomName, identity)
 			}
 			if kickErr != nil && !errors.Is(kickErr, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(kickErr) {
 				s.logger.Error("identity takeover failed to remove existing participant",
@@ -1539,11 +1863,30 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.webhooks.Verify(r.Header.Get("Authorization"), body); err != nil {
-		s.metrics.RecordWebhookEvent("", false)
-		s.webhookDiag.recordRejectedSignature("webhook signature verification failed")
-		writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
-		return
+	nodeID := ""
+	authHeader := r.Header.Get("Authorization")
+	if s.nodes != nil {
+		nodeID, err = s.nodes.VerifyWebhook(authHeader, body)
+		if err != nil {
+			s.metrics.RecordWebhookEvent("", false)
+			s.webhookDiag.recordRejectedSignature("webhook signature verification failed")
+			writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
+			return
+		}
+	} else {
+		if s.webhooks == nil {
+			s.metrics.RecordWebhookEvent("", false)
+			s.webhookDiag.recordRejectedSignature("webhook verifier is not configured")
+			writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
+			return
+		}
+		if err := s.webhooks.Verify(authHeader, body); err != nil {
+			s.metrics.RecordWebhookEvent("", false)
+			s.webhookDiag.recordRejectedSignature("webhook signature verification failed")
+			writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
+			return
+		}
+		nodeID = nodes.DefaultNodeID
 	}
 
 	if len(strings.TrimSpace(string(body))) == 0 {
@@ -1566,15 +1909,50 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.presence != nil {
-		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
-	} else {
-		s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
+	var isChannelRoom, isLiveRoom bool
+	if s.channels != nil {
+		if _, resolvedLive, ok := s.channels.ResolveRoom(event.Room.Name); ok {
+			isChannelRoom = true
+			isLiveRoom = resolvedLive
+		}
+	}
+	if !isChannelRoom {
+		_, isLiveRoom, isChannelRoom = channel.ParseChannelRoomName(event.Room.Name)
+	}
+	evName := strings.TrimSpace(event.Event)
+	// Avoid double-counting split live-room viewers or creating phantom live rooms
+	// in voice presence / max_users. Screen-share track events, WHIP/ingress/egress,
+	// room_finished, and participant_left still flow through so live stream state
+	// and SSE remain accurate.
+	skipVoicePresence := false
+	if isChannelRoom && isLiveRoom {
+		switch evName {
+		case "participant_joined", "room_started":
+			skipVoicePresence = true
+		case "track_published":
+			src := strings.ToUpper(strings.TrimSpace(event.Track.Source))
+			typ := strings.ToUpper(strings.TrimSpace(event.Track.Type))
+			isScreenShare := strings.Contains(src, "SCREEN_SHARE") || (typ == "VIDEO" && src == "")
+			if !isScreenShare {
+				skipVoicePresence = true
+			}
+		}
+	}
+	if !skipVoicePresence {
+		if s.presence != nil {
+			s.presence.HandleWebhookEvent(event, s.resolveChannelID)
+		} else {
+			s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
+		}
+	}
+	evData := webhookEventData(event)
+	if nodeID != "" {
+		evData["node_id"] = nodeID
 	}
 	s.metrics.RecordWebhookEvent(event.Event, true)
 	s.webhookDiag.recordVerified(event.Event)
-	s.eventLog.Record("webhook_received", event.Event, webhookEventData(event))
-	s.logger.Info("accepted livekit webhook", "event", event.Event, "room_name", event.Room.Name)
+	s.eventLog.Record("webhook_received", event.Event, evData)
+	s.logger.Info("accepted livekit webhook", "event", event.Event, "room_name", event.Room.Name, "node_id", nodeID)
 	writeJSON(w, http.StatusOK, webhookAckResponse{Received: true})
 }
 

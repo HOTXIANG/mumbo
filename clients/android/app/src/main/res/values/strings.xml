@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Mumbo</string>
+    <string name="update_title">Software Update</string>
+    <string name="update_check_action">Check for Updates…</string>
+    <string name="update_unknown_sources_action">Allow Unknown Apps</string>
+    <string name="update_install_action">Install Update</string>
+    <string name="update_installer_unavailable">No system package installer is available on this device.</string>
 </resources>
