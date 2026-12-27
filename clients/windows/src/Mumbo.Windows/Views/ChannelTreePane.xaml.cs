@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.MacControls;
 using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 using global::Windows.ApplicationModel.DataTransfer;
@@ -77,25 +78,17 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
     private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
-    private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushPrimaryTextLight = BrushFromArgb(0xFF, 0x19, 0x19, 0x1B);
     private SolidColorBrush BrushPrimaryText => ActualTheme == ElementTheme.Light ? BrushPrimaryTextLight : BrushPrimaryTextDark;
     private static readonly SolidColorBrush BrushPrimaryTextDark = BrushFromArgb(0xFF, 0xEC, 0xEC, 0xEF);
     private static readonly SolidColorBrush BrushMutedLight = BrushFromArgb(0xFF, 0x68, 0x68, 0x70);
     private SolidColorBrush BrushMuted => ActualTheme == ElementTheme.Light ? BrushMutedLight : BrushMutedDark;
-    private static readonly SolidColorBrush BrushMutedDark = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
+    private static readonly SolidColorBrush BrushMutedDark = BrushFromArgb(0xFF, 0xB0, 0xB0, 0xB4);
 
-    // Tinted glass pill surfaces matching NeoMumble TintedGlassRowModifier
-    private static readonly SolidColorBrush BrushIdleRowBgLight = BrushFromArgb(0xED, 0xFF, 0xFF, 0xFF);
-    private SolidColorBrush BrushIdleRowBg => ActualTheme == ElementTheme.Light ? BrushIdleRowBgLight : BrushIdleRowBgDark;
-    private static readonly SolidColorBrush BrushIdleRowBgDark = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushIdleRowBorderLight = BrushFromArgb(0x19, 0, 0, 0);
-    private SolidColorBrush BrushIdleRowBorder => ActualTheme == ElementTheme.Light ? BrushIdleRowBorderLight : BrushIdleRowBorderDark;
-    private static readonly SolidColorBrush BrushIdleRowBorderDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushSelectedChannelBgLight = BrushFromArgb(0xFF, 0xB1, 0xDF, 0xFF);
-    private SolidColorBrush BrushSelectedChannelBg => ActualTheme == ElementTheme.Light ? BrushSelectedChannelBgLight : BrushSelectedChannelBgDark;
-    private static readonly SolidColorBrush BrushSelectedChannelBgDark = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
-    private static readonly SolidColorBrush BrushSelectedChannelBorder = BrushFromArgb(0x73, 0x0A, 0x84, 0xFF);
+    // Text on the blue row of the joined channel (macOS green, darkened in Light to stay readable).
+    private static readonly SolidColorBrush BrushActiveTextLight = BrushFromArgb(0xFF, 0x00, 0x60, 0x2F);
+    private static readonly SolidColorBrush BrushActiveTextDark = BrushFromArgb(0xFF, 0x28, 0xFF, 0xBC);
+    private SolidColorBrush BrushActiveText => ActualTheme == ElementTheme.Light ? BrushActiveTextLight : BrushActiveTextDark;
     private static readonly SolidColorBrush BrushSwitchingChannelBg = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBorder = BrushFromArgb(0x80, 0x0A, 0x84, 0xFF);
 
@@ -238,8 +231,8 @@ public sealed partial class ChannelTreePane : UserControl
     private void ApplyTreeEdgeThemeColor()
     {
         TreeEdgeOverlay.EdgeColor = ActualTheme == ElementTheme.Light
-            ? global::Windows.UI.Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEF)
-            : global::Windows.UI.Color.FromArgb(0xFF, 0x25, 0x25, 0x27);
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0xEE, 0xEE, 0xEE)
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x42, 0x42, 0x42);
     }
 
     private SolidColorBrush GetSelfAccentBrush(bool isLight)
@@ -1289,7 +1282,16 @@ public sealed partial class ChannelTreePane : UserControl
             bottomLine.Children.Add(badge);
         }
 
-        var rowGrid = new Grid { ColumnSpacing = 8 };
+        var surface = new MacSurface
+        {
+            Style = MacStyle(isSelected ? "MacRowSelectedSurfaceStyle" : "MacRowSurfaceStyle"),
+            Radius = DirectMessageUiTokens.RowCornerRadius,
+        };
+        var rowGrid = new Grid
+        {
+            ColumnSpacing = 8,
+            Margin = new Thickness(DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding, DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding),
+        };
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         Grid.SetColumn(avatarHost, 0);
@@ -1307,12 +1309,15 @@ public sealed partial class ChannelTreePane : UserControl
         var card = new Border
         {
             CornerRadius = new CornerRadius(DirectMessageUiTokens.RowCornerRadius),
-            Padding = new Thickness(DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding, DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding),
-            Background = isSelected ? BrushSelectedChannelBg : BrushIdleRowBg,
-            BorderBrush = isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder,
-            BorderThickness = new Thickness(1),
-            Child = rowGrid,
+            Background = BrushTransparent,
+            Child = new Grid { Children = { surface, rowGrid } },
         };
+        if (!isSelected)
+        {
+            card.PointerEntered += (_, _) => surface.Style = MacStyle("MacRowHoverSurfaceStyle");
+            card.PointerExited += (_, _) => surface.Style = MacStyle("MacRowSurfaceStyle");
+        }
+
         string status = isOnline ? "Online" : "Offline";
         string unreadA11y = !isIgnored && conv.UnreadCount > 0
             ? $", {DirectMessageFormatter.FormatUnreadAccessibilityLabel(conv.UnreadCount)}"
@@ -1492,8 +1497,8 @@ public sealed partial class ChannelTreePane : UserControl
 
     private SolidColorBrush GetPresenceDotRingBrush() =>
         ActualTheme == ElementTheme.Light
-            ? BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7)
-            : BrushFromArgb(0xFF, 0x1E, 0x1E, 0x22);
+            ? BrushFromArgb(0xFF, 0xEE, 0xEE, 0xEE)
+            : BrushFromArgb(0xFF, 0x42, 0x42, 0x42);
 
     private void ApplyTransparentButtonOverrides(Button button)
     {
@@ -1683,38 +1688,43 @@ public sealed partial class ChannelTreePane : UserControl
             && sp.IsInFlight();
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
-        SolidColorBrush normalBg = (isActive || isSelected)
-            ? BrushSelectedChannelBg
-            : (isSwitching
-                ? BrushSwitchingChannelBg
-                : (presentation.UsesRowSurfaceWhenUnselected ? BrushIdleRowBg : BrushTransparent));
-        SolidColorBrush normalBorder = (isActive || isSelected)
-            ? BrushSelectedChannelBorder
-            : (isSwitching
-                ? BrushSwitchingChannelBorder
-                : (presentation.UsesRowSurfaceWhenUnselected ? BrushIdleRowBorder : BrushTransparent));
-        var normalThickness = new Thickness(1);
+        string? surfaceStyle = isActive ? "MacRowActiveSurfaceStyle"
+            : isSelected ? "MacRowSelectedSurfaceStyle"
+            : isSwitching || presentation.UsesRowSurfaceWhenUnselected ? "MacRowSurfaceStyle"
+            : null;
+        var surface = new MacSurface { Radius = RowCornerRadius };
+        RestoreChannelCardStyle();
 
+        // The transparent card keeps hit testing, focus, drop and menu handling; the surface draws the look.
         var card = new Border
         {
             Margin = new Thickness(0, presentation.TopMargin, 0, 0),
-            Padding = new Thickness(10 + leftIndent, 3, 8, 3),
             IsTabStop = true,
             UseSystemFocusVisuals = true,
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
-            Background = normalBg,
-            BorderBrush = normalBorder,
-            BorderThickness = normalThickness,
+            Background = BrushTransparent,
             Opacity = presentation.GetEffectiveOpacity(),
             AllowDrop = true,
         };
 
         void RestoreChannelCardStyle()
         {
-            card.Background = normalBg;
-            card.BorderBrush = normalBorder;
-            card.BorderThickness = normalThickness;
+            surface.ClearValue(MacSurface.FillProperty);
+            surface.ClearValue(MacSurface.StrokeProperty);
+            surface.ClearValue(MacSurface.StrokeWidthProperty);
+            surface.Style = surfaceStyle is null ? null : MacStyle(surfaceStyle);
+            if (isSwitching && !isActive && !isSelected)
+            {
+                surface.Fill = BrushSwitchingChannelBg;
+                surface.Stroke = BrushSwitchingChannelBorder;
+            }
+        }
+
+        if (surfaceStyle == "MacRowSurfaceStyle" && !isSwitching)
+        {
+            card.PointerEntered += (_, _) => surface.Style = MacStyle("MacRowHoverSurfaceStyle");
+            card.PointerExited += (_, _) => surface.Style = MacStyle("MacRowSurfaceStyle");
         }
 
         card.DragOver += (_, e) =>
@@ -1739,9 +1749,9 @@ public sealed partial class ChannelTreePane : UserControl
                 }
 
                 bool isLight = ActualTheme == ElementTheme.Light;
-                card.Background = isLight ? BrushDropTargetBgLight : BrushDropTargetBgDark;
-                card.BorderBrush = isLight ? BrushDropTargetBorderLight : BrushDropTargetBorderDark;
-                card.BorderThickness = new Thickness(1.75);
+                surface.Fill = isLight ? BrushDropTargetBgLight : BrushDropTargetBgDark;
+                surface.Stroke = isLight ? BrushDropTargetBorderLight : BrushDropTargetBorderDark;
+                surface.StrokeWidth = 1.75;
             }
             else
             {
@@ -1799,7 +1809,11 @@ public sealed partial class ChannelTreePane : UserControl
             }
         };
 
-        var grid = new Grid { ColumnSpacing = 4 };
+        var grid = new Grid
+        {
+            ColumnSpacing = 4,
+            Margin = new Thickness(8 + leftIndent, 4, 8, 4),
+        };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1818,12 +1832,14 @@ public sealed partial class ChannelTreePane : UserControl
                 Background = BrushTransparent,
                 BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Content = new FontIcon
+                Content = new MacIcon
                 {
-                    Glyph = isCollapsed ? "\uE76C" : "\uE70D",
-                    FontSize = 9,
-                    Foreground = isActive ? BrushGreen : (presentationKind.IsCategoryFolder() ? BrushMuted : BrushIndigo),
-                    Opacity = presentationKind.IsCategoryFolder() ? 0.85 : 1.0,
+                    Data = MacIconData("MacIconChevronRight"),
+                    Width = 11,
+                    Height = 11,
+                    Foreground = isActive ? BrushActiveText : BrushMuted,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = new RotateTransform { Angle = isCollapsed ? 0 : 90 },
                 },
             };
             AutomationProperties.SetName(
@@ -1854,18 +1870,16 @@ public sealed partial class ChannelTreePane : UserControl
         // Column 1: Leading glyph ('#' for enterable channels, folder for category, blocked for restricted leaf)
         if (presentation.UsesHashGlyph)
         {
-            var hashText = new TextBlock
+            var hashIcon = new MacIcon
             {
-                Text = presentation.LeadingGlyph,
-                Width = 14,
-                TextAlignment = TextAlignment.Center,
-                FontSize = presentation.LeadingIconFontSize,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
+                Data = MacIconData("MacIconHash"),
+                Width = 15,
+                Height = 15,
+                Foreground = isActive ? BrushActiveText : (isSwitching ? BrushBlue : BrushMuted),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            Grid.SetColumn(hashText, 1);
-            grid.Children.Add(hashText);
+            Grid.SetColumn(hashIcon, 1);
+            grid.Children.Add(hashIcon);
         }
         else
         {
@@ -1875,7 +1889,7 @@ public sealed partial class ChannelTreePane : UserControl
                 Width = 14,
                 FontSize = presentation.LeadingIconFontSize,
                 Opacity = presentation.LeadingIconOpacity,
-                Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
+                Foreground = isActive ? BrushActiveText : (isSwitching ? BrushBlue : BrushMuted),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
@@ -1902,7 +1916,7 @@ public sealed partial class ChannelTreePane : UserControl
                 ? FontWeights.SemiBold
                 : (presentation.UsesRegularTitle ? FontWeights.Normal : FontWeights.Medium),
             Foreground = isActive
-                ? BrushGreen
+                ? BrushActiveText
                 : (isSwitching ? BrushBlue : (presentation.UsesSecondaryTitle ? BrushMuted : BrushPrimaryText)),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
@@ -2010,7 +2024,7 @@ public sealed partial class ChannelTreePane : UserControl
             {
                 Glyph = "\uE72E",
                 FontSize = 10,
-                Foreground = BrushGreen,
+                Foreground = isActive ? BrushActiveText : BrushGreen,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             ToolTipService.SetToolTip(lockIcon, WorkspaceFormatting.GetE2eeStatusLabel(channel));
@@ -2076,7 +2090,7 @@ public sealed partial class ChannelTreePane : UserControl
         {
             string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
             (double badgePadX, double badgeMinSize) = MumboAccentPalette.GetUnreadBadgeMetrics(unreadCount);
-            SolidColorBrush badgeBg = BrushBlue;
+            SolidColorBrush badgeBg = ActualTheme == ElementTheme.Light ? BrushUnreadLightBg : BrushUnreadDarkBg;
             var unreadBadge = new Border
             {
                 Padding = new Thickness(badgePadX, 0, badgePadX, 0),
@@ -2127,7 +2141,7 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(badges, 3);
         grid.Children.Add(badges);
 
-        card.Child = grid;
+        card.Child = new Grid { Children = { surface, grid } };
         card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount, presentation);
         card.KeyDown += (_, e) =>
         {
@@ -2393,7 +2407,7 @@ public sealed partial class ChannelTreePane : UserControl
 
         Ellipse? avatarCircle = null;
         ImageBrush? avatarImageBrush = null;
-        FontIcon? bareSilhouette = null;
+        MacIcon? bareSilhouette = null;
 
         if (hasAvatar)
         {
@@ -2446,10 +2460,11 @@ public sealed partial class ChannelTreePane : UserControl
         }
         else
         {
-            bareSilhouette = new FontIcon
+            bareSilhouette = new MacIcon
             {
-                Glyph = "\uE77B",
-                FontSize = 14,
+                Data = MacIconData("MacIconPerson"),
+                Width = 15,
+                Height = 15,
                 Foreground = speaking ? BrushGreen : BrushMuted,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -2471,7 +2486,7 @@ public sealed partial class ChannelTreePane : UserControl
         var nameText = new TextBlock
         {
             Text = resolvedDisplayName,
-            FontSize = 14,
+            FontSize = 13,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -2938,6 +2953,10 @@ public sealed partial class ChannelTreePane : UserControl
         }
     }
 
+    private static Style MacStyle(string key) => (Style)Application.Current.Resources[key];
+
+    private static string MacIconData(string key) => (string)Application.Current.Resources[key];
+
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
         new(global::Windows.UI.Color.FromArgb(a, r, g, b));
 
@@ -2945,7 +2964,7 @@ public sealed partial class ChannelTreePane : UserControl
         Border rowBorder,
         Ellipse glowHalo,
         Ellipse? avatarCircle,
-        FontIcon? bareSilhouette,
+        MacIcon? bareSilhouette,
         TextBlock nameText,
         bool hasAvatarImage)
     {
@@ -2954,7 +2973,7 @@ public sealed partial class ChannelTreePane : UserControl
         public Border RowBorder { get; } = rowBorder;
         public Ellipse GlowHalo { get; } = glowHalo;
         public Ellipse? AvatarCircle { get; } = avatarCircle;
-        public FontIcon? BareSilhouette { get; } = bareSilhouette;
+        public MacIcon? BareSilhouette { get; } = bareSilhouette;
         public TextBlock NameText { get; } = nameText;
         public bool HasAvatarImage { get; } = hasAvatarImage;
         public bool LastSpeaking { get; set; }

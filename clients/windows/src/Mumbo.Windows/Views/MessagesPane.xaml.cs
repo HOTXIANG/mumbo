@@ -14,6 +14,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Controls;
+using Mumbo.Windows.MacControls;
 using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 using WinRT.Interop;
@@ -100,10 +101,7 @@ public sealed partial class MessagesPane : UserControl
         public CancellationTokenSource? Cts { get; set; }
     }
 
-    private Brush _localBubbleBg = null!;
-    private SolidColorBrush _localBubbleBorder = null!;
-    private SolidColorBrush _remoteBubbleBg = null!;
-    private SolidColorBrush _remoteBubbleBorder = null!;
+    private SolidColorBrush _incomingTextBrush = null!;
     private SolidColorBrush _friendBubbleBg = null!;
     private SolidColorBrush _friendBubbleBorder = null!;
     private SolidColorBrush _pmBubbleBg = null!;
@@ -217,8 +215,6 @@ public sealed partial class MessagesPane : UserControl
     private string? _inspectedMessageId;
     private Flyout? _openInspectorFlyout;
     private MessageReaderInspectorFlyout? _openInspectorControl;
-    private LiquidGlassBrush? _composerFieldGlassBrush;
-    private LiquidGlassBrush? _composerPlusGlassBrush;
     private LiquidGlassBrush? _composerFlyoutGlassBrush;
     private LiquidGlassBrush? _jumpToLatestGlassBrush;
     private LiquidGlassBrush? _mentionPopoverGlassBrush;
@@ -403,17 +399,14 @@ public sealed partial class MessagesPane : UserControl
         _isLightTheme = ActualTheme == ElementTheme.Light;
 
         // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) in both Light & Dark modes.
-        _localBubbleBg = CreateVibrantBlueGradientBrush();
         _sendEnabledBg = CreateVibrantBlueGradientBrush();
-        _localBubbleBorder = _isLightTheme
+        _sendEnabledBorder = _isLightTheme
             ? BrushFromArgb(0x40, 0xFF, 0xFF, 0xFF)
             : BrushFromArgb(0x3D, 0xFF, 0xFF, 0xFF);
-        _sendEnabledBorder = _localBubbleBorder;
 
         if (_isLightTheme)
         {
-            _remoteBubbleBg = BrushFromArgb(0xE6, 0xFF, 0xFF, 0xFF);
-            _remoteBubbleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _incomingTextBrush = BrushFromArgb(0xFF, 0x49, 0x49, 0x49);
             _friendBubbleBg = BrushFromArgb(0x24, 0xFF, 0x2D, 0x55);
             _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x2D, 0x55);
             _pmBubbleBg = BrushFromArgb(0x24, 0xAF, 0x52, 0xDE);
@@ -422,9 +415,9 @@ public sealed partial class MessagesPane : UserControl
             _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x3B, 0x30);
             _systemCapsuleBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
             _systemCapsuleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
-            _senderPillBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
+            _senderPillBg = BrushFromArgb(0xFF, 0xF8, 0xF8, 0xF8);
             _senderPillBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
-            _avatarBg = BrushFromArgb(0xFF, 0xE5, 0xE5, 0xEA);
+            _avatarBg = BrushFromArgb(0xFF, 0xD0, 0xD0, 0xD0);
             _primaryTextBrush = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
             _mutedTextBrush = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
             _tertiaryTextBrush = BrushFromArgb(0x66, 0x3C, 0x3C, 0x43);
@@ -445,8 +438,7 @@ public sealed partial class MessagesPane : UserControl
         }
         else
         {
-            _remoteBubbleBg = BrushFromArgb(0xCC, 0x2C, 0x2C, 0x30);
-            _remoteBubbleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _incomingTextBrush = BrushFromArgb(0xFF, 0xEC, 0xEC, 0xEC);
             _friendBubbleBg = BrushFromArgb(0x36, 0xFF, 0x37, 0x5F);
             _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x37, 0x5F);
             _pmBubbleBg = BrushFromArgb(0x36, 0xBF, 0x5A, 0xF2);
@@ -455,9 +447,9 @@ public sealed partial class MessagesPane : UserControl
             _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x45, 0x3A);
             _systemCapsuleBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
             _systemCapsuleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-            _senderPillBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
+            _senderPillBg = BrushFromArgb(0xFF, 0x3B, 0x3B, 0x3B);
             _senderPillBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-            _avatarBg = BrushFromArgb(0xFF, 0x3A, 0x3A, 0x3F);
+            _avatarBg = BrushFromArgb(0xFF, 0x61, 0x61, 0x61);
             _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
             _mutedTextBrush = BrushFromArgb(0xB3, 0xEB, 0xEB, 0xF5);
             _tertiaryTextBrush = BrushFromArgb(0x80, 0xEB, 0xEB, 0xF5);
@@ -544,15 +536,7 @@ public sealed partial class MessagesPane : UserControl
     private void ConfigureLiquidGlassChrome()
     {
         ElementTheme theme = ActualTheme;
-        _composerFieldGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
-        ComposerFieldBorder.Background = _composerFieldGlassBrush;
         G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, ComposerLayoutHelper.FieldCornerRadius);
-
-        _composerPlusGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
-        ComposerPlusButton.Background = _composerPlusGlassBrush;
-        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerPlusButton, ComposerLayoutHelper.PlusButtonSize / 2.0);
 
         _composerFlyoutGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
@@ -572,22 +556,6 @@ public sealed partial class MessagesPane : UserControl
     private void ApplyLiquidGlassChromeTheme()
     {
         ElementTheme theme = _isLightTheme ? ElementTheme.Light : ElementTheme.Dark;
-
-        if (_composerFieldGlassBrush is not null)
-        {
-            _composerFieldGlassBrush.SetTheme(theme);
-            _composerFieldGlassBrush.SetAnimationsEnabled(_animationsEnabled);
-            ComposerFieldBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.StaticChrome, theme, _composerFieldGlassBrush.ActiveTier);
-        }
-
-        if (_composerPlusGlassBrush is not null)
-        {
-            _composerPlusGlassBrush.SetTheme(theme);
-            _composerPlusGlassBrush.SetAnimationsEnabled(_animationsEnabled);
-            ComposerPlusButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.StaticChrome, theme, _composerPlusGlassBrush.ActiveTier);
-        }
 
         if (_composerFlyoutGlassBrush is not null)
         {
@@ -1857,7 +1825,6 @@ public sealed partial class MessagesPane : UserControl
             }
             else
             {
-                BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
                 bool showTail = BubbleGroupingHelper.ShouldShowTail(position);
                 bool isMentionHighlighted = !isLocal
                     && !isFailed
@@ -1865,7 +1832,6 @@ public sealed partial class MessagesPane : UserControl
 
                 bubbleElement = CreateBubbleElement(
                     message.Body,
-                    radii,
                     showTail,
                     tailOnRight,
                     isLocal,
@@ -1873,11 +1839,6 @@ public sealed partial class MessagesPane : UserControl
                     isMentionHighlighted: isMentionHighlighted,
                     mentionIdentities: message.MentionIdentities,
                     mentionAll: !IsDirectConversation && message.MentionAll);
-                if (isLocal && !showTail)
-                {
-                    bubbleElement.Shadow = new ThemeShadow();
-                    bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
-                }
             }
             if (isSent)
             {
@@ -1955,7 +1916,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Bottom,
             Opacity = 0.0,
@@ -2170,7 +2130,6 @@ public sealed partial class MessagesPane : UserControl
 
     private FrameworkElement CreateBubbleElement(
         string body,
-        BubbleCornerRadii radii,
         bool showTail,
         bool tailOnRight,
         bool isLocal,
@@ -2181,11 +2140,11 @@ public sealed partial class MessagesPane : UserControl
         IReadOnlyList<string>? mentionIdentities = null,
         bool mentionAll = false)
     {
-        (Brush bubbleBg, SolidColorBrush bubbleBorder) = isMentionHighlighted
-            ? ((Brush)_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
-            : ResolveBubblePalette(isLocal, isFriend, isPrivateMessage, isFailed);
+        (SolidColorBrush Background, SolidColorBrush Border)? tint = isMentionHighlighted
+            ? (_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
+            : ResolveBubbleTint(isFriend, isPrivateMessage, isFailed);
         bool useWhiteText = isLocal && !isFailed && !isFriend && !isPrivateMessage;
-        SolidColorBrush fgBrush = useWhiteText ? _whiteBrush : _primaryTextBrush;
+        SolidColorBrush fgBrush = useWhiteText ? _whiteBrush : (tint is null ? _incomingTextBrush : _primaryTextBrush);
         SolidColorBrush linkBrush = useWhiteText ? _whiteBrush : _linkIncomingBrush;
 
         UIElement textContent = BuildRichOrPlainText(
@@ -2219,77 +2178,38 @@ public sealed partial class MessagesPane : UserControl
             textContent = accentRow;
         }
 
-        // Spine alignment: always reserve TailWidth gutter on the sender edge.
+        // Spine alignment: always reserve the tail gutter on the sender edge. The tail draws into it.
         double tailGutter = IMessageBubbleMetrics.TailWidth;
-
-        if (!showTail)
+        var surface = new MacSurface
         {
-            return new Border
-            {
-                HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                CornerRadius = new CornerRadius(radii.TopLeft, radii.TopRight, radii.BottomRight, radii.BottomLeft),
-                Padding = new Thickness(14, 8, 14, 8),
-                Margin = tailOnRight
-                    ? new Thickness(0, 0, tailGutter, 0)
-                    : new Thickness(tailGutter, 0, 0, 0),
-                Background = bubbleBg,
-                BorderBrush = bubbleBorder,
-                BorderThickness = new Thickness(1),
-                Child = textContent,
-            };
+            Tail = !showTail ? MacBubbleTail.None : tailOnRight ? MacBubbleTail.Right : MacBubbleTail.Left,
+        };
+        if (tint is { } colors)
+        {
+            surface.Radius = IMessageBubbleMetrics.OuterCornerRadius;
+            surface.Fill = colors.Background;
+            surface.Stroke = colors.Border;
+        }
+        else
+        {
+            surface.Style = (Style)Application.Current.Resources[
+                isLocal ? "MacOutgoingSurfaceStyle" : "MacIncomingSurfaceStyle"];
         }
 
-        var tailPath = new Microsoft.UI.Xaml.Shapes.Path
+        // The transparent background keeps the whole bubble clickable for its context menu.
+        return new Grid
         {
-            Fill = bubbleBg,
-            Stroke = bubbleBorder,
-            StrokeThickness = 1.0,
-            IsHitTestVisible = false,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-        };
-
-        var bodyPadding = new Border
-        {
-            Padding = tailOnRight
-                ? new Thickness(14, 8, 14 + tailGutter, 8)
-                : new Thickness(14 + tailGutter, 8, 14, 8),
-            Child = textContent,
-        };
-
-        var container = new Grid
-        {
+            Background = _transparentBrush,
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-        };
-        // The path follows the measured text. Keeping it out of measure prevents its
-        // stroke from growing the grid on every SizeChanged and blocking reflow.
-        var tailLayer = new Canvas { IsHitTestVisible = false };
-        tailLayer.Children.Add(tailPath);
-        container.Children.Add(tailLayer);
-        container.Children.Add(bodyPadding);
-
-        double lastW = -1.0;
-        double lastH = -1.0;
-        container.SizeChanged += (_, args) =>
-        {
-            double w = args.NewSize.Width;
-            double h = args.NewSize.Height;
-            if (!double.IsFinite(w) || !double.IsFinite(h) || w <= 0 || h <= 0)
+            Margin = tailOnRight
+                ? new Thickness(0, 0, tailGutter, 0)
+                : new Thickness(tailGutter, 0, 0, 0),
+            Children =
             {
-                return;
-            }
-
-            if (Math.Abs(w - lastW) < 0.5 && Math.Abs(h - lastH) < 0.5)
-            {
-                return;
-            }
-
-            lastW = w;
-            lastH = h;
-            tailPath.Data = BuildBubbleTailGeometry(w, h, radii, tailOnRight);
+                surface,
+                new Border { Padding = new Thickness(14, 9, 14, 9), Child = textContent },
+            },
         };
-
-        return container;
     }
 
     private UIElement BuildRichOrPlainText(
@@ -2309,7 +2229,9 @@ public sealed partial class MessagesPane : UserControl
             return new TextBlock
             {
                 Text = body,
-                FontSize = 14,
+                FontSize = 13,
+                LineHeight = 17,
+                CharacterSpacing = -8,
                 Foreground = fgBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
@@ -2318,7 +2240,9 @@ public sealed partial class MessagesPane : UserControl
 
         var rich = new RichTextBlock
         {
-            FontSize = 14,
+            FontSize = 13,
+            LineHeight = 17,
+            CharacterSpacing = -8,
             Foreground = fgBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
@@ -2496,102 +2420,6 @@ public sealed partial class MessagesPane : UserControl
         content.Children.Add(dmButton);
         flyout.Content = content;
         flyout.ShowAt(anchor);
-    }
-
-    /// <summary>
-    /// Builds the exact iMessage curved Bézier bubble + tail path geometry matching
-    /// <c>docs/ui-reference/imessage-chat/README.md</c>, mirrored for left-edge or RTL bubbles.
-    /// </summary>
-    private static PathGeometry BuildBubbleTailGeometry(
-        double totalWidth,
-        double totalHeight,
-        BubbleCornerRadii radii,
-        bool tailOnRight)
-    {
-        double tailW = IMessageBubbleMetrics.TailWidth;
-        double tailH = IMessageBubbleMetrics.TailHeight;
-        double w = Math.Max(totalWidth, tailW * 2 + 16.0);
-        double h = Math.Max(totalHeight, tailH + 12.0);
-        double bodyW = w - tailW;
-
-        double maxR = Math.Min(bodyW, h) * 0.5;
-        // Build in canonical right-tail space; mirror horizontally if tailOnRight is false.
-        double tl = Math.Clamp(tailOnRight ? radii.TopLeft : radii.TopRight, 0.0, maxR);
-        double tr = Math.Clamp(tailOnRight ? radii.TopRight : radii.TopLeft, 0.0, maxR);
-        double br = Math.Clamp(tailOnRight ? radii.BottomRight : radii.BottomLeft, 0.0, maxR);
-        double bl = Math.Clamp(tailOnRight ? radii.BottomLeft : radii.BottomRight, 0.0, maxR);
-
-        global::Windows.Foundation.Point Pt(double x, double y) =>
-            new(tailOnRight ? x : w - x, y);
-
-        const double minX = 0.5;
-        double maxX = bodyW;
-        const double minY = 0.5;
-        double maxY = h - 0.5;
-        double tailStartY = Math.Max(minY + tr, maxY - tailH);
-        double bottomJoinX = Math.Max(minX + bl, maxX - Math.Max(br, tailW + 7.0));
-
-        var figure = new PathFigure
-        {
-            StartPoint = Pt(minX + tl, minY),
-            IsClosed = true,
-            IsFilled = true,
-        };
-
-        // Top edge -> top-right corner
-        figure.Segments.Add(new LineSegment { Point = Pt(maxX - tr, minY) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(maxX, minY),
-            Point2 = Pt(maxX, minY + tr),
-        });
-
-        // Right edge down to tail start
-        figure.Segments.Add(new LineSegment { Point = Pt(maxX, tailStartY) });
-
-        // Outer sweep to curved tail tip
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX, maxY - tailH * 0.42),
-            Point2 = Pt(maxX + tailW * 0.48, maxY - tailH * 0.14),
-            Point3 = Pt(maxX + tailW, maxY - 0.5),
-        });
-
-        // Concave inner return from tip
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX + tailW * 0.48, maxY + 0.35),
-            Point2 = Pt(maxX + tailW * 0.04, maxY - 0.85),
-            Point3 = Pt(maxX - 1.6, maxY - 2.6),
-        });
-
-        // Smooth roll onto bottom baseline
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX - 4.2, maxY - 0.15),
-            Point2 = Pt(bottomJoinX + (maxX - bottomJoinX) * 0.45, maxY),
-            Point3 = Pt(bottomJoinX, maxY),
-        });
-
-        // Bottom edge -> bottom-left corner
-        figure.Segments.Add(new LineSegment { Point = Pt(minX + bl, maxY) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(minX, maxY),
-            Point2 = Pt(minX, maxY - bl),
-        });
-
-        // Left edge -> top-left corner
-        figure.Segments.Add(new LineSegment { Point = Pt(minX, minY + tl) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(minX, minY),
-            Point2 = Pt(minX + tl, minY),
-        });
-
-        var geometry = new PathGeometry();
-        geometry.Figures.Add(figure);
-        return geometry;
     }
 
     /// <summary>
@@ -3080,7 +2908,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = timestampLabel,
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -3129,9 +2956,9 @@ public sealed partial class MessagesPane : UserControl
             Child = new TextBlock
             {
                 Text = initial,
-                FontSize = 10,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = isLocal ? _localSenderBrush : _primaryTextBrush,
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = _whiteBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -3140,9 +2967,9 @@ public sealed partial class MessagesPane : UserControl
         var nameText = new TextBlock
         {
             Text = displayName,
-            FontSize = 11,
+            FontSize = 12,
             FontWeight = FontWeights.SemiBold,
-            Foreground = isLocal ? _localSenderBrush : _mutedTextBrush,
+            Foreground = isLocal ? _localSenderBrush : _primaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
 
@@ -3150,7 +2977,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -3232,12 +3058,13 @@ public sealed partial class MessagesPane : UserControl
         var headerButton = new Button
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Margin = new Thickness(isLocal ? 0 : IMessageBubbleMetrics.TailWidth, 6, isLocal ? IMessageBubbleMetrics.TailWidth : 0, 2),
+            Margin = new Thickness(0, 6, 0, 4),
             Padding = new Thickness(0),
             MinWidth = 0,
             MinHeight = 0,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(metrics.CornerRadius),
+            FontFamily = FontFamily,
             Content = pill,
         };
         ReaderAvatarStackHelper.ApplyTransparentButtonResources(headerButton, _isLightTheme);
@@ -3252,8 +3079,8 @@ public sealed partial class MessagesPane : UserControl
         return headerButton;
     }
 
-    private (Brush Background, SolidColorBrush Border) ResolveBubblePalette(
-        bool isLocal,
+    /// <summary>Special bubble colors, or null for the shared incoming and outgoing surfaces.</summary>
+    private (SolidColorBrush Background, SolidColorBrush Border)? ResolveBubbleTint(
         bool isFriend = false,
         bool isPrivateMessage = false,
         bool isFailed = false)
@@ -3273,9 +3100,7 @@ public sealed partial class MessagesPane : UserControl
             return (_friendBubbleBg, _friendBubbleBorder);
         }
 
-        return isLocal
-            ? (_localBubbleBg, _localBubbleBorder)
-            : (_remoteBubbleBg, _remoteBubbleBorder);
+        return null;
     }
 
     private void UpdateTypingIndicatorVisual()
@@ -3815,14 +3640,12 @@ public sealed partial class MessagesPane : UserControl
         bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments || editingHasAttachments);
 
         SendButton.IsEnabled = enabled;
-        SendButton.Background = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
-        SendButton.BorderBrush = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
+        SendButtonSurface.Fill = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
+        SendButtonSurface.Stroke = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
         SendButtonIcon.Foreground = enabled ? _whiteBrush : _tertiaryTextBrush;
 
         double trailing = ComposerLayoutHelper.GetFieldTrailingPadding(shouldShow);
-        double stroke = ComposerFieldBorder.BorderThickness.Left;
-        ComposerInputRow.Padding = new Thickness(
-            ComposerLayoutHelper.TrailingInsetWhenHidden - stroke, 0, trailing - stroke, 0);
+        ComposerInputRow.Padding = new Thickness(ComposerLayoutHelper.TrailingInsetWhenHidden, 0, trailing, 0);
 
         if (shouldShow != _sendButtonShown)
         {
@@ -4783,8 +4606,12 @@ public sealed partial class MessagesPane : UserControl
         EnsureTypingEmitter().OnTextChanged(GetCurrentTypingTarget(), ComposerTextBox.Text);
     }
 
+    private void ComposerTextBox_GotFocus(object sender, RoutedEventArgs e) =>
+        ComposerFocusRing.Visibility = Visibility.Visible;
+
     private void ComposerTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        ComposerFocusRing.Visibility = Visibility.Collapsed;
         _typingEmitter?.OnLostFocus();
     }
 
