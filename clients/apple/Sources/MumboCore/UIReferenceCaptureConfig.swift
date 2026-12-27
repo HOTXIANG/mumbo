@@ -11,7 +11,10 @@ public enum MumboUIReferenceScenario: String, CaseIterable, Equatable, Sendable 
     case sidebarSearchRevealed = "sidebar-search-revealed"
     case quickLook = "quicklook"
     case messageActions = "message-actions"
+    case messageActionsStates = "message-actions-states"
     case liveStage = "live-stage"
+    case liveStageOndemand = "live-stage-ondemand"
+    case liveStageActiveStats = "live-stage-active-stats"
     case goLiveDirect = "go-live-direct"
     case goLiveWhip = "go-live-whip"
     case goLiveWhipE2EE = "go-live-whip-e2ee"
@@ -32,8 +35,14 @@ public enum MumboUIReferenceScenario: String, CaseIterable, Equatable, Sendable 
             return "QLPreviewPanel(MacQuickLookPanelController)"
         case .messageActions:
             return "WindowGroup(Mumbo)/MessagesView/ComposerActionBanner"
+        case .messageActionsStates:
+            return "WindowGroup(Mumbo)/MessagesView/ActionStatesBanner"
         case .liveStage:
             return "WindowGroup(Mumbo)/LiveStageView"
+        case .liveStageOndemand:
+            return "WindowGroup(Mumbo)/LiveStageView(onDemand)"
+        case .liveStageActiveStats:
+            return "WindowGroup(Mumbo)/LiveStageView(activeStats)"
         case .goLiveDirect:
             return "WindowGroup(Mumbo)/Sheet(GoLiveSheetView.quickShare)"
         case .goLiveWhip:
@@ -312,5 +321,7 @@ public extension Notification.Name {
     static let mumboUIReferenceSelectChannel = Notification.Name("com.mumbo.apple.uiReference.selectChannel")
     static let mumboUIReferencePresentQuickLook = Notification.Name("com.mumbo.apple.uiReference.presentQuickLook")
     static let mumboUIReferenceSetMessageComposerMode = Notification.Name("com.mumbo.apple.uiReference.setMessageComposerMode")
+    static let mumboUIReferenceSetLiveStageStatsHUD = Notification.Name("com.mumbo.apple.uiReference.setLiveStageStatsHUD")
+    static let mumboUIReferenceScrollPreferencesVoiceProcessing = Notification.Name("com.mumbo.apple.uiReference.scrollPreferencesVoiceProcessing")
 }
 #endif

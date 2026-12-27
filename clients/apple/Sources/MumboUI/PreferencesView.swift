@@ -394,7 +394,8 @@ public struct PreferencesView: View {
     // MARK: - Audio
 
     private var audioTab: some View {
-        Form {
+        ScrollViewReader { scrollProxy in
+            Form {
             Section("Audio Devices") {
                 Picker(
                     "Input (Microphone)",
@@ -759,6 +760,7 @@ public struct PreferencesView: View {
                 #if os(macOS)
                 Toggle(l10n("Non-Ducking Desktop Voice Mode"), isOn: $preferences.nonDuckingVoiceModeEnabled)
                     .disabled(preferences.hiResAudioEnabled || !preferences.voiceProcessingEnabled)
+                    .id("non-ducking-voice-mode")
                 Text(l10n(nonDuckingVoiceModeDescription))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -807,6 +809,14 @@ public struct PreferencesView: View {
         }
         #if os(macOS)
         .formStyle(.grouped)
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceScrollPreferencesVoiceProcessing)) { _ in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" else {
+                return
+            }
+            scrollProxy.scrollTo("non-ducking-voice-mode", anchor: .center)
+        }
+        #endif
         #endif
         .onAppear {
             isAudioTabVisible = true
@@ -824,6 +834,7 @@ public struct PreferencesView: View {
         .onDisappear {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
+        }
         }
     }
 

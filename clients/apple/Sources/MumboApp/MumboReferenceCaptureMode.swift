@@ -137,8 +137,41 @@ final class MumboReferenceCaptureContext {
 
         await seedScenarioState()
 
-        // Allow SwiftUI scene layout to propagate before searching/focusing the target NSWindow.
-        pumpEvents(duration: 0.25)
+        // Allow SwiftUI scene layout and async MainActor tasks to propagate before focusing the target NSWindow.
+        await settleAsyncMainActor(duration: 0.25)
+
+        if config.scenario == .quickLook {
+            guard let mainWindow = await waitForWindow(matching: isMainWorkspaceWindow(_:)) else {
+                failClosed(
+                    "Could not locate main MumboApp window before presenting Quick Look.",
+                    diagnostics: ["visibleWindows": NSApp.windows.map { "\($0.title)#\($0.windowNumber)" }]
+                )
+            }
+            mainWindow.appearance = NSAppearance(named: appearanceName)
+            guard await waitForFocus(window: mainWindow, parentWindow: mainWindow) else {
+                failClosed(
+                    "Main window failed active/key focus assertion before presenting Quick Look.",
+                    diagnostics: [
+                        "windowNumber": mainWindow.windowNumber,
+                        "appIsActive": NSApp.isActive,
+                        "windowIsKey": mainWindow.isKeyWindow
+                    ]
+                )
+            }
+            await settleAsyncMainActor(duration: 0.2)
+            let pngData = Self.makeSyntheticPreviewPNG(width: 960, height: 600, dark: config.scheme == .dark)
+            NotificationCenter.default.post(
+                name: .mumboUIReferencePresentQuickLook,
+                object: nil,
+                userInfo: [
+                    "attachmentID": "att-ref-quicklook-1",
+                    "pngData": pngData,
+                    "width": 960,
+                    "height": 600
+                ]
+            )
+            await settleAsyncMainActor(duration: 0.35)
+        }
 
         guard let targetWindow = await resolveTargetWindow() else {
             failClosed(
@@ -156,8 +189,8 @@ final class MumboReferenceCaptureContext {
             installSyntheticBackdrop(behind: targetWindow, appearanceName: appearanceName)
         }
 
-        let focusTarget = resolveFocusTarget(for: targetWindow)
-        let focusAcquired = waitForFocus(window: focusTarget, parentWindow: targetWindow)
+        let focusTarget = await resolveFocusTarget(for: targetWindow)
+        let focusAcquired = await waitForFocus(window: focusTarget, parentWindow: targetWindow)
         guard focusAcquired else {
             failClosed(
                 "Target window failed active/key focus assertion within \(config.focusTimeoutSeconds)s (zero silent fallback).",
@@ -169,8 +202,30 @@ final class MumboReferenceCaptureContext {
             )
         }
 
+        if config.scenario == .preferencesAudio {
+            // Re-post after the Settings window is focused and laid out so ScrollViewReader settles cleanly.
+            await settleAsyncMainActor(duration: 0.2)
+            NotificationCenter.default.post(name: .mumboUIReferenceScrollPreferencesVoiceProcessing, object: nil)
+            await settleAsyncMainActor(duration: 0.25)
+        } else if config.scenario == .liveStageActiveStats {
+            // Re-assert Stats HUD after LiveStageView finishes mounting its initial layout.
+            NotificationCenter.default.post(name: .mumboUIReferenceSetLiveStageStatsHUD, object: true)
+            await settleAsyncMainActor(duration: 0.15)
+        } else if config.scenario == .audioMixer {
+            // Give SwiftUI's AudioPluginMixerView `.task` and `.onAppear` time to bind live meter snapshots.
+            await settleAsyncMainActor(duration: 0.35)
+        } else if config.scenario == .welcome {
+            await settleAsyncMainActor(duration: 0.45)
+        } else if config.scenario == .connectedChat
+            || config.scenario == .sidebarSearchRevealed
+            || config.scenario == .messageActions
+            || config.scenario == .messageActionsStates {
+            // Allow offline stubbed Photo Stack images to finish decoding before capture.
+            await settleAsyncMainActor(duration: 0.5)
+        }
+
         for _ in 0..<max(1, config.settleIterations) {
-            pumpEvents(duration: 0.06)
+            await settleAsyncMainActor(duration: 0.05)
             focusTarget.displayIfNeeded()
             targetWindow.displayIfNeeded()
         }
@@ -248,64 +303,88 @@ final class MumboReferenceCaptureContext {
 
         case .sidebarSearchRevealed:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
-            pumpEvents(duration: 0.2)
+            await settleAsyncMainActor(duration: 0.2)
             NotificationCenter.default.post(name: .mumboFocusSidebarSearch, object: nil)
 
         case .quickLook:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
-            pumpEvents(duration: 0.25)
-            let pngData = Self.makeSyntheticPreviewPNG(width: 960, height: 600, dark: config.scheme == .dark)
-            NotificationCenter.default.post(
-                name: .mumboUIReferencePresentQuickLook,
-                object: nil,
-                userInfo: [
-                    "attachmentID": "att-ref-quicklook-1",
-                    "pngData": pngData,
-                    "width": 960,
-                    "height": 600
-                ]
-            )
+            // Quick Look presentation is deferred until after `mainWindow` is active and key in `executeCapture()`.
 
         case .messageActions:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
-            pumpEvents(duration: 0.25)
+            await settleAsyncMainActor(duration: 0.25)
             NotificationCenter.default.post(name: .mumboUIReferenceSetMessageComposerMode, object: "reply")
+
+        case .messageActionsStates:
+            await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
+            await settleAsyncMainActor(duration: 0.25)
+            NotificationCenter.default.post(name: .mumboUIReferenceSetMessageComposerMode, object: "edit")
 
         case .liveStage:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
-            let screenTrack = RemoteVideoTrackInfo(
-                id: "TR_screen",
-                participantID: "bob",
-                source: .screenShare,
-                isSubscribed: true,
-                streamKind: .screenShare,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                hasAudioTrack: true
-            )
-            let whipTrack = RemoteVideoTrackInfo(
-                id: "TR_whip",
-                participantID: "whip-obs",
-                source: .screenShare,
-                isSubscribed: false,
-                streamKind: .whipIngress,
-                width: 1280,
-                height: 720,
-                fps: 30,
-                hasAudioTrack: true
-            )
+            let (screenTrack, whipTrack) = makeSyntheticLiveTracks(screenSubscribed: true, whipSubscribed: false)
             mockTransport.simulateRemoteVideoTrack(screenTrack)
             mockTransport.simulateRemoteVideoTrack(whipTrack)
             await store.refreshChannelLiveStreams(channelID: "studio-a")
             _ = await store.watchLiveTrack(trackID: "TR_screen")
             store.focusStageTrack(trackID: "TR_screen")
             store.stageLayoutMode = .inline
+            store.toast = nil
+
+        case .liveStageOndemand:
+            await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
+            let (screenTrack, whipTrack) = makeSyntheticLiveTracks(screenSubscribed: false, whipSubscribed: false)
+            mockTransport.simulateRemoteVideoTrack(screenTrack)
+            mockTransport.simulateRemoteVideoTrack(whipTrack)
+            await store.refreshChannelLiveStreams(channelID: "studio-a")
+            store.stageLayoutMode = .inline
+            store.toast = nil
+
+        case .liveStageActiveStats:
+            await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
+            let (screenTrack, whipTrack) = makeSyntheticLiveTracks(screenSubscribed: true, whipSubscribed: true)
+            mockTransport.mockVideoQoSSnapshots = [
+                "TR_screen": VideoQoSSnapshot(
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrateKbps: 4_850,
+                    packetLossRatio: 0.002,
+                    jitterMs: 3.4,
+                    rttMs: 18,
+                    codec: "AV1",
+                    simulcastLayer: "high",
+                    updatedAt: "2026-12-27T05:02:00Z"
+                ),
+                "TR_whip": VideoQoSSnapshot(
+                    width: 1280,
+                    height: 720,
+                    fps: 30,
+                    bitrateKbps: 2_600,
+                    packetLossRatio: 0.004,
+                    jitterMs: 4.8,
+                    rttMs: 22,
+                    codec: "H264",
+                    simulcastLayer: "mid",
+                    updatedAt: "2026-12-27T05:02:00Z"
+                )
+            ]
+            mockTransport.simulateRemoteVideoTrack(screenTrack)
+            mockTransport.simulateRemoteVideoTrack(whipTrack)
+            await store.refreshChannelLiveStreams(channelID: "studio-a")
+            _ = await store.watchLiveTrack(trackID: "TR_screen")
+            _ = await store.watchLiveTrack(trackID: "TR_whip")
+            store.focusStageTrack(trackID: "TR_screen")
+            store.stageLayoutMode = .inline
+            store.toast = nil
+            await settleAsyncMainActor(duration: 0.2)
+            NotificationCenter.default.post(name: .mumboUIReferenceSetLiveStageStatsHUD, object: true)
 
         case .goLiveDirect:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
             mockTransport.setChannelMediaACL(ChannelMediaACL(allowScreenShare: true, allowVideo: true))
             await store.refreshChannelLiveStreams(channelID: "studio-a")
+            store.toast = nil
             NotificationCenter.default.post(name: .mumboUIReferenceSetGoLiveTab, object: "quickShare")
             store.isGoLiveSheetPresented = true
 
@@ -314,6 +393,7 @@ final class MumboReferenceCaptureContext {
             mockTransport.setChannelMediaACL(ChannelMediaACL(allowScreenShare: true, allowVideo: true))
             await store.refreshChannelLiveStreams(channelID: "studio-a")
             _ = await store.startWhipIngress(title: "Alex Synth Live", preset: .bypass)
+            store.toast = nil
             NotificationCenter.default.post(name: .mumboUIReferenceSetGoLiveTab, object: "whipStream")
             store.isGoLiveSheetPresented = true
 
@@ -321,19 +401,20 @@ final class MumboReferenceCaptureContext {
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "lobby-e2ee")
             mockTransport.setChannelMediaACL(ChannelMediaACL(allowScreenShare: true, allowVideo: false))
             await store.refreshChannelLiveStreams(channelID: "lobby-e2ee")
+            store.toast = nil
             NotificationCenter.default.post(name: .mumboUIReferenceSelectChannel, object: "lobby-e2ee")
             NotificationCenter.default.post(name: .mumboUIReferenceSetGoLiveTab, object: "whipStream")
             store.isGoLiveSheetPresented = true
 
         case .preferencesAudio:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
-            pumpEvents(duration: 0.2)
+            await settleAsyncMainActor(duration: 0.2)
             NotificationCenter.default.post(name: .mumboOpenAudioSettings, object: nil)
 
         case .audioMixer:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
             seedSyntheticAudioRack()
-            pumpEvents(duration: 0.2)
+            await settleAsyncMainActor(duration: 0.2)
             NotificationCenter.default.post(name: .mumboOpenAudioMixer, object: nil)
 
         case .sidebarCategories:
@@ -345,16 +426,65 @@ final class MumboReferenceCaptureContext {
         }
     }
 
+    private func makeSyntheticLiveTracks(
+        screenSubscribed: Bool,
+        whipSubscribed: Bool
+    ) -> (RemoteVideoTrackInfo, RemoteVideoTrackInfo) {
+        let screenTrack = RemoteVideoTrackInfo(
+            id: "TR_screen",
+            participantID: "bob",
+            source: .screenShare,
+            isSubscribed: screenSubscribed,
+            streamKind: .screenShare,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            hasAudioTrack: true
+        )
+        let whipTrack = RemoteVideoTrackInfo(
+            id: "TR_whip",
+            participantID: "whip-obs",
+            source: .screenShare,
+            isSubscribed: whipSubscribed,
+            streamKind: .whipIngress,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            hasAudioTrack: true
+        )
+        return (screenTrack, whipTrack)
+    }
+
     private func connectAndJoinStudio(bookmark: MumboServerBookmark, targetChannelID: String) async {
         await store.connect(to: bookmark, autoJoinRoot: false)
+        let resolvedChannel: MumboChannel?
         if let target = store.channels.first(where: { $0.id == targetChannelID }) {
+            resolvedChannel = target
+        } else {
+            resolvedChannel = store.channels.first
+        }
+        if let target = resolvedChannel {
             await store.joinChannel(target, isUserInitiated: true)
             NotificationCenter.default.post(name: .mumboUIReferenceSelectChannel, object: target.id)
-        } else if let first = store.channels.first {
-            await store.joinChannel(first, isUserInitiated: true)
-            NotificationCenter.default.post(name: .mumboUIReferenceSelectChannel, object: first.id)
+            // Deterministic barrier: await channel chat history and sidebar inbox/presence hydration
+            // so chat scenarios never capture "No messages in #Studio A yet.".
+            await store.refreshChannelsAndPresence()
+            _ = await store.refreshDirectConversations()
+            _ = await store.loadChannelHistory(channelID: target.id)
+            if store.chatMessages(for: target.id).isEmpty {
+                await settleAsyncMainActor(duration: 0.15)
+                _ = await store.loadChannelHistory(channelID: target.id)
+            }
+            if store.chatMessages(for: target.id).isEmpty {
+                failClosed(
+                    "Chat history remained empty after deterministic load barrier for channel '\(target.id)'."
+                )
+            }
+            await settleAsyncMainActor(duration: 0.15)
         }
         mockTransport.setChannelMediaACL(ChannelMediaACL(allowScreenShare: true, allowVideo: true))
+        // Clear transient join toast so LiveStage header pills and chat banners stay unobstructed.
+        store.toast = nil
     }
 
     private func seedSyntheticAudioRack() {
@@ -419,67 +549,79 @@ final class MumboReferenceCaptureContext {
     }
 
     private func resolveTargetWindow() async -> NSWindow? {
+        await waitForWindow(matching: isTargetCandidateWindow(_:))
+    }
+
+    private func waitForWindow(matching predicate: (NSWindow) -> Bool) async -> NSWindow? {
         let deadline = Date().addingTimeInterval(max(1.5, config.focusTimeoutSeconds))
         while Date() < deadline {
-            if let window = findCandidateWindow() {
+            if let window = findWindow(matching: predicate) {
                 return window
             }
-            pumpEvents(duration: 0.08)
+            await settleAsyncMainActor(duration: 0.08)
         }
-        return findCandidateWindow()
+        return findWindow(matching: predicate)
     }
 
-    private func findCandidateWindow() -> NSWindow? {
+    private func findWindow(matching predicate: (NSWindow) -> Bool) -> NSWindow? {
+        if config.scenario == .quickLook,
+           QLPreviewPanel.sharedPreviewPanelExists(),
+           let panel = QLPreviewPanel.shared(),
+           panel.isVisible,
+           panel.windowNumber > 0,
+           predicate(panel) {
+            return panel
+        }
+        return NSApp.windows.first(where: predicate)
+    }
+
+    private func isMainWorkspaceWindow(_ win: NSWindow) -> Bool {
+        guard win.isVisible, win.canBecomeMain, win.windowNumber > 0, win !== backdropWindow else {
+            return false
+        }
+        let title = win.title.lowercased()
+        let idRaw = win.identifier?.rawValue.lowercased() ?? ""
+        return !idRaw.contains(MumboWindowID.audioMixer)
+            && !idRaw.contains("settings")
+            && !idRaw.contains("preferences")
+            && title != "audio plugin mixer"
+    }
+
+    private func isTargetCandidateWindow(_ win: NSWindow) -> Bool {
         switch config.scenario {
         case .quickLook:
-            if QLPreviewPanel.sharedPreviewPanelExists(),
-               let panel = QLPreviewPanel.shared(),
-               panel.isVisible,
-               panel.windowNumber > 0 {
-                return panel
+            guard QLPreviewPanel.sharedPreviewPanelExists(),
+                  let panel = QLPreviewPanel.shared() else {
+                return false
             }
-            return nil
+            return win === panel && panel.isVisible && panel.windowNumber > 0
 
         case .audioMixer:
-            return NSApp.windows.first { win in
-                guard win.isVisible, win.windowNumber > 0, win !== backdropWindow else { return false }
-                let idRaw = win.identifier?.rawValue.lowercased() ?? ""
-                return idRaw.contains(MumboWindowID.audioMixer) || win.title == "Audio Plugin Mixer"
-            }
+            guard win.isVisible, win.windowNumber > 0, win !== backdropWindow else { return false }
+            let idRaw = win.identifier?.rawValue.lowercased() ?? ""
+            return idRaw.contains(MumboWindowID.audioMixer) || win.title == "Audio Plugin Mixer"
 
         case .preferencesAudio:
-            return NSApp.windows.first { win in
-                guard win.isVisible, win.windowNumber > 0, win !== backdropWindow else { return false }
-                let idRaw = win.identifier?.rawValue.lowercased() ?? ""
-                let title = win.title.lowercased()
-                return idRaw.contains("settings")
-                    || idRaw.contains("preferences")
-                    || title.contains("settings")
-                    || title.contains("preferences")
-                    || title == "audio"
-            }
+            guard win.isVisible, win.windowNumber > 0, win !== backdropWindow else { return false }
+            let idRaw = win.identifier?.rawValue.lowercased() ?? ""
+            let title = win.title.lowercased()
+            return idRaw.contains("settings")
+                || idRaw.contains("preferences")
+                || title.contains("settings")
+                || title.contains("preferences")
+                || title == "audio"
 
         default:
-            return NSApp.windows.first { win in
-                guard win.isVisible, win.canBecomeMain, win.windowNumber > 0, win !== backdropWindow else {
-                    return false
-                }
-                let title = win.title.lowercased()
-                let idRaw = win.identifier?.rawValue.lowercased() ?? ""
-                return !idRaw.contains(MumboWindowID.audioMixer)
-                    && !idRaw.contains("settings")
-                    && !idRaw.contains("preferences")
-                    && title != "audio plugin mixer"
-            }
+            return isMainWorkspaceWindow(win)
         }
     }
 
-    private func resolveFocusTarget(for targetWindow: NSWindow) -> NSWindow {
+    private func resolveFocusTarget(for targetWindow: NSWindow) async -> NSWindow {
         switch config.scenario {
         case .goLiveDirect, .goLiveWhip, .goLiveWhipE2EE:
             let deadline = Date().addingTimeInterval(1.5)
             while targetWindow.attachedSheet == nil && Date() < deadline {
-                pumpEvents(duration: 0.05)
+                await settleAsyncMainActor(duration: 0.05)
             }
             return targetWindow.attachedSheet ?? targetWindow
         default:
@@ -487,7 +629,7 @@ final class MumboReferenceCaptureContext {
         }
     }
 
-    private func waitForFocus(window: NSWindow, parentWindow: NSWindow) -> Bool {
+    private func waitForFocus(window: NSWindow, parentWindow: NSWindow) async -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         if parentWindow !== window {
             parentWindow.makeKeyAndOrderFront(nil)
@@ -504,7 +646,7 @@ final class MumboReferenceCaptureContext {
             }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-            pumpEvents(duration: 0.06)
+            await settleAsyncMainActor(duration: 0.06)
         }
         return NSApp.isActive && window.isKeyWindow
     }
@@ -555,6 +697,16 @@ final class MumboReferenceCaptureContext {
         backdropWindow = backdrop
     }
 
+    /// Yields the MainActor periodically so Swift Concurrency tasks (Quick Look fetch, Welcome
+    /// server probes, Photo Stack image decoding) execute while AppKit processes window events.
+    private func settleAsyncMainActor(duration: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(max(0, duration))
+        repeat {
+            pumpEvents(duration: 0.015)
+            try? await Task.sleep(for: .milliseconds(25))
+        } while Date() < deadline
+    }
+
     private func pumpEvents(duration: TimeInterval) {
         let deadline = Date().addingTimeInterval(max(0, duration))
         while true {
@@ -598,8 +750,8 @@ final class MumboReferenceCaptureContext {
         return Array(data.prefix(signature.count)) == signature
     }
 
-    /// Generates an offline procedural PNG test fixture for Quick Look (NOT a UI screenshot).
-    nonisolated static func makeSyntheticPreviewPNG(width: Int, height: Int, dark: Bool) -> Data {
+    /// Generates an offline procedural PNG test fixture for Quick Look and Photo Stack (NOT a UI screenshot).
+    nonisolated static func makeSyntheticPreviewPNG(width: Int, height: Int, dark: Bool, variant: Int = 0) -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
@@ -612,15 +764,39 @@ final class MumboReferenceCaptureContext {
         ) else {
             return Data()
         }
-        let colors = dark
-            ? [
+        let colors: [CGColor]
+        switch (variant % 3, dark) {
+        case (1, false):
+            colors = [
+                CGColor(red: 0.99, green: 0.85, blue: 0.72, alpha: 1.0),
+                CGColor(red: 0.91, green: 0.45, blue: 0.56, alpha: 1.0)
+            ]
+        case (1, true):
+            colors = [
+                CGColor(red: 0.30, green: 0.14, blue: 0.22, alpha: 1.0),
+                CGColor(red: 0.72, green: 0.28, blue: 0.40, alpha: 1.0)
+            ]
+        case (2, false):
+            colors = [
+                CGColor(red: 0.75, green: 0.94, blue: 0.84, alpha: 1.0),
+                CGColor(red: 0.24, green: 0.66, blue: 0.58, alpha: 1.0)
+            ]
+        case (2, true):
+            colors = [
+                CGColor(red: 0.08, green: 0.22, blue: 0.20, alpha: 1.0),
+                CGColor(red: 0.16, green: 0.52, blue: 0.46, alpha: 1.0)
+            ]
+        case (_, true):
+            colors = [
                 CGColor(red: 0.08, green: 0.12, blue: 0.24, alpha: 1.0),
                 CGColor(red: 0.18, green: 0.42, blue: 0.72, alpha: 1.0)
             ]
-            : [
+        default:
+            colors = [
                 CGColor(red: 0.80, green: 0.90, blue: 0.99, alpha: 1.0),
                 CGColor(red: 0.35, green: 0.58, blue: 0.92, alpha: 1.0)
             ]
+        }
         if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: [0.0, 1.0]) {
             ctx.drawLinearGradient(
                 gradient,
@@ -630,7 +806,8 @@ final class MumboReferenceCaptureContext {
             )
         }
         ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.22))
-        ctx.fillEllipse(in: CGRect(x: width / 6, y: height / 4, width: width / 2, height: height / 2))
+        let offsetX = (variant % 3) * (width / 12)
+        ctx.fillEllipse(in: CGRect(x: width / 8 + offsetX, y: height / 4, width: width / 2, height: height / 2))
 
         guard let cgImage = ctx.makeImage() else { return Data() }
         let mutableData = NSMutableData()
@@ -692,9 +869,13 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
             body = """
             {"url":"\(MumboUIReferenceFixtures.liveKitURLString)","token":"\(MumboUIReferenceFixtures.syntheticTokenPlaceholder)","room_name":"\(roomName)","channel_id":"\(channelID)","identity":"alex","display_name":"Alex","expires_at":"2026-12-28T00:00:00Z"}
             """
+        } else if path.hasSuffix("/api/v1/direct-messages") && method == "GET" {
+            statusCode = 200
+            body = Self.directConversationsJSON()
         } else if path.hasSuffix("/messages") && method == "GET" {
             statusCode = 200
-            body = Self.messagesJSON()
+            let channelID = Self.extractChannelID(from: path) ?? "studio-a"
+            body = Self.messagesJSON(for: channelID)
         } else if path.hasSuffix("/live/whip") && method == "POST" {
             statusCode = 201
             body = """
@@ -706,7 +887,15 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
         } else if path.contains("/api/v1/attachments/") && method == "GET" {
             statusCode = 200
             contentType = "image/png"
-            rawData = MumboReferenceCaptureContext.makeSyntheticPreviewPNG(width: 960, height: 600, dark: false)
+            let variant: Int
+            if path.contains("att-photo-2") {
+                variant = 1
+            } else if path.contains("att-photo-3") {
+                variant = 2
+            } else {
+                variant = 0
+            }
+            rawData = MumboReferenceCaptureContext.makeSyntheticPreviewPNG(width: 960, height: 600, dark: false, variant: variant)
             body = ""
         } else if path.contains("/profile") || path.contains("/avatar") {
             statusCode = 404
@@ -751,7 +940,7 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
         {"channels":[
           {"id":"root","parent_id":"","name":"Mumbo HQ","description":"Demo root hub","position":0,"max_users":64,"temporary":false,"has_password":false,"room_name":"mumbo-root","allow_screen_share":true,"allow_video":true,"e2ee_enabled":false,"created_at":"2026-12-27T00:00:00Z"},
           {"id":"studio-a","parent_id":"root","name":"Studio A","description":"Synthetic demo room","position":1,"max_users":16,"temporary":false,"has_password":false,"room_name":"mumbo-studio-a","allow_screen_share":true,"allow_video":true,"e2ee_enabled":false,"created_at":"2026-12-27T00:00:00Z"},
-          {"id":"lobby-e2ee","parent_id":"root","name":"Lobby (E2EE)","description":"Encrypted demo room","position":2,"max_users":16,"temporary":false,"has_password":false,"room_name":"mumbo-lobby-e2ee","allow_screen_share":true,"allow_video":false,"e2ee_enabled":true,"created_at":"2026-12-27T00:00:00Z"}
+          {"id":"lobby-e2ee","parent_id":"root","name":"Lobby (E2EE)","description":"Encrypted demo room","position":2,"max_users":16,"temporary":false,"has_password":false,"room_name":"mumbo-lobby-e2ee","allow_screen_share":true,"allow_video":false,"e2ee_enabled":true,"unread_count":3,"created_at":"2026-12-27T00:00:00Z"}
         ]}
         """
     }
@@ -774,13 +963,32 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
         """
     }
 
-    private static func messagesJSON() -> String {
+    private static func directConversationsJSON() -> String {
+        """
+        {"conversations":[
+          {"peer_identity":"maya","peer_display_name":"Maya","last_message_id":"dm-1","last_message_seq":1,"last_message_preview":"Can you send the stem bounce?","last_message_sender_identity":"maya","last_message_at":"2026-12-27T05:01:40Z","unread_count":1}
+        ]}
+        """
+    }
+
+    private static func extractChannelID(from path: String) -> String? {
+        let parts = path.split(separator: "/").map(String.init)
+        guard let channelsIdx = parts.firstIndex(of: "channels"),
+              channelsIdx + 1 < parts.count else {
+            return nil
+        }
+        return parts[channelsIdx + 1]
+    }
+
+    private static func messagesJSON(for channelID: String) -> String {
         """
         {"messages":[
-          {"id":"msg-4","seq":4,"client_msg_id":"c-4","scope":"channel","channel_id":"studio-a","sender_identity":"pat","sender_display_name":"Pat","body":"Got it, hopping into voice now.","format":"plain","reply_to_id":"msg-3","created_at":"2026-12-27T05:02:05Z","reactions":[{"emoji":"❤️","count":2,"reacted_by_me":false}]},
-          {"id":"msg-3","seq":3,"client_msg_id":"c-3","scope":"channel","channel_id":"studio-a","sender_identity":"sam","sender_display_name":"Sam","body":"","format":"plain","created_at":"2026-12-27T05:01:30Z","deleted_at":"2026-12-27T05:01:50Z"},
-          {"id":"msg-2","seq":2,"client_msg_id":"c-2","scope":"channel","channel_id":"studio-a","sender_identity":"alex","sender_display_name":"Alex","body":"Yes! Updated the bounce with softer compression on the intro.","format":"plain","reply_to_id":"msg-1","created_at":"2026-12-27T05:00:45Z","edited_at":"2026-12-27T05:01:10Z","reactions":[{"emoji":"👍","count":3,"reacted_by_me":true},{"emoji":"🎉","count":1,"reacted_by_me":false}]},
-          {"id":"msg-1","seq":1,"client_msg_id":"c-1","scope":"channel","channel_id":"studio-a","sender_identity":"maya","sender_display_name":"Maya","body":"Are we still on for the acoustic mix review at 3pm?","format":"plain","created_at":"2026-12-27T05:00:00Z"}
+          {"id":"msg-6","seq":6,"client_msg_id":"c-6","scope":"channel","channel_id":"\(channelID)","sender_identity":"bob","sender_display_name":"Bob","body":"Here are the booth & synth rack shots from today's session:","format":"plain","attachment_ids":["att-photo-1","att-photo-2","att-photo-3"],"created_at":"2026-12-27T05:02:30Z","reactions":[{"emoji":"🔥","count":2,"reacted_by_me":true}]},
+          {"id":"msg-5","seq":5,"client_msg_id":"c-5","scope":"channel","channel_id":"\(channelID)","sender_identity":"pat","sender_display_name":"Pat","body":"Got it, hopping into voice now.","format":"plain","reply_to_id":"msg-2","created_at":"2026-12-27T05:02:05Z","reactions":[{"emoji":"❤️","count":2,"reacted_by_me":false}]},
+          {"id":"msg-4","seq":4,"client_msg_id":"c-4","scope":"channel","channel_id":"\(channelID)","sender_identity":"sam","sender_display_name":"Sam","body":"","format":"plain","created_at":"2026-12-27T05:01:30Z","deleted_at":"2026-12-27T05:01:50Z"},
+          {"id":"msg-3","seq":3,"client_msg_id":"c-3","scope":"channel","channel_id":"\(channelID)","sender_identity":"alex","sender_display_name":"Alex","body":"Also dropped the EQ ceiling by 1.5 dB so the vocal cuts through cleanly.","format":"plain","created_at":"2026-12-27T05:01:05Z","edited_at":"2026-12-27T05:01:20Z","reactions":[{"emoji":"👍","count":3,"reacted_by_me":true}]},
+          {"id":"msg-2","seq":2,"client_msg_id":"c-2","scope":"channel","channel_id":"\(channelID)","sender_identity":"alex","sender_display_name":"Alex","body":"Yes! Updated the bounce with softer compression on the intro.","format":"plain","reply_to_id":"msg-1","created_at":"2026-12-27T05:00:45Z","edited_at":"2026-12-27T05:01:10Z","reactions":[{"emoji":"👍","count":3,"reacted_by_me":true},{"emoji":"🎉","count":1,"reacted_by_me":false}]},
+          {"id":"msg-1","seq":1,"client_msg_id":"c-1","scope":"channel","channel_id":"\(channelID)","sender_identity":"maya","sender_display_name":"Maya","body":"Are we still on for the acoustic mix review at 3pm?","format":"plain","created_at":"2026-12-27T05:00:00Z"}
         ],"has_more":false}
         """
     }
@@ -791,7 +999,7 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
             {"channel_id":"lobby-e2ee","room_name":"mumbo-lobby-e2ee","e2ee_enabled":true,"whip_available":false,"max_concurrent_streams":2,"active_count":0,"streams":[]}
             """
         }
-        if scenario == .liveStage {
+        if scenario == .liveStage || scenario == .liveStageOndemand || scenario == .liveStageActiveStats {
             return """
             {"channel_id":"studio-a","room_name":"mumbo-studio-a","e2ee_enabled":false,"whip_available":true,"max_concurrent_streams":2,"active_count":2,"streams":[
               {"stream_id":"st-screen-1","channel_id":"studio-a","room_name":"mumbo-studio-a","source":"screen_share","participant_identity":"bob","title":"Bob · Synth Workstation","status":"live","track_sid":"TR_screen","has_audio":true,"has_video":true},

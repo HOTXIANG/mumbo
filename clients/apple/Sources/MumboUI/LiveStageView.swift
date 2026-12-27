@@ -35,11 +35,13 @@ public struct LiveStreamChannelBadge: View {
             Text(count > 1 ? "LIVE \(count)" : "LIVE")
                 .font(.system(size: 9, weight: .bold))
                 .tracking(0.3)
+                .lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(LiveStageVisualTokens.liveRedColor, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(count == 1 ? "1 live stream active" : "\(count) live streams active")
     }
@@ -269,6 +271,15 @@ public struct LiveStageView: View {
                         .frame(minWidth: 960, minHeight: 560)
                 }
             }
+            #if DEBUG
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetLiveStageStatsHUD)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let enabled = notification.object as? Bool else {
+                    return
+                }
+                showStatsHUD = enabled
+            }
+            #endif
             #else
             .fullScreenCover(isPresented: $isFullscreenPresented) {
                 if let focused = activeFocusedItem {
