@@ -19,6 +19,30 @@
     <MumboCoreNativeDir>$(MSBuildThisFileDirectory)..\..\..\..\core\target\release</MumboCoreNativeDir>
   </PropertyGroup>
 
+  <!--
+    Package size. Partial trimming removes unused code only from
+    assemblies that declare trim support (.NET, Windows SDK and WinUI projections); app code is
+    kept whole. ReadyToRun restores the precompiled code that trimming strips, for cold start.
+  -->
+  <PropertyGroup>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <!-- Only the generated XamlTypeInfo.g.cs: it runs the static constructor of Nullable<T>, which has none. -->
+    <NoWarn>$(NoWarn);IL2059</NoWarn>
+    <!-- One summary line per third-party assembly (WebView2, WinRT.Runtime). Warnings in our own code stay errors. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);IL2104</WarningsNotAsErrors>
+  </PropertyGroup>
+
+  <!-- The app has no WebView2 control, so its projection can be trimmed. -->
+  <ItemGroup>
+    <TrimmableAssembly Include="Microsoft.Web.WebView2.Core.Projection" />
+  </ItemGroup>
+
   <PropertyGroup Condition="'$(VisualReview)' == 'true'">
     <DefineConstants>$(DefineConstants);VISUAL_REVIEW</DefineConstants>
   </PropertyGroup>
@@ -57,4 +81,25 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+
+  <!-- Self-contained files that the app never loads. -->
+  <Target Name="RemoveUnusedPublishFiles" AfterTargets="Publish">
+    <ItemGroup>
+      <!-- Symbols of referenced projects; rolling-preview uploads them separately. -->
+      <UnusedPublishFile Include="$(PublishDir)*.pdb" />
+      <!-- Attaching a debugger or writing dumps from the app's own folder; debuggers download these. -->
+      <UnusedPublishFile Include="$(PublishDir)Microsoft.DiaSymReader.Native.*.dll" />
+      <UnusedPublishFile Include="$(PublishDir)mscordaccore*.dll" />
+      <UnusedPublishFile Include="$(PublishDir)mscordbi.dll" />
+      <UnusedPublishFile Include="$(PublishDir)createdump.exe" />
+      <!-- Standalone GC, used only when System.GC.Name selects it. -->
+      <UnusedPublishFile Include="$(PublishDir)clrgc.dll" />
+      <!-- Windows Widgets board provider API. -->
+      <UnusedPublishFile Include="$(PublishDir)Microsoft.Windows.Widgets.dll" />
+      <!-- WinUI control strings; the app ships English and Chinese. -->
+      <WinUILanguageFile Include="$(PublishDir)*\*.mui" />
+      <UnusedPublishFile Include="@(WinUILanguageFile)" Exclude="$(PublishDir)en-us\*.mui;$(PublishDir)zh-CN\*.mui;$(PublishDir)zh-TW\*.mui" />
+    </ItemGroup>
+    <Delete Files="@(UnusedPublishFile)" />
+  </Target>
 </Project>

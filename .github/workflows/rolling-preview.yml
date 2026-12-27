@@ -75,7 +75,12 @@ jobs:
             if (Test-Path "core/target/release/mumbo_voice.dll") {
               Copy-Item "core/target/release/mumbo_voice.dll" -Destination $outDir -Force
             }
-            Compress-Archive -Path "$outDir/*" -DestinationPath "dist/mumbo-windows-x64.zip" -Force
+            # 7-Zip packs the same .zip format about 4% smaller than Compress-Archive.
+            Push-Location $outDir
+            7z a -tzip -mx=9 ../mumbo-windows-x64.zip *
+            $zipExit = $LASTEXITCODE
+            Pop-Location
+            if ($zipExit -ne 0) { throw "7z failed with exit code $zipExit" }
             Remove-Item -Recurse -Force $outDir
           } else {
             Write-Host "Mumbo.Windows.csproj not present on this branch; packaging mumbo_core.dll fallback."
@@ -98,6 +103,32 @@ jobs:
             dist/*.zip
             dist/*.exe
           if-no-files-found: error
+
+      # The package has no symbols; these resolve the line numbers in a crash log.
+      - name: Upload Windows symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-symbols
+          path: clients/windows/src/*/bin/**/Mumbo.*.pdb
+          if-no-files-found: error
+
+      # Trimming can remove code that only runs at startup, which no compile step notices.
+      - name: Check that the Windows package opens its window
+        shell: pwsh
+        run: |
+          Expand-Archive dist/mumbo-windows-x64.zip -DestinationPath launch-check
+          $app = Start-Process launch-check/Mumbo.Windows.exe -PassThru
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Milliseconds 500
+            $app.Refresh()
+            if ($app.HasExited) { throw "Mumbo.Windows.exe exited with code $($app.ExitCode) before opening a window" }
+          } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -gt $deadline)
+          if ($app.MainWindowHandle -eq 0) { throw "Mumbo.Windows.exe opened no window within 60 seconds" }
+          Start-Sleep -Seconds 5
+          $app.Refresh()
+          if ($app.HasExited) { throw "Mumbo.Windows.exe exited with code $($app.ExitCode) after opening its window" }
+          Stop-Process -Id $app.Id
 
   build-macos:
     name: Build macOS Preview (arm64)

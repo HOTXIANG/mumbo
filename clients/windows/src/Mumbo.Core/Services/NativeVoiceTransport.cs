@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Services;
 
@@ -1525,17 +1526,17 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        string paramsJson = JsonSerializer.Serialize(new
-        {
-            session_id = session.SessionId,
-            room_name = session.RoomName,
-            url = session.Url,
-            publisher_token = session.PublisherToken,
-            subscriber_token = session.SubscriberToken,
-            publisher_identity = session.PublisherIdentity,
-            subscriber_identity = session.SubscriberIdentity,
-            audio_profile = session.AudioProfile,
-        });
+        string paramsJson = JsonSerializer.Serialize(
+            new NativeLoopbackPayload(
+                session.SessionId,
+                session.RoomName,
+                session.Url,
+                session.PublisherToken,
+                session.SubscriberToken,
+                session.PublisherIdentity,
+                session.SubscriberIdentity,
+                session.AudioProfile),
+            MumboJsonContext.Default.NativeLoopbackPayload);
 
         await Task.Run(() =>
         {
@@ -2774,36 +2775,32 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             ? AudioQualityDefaults.DefaultBitrateBps
             : AudioQualityDefaults.ClampBitrateBps(_audioBitrateBps);
         bool muted = _isMuted || _isDeafened;
-        var payload = new
-        {
-            url = token.Url,
-            token = token.Token,
-            channel_id = token.ChannelId,
-            room_name = token.RoomName,
-            identity = token.Identity,
-            display_name = token.DisplayName,
-            options = new
-            {
-                muted,
-                deafened = _isDeafened,
-                echo_cancellation = true,
-                noise_suppression = true,
-                auto_gain_control = _autoGainControlEnabled,
-                e2ee_enabled = token.E2eeEnabled,
-                e2ee_mode = string.IsNullOrWhiteSpace(token.E2eeMode) ? "none" : token.E2eeMode,
-                audio_profile = roomProfile ?? AudioQualityDefaults.ToVoiceEngineProfileWireName(
+        var payload = new NativeConnectPayload(
+            token.Url,
+            token.Token,
+            token.ChannelId,
+            token.RoomName,
+            token.Identity,
+            token.DisplayName,
+            new NativeConnectOptions(
+                Muted: muted,
+                Deafened: _isDeafened,
+                EchoCancellation: true,
+                NoiseSuppression: true,
+                AutoGainControl: _autoGainControlEnabled,
+                E2eeEnabled: token.E2eeEnabled,
+                E2eeMode: string.IsNullOrWhiteSpace(token.E2eeMode) ? "none" : token.E2eeMode,
+                AudioProfile: roomProfile ?? AudioQualityDefaults.ToVoiceEngineProfileWireName(
                     _audioQualityProfile,
                     _hiResAudioEnabled),
-                audio_preset = preset,
-                allow_screen_share = token.AllowScreenShare,
-                allow_video = token.AllowVideo,
-                auto_reconnect = true,
-                force_relay = false,
-                target_bitrate_bps = effectiveBitrate,
-                hi_res_audio = _hiResAudioEnabled,
-            },
-        };
-        return JsonSerializer.Serialize(payload);
+                AudioPreset: preset,
+                AllowScreenShare: token.AllowScreenShare,
+                AllowVideo: token.AllowVideo,
+                AutoReconnect: true,
+                ForceRelay: false,
+                TargetBitrateBps: effectiveBitrate,
+                HiResAudio: _hiResAudioEnabled));
+        return JsonSerializer.Serialize(payload, MumboJsonContext.Default.NativeConnectPayload);
     }
 
     public LiveTracksSnapshot? GetLiveTracksSnapshot()
@@ -2994,7 +2991,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 .ConfigureAwait(false);
         }
 
-        string? presetJson = options is null ? null : JsonSerializer.Serialize(options);
+        string? presetJson = options is null ? null : JsonSerializer.Serialize(options, MumboJsonContext.Default.ScreenSharePresetOptions);
         return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();

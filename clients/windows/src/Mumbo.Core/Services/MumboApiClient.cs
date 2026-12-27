@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Mumbo.Core.Models;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Services;
 
@@ -40,6 +41,7 @@ public sealed class MumboApiClient
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     private static readonly TimeSpan DefaultPrewarmTimeout = TimeSpan.FromSeconds(2);
@@ -243,7 +245,7 @@ public sealed class MumboApiClient
         ServerEvent? decoded;
         try
         {
-            decoded = JsonSerializer.Deserialize<ServerEvent>(rawJson, JsonOptions);
+            decoded = JsonSerializer.Deserialize(rawJson, JsonOptions.TypeInfo<ServerEvent>());
         }
         catch (JsonException)
         {
@@ -285,7 +287,7 @@ public sealed class MumboApiClient
     {
         ArgumentNullException.ThrowIfNull(request);
         using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
-            BuildUri("api/v1/channels"), request, JsonOptions, cancellationToken).ConfigureAwait(false);
+            BuildUri("api/v1/channels"), request, JsonOptions.TypeInfo<CreateChannelRequest>(), cancellationToken).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<Channel>(response, cancellationToken).ConfigureAwait(false);
     }
 
@@ -332,7 +334,7 @@ public sealed class MumboApiClient
         ArgumentNullException.ThrowIfNull(request);
         string encodedId = Uri.EscapeDataString(channelId);
         using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
-            BuildUri($"api/v1/channels/{encodedId}/token"), request, JsonOptions, cancellationToken)
+            BuildUri($"api/v1/channels/{encodedId}/token"), request, JsonOptions.TypeInfo<JoinTokenRequest>(), cancellationToken)
             .ConfigureAwait(false);
         ServerTimingMetrics timing = ParseServerTimingHeader(response);
         Volatile.Write(ref _lastJoinTokenServerTiming, timing);
@@ -509,7 +511,7 @@ public sealed class MumboApiClient
     {
         ArgumentNullException.ThrowIfNull(request);
         using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
-            BuildUri("api/v1/loopback/session"), request, JsonOptions, cancellationToken)
+            BuildUri("api/v1/loopback/session"), request, JsonOptions.TypeInfo<CreateLoopbackSessionRequest>(), cancellationToken)
             .ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<LoopbackSessionResponse>(response, cancellationToken)
             .ConfigureAwait(false);
@@ -876,7 +878,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
@@ -1055,7 +1057,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Patch, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1151,7 +1153,7 @@ public sealed class MumboApiClient
         string trimmedReason = (reason ?? string.Empty).Trim();
         if (trimmedReason.Length > 0)
         {
-            request.Content = JsonContent.Create(new AdminResetUserBioRequest(trimmedReason), options: JsonOptions);
+            request.Content = JsonBody(new AdminResetUserBioRequest(trimmedReason));
         }
 
         using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
@@ -1217,7 +1219,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Put, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
@@ -1337,7 +1339,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1435,7 +1437,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Put, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1466,7 +1468,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(new SetTypingRequest(isTyping), options: JsonOptions),
+            Content = JsonBody(new SetTypingRequest(isTyping)),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
@@ -1500,7 +1502,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(new SetTypingRequest(isTyping), options: JsonOptions),
+            Content = JsonBody(new SetTypingRequest(isTyping)),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1581,7 +1583,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(payload, options: JsonOptions),
+            Content = JsonBody(payload),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
@@ -1664,7 +1666,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1713,7 +1715,7 @@ public sealed class MumboApiClient
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(request, options: JsonOptions),
+            Content = JsonBody(request),
         };
         httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -1866,6 +1868,9 @@ public sealed class MumboApiClient
         return trimmed.EndsWith('/') ? trimmed : trimmed + "/";
     }
 
+    private static JsonContent JsonBody<T>(T value) =>
+        JsonContent.Create(value, JsonOptions.TypeInfo<T>());
+
     private static async Task<T> ReadJsonOrThrowAsync<T>(
         HttpResponseMessage response,
         CancellationToken cancellationToken,
@@ -1877,7 +1882,7 @@ public sealed class MumboApiClient
             throw await BuildApiExceptionAsync(response, cancellationToken, redactedToken, extraSecret).ConfigureAwait(false);
         }
 
-        T? value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
+        T? value = await response.Content.ReadFromJsonAsync(JsonOptions.TypeInfo<T>(), cancellationToken)
             .ConfigureAwait(false);
         return value ?? throw new InvalidOperationException(
             $"Server returned empty JSON body for {typeof(T).Name}.");
@@ -1892,7 +1897,7 @@ public sealed class MumboApiClient
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ApiErrorEnvelope? envelope = JsonSerializer.Deserialize<ApiErrorEnvelope>(body, JsonOptions);
+            ApiErrorEnvelope? envelope = JsonSerializer.Deserialize(body, JsonOptions.TypeInfo<ApiErrorEnvelope>());
             if (envelope?.Error is not null)
             {
                 return new MumboApiException(
@@ -1926,7 +1931,7 @@ public sealed class MumboApiClient
 
         using var request = new HttpRequestMessage(HttpMethod.Post, targetUri)
         {
-            Content = JsonContent.Create(new AdminLoginRequest(rawAdminToken), options: JsonOptions),
+            Content = JsonBody(new AdminLoginRequest(rawAdminToken)),
         };
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
@@ -2010,7 +2015,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/kick",
             adminToken,
-            JsonContent.Create(new AdminKickRequest(trimmedReason), options: JsonOptions),
+            JsonBody(new AdminKickRequest(trimmedReason)),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2033,7 +2038,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/mute",
             adminToken,
-            JsonContent.Create(new AdminMuteRequest(muted, trimmedReason), options: JsonOptions),
+            JsonBody(new AdminMuteRequest(muted, trimmedReason)),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2056,7 +2061,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/deafen",
             adminToken,
-            JsonContent.Create(new AdminDeafenRequest(deafened, trimmedReason), options: JsonOptions),
+            JsonBody(new AdminDeafenRequest(deafened, trimmedReason)),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2092,7 +2097,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             "api/v1/admin/bans",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2113,7 +2118,7 @@ public sealed class MumboApiClient
             HttpMethod.Patch,
             $"api/v1/admin/bans/{encodedId}",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion,
             csrfToken,
             cancellationToken);
@@ -2191,7 +2196,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             "api/v1/admin/users",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2212,7 +2217,7 @@ public sealed class MumboApiClient
             HttpMethod.Patch,
             $"api/v1/admin/users/{encodedId}",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion,
             csrfToken,
             cancellationToken);
@@ -2265,7 +2270,7 @@ public sealed class MumboApiClient
             HttpMethod.Post,
             "api/v1/admin/roles",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion: null,
             csrfToken,
             cancellationToken);
@@ -2286,7 +2291,7 @@ public sealed class MumboApiClient
             HttpMethod.Patch,
             $"api/v1/admin/roles/{encodedId}",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion,
             csrfToken,
             cancellationToken);
@@ -2343,7 +2348,7 @@ public sealed class MumboApiClient
             HttpMethod.Put,
             $"api/v1/admin/channels/{encodedId}/role-overrides",
             adminToken,
-            JsonContent.Create(request, options: JsonOptions),
+            JsonBody(request),
             ifMatchVersion,
             csrfToken,
             cancellationToken);
@@ -2467,7 +2472,7 @@ public sealed class MumboApiClient
                 .ConfigureAwait(false);
         }
 
-        T? value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
+        T? value = await response.Content.ReadFromJsonAsync(JsonOptions.TypeInfo<T>(), cancellationToken)
             .ConfigureAwait(false);
         return value ?? throw new InvalidOperationException(
             $"Server returned empty JSON body for {typeof(T).Name}.");

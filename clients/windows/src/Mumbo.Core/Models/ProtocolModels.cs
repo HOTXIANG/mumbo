@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Models;
 
@@ -2128,6 +2129,7 @@ public sealed partial record ChannelSwitchStatus(
     private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     [GeneratedRegex(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*", RegexOptions.CultureInvariant)]
@@ -2183,7 +2185,7 @@ public sealed partial record ChannelSwitchStatus(
 
         try
         {
-            ChannelSwitchStatus? parsed = JsonSerializer.Deserialize<ChannelSwitchStatus>(json, SnapshotJsonOptions);
+            ChannelSwitchStatus? parsed = JsonSerializer.Deserialize(json, SnapshotJsonOptions.TypeInfo<ChannelSwitchStatus>());
             if (parsed is null)
             {
                 return false;
@@ -3169,6 +3171,7 @@ public sealed record LiveTracksSnapshot(
     private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     public static LiveTracksSnapshot Empty { get; } = new(
@@ -3189,7 +3192,7 @@ public sealed record LiveTracksSnapshot(
 
         try
         {
-            LiveTracksSnapshot? parsed = JsonSerializer.Deserialize<LiveTracksSnapshot>(json, SnapshotJsonOptions);
+            LiveTracksSnapshot? parsed = JsonSerializer.Deserialize(json, SnapshotJsonOptions.TypeInfo<LiveTracksSnapshot>());
             if (parsed is null)
             {
                 return false;

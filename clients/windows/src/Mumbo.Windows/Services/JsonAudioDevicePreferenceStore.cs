@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Mumbo.Core.Models;
+using Mumbo.Core.Serialization;
 using Mumbo.Core.Services;
 
 namespace Mumbo.Windows.Services;
@@ -14,6 +15,7 @@ public sealed class JsonAudioDevicePreferenceStore : IAudioDevicePreferenceStore
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = WindowsJsonContext.Default,
     };
 
     private readonly string _filePath;
@@ -36,7 +38,7 @@ public sealed class JsonAudioDevicePreferenceStore : IAudioDevicePreferenceStore
             }
 
             string json = File.ReadAllText(_filePath);
-            return JsonSerializer.Deserialize<AudioDevicePreferences>(json, JsonOptions)
+            return JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<AudioDevicePreferences>())
                 ?? new AudioDevicePreferences();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -54,7 +56,7 @@ public sealed class JsonAudioDevicePreferenceStore : IAudioDevicePreferenceStore
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(preferences, JsonOptions);
+        string json = JsonSerializer.Serialize(preferences, JsonOptions.TypeInfo<AudioDevicePreferences>());
         File.WriteAllText(_filePath, json);
     }
 }

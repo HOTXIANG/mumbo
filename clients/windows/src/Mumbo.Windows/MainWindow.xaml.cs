@@ -2652,7 +2652,7 @@ public sealed partial class MainWindow : Window
 
             string json = File.ReadAllText(path);
             NotificationPreferencesSnapshot? loaded =
-                System.Text.Json.JsonSerializer.Deserialize<NotificationPreferencesSnapshot>(json);
+                System.Text.Json.JsonSerializer.Deserialize(json, WindowsJsonContext.Default.NotificationPreferencesSnapshot);
             if (loaded is not null)
             {
                 _notificationPreferences = loaded;
@@ -2677,7 +2677,7 @@ public sealed partial class MainWindow : Window
                 Directory.CreateDirectory(dir);
             }
 
-            string json = System.Text.Json.JsonSerializer.Serialize(snapshot);
+            string json = System.Text.Json.JsonSerializer.Serialize(snapshot, WindowsJsonContext.Default.NotificationPreferencesSnapshot);
             File.WriteAllText(path, json);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

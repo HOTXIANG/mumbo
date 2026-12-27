@@ -7,5 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>Mumbo.Core</RootNamespace>
     <AssemblyName>Mumbo.Core</AssemblyName>
+    <!-- Trim warnings are errors here: the published Windows client is trimmed. -->
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
   </PropertyGroup>
 </Project>

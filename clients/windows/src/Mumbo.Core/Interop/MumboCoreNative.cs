@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Mumbo.Core.Models;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Interop;
 
@@ -23,6 +24,7 @@ public static partial class MumboCoreNative
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_core_version")]
@@ -60,14 +62,14 @@ public static partial class MumboCoreNative
     public static IReadOnlyList<ChannelNode> BuildChannelTree(IReadOnlyList<Channel> channels)
     {
         ArgumentNullException.ThrowIfNull(channels);
-        string payloadJson = JsonSerializer.Serialize(new ChannelsResponse(channels), JsonOptions);
+        string payloadJson = JsonSerializer.Serialize(new ChannelsResponse(channels), JsonOptions.TypeInfo<ChannelsResponse>());
         string? treeJson = BuildChannelTreeJson(payloadJson);
         if (treeJson is null)
         {
             throw new InvalidOperationException("mumbo_core_build_channel_tree_json returned null.");
         }
 
-        return JsonSerializer.Deserialize<List<ChannelNode>>(treeJson, JsonOptions)
+        return JsonSerializer.Deserialize(treeJson, JsonOptions.TypeInfo<List<ChannelNode>>())
             ?? [];
     }
 
@@ -78,14 +80,14 @@ public static partial class MumboCoreNative
     public static IReadOnlyList<FlatChannelEntry> FlattenChannelTree(IReadOnlyList<Channel> channels)
     {
         ArgumentNullException.ThrowIfNull(channels);
-        string payloadJson = JsonSerializer.Serialize(new ChannelsResponse(channels), JsonOptions);
+        string payloadJson = JsonSerializer.Serialize(new ChannelsResponse(channels), JsonOptions.TypeInfo<ChannelsResponse>());
         string? flatJson = FlattenChannelTreeJson(payloadJson);
         if (flatJson is null)
         {
             throw new InvalidOperationException("mumbo_core_flatten_channel_tree_json returned null.");
         }
 
-        return JsonSerializer.Deserialize<List<FlatChannelEntry>>(flatJson, JsonOptions)
+        return JsonSerializer.Deserialize(flatJson, JsonOptions.TypeInfo<List<FlatChannelEntry>>())
             ?? [];
     }
 

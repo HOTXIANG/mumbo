@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Mumbo.Core.Interop;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.VoiceAi;
 
@@ -98,6 +99,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     private static readonly HttpClient SharedHttpClient = CreateHttpClient();
@@ -957,7 +959,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
                 return;
             }
 
-            List<NativeModelStatusDto>? items = JsonSerializer.Deserialize<List<NativeModelStatusDto>>(json, JsonOptions);
+            List<NativeModelStatusDto>? items = JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<List<NativeModelStatusDto>>());
             if (items is null)
             {
                 return;
@@ -998,7 +1000,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
                 return false;
             }
 
-            NativeModelStatusDto? dto = JsonSerializer.Deserialize<NativeModelStatusDto>(json, JsonOptions);
+            NativeModelStatusDto? dto = JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<NativeModelStatusDto>());
             if (dto is null || !VoiceModelManifestValidator.IsValidModelId(dto.Id))
             {
                 return false;
@@ -1311,7 +1313,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
             Capabilities: new VoiceModelCapabilities(false, true, true, true, false, true, false)),
     ];
 
-    private sealed class NativeDownloadProgressDto
+    internal sealed class NativeDownloadProgressDto
     {
         [JsonPropertyName("bytes_downloaded")]
         public ulong BytesDownloaded { get; set; }
@@ -1320,7 +1322,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
         public ulong TotalBytes { get; set; }
     }
 
-    private sealed class NativeModelStatusDto
+    internal sealed class NativeModelStatusDto
     {
         [JsonPropertyName("id")]
         public string Id { get; set; } = string.Empty;

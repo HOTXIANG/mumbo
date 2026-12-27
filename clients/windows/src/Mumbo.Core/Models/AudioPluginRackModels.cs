@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Models;
 
@@ -849,12 +850,13 @@ public static class AudioPluginRackSerializer
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     public static string SerializeRack(AudioPluginRackState state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        return JsonSerializer.Serialize(state.Clone().Normalize(), JsonOptions);
+        return JsonSerializer.Serialize(state.Clone().Normalize(), JsonOptions.TypeInfo<AudioPluginRackState>());
     }
 
     public static AudioPluginRackState DeserializeRackOrDefault(string? json)
@@ -866,7 +868,7 @@ public static class AudioPluginRackSerializer
 
         try
         {
-            AudioPluginRackState? parsed = JsonSerializer.Deserialize<AudioPluginRackState>(json, JsonOptions);
+            AudioPluginRackState? parsed = JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<AudioPluginRackState>());
             return parsed?.Normalize() ?? AudioPluginRackState.CreateDefault();
         }
         catch (JsonException)
@@ -878,7 +880,7 @@ public static class AudioPluginRackSerializer
     public static string SerializeAppearance(AudioAppearancePreferences preferences)
     {
         ArgumentNullException.ThrowIfNull(preferences);
-        return JsonSerializer.Serialize(preferences.Normalized(), JsonOptions);
+        return JsonSerializer.Serialize(preferences.Normalized(), JsonOptions.TypeInfo<AudioAppearancePreferences>());
     }
 
     public static AudioAppearancePreferences DeserializeAppearanceOrDefault(string? json)
@@ -890,7 +892,7 @@ public static class AudioPluginRackSerializer
 
         try
         {
-            AudioAppearancePreferences? parsed = JsonSerializer.Deserialize<AudioAppearancePreferences>(json, JsonOptions);
+            AudioAppearancePreferences? parsed = JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<AudioAppearancePreferences>());
             return parsed?.Normalized() ?? AudioAppearancePreferences.CreateDefault();
         }
         catch (JsonException)

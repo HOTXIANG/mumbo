@@ -1,4 +1,5 @@
 using System.Globalization;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Models;
 
@@ -1489,7 +1490,7 @@ public static class ParticipantMoveResolver
     public static string SerializePayload(DraggedParticipantPayload payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        return System.Text.Json.JsonSerializer.Serialize(payload);
+        return System.Text.Json.JsonSerializer.Serialize(payload, MumboJsonContext.Default.DraggedParticipantPayload);
     }
 
     public static bool TryDeserializePayload(
@@ -1505,7 +1506,7 @@ public static class ParticipantMoveResolver
         try
         {
             DraggedParticipantPayload? decoded =
-                System.Text.Json.JsonSerializer.Deserialize<DraggedParticipantPayload>(json);
+                System.Text.Json.JsonSerializer.Deserialize(json, MumboJsonContext.Default.DraggedParticipantPayload);
             if (decoded is null
                 || string.IsNullOrWhiteSpace(decoded.SourceChannelId)
                 || string.IsNullOrWhiteSpace(decoded.Identity))

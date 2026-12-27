@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.Models;
 
@@ -471,6 +472,7 @@ public static class SocialListSerializer
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     public static string Serialize(SocialListPreferences preferences)
@@ -478,7 +480,7 @@ public static class SocialListSerializer
         ArgumentNullException.ThrowIfNull(preferences);
         SocialListPreferences copy = preferences.Clone();
         copy.Prune();
-        return JsonSerializer.Serialize(copy, JsonOptions);
+        return JsonSerializer.Serialize(copy, JsonOptions.TypeInfo<SocialListPreferences>());
     }
 
     /// <summary>

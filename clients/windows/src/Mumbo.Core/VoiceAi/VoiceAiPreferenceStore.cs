@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Mumbo.Core.Serialization;
 
 namespace Mumbo.Core.VoiceAi;
 
@@ -92,6 +93,7 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
         PropertyNameCaseInsensitive = true,
         AllowTrailingCommas = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
+        TypeInfoResolver = MumboJsonContext.Default,
     };
 
     private readonly string _filePath;
@@ -121,7 +123,7 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
                 return VoiceAiPreferences.Default;
             }
 
-            PersistedDto? dto = JsonSerializer.Deserialize<PersistedDto>(json, JsonOptions);
+            PersistedDto? dto = JsonSerializer.Deserialize(json, JsonOptions.TypeInfo<PersistedDto>());
             if (dto is null)
             {
                 return VoiceAiPreferences.Default;
@@ -165,7 +167,7 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(dto, JsonOptions);
+        string json = JsonSerializer.Serialize(dto, JsonOptions.TypeInfo<PersistedDto>());
         string tempPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
         try
         {
@@ -223,7 +225,7 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
         return validatedMirrors;
     }
 
-    private sealed class PersistedDto
+    internal sealed class PersistedDto
     {
         [JsonPropertyName("schema_version")]
         public int? SchemaVersion { get; set; }

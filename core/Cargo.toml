@@ -10,3 +10,9 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/mumbo-org/mumbo"
+
+# Smaller mumbo_core and mumbo_voice libraries in every desktop package.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
