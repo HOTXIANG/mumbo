@@ -151,4 +151,25 @@ public sealed class MessageCopyActionPolicyTests
             new MessageCopyAction(MessageCopyActionKind.CopySelectedText, "复制所选文本", flag),
             MessageCopyActionPolicy.Resolve(message, flag, isChinese: true));
     }
+
+    [Fact]
+    public void Resolve_SupportsCjkSelectionAndPreservesWhitespaceOnlyBody()
+    {
+        ChatMessage cjkMessage = MakeMessage("你好世界 Mumbo");
+        Assert.Equal(
+            new MessageCopyAction(MessageCopyActionKind.CopySelectedText, "复制所选文本", "你好世界"),
+            MessageCopyActionPolicy.Resolve(cjkMessage, "你好世界", isChinese: true));
+        Assert.Equal(
+            new MessageCopyAction(MessageCopyActionKind.CopySelectedText, "Copy Selected Text", "你好世界"),
+            MessageCopyActionPolicy.Resolve(cjkMessage, "你好世界", isChinese: false));
+
+        const string whitespaceBody = "   ";
+        MessageCopyAction whitespaceAction = MessageCopyActionPolicy.Resolve(
+            MakeMessage(whitespaceBody),
+            selectedText: null,
+            isChinese: false);
+        Assert.Equal(MessageCopyActionKind.CopyMessage, whitespaceAction.Kind);
+        Assert.Equal("Copy", whitespaceAction.Label);
+        Assert.Equal(whitespaceBody, whitespaceAction.Text);
+    }
 }

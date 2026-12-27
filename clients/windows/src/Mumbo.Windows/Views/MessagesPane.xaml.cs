@@ -2236,9 +2236,9 @@ public sealed partial class MessagesPane : UserControl
                 VerticalAlignment = VerticalAlignment.Stretch,
             };
             Grid.SetColumn(accentBar, 0);
-            if (textContent is FrameworkElement textElement)
+            if (textContent is FrameworkElement textFe)
             {
-                Grid.SetColumn(textElement, 1);
+                Grid.SetColumn(textFe, 1);
             }
             accentRow.Children.Add(accentBar);
             accentRow.Children.Add(textContent);
@@ -2688,21 +2688,18 @@ public sealed partial class MessagesPane : UserControl
     {
         var menu = new MenuFlyout();
 
-        bool canEverCopy = MessageCopyActionPolicy.Resolve(
+        MessageCopyAction initialAction = MessageCopyActionPolicy.Resolve(
             message,
             selectedText: null,
-            isChinese: IsChineseUiCulture()).Kind != MessageCopyActionKind.None;
+            isChinese: IsChineseUiCulture());
 
         MenuFlyoutItem? copyItem = null;
         MenuFlyoutSeparator? copySeparator = null;
         MessageCopyAction? openedCopyAction = null;
+        bool isMenuOpen = false;
 
-        if (canEverCopy)
+        if (initialAction.Kind != MessageCopyActionKind.None)
         {
-            MessageCopyAction initialAction = MessageCopyActionPolicy.Resolve(
-                message,
-                selectedText: null,
-                isChinese: IsChineseUiCulture());
             copyItem = new MenuFlyoutItem
             {
                 Text = initialAction.Label,
@@ -2768,6 +2765,7 @@ public sealed partial class MessagesPane : UserControl
         {
             menu.Opening += (_, _) =>
             {
+                isMenuOpen = true;
                 string? liveSelection = getSelectedText?.Invoke();
                 MessageCopyAction action = MessageCopyActionPolicy.Resolve(
                     message,
@@ -2786,6 +2784,22 @@ public sealed partial class MessagesPane : UserControl
                     copySeparator.Visibility = menu.Items.Count > 2
                         ? Visibility.Visible
                         : Visibility.Collapsed;
+                }
+            };
+            menu.Closed += (_, _) =>
+            {
+                isMenuOpen = false;
+                // Defer clearing so Click handlers dispatched right after Closed still
+                // see the action resolved for this popup cycle if dismissal cleared selection.
+                if (DispatcherQueue is { } queue)
+                {
+                    queue.TryEnqueue(() =>
+                    {
+                        if (!isMenuOpen)
+                        {
+                            openedCopyAction = null;
+                        }
+                    });
                 }
             };
         }
