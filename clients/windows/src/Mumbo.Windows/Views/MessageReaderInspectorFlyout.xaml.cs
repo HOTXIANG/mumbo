@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Windows.Controls;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -22,10 +23,16 @@ public sealed partial class MessageReaderInspectorFlyout : UserControl
     private SolidColorBrush _secondaryTextBrush = null!;
     private ReaderInspectorModel _currentModel = ReaderInspectorModel.Empty();
     private Func<string, string?, CancellationToken, Task<byte[]?>>? _loadAvatarBytesAsync;
+    private readonly LiquidGlassBrush _surfaceGlassBrush;
 
     public MessageReaderInspectorFlyout()
     {
         InitializeComponent();
+        _surfaceGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        ReaderInspectorRootBorder.Background = _surfaceGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(ReaderInspectorRootBorder, 10.0);
         ApplyThemeBrushes();
         ActualThemeChanged += (_, _) =>
         {
@@ -38,6 +45,11 @@ public sealed partial class MessageReaderInspectorFlyout : UserControl
     private void ApplyThemeBrushes()
     {
         bool isLight = ActualTheme == ElementTheme.Light;
+        _surfaceGlassBrush.SetTheme(ActualTheme);
+        ReaderInspectorRootBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _surfaceGlassBrush.ActiveTier);
         _primaryTextBrush = isLight
             ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E))
             : new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));

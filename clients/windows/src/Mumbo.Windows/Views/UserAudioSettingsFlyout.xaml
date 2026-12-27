@@ -39,7 +39,8 @@
         </ResourceDictionary>
     </UserControl.Resources>
 
-    <Border Background="{ThemeResource FlyoutSurfaceBgBrush}"
+    <Border x:Name="FlyoutRootBorder"
+            Background="{ThemeResource FlyoutSurfaceBgBrush}"
             BorderBrush="{ThemeResource FlyoutBorderBrush}"
             BorderThickness="1"
             CornerRadius="12"

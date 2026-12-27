@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Controls;
 
@@ -477,13 +478,23 @@ public sealed partial class PhotoStackControl : UserControl
         SingleExpiredCaption.Foreground = _expiredCaptionBrush;
         SingleLoadingRing.Foreground = _gridHeaderFg;
 
+        // PhotoStackControl lives inside scrolling MessagesListPanel rows; enforce Tier 3 (SolidTranslucent)
+        // via LiquidGlassMaterialPolicy so zero live CompositionBackdropBrush effects run per row (#638/#678).
+        LiquidGlassMaterialTier scrollSafeTier = LiquidGlassMaterialPolicy.ResolveTier(
+            LiquidGlassSurfaceRole.ScrollingRow,
+            LiquidGlassEnvironment.FullCapability);
+        LiquidGlassMaterialTokens badgeTokens = NeoMumbleThemeHelper.GetLiquidGlassTokens(
+            LiquidGlassSurfaceRole.ScrollingRow,
+            scrollSafeTier,
+            ActualTheme);
+
         GridCountPill.Background = _gridHeaderBg;
-        GridCountPill.BorderBrush = _gridHeaderBorder;
+        GridCountPill.BorderBrush = LiquidGlassBrush.CreateSpecularBorderBrush(badgeTokens);
         GridCountPill.BorderThickness = new Thickness(1);
         GridCountText.Foreground = _gridHeaderFg;
 
         SwitchToStackButton.Background = _gridHeaderBg;
-        SwitchToStackButton.BorderBrush = _gridHeaderBorder;
+        SwitchToStackButton.BorderBrush = LiquidGlassBrush.CreateSpecularBorderBrush(badgeTokens);
         SwitchToStackIcon.Foreground = _gridHeaderFg;
     }
 

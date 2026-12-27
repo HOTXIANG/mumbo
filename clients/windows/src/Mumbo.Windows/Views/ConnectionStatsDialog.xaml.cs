@@ -1,10 +1,12 @@
 using System.ComponentModel;
 using System.Globalization;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -92,6 +94,7 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
         new(global::Windows.UI.Color.FromArgb(0x4D, 0x8E, 0x8E, 0x93));
 
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+    private readonly LiquidGlassBrush _dialogGlassBrush;
     private MumboSessionStore? _boundStore;
     private ConnectionStatsSnapshot _currentSnapshot;
 
@@ -104,8 +107,24 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         InitializeComponent();
+        _dialogGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        Background = _dialogGlassBrush;
+        BorderThickness = new Thickness(1);
+        ApplyDialogGlassTheme();
+        ActualThemeChanged += (_, _) => ApplyDialogGlassTheme();
         _currentSnapshot = snapshot;
         ApplySnapshot(snapshot);
+    }
+
+    private void ApplyDialogGlassTheme()
+    {
+        _dialogGlassBrush.SetTheme(ActualTheme);
+        BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _dialogGlassBrush.ActiveTier);
     }
 
     public ConnectionStatsDialog(MumboSessionStore store)

@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -81,6 +82,11 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _originBounds = originBounds;
 
         InitializeComponent();
+        // Keep pure black lightbox canvas untouched for image color accuracy; apply specular rim + G2 clip to chrome frame only.
+        BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ElementTheme.Dark);
+        G2CornerClipHelper.ApplyContinuousCornerClip(GalleryRootGrid, 16.0);
         ZoomEdgeOverlay.EdgeColor = global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
         GalleryRootGrid.Opacity = 0.0;
         ApplyStableDimensionsForCurrentImage();
@@ -919,6 +925,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         }
 
         _cleanedUp = true;
+        G2CornerClipHelper.DetachContinuousCornerClip(GalleryRootGrid);
         CancelActiveLoad();
         StopLiveVideoPlayback();
         LoadingRing.IsActive = false;

@@ -13,6 +13,7 @@ using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 using global::Windows.ApplicationModel.DataTransfer;
 using global::Windows.Foundation;
 using global::Windows.System;
@@ -167,6 +168,7 @@ public sealed partial class ChannelTreePane : UserControl
     private int _openFlyoutCount;
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
+    private LiquidGlassBrush? _searchBoxGlassBrush;
     private double _pullWheelDelta;
     private long _lastPullWheelMs;
     private readonly System.Diagnostics.Stopwatch _searchCooldownClock = System.Diagnostics.Stopwatch.StartNew();
@@ -175,13 +177,57 @@ public sealed partial class ChannelTreePane : UserControl
     public ChannelTreePane()
     {
         InitializeComponent();
+        ConfigureLiquidGlassChrome();
         ApplyTreeEdgeThemeColor();
         ActualThemeChanged += ChannelTreePane_ActualThemeChanged;
         UpdateEmptyState(visibleChannelCount: 0);
     }
 
+    /// <summary>Updates the OS animation preference (<c>UISettings.AnimationsEnabled</c>) for search bar chrome.</summary>
+    public void SetAnimationsEnabled(bool animationsEnabled)
+    {
+        if (_animationsEnabled == animationsEnabled)
+        {
+            return;
+        }
+
+        _animationsEnabled = animationsEnabled;
+        if (_searchBoxGlassBrush is not null)
+        {
+            _searchBoxGlassBrush.SetAnimationsEnabled(animationsEnabled);
+            SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome,
+                ActualTheme,
+                _searchBoxGlassBrush.ActiveTier);
+        }
+    }
+
+    private void ConfigureLiquidGlassChrome()
+    {
+        _searchBoxGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome,
+            ActualTheme,
+            _animationsEnabled);
+        SearchBox.Background = _searchBoxGlassBrush;
+        SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.StaticChrome,
+            ActualTheme,
+            _searchBoxGlassBrush.ActiveTier);
+        G2CornerClipHelper.ApplyContinuousCornerClip(SearchBox, 16.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(SearchBarHost, 16.0);
+    }
+
     private void ChannelTreePane_ActualThemeChanged(FrameworkElement sender, object args)
     {
+        if (_searchBoxGlassBrush is not null)
+        {
+            _searchBoxGlassBrush.SetTheme(ActualTheme);
+            SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome,
+                ActualTheme,
+                _searchBoxGlassBrush.ActiveTier);
+        }
+
         ApplyTreeEdgeThemeColor();
         RebuildOrUpdateInPlace(forceRebuild: true);
     }

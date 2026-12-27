@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -80,10 +81,16 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
     private double _volumePercent = DefaultVolumePercent;
     private bool _isLocalMuted;
     private bool _isUpdating;
+    private readonly LiquidGlassBrush _surfaceGlassBrush;
 
     public UserAudioSettingsFlyout()
     {
         InitializeComponent();
+        _surfaceGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        FlyoutRootBorder.Background = _surfaceGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(FlyoutRootBorder, 12.0);
         UpdateVisualState();
         ActualThemeChanged += (_, _) => UpdateVisualState();
     }
@@ -222,6 +229,12 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
 
     private void UpdateVisualState()
     {
+        _surfaceGlassBrush.SetTheme(ActualTheme);
+        FlyoutRootBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _surfaceGlassBrush.ActiveTier);
+
         VolumePercentText.Text = string.Create(CultureInfo.InvariantCulture, $"{Math.Round(_volumePercent):0}%");
         VolumePercentText.Foreground = _volumePercent > DefaultVolumePercent + 0.5
             ? BrushAppleOrange
