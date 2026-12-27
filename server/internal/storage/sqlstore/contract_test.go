@@ -774,6 +774,92 @@ func runMessageEditDeleteContract(t *testing.T, msgStore message.MessageStore, a
 	if err != nil || dmReloaded.Body != "" || dmReloaded.DeletedAt == nil || message.FormatDirectMessagePreview(dmReloaded) != "" {
 		t.Fatalf("reloaded deleted DM unexpected: %+v err=%v", dmReloaded, err)
 	}
+
+	// Concurrent double-Delete: exactly one returns AlreadyDeleted=false with cleared attachments,
+	// both succeed and agree on DeletedAt (guarding against READ COMMITTED duplicate events).
+	raceDelMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "aaaaaaa4-4444-4444-8444-444444444444",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "edit-room",
+		SenderIdentity: "alice",
+		Body:           "race delete body",
+		AttachmentIDs:  []string{"att_race_1"},
+	})
+	if err != nil {
+		t.Fatalf("Create raceDelMsg failed: %v", err)
+	}
+	delResCh := make(chan message.DeleteResult, 2)
+	delErrCh := make(chan error, 2)
+	for range 2 {
+		go func() {
+			r, e := msgStore.Delete(message.DeleteInput{
+				ID: raceDelMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+			})
+			delResCh <- r
+			delErrCh <- e
+		}()
+	}
+	var firstDel, secondDel message.DeleteResult
+	for i := range 2 {
+		if e := <-delErrCh; e != nil {
+			t.Fatalf("concurrent Delete[%d] failed: %v", i, e)
+		}
+		if i == 0 {
+			firstDel = <-delResCh
+		} else {
+			secondDel = <-delResCh
+		}
+	}
+	if firstDel.AlreadyDeleted == secondDel.AlreadyDeleted {
+		t.Fatalf("expected exactly one concurrent Delete to win: first=%+v second=%+v", firstDel, secondDel)
+	}
+	if firstDel.Message.DeletedAt == nil || secondDel.Message.DeletedAt == nil || !firstDel.Message.DeletedAt.Equal(*secondDel.Message.DeletedAt) {
+		t.Fatalf("concurrent Deletes disagreed on deleted_at: first=%+v second=%+v", firstDel, secondDel)
+	}
+	winner, loser := firstDel, secondDel
+	if winner.AlreadyDeleted {
+		winner, loser = loser, winner
+	}
+	if len(winner.ClearedAttachmentIDs) != 1 || winner.ClearedAttachmentIDs[0] != "att_race_1" || len(loser.ClearedAttachmentIDs) != 0 {
+		t.Fatalf("unexpected ClearedAttachmentIDs across concurrent Deletes: winner=%+v loser=%+v", winner, loser)
+	}
+
+	// Concurrent Update + Delete: final persisted state must always be a clean tombstone.
+	raceUpdMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "aaaaaaa5-5555-4555-8555-555555555555",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "edit-room",
+		SenderIdentity: "alice",
+		Body:           "race update body",
+	})
+	if err != nil {
+		t.Fatalf("Create raceUpdMsg failed: %v", err)
+	}
+	done := make(chan error, 2)
+	go func() {
+		_, e := msgStore.Delete(message.DeleteInput{
+			ID: raceUpdMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+		})
+		done <- e
+	}()
+	go func() {
+		_, e := msgStore.Update(message.UpdateInput{
+			ID: raceUpdMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room", Body: "concurrent edit",
+		})
+		if errors.Is(e, message.ErrMessageDeleted) {
+			e = nil
+		}
+		done <- e
+	}()
+	for i := range 2 {
+		if e := <-done; e != nil {
+			t.Fatalf("concurrent Update+Delete op[%d] failed: %v", i, e)
+		}
+	}
+	finalState, err := msgStore.Get(raceUpdMsg.ID)
+	if err != nil || finalState.DeletedAt == nil || finalState.Body != "" || finalState.EditedAt != nil {
+		t.Fatalf("final state after concurrent Update+Delete must be clean tombstone: %+v err=%v", finalState, err)
+	}
 }
 
 func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
@@ -851,8 +937,7 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 }
 
 func TestStoreContracts_Memory(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(d time.Duration) { now = now.Add(d) })
+	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(time.Duration) {})
 }
 
 func TestStoreContracts_JSON(t *testing.T) {

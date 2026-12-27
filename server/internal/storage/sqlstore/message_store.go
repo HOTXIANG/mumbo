@@ -1436,12 +1436,20 @@ func (s *MessageStore) Update(in message.UpdateInput) (message.Message, error) {
 		return message.Message{}, fmt.Errorf("encode updated mention_identities: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
 		UPDATE messages
 		SET body = ?, format = ?, mention_identities_json = ?, mention_all = ?, edited_at = ?
 		WHERE id = ? AND deleted_at IS NULL
-	`), updated.Body, string(updated.Format), mentionsJSON, updated.MentionAll, formatTime(now), msgID); err != nil {
+	`), updated.Body, string(updated.Format), mentionsJSON, updated.MentionAll, formatTime(now), msgID)
+	if err != nil {
 		return message.Message{}, fmt.Errorf("update message: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.Message{}, fmt.Errorf("check updated message rows: %w", err)
+	}
+	if affected == 0 {
+		return message.Message{}, message.ErrMessageDeleted
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1500,12 +1508,40 @@ func (s *MessageStore) Delete(in message.DeleteInput) (message.DeleteResult, err
 	now := s.now()
 	tombstone.DeletedAt = &now
 
-	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
 		UPDATE messages
 		SET body = '', attachment_ids_json = '', mention_identities_json = '', mention_all = ?, edited_at = NULL, deleted_at = ?
 		WHERE id = ? AND deleted_at IS NULL
-	`), false, formatTime(now), msgID); err != nil {
+	`), false, formatTime(now), msgID)
+	if err != nil {
 		return message.DeleteResult{}, fmt.Errorf("delete message tombstone update: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.DeleteResult{}, fmt.Errorf("check deleted message rows: %w", err)
+	}
+	if affected == 0 {
+		// A concurrent delete committed first (e.g. under PostgreSQL READ COMMITTED).
+		// Re-read the committed tombstone and return idempotently with no cleared attachments.
+		current, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
+			SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+			       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+			FROM messages
+			WHERE id = ?
+		`), msgID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return message.DeleteResult{}, message.ErrNotFound
+		}
+		if err != nil {
+			return message.DeleteResult{}, fmt.Errorf("reload tombstoned message after concurrent delete: %w", err)
+		}
+		if !sqlMessageMatchesTarget(current, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+			return message.DeleteResult{}, message.ErrNotFound
+		}
+		return message.DeleteResult{
+			Message:        current,
+			AlreadyDeleted: true,
+		}, nil
 	}
 
 	if err := tx.Commit(); err != nil {
