@@ -22,7 +22,7 @@ REQUIRE_SIGNING=0
 NOTARIZE=0
 VERSION="0.1.0"
 BUILD_NUMBER="1"
-BUNDLE_ID="cn.hotxiang.mumbo"
+BUNDLE_ID="io.github.mumboorg.mumbo"
 APP_NAME="Mumbo"
 EXECUTABLE_NAME="MumboApp"
 BIN_DIR=""
@@ -49,7 +49,7 @@ Options:
   --output-dir <path>         Output directory for .app, .dmg, and checksums (default: ./dist)
   --version <semver>          CFBundleShortVersionString / DMG version (default: 0.1.0)
   --build-number <int>        CFBundleVersion (default: 1)
-  --bundle-id <id>            CFBundleIdentifier (default: cn.hotxiang.mumbo)
+  --bundle-id <id>            CFBundleIdentifier (default: io.github.mumboorg.mumbo)
   --sign-identity <id>        Developer ID Application identity (default: $APPLE_SIGNING_IDENTITY)
   --ad-hoc                    Use ad-hoc signing (`-`) without Hardened Runtime or notarization
   --require-signing           Fail if Developer ID signing credentials are missing

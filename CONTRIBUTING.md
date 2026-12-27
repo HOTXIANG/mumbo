@@ -83,14 +83,14 @@ Mumbo is **native-first**. Do not replace native UI frameworks with cross-platfo
 
 ## Developing Against the Forked LiveKit Repository
 
-We maintain a fork at [`HOTXIANG/livekit`](https://github.com/HOTXIANG/livekit) (typically cloned as a sibling directory `/Users/hotxiang/Coding/livekit`, or customized via `LIVEKIT_SRC_DIR`).
+We maintain a fork at [`mumbo-org/livekit`](https://github.com/mumbo-org/livekit) (typically cloned as a sibling directory `/Users/hotxiang/Coding/livekit`, or customized via `LIVEKIT_SRC_DIR`).
 
 ### Keeping the Fork in Sync with Upstream
 
 ```bash
 cd "${LIVEKIT_SRC_DIR:-../livekit}"
 git remote -v
-# origin   https://github.com/HOTXIANG/livekit.git
+# origin   https://github.com/mumbo-org/livekit.git
 # upstream https://github.com/livekit/livekit.git
 
 git fetch upstream

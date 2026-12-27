@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/audit"
-	"github.com/HOTXIANG/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/events"
 )
 
 // AuditStore implements audit.Store backed by SQLite or PostgreSQL.

@@ -193,7 +193,7 @@ def get_repo_slug(repo_dir: str) -> str:
             return m.group(1)
     except Exception:
         pass
-    return "HOTXIANG/mumbo"
+    return "mumbo-org/mumbo"
 
 
 def extract_issue_refs(*texts: str | None) -> list[int]:

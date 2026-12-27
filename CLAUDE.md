@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Claude Code entrypoint for `HOTXIANG/mumbo`.
+Claude Code entrypoint for `mumbo-org/mumbo`.
 
 Before making any change, read:
 1. [`AGENTS.md`](AGENTS.md) — module layout, verification commands, native-first & MCP rules.

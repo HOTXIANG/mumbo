@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
 )
 
 // ChannelPersistence implements channel.Persistence backed by SQLite or PostgreSQL.

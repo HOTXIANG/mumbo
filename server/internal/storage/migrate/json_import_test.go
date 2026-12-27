@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/acl"
-	"github.com/HOTXIANG/mumbo/server/internal/audit"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/message"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
-	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
-	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
+	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/storage/migrate"
+	"github.com/mumbo-org/mumbo/server/internal/storage/sqlite"
 )
 
 func TestImportLegacyJSON_RoundTripAndIdempotent(t *testing.T) {

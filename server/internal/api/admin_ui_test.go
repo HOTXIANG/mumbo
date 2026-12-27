@@ -8,11 +8,11 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/adminui"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/adminui"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 func testAdminUIHandler(t *testing.T) http.Handler {

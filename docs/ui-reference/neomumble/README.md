@@ -1,7 +1,7 @@
 # NeoMumble UI Reference Kit（视觉与交互参考包）
 
 > **来源基线**：`HOTXIANG/mumble-iphoneos`（iOS 17+ / macOS 14+，SwiftUI + Liquid Glass，仅包含合成演示数据与开源品牌视觉参考）。  
-> **用途定位**：本目录为 `HOTXIANG/mumbo` 全平台客户端（`clients/apple/`、`android`、`windows`、`linux`、`web`）提供**永久 UI 视觉与交互参考**，而非要求直接复制 Murmur / MumbleKit 的业务字段或协议逻辑。
+> **用途定位**：本目录为 `mumbo-org/mumbo` 全平台客户端（`clients/apple/`、`android`、`windows`、`linux`、`web`）提供**永久 UI 视觉与交互参考**，而非要求直接复制 Murmur / MumbleKit 的业务字段或协议逻辑。
 >
 > 相关文档：
 > - 需求拆解与待决策总览：Issue `#18`（子单 `#19`–`#32`）

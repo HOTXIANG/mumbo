@@ -93,7 +93,7 @@ class DashboardStore:
         }
         self._gh_data: dict[str, Any] = {
             "me": os.environ.get("DASHBOARD_ME", os.environ.get("MUMBO_OWNER_ID", "HOTXIANG")),
-            "repo": "HOTXIANG/mumbo",
+            "repo": "mumbo-org/mumbo",
             "collected_at": "",
             "errors": ["initializing"] if start_with_defaults else [],
             "all_issues_count": 0,
@@ -284,7 +284,7 @@ class DashboardStore:
         mumbo_wts = agent_data.get("mumbo_worktrees") or []
         issues_by_num: dict[int, dict[str, Any]] = gh_data.get("issues_by_num") or {}
         me = gh_data.get("me", "HOTXIANG")
-        repo = gh_data.get("repo", "HOTXIANG/mumbo")
+        repo = gh_data.get("repo", "mumbo-org/mumbo")
 
         my_open_prs = (gh_data.get("mine") or {}).get("open_prs") or []
         others_open_prs: list[dict[str, Any]] = []

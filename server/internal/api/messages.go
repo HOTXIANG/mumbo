@@ -8,12 +8,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/message"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
 )
 
 // WithMessageStore wires a custom message.MessageStore (for example, JSON file-backed

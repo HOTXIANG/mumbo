@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/events"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 func TestTrackerBridgesEventsPresenceStore(t *testing.T) {

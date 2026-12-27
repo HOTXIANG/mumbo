@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/acl"
 )
 
 // ACLStore implements acl.Store backed by SQLite or PostgreSQL.

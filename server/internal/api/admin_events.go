@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/events"
 )
 
 const defaultSSEHeartbeat = 15 * time.Second

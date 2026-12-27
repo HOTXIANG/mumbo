@@ -321,7 +321,7 @@
   function renderHeader(d) {
     const m = d.meta || {};
     const git = ((d.repo_quality || {}).git) || {};
-    $("#repoBadge").textContent = `${m.repo || "HOTXIANG/mumbo"} · ${m.me || "HOTXIANG"}`;
+    $("#repoBadge").textContent = `${m.repo || "mumbo-org/mumbo"} · ${m.me || "HOTXIANG"}`;
     const scopeText = m.scope_mode === "all_projects"
       ? "全部工作区"
       : `仅 Mumbo${m.filtered_out_count ? ` (已滤 ${m.filtered_out_count})` : ""}`;
@@ -550,7 +550,7 @@
         <td><strong>LiveKit Fork</strong></td>
         <td class="mono">${esc(fk.path || "../livekit")}</td>
         <td>${fk.exists ? `<span class="chip ${fk.clean ? "chip-green" : "chip-amber"}">${fk.clean ? "干净上游" : `脏 (${fk.dirty_count})`}</span>` : `<span class="chip chip-muted">未找到</span>`}</td>
-        <td class="muted">HOTXIANG/livekit 零补丁边界</td>
+        <td class="muted">mumbo-org/livekit 零补丁边界</td>
         <td class="mono muted">${fk.exists ? esc(`${fk.branch} @ ${fk.ref}`) : "—"}</td>
       </tr></tbody></table>`;
   }

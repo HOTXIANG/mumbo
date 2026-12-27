@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
 )
 
 // DisconnectHook is an optional callback invoked when a ban is created with

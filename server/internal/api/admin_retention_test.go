@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
-	"github.com/HOTXIANG/mumbo/server/internal/audit"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/message"
-	"github.com/HOTXIANG/mumbo/server/internal/retention"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
 )
 
 func newRetentionTestSetup(t *testing.T, maxTTL time.Duration) (http.Handler, http.Handler, *attachments.LocalDiskStore, *message.MemoryStore, *retention.MemoryStore, *retention.Coordinator, *audit.MemoryStore, *time.Time, *bytes.Buffer) {

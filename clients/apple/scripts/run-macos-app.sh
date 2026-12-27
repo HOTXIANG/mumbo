@@ -52,7 +52,7 @@ fi
   --single-arch \
   --bin-dir "${BIN_DIR}" \
   --output-dir "${APPLE_DIR}/.build" \
-  --bundle-id cn.hotxiang.mumbo \
+  --bundle-id io.github.mumboorg.mumbo \
   --ad-hoc
 echo "Packaged and signed ${APP_DIR}"
 

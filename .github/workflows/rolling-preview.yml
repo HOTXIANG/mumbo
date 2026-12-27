@@ -139,7 +139,7 @@ jobs:
               --single-arch \
               --bin-dir "${BIN_DIR}" \
               --output-dir dist \
-              --bundle-id cn.hotxiang.mumbo.apple.preview \
+              --bundle-id io.github.mumboorg.mumbo.apple.preview \
               --version 0.1.0-preview \
               --ad-hoc
 

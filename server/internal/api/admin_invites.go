@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/auth"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/auth"
 )
 
 func (s *Server) registerAdminInviteRoutes(mux *http.ServeMux) {

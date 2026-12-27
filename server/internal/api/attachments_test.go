@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/acl"
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/message"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
 )
 
 type attachmentTestEnv struct {

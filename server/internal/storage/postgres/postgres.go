@@ -12,8 +12,8 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
-	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
-	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlstore"
+	"github.com/mumbo-org/mumbo/server/internal/storage/migrate"
+	"github.com/mumbo-org/mumbo/server/internal/storage/sqlstore"
 )
 
 // Open opens a pure-Go PostgreSQL database pool using pgx/v5 stdlib, verifies

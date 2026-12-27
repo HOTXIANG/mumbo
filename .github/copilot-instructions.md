@@ -1,4 +1,4 @@
-# GitHub Copilot Instructions — HOTXIANG/mumbo
+# GitHub Copilot Instructions — mumbo-org/mumbo
 
 Read [`AGENTS.md`](../AGENTS.md), [`docs/DEVELOPMENT_RULES.md`](../docs/DEVELOPMENT_RULES.md), and (for client UI tasks) [`docs/UI_DESIGN_RULES.md`](../docs/UI_DESIGN_RULES.md) before starting any task. If an untracked `AGENTS.local.md` exists in the repo root, read it for local-only environment notes (**never commit it**).
 

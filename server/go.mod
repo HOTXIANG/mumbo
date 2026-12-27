@@ -1,4 +1,4 @@
-module github.com/HOTXIANG/mumbo/server
+module github.com/mumbo-org/mumbo/server
 
 go 1.26.0
 

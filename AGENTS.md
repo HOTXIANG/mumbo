@@ -1,6 +1,6 @@
 # AGENTS.md — Mumbo Coding Conventions
 
-Concise guidance for automated coding agents working in `HOTXIANG/mumbo`.
+Concise guidance for automated coding agents working in `mumbo-org/mumbo`.
 
 ## Mandatory Agent Development Workflow (Read First!)
 
@@ -15,7 +15,7 @@ Every AI agent and human contributor **MUST** follow [`docs/DEVELOPMENT_RULES.md
 
 ## Repository Layout
 
-- `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`. Optional embedded admin UI via `-tags adminui` (`server/internal/adminui`).
+- `server/` — Go control plane (`github.com/mumbo-org/mumbo/server`). Entrypoint: `cmd/mumbo-server`. Optional embedded admin UI via `-tags adminui` (`server/internal/adminui`).
 - `admin/` — Standalone TypeScript + Vite + Preact web operations panel (zero-CDN, no LiveKit client SDK).
 - `protocol/` — OpenAPI 3.1 contract (`protocol/openapi.yaml`).
 - `core/` — Shared Rust workspace (`core/crates/mumbo-core`) for desktop FFI & tree/protocol models.
@@ -78,9 +78,9 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
 
 ## LiveKit Fork Boundary
 
-- The LiveKit SFU fork lives in a sibling repository (`HOTXIANG/livekit`, default `../livekit` or `LIVEKIT_SRC_DIR`).
+- The LiveKit SFU fork lives in a sibling repository (`mumbo-org/livekit`, default `../livekit` or `LIVEKIT_SRC_DIR`).
 - Keep product logic (channel trees, ACLs, JWT issuance, webhooks) inside `server/`.
-- Only propose changes in `HOTXIANG/livekit` for media-plane requirements that cannot be implemented via LiveKit APIs, grants, metadata, or webhooks.
+- Only propose changes in `mumbo-org/livekit` for media-plane requirements that cannot be implemented via LiveKit APIs, grants, metadata, or webhooks.
 
 ## Contracts & Secrets
 

@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/audit"
-	"github.com/HOTXIANG/mumbo/server/internal/profile"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/profile"
 )
 
 const maxAdminBioResetBodyBytes = 16 << 10 // 16 KiB

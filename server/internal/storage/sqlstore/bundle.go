@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/retention"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
 )
 
 // Bundle groups a database connection handle with typed Mumbo persistence adapters.

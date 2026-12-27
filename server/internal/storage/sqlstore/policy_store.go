@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
 )
 
 const banIDBytes = 12

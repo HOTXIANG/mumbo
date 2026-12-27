@@ -6,7 +6,7 @@
 
 ## Decision
 
-Mumbo adopts **LiveKit SFU** (maintained via fork `HOTXIANG/livekit`, tracking upstream `livekit/livekit`) for real-time WebRTC media routing, paired with a dedicated **Go Control Plane** (`server/`, module `github.com/HOTXIANG/mumbo/server`) for hierarchical channel trees, ACLs, JWT token minting, and webhook state handling.
+Mumbo adopts **LiveKit SFU** (maintained via fork `mumbo-org/livekit`, tracking upstream `livekit/livekit`) for real-time WebRTC media routing, paired with a dedicated **Go Control Plane** (`server/`, module `github.com/mumbo-org/mumbo/server`) for hierarchical channel trees, ACLs, JWT token minting, and webhook state handling.
 
 ## Context & Problem Statement
 
@@ -26,7 +26,7 @@ Legacy Mumble/Murmur couples custom TCP/UDP framing, TLS certificates, channel s
 
 ### Positive
 - Modern, battle-tested WebRTC SFU with official native SDKs (Swift, Android, Rust, JS) and optional Redis-backed scaling.
-- Clean separation of concerns: `server/` owns product semantics and `protocol/openapi.yaml`; `HOTXIANG/livekit` stays minimal and close to upstream.
+- Clean separation of concerns: `server/` owns product semantics and `protocol/openapi.yaml`; `mumbo-org/livekit` stays minimal and close to upstream.
 - Fast local development using `devkey`/`secret` and either forked LiveKit source or Docker Compose.
 
 ### Negative / Trade-offs

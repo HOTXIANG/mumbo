@@ -1,8 +1,8 @@
 # NeoMumble vs. LiveKit Business Logic & Architecture Audit
 
-- **Tracking Issue**: [`#201`](https://github.com/HOTXIANG/mumbo/issues/201) (Part of [`#18`](https://github.com/HOTXIANG/mumbo/issues/18))
+- **Tracking Issue**: [`#201`](https://github.com/mumbo-org/mumbo/issues/201) (Part of [`#18`](https://github.com/mumbo-org/mumbo/issues/18))
 - **Verified `main` Baseline**: `ef7ff24`
-- **LiveKit OSS Compatibility Baseline**: `livekit/livekit` `v1.14.1` (sibling mirror `HOTXIANG/livekit`)
+- **LiveKit OSS Compatibility Baseline**: `livekit/livekit` `v1.14.1` (sibling mirror `mumbo-org/livekit`)
 - **Related Master Docs**: [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`livekit-official-roadmap.md`](livekit-official-roadmap.md) (`#234`), [`audio-plugin-mixer-livekit.md`](audio-plugin-mixer-livekit.md), [`neomumble-ui-migration.md`](neomumble-ui-migration.md), [`../UI_DESIGN_RULES.md`](../UI_DESIGN_RULES.md)
 - **Related ADRs**: [`ADR 0001`](../adr/0001-livekit-backend.md), [`ADR 0002`](../adr/0002-native-client-sdks.md), [`ADR 0003`](../adr/0003-ai-native-mcp.md), [`ADR 0004`](../adr/0004-cross-channel-audio.md) (Proposed)
 
@@ -105,7 +105,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../server/internal/api/router.go`](../../server/internal/api/router.go) & [`../../server/internal/channel/password.go`](../../server/internal/channel/password.go) (`#207` / `#221`): Atomic `PATCH /api/v1/channels/{id}` and PBKDF2-SHA256 channel passwords (`100_000` iterations, constant-time compare, `has_password` surfaced without leaking hash).
   - [`../../clients/apple/Sources/MumboCore/ChannelSwitch.swift`](../../clients/apple/Sources/MumboCore/ChannelSwitch.swift), [`../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift`](../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift), [`../../core/crates/mumbo-core/src/channel_switch.rs`](../../core/crates/mumbo-core/src/channel_switch.rs): `connectionGeneration` isolation, `singlePeerConnection` default `true`, caller/room/origin/TTL/replay validation on `mumbo.channel.switch`.
 - **Remaining Gaps & Linked Open Decisions**:
-  - Cross-room presence transport durability/scaling, webhook loss policy, and search/pin/hide UX remain tracked in [`#22`](https://github.com/HOTXIANG/mumbo/issues/22).
+  - Cross-room presence transport durability/scaling, webhook loss policy, and search/pin/hide UX remain tracked in [`#22`](https://github.com/mumbo-org/mumbo/issues/22).
 
 ---
 
@@ -124,7 +124,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../server/internal/livekit/token.go`](../../server/internal/livekit/token.go), [`../../server/internal/livekit/moderation.go`](../../server/internal/livekit/moderation.go), [`../../server/internal/livekit/rooms.go`](../../server/internal/livekit/rooms.go): `RevokeParticipantTokens` / `TakeoverParticipant` using LiveKit's `revoke_token_ts` (`ErrInvalidRevokeTokenTs` enforces the ±60 s SFU clock window).
   - [`../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift`](../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift): Recognizes `.duplicateIdentity` / `409` / `identity_in_use` as terminal `.duplicateIdentityRejected` instead of looping reconnects.
 - **Remaining Gaps & Linked Open Decisions**:
-  - Guest vs. registered accounts, OIDC/Passkey, device-suffix vs. single-device takeover default policy, and final `#208` closure remain tracked in [`#19`](https://github.com/HOTXIANG/mumbo/issues/19) and [`#208`](https://github.com/HOTXIANG/mumbo/issues/208).
+  - Guest vs. registered accounts, OIDC/Passkey, device-suffix vs. single-device takeover default policy, and final `#208` closure remain tracked in [`#19`](https://github.com/mumbo-org/mumbo/issues/19) and [`#208`](https://github.com/mumbo-org/mumbo/issues/208).
 
 ---
 
@@ -144,7 +144,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../server/internal/presence/tracker.go`](../../server/internal/presence/tracker.go) (`#210` / `#225`): `ModerationState{Muted, Deafened, WasMutedBeforeDeafen}` and `Participant.{ServerMuted, ServerDeafened}` synced to OpenAPI (`protocol/openapi.yaml`), `server/internal/api/admin_rooms.go`, `core/crates/mumbo-core`, Apple `Models.swift` / `MumboRootView.swift`, and MCP admin tools.
   - [`../../server/internal/channel/password.go`](../../server/internal/channel/password.go) (`#207` / `#221`): First-class hashed channel password replaces magic `#password` group names.
 - **Remaining Gaps & Linked Open Decisions**:
-  - Full inherited ACL evaluation engine, effective permission summaries on channel snapshots, and automatic live `RoomService` grant sync on ACL edits are **not yet landed on `ef7ff24`** — actively tracked in [`#209`](https://github.com/HOTXIANG/mumbo/issues/209) and [`#25`](https://github.com/HOTXIANG/mumbo/issues/25).
+  - Full inherited ACL evaluation engine, effective permission summaries on channel snapshots, and automatic live `RoomService` grant sync on ACL edits are **not yet landed on `ef7ff24`** — actively tracked in [`#209`](https://github.com/mumbo-org/mumbo/issues/209) and [`#25`](https://github.com/mumbo-org/mumbo/issues/25).
 
 ---
 
@@ -158,11 +158,11 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   3. **Client-side priority ducking**: SFU does not attenuate non-priority speakers automatically; clients must duck other remote tracks locally upon priority-speaker activity.
   4. **LiveKit-native extensions beyond NeoMumble**: ACL-gated screen share / camera video (`#175`), SFrame E2EE (`#174`), Egress recording/streaming, Ingress external inputs, and AI Agents.
 - **Verified `main` (`ef7ff24`) Implementation**:
-  - [`../adr/0004-cross-channel-audio.md`](../adr/0004-cross-channel-audio.md) (`#217` / `#253`, Status: **Proposed**): Evaluates candidate architectures without modifying `HOTXIANG/livekit`; proposes M3 subscribe-only $N+1$ `Room`s (`singlePeerConnection: true`, mandatory `canPublish: false`/`canPublishData: false`, mobile cap ≤ 2 secondary rooms, desktop 4 soft / 8 hard, local `ListenerRow` speaking indicators) and defers Channel Linking (logical shared `Room`) and Whisper (intra-room targeted track subscription) to M4+.
+  - [`../adr/0004-cross-channel-audio.md`](../adr/0004-cross-channel-audio.md) (`#217` / `#253`, Status: **Proposed**): Evaluates candidate architectures without modifying `mumbo-org/livekit`; proposes M3 subscribe-only $N+1$ `Room`s (`singlePeerConnection: true`, mandatory `canPublish: false`/`canPublishData: false`, mobile cap ≤ 2 secondary rooms, desktop 4 soft / 8 hard, local `ListenerRow` speaking indicators) and defers Channel Linking (logical shared `Room`) and Whisper (intra-room targeted track subscription) to M4+.
   - [`../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift`](../../clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift) (`#213` / `#223`): `PrioritySpeakerDuckingController` with 16 ms smoothing envelope (`duckingTickInterval`), `prioritySpeakerOverrides`, and canonical `(serverKey, identity)` per-user audio persistence.
   - E2EE (`#174` / `#181`), ACL-gated screen share/video (`#175` / `#180`), and self-hosted companion Compose profiles (`#232` / `#237`, [`../../deploy/README.md`](../../deploy/README.md)) with fail-closed E2EE `409` guards.
 - **Remaining Gaps & Linked Open Decisions**:
-  - Maintainer acceptance of [`ADR 0004`](../adr/0004-cross-channel-audio.md) (`#217`), `listen` / `link_channel` / `whisper` ACL definitions, and M3/M4 implementation remain tracked in [`#23`](https://github.com/HOTXIANG/mumbo/issues/23) and [`#217`](https://github.com/HOTXIANG/mumbo/issues/217).
+  - Maintainer acceptance of [`ADR 0004`](../adr/0004-cross-channel-audio.md) (`#217`), `listen` / `link_channel` / `whisper` ACL definitions, and M3/M4 implementation remain tracked in [`#23`](https://github.com/mumbo-org/mumbo/issues/23) and [`#217`](https://github.com/mumbo-org/mumbo/issues/217).
 
 ---
 
@@ -179,7 +179,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../clients/apple/Sources/MumboCore/ConnectionRecovery.swift`](../../clients/apple/Sources/MumboCore/ConnectionRecovery.swift) (`#211` / `#222`): Splits `ControlPlaneState` and `MediaPlaneState` inside `DualPlaneConnectionHealth`, tracks `MumboConnectionGenerations`, schedules `MumboTokenRefreshSchedule`, applies `MumboReconnectPolicy`, `MumboToastCooldown`, and `MumboNetworkPathRecoveryGate` (`MumboConnectionRecoveryMachine`).
   - [`../../core/crates/mumbo-core/src/recovery.rs`](../../core/crates/mumbo-core/src/recovery.rs) (`#219` / `#235`): Ports dual-plane reconnect policy invariants to shared Rust core and C-ABI (`core/crates/mumbo-voice/src/ffi.rs`).
 - **Remaining Gaps & Linked Open Decisions**:
-  - Final cross-platform split-brain UX copy, session-restoration policy after cold restart, and backoff parity across Android/Web remain tracked in [`#21`](https://github.com/HOTXIANG/mumbo/issues/21).
+  - Final cross-platform split-brain UX copy, session-restoration policy after cold restart, and backoff parity across Android/Web remain tracked in [`#21`](https://github.com/mumbo-org/mumbo/issues/21).
 
 ---
 
@@ -199,7 +199,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../clients/apple/Sources/MumboCore/AudioTransmitController.swift`](../../clients/apple/Sources/MumboCore/AudioTransmitController.swift) & [`../../core/crates/mumbo-core/src/vad.rs`](../../core/crates/mumbo-core/src/vad.rs) (`#219` / `#235`): In-stream `MumboVADGate`, `MumboPTTState`, `MumboHotkeyConflictValidator`, and Rust VAD hysteresis gate.
   - Real-time PCM meters & talking indicators: Apple (`#249` / `#256`), `mumbo-voice` + Windows (`#250` / `#257`, `compute_pcm_level_i16` / `AtomicAudioMeter`), Windows device enumeration & switching (`#248` / `#255`), Apple PTT/permission/rollback UX (`#200` / `#203`).
 - **Remaining Gaps & Linked Open Decisions**:
-  - Multichannel device mapping, OS-specific route-recovery edge cases, and Android/Linux VAD/PTT parity remain tracked in [`#27`](https://github.com/HOTXIANG/mumbo/issues/27) and [`#28`](https://github.com/HOTXIANG/mumbo/issues/28).
+  - Multichannel device mapping, OS-specific route-recovery edge cases, and Android/Linux VAD/PTT parity remain tracked in [`#27`](https://github.com/mumbo-org/mumbo/issues/27) and [`#28`](https://github.com/mumbo-org/mumbo/issues/28).
 
 ---
 
@@ -218,7 +218,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../clients/apple/Sources/MumboLiveKit/LiveKitAudioRackProcessor.swift`](../../clients/apple/Sources/MumboLiveKit/LiveKitAudioRackProcessor.swift) & [`../../clients/apple/Sources/MumboLiveKit/MumboAudioUnitDSPChain.swift`](../../clients/apple/Sources/MumboLiveKit/MumboAudioUnitDSPChain.swift) (`#214` / `#230`): Lock-free real-time callbacks (zero `NSLock`, zero heap allocation, zero ObjC boxing), atomic meter telemetry via `MumboLockFreeAtomics` ([`../../clients/apple/Sources/MumboCore/LockFreeAudioDSP.swift`](../../clients/apple/Sources/MumboCore/LockFreeAudioDSP.swift)), 4 fixed tracks (`input`, `sidetone`, `masterBus1`, `masterBus2`) with `sidetone` read-only monitor tap (never mutating uplink capture) and Master Bus anti-comb-filter guard.
   - [`../../clients/apple/Sources/MumboCore/AudioPluginPresets.swift`](../../clients/apple/Sources/MumboCore/AudioPluginPresets.swift): `MumboTrackKey` (including reserved `.remoteUser(identity:)`), `MumboTrackSendRouter` with DFS directed-cycle rejection, and `MumboSafeModeRecoveryStore` (`verificationIntervalSeconds = 5.0`).
 - **Remaining Gaps & Linked Open Decisions**:
-  - Per-remote-track pre-mix PCM DSP, pre-fader sidechain matrix, WebRTC AEC reference alignment spike/ADR, and cross-platform VST3/CLAP preset schema v2 are **not yet landed on `ef7ff24`** — tracked in [`#215`](https://github.com/HOTXIANG/mumbo/issues/215) and [`#29`](https://github.com/HOTXIANG/mumbo/issues/29).
+  - Per-remote-track pre-mix PCM DSP, pre-fader sidechain matrix, WebRTC AEC reference alignment spike/ADR, and cross-platform VST3/CLAP preset schema v2 are **not yet landed on `ef7ff24`** — tracked in [`#215`](https://github.com/mumbo-org/mumbo/issues/215) and [`#29`](https://github.com/mumbo-org/mumbo/issues/29).
 
 ---
 
@@ -234,7 +234,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../clients/apple/Sources/MumboCore/LiveKitStreams.swift`](../../clients/apple/Sources/MumboCore/LiveKitStreams.swift) & [`../../clients/apple/Sources/MumboUI/StreamPanelView.swift`](../../clients/apple/Sources/MumboUI/StreamPanelView.swift) (`#231` / `#241`): Transport-level LiveKit Text/Byte Streams & UI panel wired on Apple.
   - Note: [`../../clients/apple/Sources/MumboUI/MessagesView.swift`](../../clients/apple/Sources/MumboUI/MessagesView.swift) currently handles local/session-scoped messaging without durable backend history.
 - **Remaining Gaps & Linked Open Decisions**:
-  - Control-plane message persistence, cross-channel PMs, tree broadcast, object-storage attachments, rich-text format choice (Markdown vs. sanitized HTML vs. JSON AST), and read cursors remain **not yet landed on `ef7ff24`** — tracked in [`#216`](https://github.com/HOTXIANG/mumbo/issues/216) and [`#24`](https://github.com/HOTXIANG/mumbo/issues/24).
+  - Control-plane message persistence, cross-channel PMs, tree broadcast, object-storage attachments, rich-text format choice (Markdown vs. sanitized HTML vs. JSON AST), and read cursors remain **not yet landed on `ef7ff24`** — tracked in [`#216`](https://github.com/mumbo-org/mumbo/issues/216) and [`#24`](https://github.com/mumbo-org/mumbo/issues/24).
 
 ---
 
@@ -253,7 +253,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - [`../../clients/apple/Sources/MumboCore/MediaQoS.swift`](../../clients/apple/Sources/MumboCore/MediaQoS.swift), [`../../clients/apple/Sources/MumboUI/UserStatsView.swift`](../../clients/apple/Sources/MumboUI/UserStatsView.swift), [`../../core/crates/mumbo-voice/src/livekit_adapter.rs`](../../core/crates/mumbo-voice/src/livekit_adapter.rs) (`#227` / `#242`): Live `RTCStats` aggregation across Apple and Rust core.
   - [`../../protocol/mcp.yaml`](../../protocol/mcp.yaml), [`../adr/0003-ai-native-mcp.md`](../adr/0003-ai-native-mcp.md), [`../../server/internal/events/redact.go`](../../server/internal/events/redact.go), [`../../clients/android/core-mcp/src/main/kotlin/com/mumbo/core/mcp/ClientMcpBridge.kt`](../../clients/android/core-mcp/src/main/kotlin/com/mumbo/core/mcp/ClientMcpBridge.kt): Control-plane and client MCP bridges with credential/JWT redaction.
 - **Remaining Gaps & Linked Open Decisions**:
-  - mDNS (`_mumbo._tcp.`) vs. invite-link/QR discovery, friend/ignore/notes social lists, and operator stats visibility tiers remain tracked in [`#20`](https://github.com/HOTXIANG/mumbo/issues/20), [`#26`](https://github.com/HOTXIANG/mumbo/issues/26), and [`#31`](https://github.com/HOTXIANG/mumbo/issues/31).
+  - mDNS (`_mumbo._tcp.`) vs. invite-link/QR discovery, friend/ignore/notes social lists, and operator stats visibility tiers remain tracked in [`#20`](https://github.com/mumbo-org/mumbo/issues/20), [`#26`](https://github.com/mumbo-org/mumbo/issues/26), and [`#31`](https://github.com/mumbo-org/mumbo/issues/31).
 
 ---
 
@@ -273,7 +273,7 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
   - Android (`clients/android/core-voice/`): `#228` / `#240`.
   - Web (`clients/web/src/livekit-transport.ts`): `#229` / `#239` (keeping `clients/web/src/mcp.ts` zero-dependency).
 - **Remaining Gaps & Linked Open Decisions**:
-  - Apple OS integrations (Widget, Live Activity, Handoff, menu bar, TTS, windowing), i18n/packaging, and cross-platform shared-core consolidation (`#4`/`#5`/`#6` alignment) remain tracked in [`#30`](https://github.com/HOTXIANG/mumbo/issues/30), [`#31`](https://github.com/HOTXIANG/mumbo/issues/31), and [`#32`](https://github.com/HOTXIANG/mumbo/issues/32).
+  - Apple OS integrations (Widget, Live Activity, Handoff, menu bar, TTS, windowing), i18n/packaging, and cross-platform shared-core consolidation (`#4`/`#5`/`#6` alignment) remain tracked in [`#30`](https://github.com/mumbo-org/mumbo/issues/30), [`#31`](https://github.com/mumbo-org/mumbo/issues/31), and [`#32`](https://github.com/mumbo-org/mumbo/issues/32).
 
 ---
 
@@ -281,16 +281,16 @@ Cross-checked against `livekit/livekit` `v1.14.1`, `docs.livekit.io`, and `#234`
 
 | Unresolved Question / Trade-off | Impacted Domains | Linked Issue(s) / ADR | Current Status on `ef7ff24` |
 | --- | --- | --- | --- |
-| Identity anchor, guest vs. registered/OIDC/Passkey, default multi-device `DUPLICATE_IDENTITY` policy, long-session JWT TTL | 2, 3 | [`#19`](https://github.com/HOTXIANG/mumbo/issues/19), [`#208`](https://github.com/HOTXIANG/mumbo/issues/208) | Infra landed (`#258`); final product default & auth model open |
-| Cross-room presence transport durability, webhook loss handling, channel search/pin/hide | 1, 5 | [`#22`](https://github.com/HOTXIANG/mumbo/issues/22) | SSE + reconciler landed (`#197`, `#220`); UX/tree features open |
-| Full inherited ACL vs. RBAC, effective permission summary, live `RoomService` grant sync on ACL edit | 3 | [`#25`](https://github.com/HOTXIANG/mumbo/issues/25), [`#209`](https://github.com/HOTXIANG/mumbo/issues/209) | Password/moderation landed (`#221`, `#225`); ACL engine in progress |
-| Multi-channel listening, channel linking & whisper SFU semantics and fork boundary | 4 | [`#23`](https://github.com/HOTXIANG/mumbo/issues/23), [`#217`](https://github.com/HOTXIANG/mumbo/issues/217), [`ADR 0004`](../adr/0004-cross-channel-audio.md) | `ADR 0004` Proposed; awaiting maintainer acceptance |
-| Persistent chat history, cross-channel PMs, tree broadcast, object-storage attachments & rich-text format | 8 | [`#24`](https://github.com/HOTXIANG/mumbo/issues/24), [`#216`](https://github.com/HOTXIANG/mumbo/issues/216) | Room-scoped streams landed (`#241`); durable API in progress |
-| Dual-plane split-brain UX matrix & cold-start session restoration | 5 | [`#21`](https://github.com/HOTXIANG/mumbo/issues/21) | Apple/Rust state machines landed (`#222`, `#235`); cross-end UX open |
-| Pre-call mic handoff, multichannel mapping, route recovery & per-user audio parity | 6 | [`#27`](https://github.com/HOTXIANG/mumbo/issues/27), [`#28`](https://github.com/HOTXIANG/mumbo/issues/28) | Apple/Windows core landed (`#224`, `#255`–`#257`); parity open |
-| Per-remote-track pre-mix PCM DSP, pre-fader sidechain, WebRTC AEC reference alignment & VST3/CLAP Preset v2 | 7 | [`#29`](https://github.com/HOTXIANG/mumbo/issues/29), [`#215`](https://github.com/HOTXIANG/mumbo/issues/215) | 4-track lock-free rack landed (`#230`); per-remote/AEC spike open |
-| LAN discovery (`_mumbo._tcp.`), bookmarks/deeplinks, social lists, stats visibility tiers | 9 | [`#20`](https://github.com/HOTXIANG/mumbo/issues/20), [`#26`](https://github.com/HOTXIANG/mumbo/issues/26) | Probe & stats API landed (`#233`); discovery/social open |
-| Apple OS integrations, preferences/i18n/packaging & cross-platform shared-core boundary | 10 | [`#30`](https://github.com/HOTXIANG/mumbo/issues/30), [`#31`](https://github.com/HOTXIANG/mumbo/issues/31), [`#32`](https://github.com/HOTXIANG/mumbo/issues/32) | Apple-first rule landed (`#252`); OS integrations open |
+| Identity anchor, guest vs. registered/OIDC/Passkey, default multi-device `DUPLICATE_IDENTITY` policy, long-session JWT TTL | 2, 3 | [`#19`](https://github.com/mumbo-org/mumbo/issues/19), [`#208`](https://github.com/mumbo-org/mumbo/issues/208) | Infra landed (`#258`); final product default & auth model open |
+| Cross-room presence transport durability, webhook loss handling, channel search/pin/hide | 1, 5 | [`#22`](https://github.com/mumbo-org/mumbo/issues/22) | SSE + reconciler landed (`#197`, `#220`); UX/tree features open |
+| Full inherited ACL vs. RBAC, effective permission summary, live `RoomService` grant sync on ACL edit | 3 | [`#25`](https://github.com/mumbo-org/mumbo/issues/25), [`#209`](https://github.com/mumbo-org/mumbo/issues/209) | Password/moderation landed (`#221`, `#225`); ACL engine in progress |
+| Multi-channel listening, channel linking & whisper SFU semantics and fork boundary | 4 | [`#23`](https://github.com/mumbo-org/mumbo/issues/23), [`#217`](https://github.com/mumbo-org/mumbo/issues/217), [`ADR 0004`](../adr/0004-cross-channel-audio.md) | `ADR 0004` Proposed; awaiting maintainer acceptance |
+| Persistent chat history, cross-channel PMs, tree broadcast, object-storage attachments & rich-text format | 8 | [`#24`](https://github.com/mumbo-org/mumbo/issues/24), [`#216`](https://github.com/mumbo-org/mumbo/issues/216) | Room-scoped streams landed (`#241`); durable API in progress |
+| Dual-plane split-brain UX matrix & cold-start session restoration | 5 | [`#21`](https://github.com/mumbo-org/mumbo/issues/21) | Apple/Rust state machines landed (`#222`, `#235`); cross-end UX open |
+| Pre-call mic handoff, multichannel mapping, route recovery & per-user audio parity | 6 | [`#27`](https://github.com/mumbo-org/mumbo/issues/27), [`#28`](https://github.com/mumbo-org/mumbo/issues/28) | Apple/Windows core landed (`#224`, `#255`–`#257`); parity open |
+| Per-remote-track pre-mix PCM DSP, pre-fader sidechain, WebRTC AEC reference alignment & VST3/CLAP Preset v2 | 7 | [`#29`](https://github.com/mumbo-org/mumbo/issues/29), [`#215`](https://github.com/mumbo-org/mumbo/issues/215) | 4-track lock-free rack landed (`#230`); per-remote/AEC spike open |
+| LAN discovery (`_mumbo._tcp.`), bookmarks/deeplinks, social lists, stats visibility tiers | 9 | [`#20`](https://github.com/mumbo-org/mumbo/issues/20), [`#26`](https://github.com/mumbo-org/mumbo/issues/26) | Probe & stats API landed (`#233`); discovery/social open |
+| Apple OS integrations, preferences/i18n/packaging & cross-platform shared-core boundary | 10 | [`#30`](https://github.com/mumbo-org/mumbo/issues/30), [`#31`](https://github.com/mumbo-org/mumbo/issues/31), [`#32`](https://github.com/mumbo-org/mumbo/issues/32) | Apple-first rule landed (`#252`); OS integrations open |
 
 ---
 

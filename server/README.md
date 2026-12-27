@@ -1,6 +1,6 @@
 # Mumbo Control Plane Server
 
-Go HTTP control plane for Mumbo (`github.com/HOTXIANG/mumbo/server`). It manages the hierarchical channel tree, exposes server discovery metadata, mints LiveKit room join tokens, and verifies inbound LiveKit webhooks.
+Go HTTP control plane for Mumbo (`github.com/mumbo-org/mumbo/server`). It manages the hierarchical channel tree, exposes server discovery metadata, mints LiveKit room join tokens, and verifies inbound LiveKit webhooks.
 
 Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 

@@ -11,17 +11,17 @@ This runbook documents the release packaging, code signing, notarization, and se
 
 ## 1. Official Platform Identifiers (`#31-D6`)
 
-All official release and preview identifiers are anchored under `cn.hotxiang.mumbo`:
+All official release and preview identifiers are anchored under `io.github.mumboorg.mumbo`:
 
 | Platform | Identifier Type | Official Value |
 | --- | --- | --- |
-| macOS (Release) | `CFBundleIdentifier` | `cn.hotxiang.mumbo` |
-| macOS (Preview) | `CFBundleIdentifier` | `cn.hotxiang.mumbo.apple.preview` |
-| iOS (Release) | `CFBundleIdentifier` | `cn.hotxiang.mumbo` |
-| Apple Shared | App Group | `group.cn.hotxiang.mumbo` |
-| Android | `applicationId` | `cn.hotxiang.mumbo.android` |
-| Windows | Package / App Identity | `cn.hotxiang.mumbo.windows` |
-| Linux | GTK / D-Bus Application ID | `cn.hotxiang.mumbo.linux` |
+| macOS (Release) | `CFBundleIdentifier` | `io.github.mumboorg.mumbo` |
+| macOS (Preview) | `CFBundleIdentifier` | `io.github.mumboorg.mumbo.apple.preview` |
+| iOS (Release) | `CFBundleIdentifier` | `io.github.mumboorg.mumbo` |
+| Apple Shared | App Group | `group.io.github.mumboorg.mumbo` |
+| Android | `applicationId` | `io.github.mumboorg.mumbo.android` |
+| Windows | Package / App Identity | `io.github.mumboorg.mumbo.windows` |
+| Linux | GTK / D-Bus Application ID | `io.github.mumboorg.mumbo.linux` |
 
 ---
 
@@ -92,7 +92,7 @@ bash -n scripts/package-macos-dmg.sh
 
 ### Distribution Model
 
-- Target: iOS 17+ (`clients/apple`), `CFBundleIdentifier = cn.hotxiang.mumbo`, App Group `group.cn.hotxiang.mumbo`.
+- Target: iOS 17+ (`clients/apple`), `CFBundleIdentifier = io.github.mumboorg.mumbo`, App Group `group.io.github.mumboorg.mumbo`.
 - Required Info.plist keys: `NSMicrophoneUsageDescription`, `UIBackgroundModes` (`audio` / `voip` as applicable), and Apple Privacy Manifest (`PrivacyInfo.xcprivacy`).
 
 ### Release Pipeline Steps
@@ -120,7 +120,7 @@ bash -n scripts/package-macos-dmg.sh
 
 ### Distribution Model
 
-- Target: `clients/android`, `applicationId = cn.hotxiang.mumbo.android`.
+- Target: `clients/android`, `applicationId = io.github.mumboorg.mumbo.android`.
 - Use **Google Play App Signing**: Google manages the final app signing key while CI holds only the replaceable **upload keystore** (PKCS#12 / `.jks`).
 - Never hardcode keystore paths, aliases, or passwords in `clients/android/app/build.gradle.kts`; read them exclusively from environment variables at release build time.
 
@@ -147,7 +147,7 @@ bash -n scripts/package-macos-dmg.sh
 
 ### Distribution Model
 
-- Target: `clients/windows` (WinUI 3 + `mumbo_core.dll` + `mumbo_voice.dll`), identity `cn.hotxiang.mumbo.windows`.
+- Target: `clients/windows` (WinUI 3 + `mumbo_core.dll` + `mumbo_voice.dll`), identity `io.github.mumboorg.mumbo.windows`.
 - Every native binary (`Mumbo.Windows.exe`, `mumbo_core.dll`, `mumbo_voice.dll`) and outer installer/archive (`.msix` / `.exe` installer) must be Authenticode-signed with SHA-256 and an RFC 3161 timestamp server so signatures remain valid after certificate expiration.
 
 ### Recommended Signing Backend
@@ -173,7 +173,7 @@ bash -n scripts/package-macos-dmg.sh
 
 ### Distribution Model
 
-- Target: `clients/linux` (GTK4/libadwaita + glibc 2.35 native FFI libs `libmumbo_core.so` / `libmumbo_voice.so`), app ID `cn.hotxiang.mumbo.linux`.
+- Target: `clients/linux` (GTK4/libadwaita + glibc 2.35 native FFI libs `libmumbo_core.so` / `libmumbo_voice.so`), app ID `io.github.mumboorg.mumbo.linux`.
 - Distribution artifacts:
   - Release tarball (`mumbo-linux-x64.tar.gz`) with `SHA256SUMS` and detached ASCII-armored GPG signature (`SHA256SUMS.asc`).
   - Optional Sigstore **Cosign** keyless OIDC bundle (`SHA256SUMS.bundle`) for supply-chain transparency.

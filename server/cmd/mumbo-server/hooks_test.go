@@ -17,15 +17,15 @@ import (
 
 	lkproto "github.com/livekit/protocol/livekit"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/api"
-	"github.com/HOTXIANG/mumbo/server/internal/audit"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/events"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
-	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/api"
+	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/presence"
 )
 
 type removeCall struct {

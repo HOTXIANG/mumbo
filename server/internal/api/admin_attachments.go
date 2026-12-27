@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
 )
 
 const maxAdminAttachmentDeleteBodyBytes = 16 << 10 // 16 KiB

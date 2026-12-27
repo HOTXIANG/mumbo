@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 func resolveSample(roomName string) string {

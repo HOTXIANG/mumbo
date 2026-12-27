@@ -13,10 +13,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/acl"
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 const multipartOverheadBytes = 256 << 10 // 256 KiB for multipart framing headers & small form fields

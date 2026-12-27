@@ -1,6 +1,6 @@
 # LiveKit Official Examples & Docs Technical Roadmap (Post-`#205`)
 
-> Master Tracking Issue: [`#234`](https://github.com/HOTXIANG/mumbo/issues/234) (Part of `#18`; Related to `#201`, `#206`–`#219`)
+> Master Tracking Issue: [`#234`](https://github.com/mumbo-org/mumbo/issues/234) (Part of `#18`; Related to `#201`, `#206`–`#219`)
 
 本路线图基于 **LiveKit 官方文档（`docs.livekit.io`）与官方示例/伴生服务仓库**，整理 Mumbo 在 `#205`（`88df1e9`）之后的工程实现方法论与分阶段（P0 / P1 / P2）落地顺序，作为 `docs/ARCHITECTURE.md` 与后续 ADR 的基准参考。
 
@@ -122,7 +122,7 @@ flowchart LR
 
 ## 6. Design Constraints & Non-Goals
 
-- **Clean Upstream Fork Boundary**: 产品逻辑（频道树、ACL、JWT 签发、Webhook 对账）全部留在 `server/`，`HOTXIANG/livekit` 保持 clean upstream `v1.14.1`。
+- **Clean Upstream Fork Boundary**: 产品逻辑（频道树、ACL、JWT 签发、Webhook 对账）全部留在 `server/`，`mumbo-org/livekit` 保持 clean upstream `v1.14.1`。
 - **No Cloud-Only Hard Dependencies**: 不把 LiveKit Cloud-only 能力（`MoveParticipant`、`ForwardParticipant`、Krisp NC、Agent Insights）作为自托管硬依赖。
 - **Native-First**: 不引入 Electron、Flutter、React Native 或 WebView 替代各平台原生 UI / SDK 栈；UI 与媒体传输保持接口解耦。
 - **Zero-Dependency MCP & Redaction**: 服务端与各客户端 MCP 桥接不新增第三方依赖，严禁泄露 `LIVEKIT_API_SECRET`、JWT、S3 凭证或 Ingress stream key。

@@ -15,12 +15,12 @@ Mumbo is currently in active early development (M0–M1). Security fixes are app
 
 Instead, please report suspected vulnerabilities privately using one of the following channels:
 
-1. **GitHub Private Vulnerability Reporting** (preferred): open a draft security advisory in the **Security** tab of `HOTXIANG/mumbo`.
+1. **GitHub Private Vulnerability Reporting** (preferred): open a draft security advisory in the **Security** tab of `mumbo-org/mumbo`.
 2. If private advisories are unavailable for your report, contact the maintainers directly via GitHub profile contact information with minimal public context requesting a private channel.
 
 When reporting, include:
 
-- Affected component (`server/`, `protocol/`, `core/`, `clients/*`, `deploy/`, or `HOTXIANG/livekit` fork).
+- Affected component (`server/`, `protocol/`, `core/`, `clients/*`, `deploy/`, or `mumbo-org/livekit` fork).
 - Steps to reproduce or proof of concept.
 - Potential impact (e.g., auth bypass, forged LiveKit JWT, webhook spoofing, memory safety in Rust FFI).
 - Any suggested mitigation or patch.

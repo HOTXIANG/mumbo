@@ -14,7 +14,7 @@ In NeoMumble (`HOTXIANG/mumble-iphoneos`), a single persistent Murmur TCP/UDP co
 - **Channel Linking**: two or more channels are bidirectionally bridged so participants in linked channels hear each other and see linked channel counts.
 - **Whisper / Shout**: targeted audio transmission to a user, group, or channel subset (note: NeoMumble only defines the `MKPermissionWhisper` ACL bit and has no shipped Whisper UI).
 
-Mumbo migrates media transport to **LiveKit SFU** (`HOTXIANG/livekit`, tracking upstream OSS `livekit/livekit` `v1.14.1`) paired with the Go Control Plane (`server/`), where **1 Mumbo channel maps to 1 flat LiveKit `Room`** ([`ADR 0001`](0001-livekit-backend.md), [`../ARCHITECTURE.md`](../ARCHITECTURE.md)). LiveKit rooms are isolated by default, creating four structural tensions:
+Mumbo migrates media transport to **LiveKit SFU** (`mumbo-org/livekit`, tracking upstream OSS `livekit/livekit` `v1.14.1`) paired with the Go Control Plane (`server/`), where **1 Mumbo channel maps to 1 flat LiveKit `Room`** ([`ADR 0001`](0001-livekit-backend.md), [`../ARCHITECTURE.md`](../ARCHITECTURE.md)). LiveKit rooms are isolated by default, creating four structural tensions:
 
 | Capability | NeoMumble (Single Murmur Connection) | LiveKit OSS `v1.14.1` (Isolated Flat Rooms) | Core Architectural Tension |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ Mumbo migrates media transport to **LiveKit SFU** (`HOTXIANG/livekit`, tracking 
 ### Hard Constraints Verified Against LiveKit OSS `v1.14.1`
 
 1. **`MoveParticipant` and `ForwardParticipant` are LiveKit Cloud-only**: in self-hosted OSS `v1.14.1` (`pkg/service/roommanager.go:949-955`), both RPCs return `"not implemented"`. Neither may be used as the foundation for channel linking, multi-channel listening, or whisper.
-2. **Minimal-Fork Invariant ([`ADR 0001`](0001-livekit-backend.md))**: `HOTXIANG/livekit` must stay close to upstream OSS `livekit/livekit`. Modifying SFU core routing without passing the ADR-0001 review gate is forbidden.
+2. **Minimal-Fork Invariant ([`ADR 0001`](0001-livekit-backend.md))**: `mumbo-org/livekit` must stay close to upstream OSS `livekit/livekit`. Modifying SFU core routing without passing the ADR-0001 review gate is forbidden.
 3. **Single-`Room` Preference**: whenever a feature can be realized inside a single LiveKit `Room` via `RoomService.UpdateSubscriptions`, `SubscriptionPermission`, and `MutePublishedTrack` (all supported in OSS `v1.14.1` and already exposed in `server/internal/livekit/rooms.go` and `server/internal/livekit/rooms_acl.go`), prefer a single `Room` over multiple simultaneous `Room` instances to avoid OS audio-focus conflicts.
 4. **Process-Global Audio Singletons on Mobile SDKs**: in both `livekit/client-sdk-swift` (`AudioManager.shared`) and `livekit/client-sdk-android` (`AudioHandler` / `AudioSwitchHandler`), OS audio session and focus ownership are process-wide singletons. Any multi-`Room` design must enforce strict single-owner audio session and single-microphone rules.
 
@@ -38,8 +38,8 @@ Mumbo migrates media transport to **LiveKit SFU** (`HOTXIANG/livekit`, tracking 
 
 | Option | Architecture | Pros | Cons & Risks | ADR-0001 / OSS `v1.14.1` Fit |
 | --- | --- | --- | --- | --- |
-| **Option A (Recommended for M3)** | **Client-side $N+1$ subscribe-only `Room` connections**: primary `Room` holds mic + audio session ownership; each listened channel opens a secondary `Room` with a strict subscribe-only JWT (`canPublish: false`, `canPublishData: false`) and `singlePeerConnection: true`. | Zero `HOTXIANG/livekit` fork changes; works on stock OSS `v1.14.1`; native sub-100 ms `ActiveSpeakersChanged` for `ListenerRow`; clean per-channel E2EE isolation. | Scales linearly in WebRTC PCs, RAM, and battery; requires strict singleton audio-session isolation on iOS/Android and hard concurrency caps. | **Full compliance** — uses standard `TokenMinter` (`server/internal/livekit/token.go`) and official SDKs. |
-| **Option B (Rejected)** | **SFU-side cross-room track forwarding / virtual subscription** via custom fork of `HOTXIANG/livekit`. | Single client `PeerConnection`; lowest mobile battery/RAM overhead at high $N$. | Deep divergence from upstream `livekit/livekit` (room router, participant permissions, webhook semantics, Redis multi-node routing, E2EE key scoping); high rebase burden on every upstream release. | **Violates ADR-0001** — fails the minimal-fork gate because Option A satisfies practical concurrency caps. |
+| **Option A (Recommended for M3)** | **Client-side $N+1$ subscribe-only `Room` connections**: primary `Room` holds mic + audio session ownership; each listened channel opens a secondary `Room` with a strict subscribe-only JWT (`canPublish: false`, `canPublishData: false`) and `singlePeerConnection: true`. | Zero `mumbo-org/livekit` fork changes; works on stock OSS `v1.14.1`; native sub-100 ms `ActiveSpeakersChanged` for `ListenerRow`; clean per-channel E2EE isolation. | Scales linearly in WebRTC PCs, RAM, and battery; requires strict singleton audio-session isolation on iOS/Android and hard concurrency caps. | **Full compliance** — uses standard `TokenMinter` (`server/internal/livekit/token.go`) and official SDKs. |
+| **Option B (Rejected)** | **SFU-side cross-room track forwarding / virtual subscription** via custom fork of `mumbo-org/livekit`. | Single client `PeerConnection`; lowest mobile battery/RAM overhead at high $N$. | Deep divergence from upstream `livekit/livekit` (room router, participant permissions, webhook semantics, Redis multi-node routing, E2EE key scoping); high rebase burden on every upstream release. | **Violates ADR-0001** — fails the minimal-fork gate because Option A satisfies practical concurrency caps. |
 | **Option C (Fallback)** | **Defer completely or restrict to desktop-only indefinitely**. | Zero mobile audio-session risk; lowest near-term engineering cost. | Regresses a signature NeoMumble iOS/macOS workflow (`ChannelView` + `ListenerRow`). | Compliant, but unnecessary once Option A is bounded by mobile caps (≤ 2 secondary rooms). |
 
 **Decision (Multi-Channel Listening)**: Adopt **Option A** with strict platform concurrency caps (**mobile: max 2 secondary rooms / 3 total; desktop: soft cap 4 / hard cap 8**), mandatory subscribe-only JWT enforcement, and single-owner OS audio-session isolation. Ship desktop + shared contract first in **M3**, followed by capped mobile support in late **M3**.
@@ -195,9 +195,9 @@ Clients maintain a desired-listener registry keyed by composite key **`(server_i
 
 ---
 
-## 8. ADR-0001 Fork Governance Gate (`HOTXIANG/livekit`)
+## 8. ADR-0001 Fork Governance Gate (`mumbo-org/livekit`)
 
-Per [`ADR 0001`](0001-livekit-backend.md), **`HOTXIANG/livekit` will NOT be modified** for Multi-Channel Listening, Channel Linking, or Whisper.
+Per [`ADR 0001`](0001-livekit-backend.md), **`mumbo-org/livekit` will NOT be modified** for Multi-Channel Listening, Channel Linking, or Whisper.
 
 ### Why Existing LiveKit OSS `v1.14.1` Primitives Are Sufficient
 
@@ -210,9 +210,9 @@ Per [`ADR 0001`](0001-livekit-backend.md), **`HOTXIANG/livekit` will NOT be modi
 | **`RoomService.RemoveParticipant` (`revoke_token_ts`)** | Immediate listener revocation on ACL change | Prevents revoked listeners from reconnecting with cached JWTs. |
 | **Signed Webhooks + `ListParticipants` reconciliation** | Channel presence & ghost-user cleanup | Keeps control-plane presence accurate without custom SFU state hooks. |
 
-### Fork Admission Checklist (Required Before Any Future `HOTXIANG/livekit` Change)
+### Fork Admission Checklist (Required Before Any Future `mumbo-org/livekit` Change)
 
-Any future proposal to introduce SFU-side cross-room forwarding into `HOTXIANG/livekit` **must** supersede this ADR and demonstrate, item by item, why **all** of the following failed with measured production data:
+Any future proposal to introduce SFU-side cross-room forwarding into `mumbo-org/livekit` **must** supersede this ADR and demonstrate, item by item, why **all** of the following failed with measured production data:
 1. Bounded client multi-`Room` subscribe-only connections (`singlePeerConnection: true`).
 2. Logical single-`Room` cluster merging with `UpdateSubscriptions` / `SubscriptionPermission` / `MutePublishedTrack`.
 3. `PerformRpc`-driven room transitions (`mumbo.channel.switch`).
@@ -224,7 +224,7 @@ Any future proposal to introduce SFU-side cross-room forwarding into `HOTXIANG/l
 ## 9. Consequences
 
 ### Positive
-- Preserves [`ADR 0001`](0001-livekit-backend.md): zero `HOTXIANG/livekit` fork divergence and zero dependency on Cloud-only LiveKit APIs (`MoveParticipant`, `ForwardParticipant`).
+- Preserves [`ADR 0001`](0001-livekit-backend.md): zero `mumbo-org/livekit` fork divergence and zero dependency on Cloud-only LiveKit APIs (`MoveParticipant`, `ForwardParticipant`).
 - Establishes clear, testable boundaries for M3 Multi-Channel Listening: mandatory `canPublish: false` / `canPublishData: false`, mobile cap ≤ 2 / desktop cap 4–8, singleton audio-session isolation, local `ListenerRow` speaking indicators, and `(server_id, channel_id)` reconnect recovery.
 - Prevents premature complexity in M2/M3 by deferring Channel Linking and Whisper to M4+ with concrete single-`Room`-first designs ready when needed.
 

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/config"
 )
 
 func TestServeHTTPServersGracefulShutdown(t *testing.T) {

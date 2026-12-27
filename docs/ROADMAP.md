@@ -1,10 +1,10 @@
 # Mumbo Roadmap
 
-Milestones align with GitHub Milestones on `HOTXIANG/mumbo` (`M0`–`M3` seeded immediately; `M4`–`M5` track audio rack parity and production hardening).
+Milestones align with GitHub Milestones on `mumbo-org/mumbo` (`M0`–`M3` seeded immediately; `M4`–`M5` track audio rack parity and production hardening).
 
 ## M0: Foundation
 - [x] Initialize monorepo layout (`server/`, `protocol/`, `core/`, `clients/`, `deploy/`, `scripts/`, `docs/`, `.github/`).
-- [x] Fork `livekit/livekit` to `HOTXIANG/livekit` with clean `upstream` remote and local smoke build.
+- [x] Fork `livekit/livekit` to `mumbo-org/livekit` with clean `upstream` remote and local smoke build.
 - [x] Author OpenAPI 3.1 contract (`protocol/openapi.yaml`) and baseline Go server with real LiveKit JWT minting.
 - [x] Scaffold Apple Swift Package (`MumboCore`, `MumboUI`), shared Rust workspace (`core/mumbo-core`), Android/Windows/Linux/Web scaffolds.
 - [x] Configure CI workflows (`ci-repo`, `ci-server`, `ci-admin`, `ci-apple`, `ci-desktop`, `ci-android`, `ci-web`, `release`).

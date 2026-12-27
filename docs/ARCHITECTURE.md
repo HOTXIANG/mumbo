@@ -1,12 +1,12 @@
 # Mumbo Architecture
 
-Mumbo separates **voice platform semantics** (Go Control Plane in `server/`) from **real-time WebRTC media routing** (LiveKit SFU, forked at `HOTXIANG/livekit`), consumed by **native-first clients** across desktop, mobile, and optional web.
+Mumbo separates **voice platform semantics** (Go Control Plane in `server/`) from **real-time WebRTC media routing** (LiveKit SFU, forked at `mumbo-org/livekit`), consumed by **native-first clients** across desktop, mobile, and optional web.
 
 ---
 
 ## 1. Control Plane vs. Media Plane Responsibilities
 
-| Responsibility | Mumbo Control Plane (`server/`) | LiveKit SFU (`HOTXIANG/livekit`) |
+| Responsibility | Mumbo Control Plane (`server/`) | LiveKit SFU (`mumbo-org/livekit`) |
 | --- | --- | --- |
 | Hierarchical channel tree | Source of truth (parent/child relationships, ordering, metadata) | Flat rooms only |
 | User identity & authentication | Account/session auth, server password/ACL evaluation | Verifies signed JWT Access Tokens |
@@ -16,7 +16,7 @@ Mumbo separates **voice platform semantics** (Go Control Plane in `server/`) fro
 | Media transport | None | Opus audio, WebRTC ICE/STUN/TURN, adaptive bitrate, DTX, congestion control |
 | Persistence (planned M1+) | Channels, ACLs, server config, audit logs | Ephemeral room state (optional Redis 7 for multi-node HA) |
 
-This split keeps `HOTXIANG/livekit` close to upstream `livekit/livekit` while allowing Mumbo to evolve rich voice-community features independently.
+This split keeps `mumbo-org/livekit` close to upstream `livekit/livekit` while allowing Mumbo to evolve rich voice-community features independently.
 
 ---
 
@@ -91,26 +91,26 @@ See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migrati
 | Linux | `clients/linux/` | Rust + GTK4 / libadwaita | LiveKit Rust SDK | `core/mumbo-core` |
 | Web (optional) | `clients/web/` | TypeScript | LiveKit JS SDK | Generated/typed OpenAPI + MCP client |
 
-See [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) for the complete cross-platform capability parity matrix, OS-level exemption checklist, lean `core/` ownership boundary (`#32-D1=A`), and `HOTXIANG/livekit` sync/fork-change governance policy.
+See [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) for the complete cross-platform capability parity matrix, OS-level exemption checklist, lean `core/` ownership boundary (`#32-D1=A`), and `mumbo-org/livekit` sync/fork-change governance policy.
 
 ### Official Platform Identifiers (`#31-D6`)
 
-All official client identifiers use the `cn.hotxiang.mumbo` reverse-domain prefix:
+All official client identifiers use the `io.github.mumboorg.mumbo` reverse-domain prefix:
 
 | Target | Identifier Kind | Official Value | Source Entrypoint / Notes |
 | --- | --- | --- | --- |
-| Apple (iOS / macOS Release) | `CFBundleIdentifier` | `cn.hotxiang.mumbo` | [`clients/apple/scripts/run-macos-app.sh`](../clients/apple/scripts/run-macos-app.sh) |
-| Apple (macOS Rolling Preview) | `CFBundleIdentifier` | `cn.hotxiang.mumbo.apple.preview` | [`.github/workflows/rolling-preview.yml`](../.github/workflows/rolling-preview.yml) |
-| Apple App Group | App Group ID | `group.cn.hotxiang.mumbo` | Shared container for Widgets / Live Activities / extensions (non-sensitive metadata only) |
-| Android | `applicationId` | `cn.hotxiang.mumbo.android` | [`clients/android/app/build.gradle.kts`](../clients/android/app/build.gradle.kts) (Kotlin source `namespace` remains `com.mumbo.android`) |
-| Linux | GTK / `AdwApplication` / D-Bus App ID | `cn.hotxiang.mumbo.linux` | [`clients/linux/src/main.rs`](../clients/linux/src/main.rs) |
-| Windows | `ApplicationId` / `assemblyIdentity` | `cn.hotxiang.mumbo.windows` | [`Mumbo.Windows.csproj`](../clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj), [`app.manifest`](../clients/windows/src/Mumbo.Windows/app.manifest) (`AssemblyName` / exe remains `Mumbo.Windows`) |
+| Apple (iOS / macOS Release) | `CFBundleIdentifier` | `io.github.mumboorg.mumbo` | [`clients/apple/scripts/run-macos-app.sh`](../clients/apple/scripts/run-macos-app.sh) |
+| Apple (macOS Rolling Preview) | `CFBundleIdentifier` | `io.github.mumboorg.mumbo.apple.preview` | [`.github/workflows/rolling-preview.yml`](../.github/workflows/rolling-preview.yml) |
+| Apple App Group | App Group ID | `group.io.github.mumboorg.mumbo` | Shared container for Widgets / Live Activities / extensions (non-sensitive metadata only) |
+| Android | `applicationId` | `io.github.mumboorg.mumbo.android` | [`clients/android/app/build.gradle.kts`](../clients/android/app/build.gradle.kts) (Kotlin source `namespace` remains `com.mumbo.android`) |
+| Linux | GTK / `AdwApplication` / D-Bus App ID | `io.github.mumboorg.mumbo.linux` | [`clients/linux/src/main.rs`](../clients/linux/src/main.rs) |
+| Windows | `ApplicationId` / `assemblyIdentity` | `io.github.mumboorg.mumbo.windows` | [`Mumbo.Windows.csproj`](../clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj), [`app.manifest`](../clients/windows/src/Mumbo.Windows/app.manifest) (`AssemblyName` / exe remains `Mumbo.Windows`) |
 
 ---
 
 ## 7. OSS LiveKit Compatibility: Fast Channel Switch & Cross-Channel Boundary
 
-In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `RoomService.MoveParticipant` and `RoomService.ForwardParticipant` are **Cloud-only stubs** that return `errors.New("not implemented")`. Mumbo never assumes those RPCs exist in self-hosted deployments and does not fork `HOTXIANG/livekit` to reimplement them.
+In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `RoomService.MoveParticipant` and `RoomService.ForwardParticipant` are **Cloud-only stubs** that return `errors.New("not implemented")`. Mumbo never assumes those RPCs exist in self-hosted deployments and does not fork `mumbo-org/livekit` to reimplement them.
 
 ### Forced Move & Fast Channel Switch (`sfu_move` vs `rpc_switch`)
 
@@ -126,11 +126,11 @@ In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `
 
 ### Cross-Channel Listening, Whisper & Channel Links (Boundary for `#23` & `#217`)
 
-Because `ForwardParticipant` and `MoveParticipant` are Cloud-only in OSS `v1.14.1`, cross-channel listening, channel linking, and whisper (`#23`, `#217`) must **not** depend on them and must **not** fork `HOTXIANG/livekit` SFU routing. See [`adr/0004-cross-channel-audio.md`](adr/0004-cross-channel-audio.md) for the full architectural evaluation, quantitative resource model, and phasing:
+Because `ForwardParticipant` and `MoveParticipant` are Cloud-only in OSS `v1.14.1`, cross-channel listening, channel linking, and whisper (`#23`, `#217`) must **not** depend on them and must **not** fork `mumbo-org/livekit` SFU routing. See [`adr/0004-cross-channel-audio.md`](adr/0004-cross-channel-audio.md) for the full architectural evaluation, quantitative resource model, and phasing:
 
 - **Single-`Room` preference**: where possible (e.g., M4+ logical channel-link clusters and intra-room whisper), prefer a single LiveKit `Room` combined with `UpdateSubscriptions`, `SubscriptionPermission`, `MutePublishedTrack`, and `PerformRpc("mumbo.channel.switch")`.
 - **Multi-Channel Listening (M3)**: client-side $N+1$ subscribe-only secondary `Room` connections (`singlePeerConnection: true`) minted with mandatory least-privilege JWT grants (`canPublish: false`, `canPublishData: false`, `RoomAdmin: false`), platform concurrency caps (mobile ≤ 2 secondary rooms; desktop 4 soft / 8 hard), strict single-owner OS audio-session rules (Swift `isAutomaticConfigurationEnabled = false` on secondary rooms; Android `NoAudioHandler`; single mic publisher), local `ListenerRow` speaking rendering, and `(server_id, channel_id)` reconnect recovery.
-- **Channel Linking & Whisper (M4+)**: deferred from M2–M3; control-plane ACLs (`listen`, `link_channel`, `whisper`) and token lifecycle remain exclusively in `server/`, keeping `HOTXIANG/livekit` close to upstream.
+- **Channel Linking & Whisper (M4+)**: deferred from M2–M3; control-plane ACLs (`listen`, `link_channel`, `whisper`) and token lifecycle remain exclusively in `server/`, keeping `mumbo-org/livekit` close to upstream.
 
 ---
 
@@ -205,7 +205,7 @@ All official LiveKit SDKs share compatible SFrame frame formats, `keyIndex` sema
 
 ## 10. Self-Hosted Companion Services & Production HA Topology
 
-Mumbo keeps `HOTXIANG/livekit` as a clean upstream mirror and runs optional LiveKit companion services (`agents`, `egress`, `ingress`) as external processes coordinated over Redis.
+Mumbo keeps `mumbo-org/livekit` as a clean upstream mirror and runs optional LiveKit companion services (`agents`, `egress`, `ingress`) as external processes coordinated over Redis.
 
 See [`../deploy/README.md`](../deploy/README.md) for:
 - Optional Compose profiles (`server`, `media-ext`, `agents`) and standalone dev templates (`deploy/egress.dev.yaml`, `deploy/ingress.dev.yaml`).
@@ -222,7 +222,7 @@ For the 10-domain NeoMumble (`HOTXIANG/mumble-iphoneos`) vs. LiveKit SFU busines
 
 Key baseline invariants enforced across all roadmap workstreams:
 
-- Keep `HOTXIANG/livekit` close to upstream OSS `v1.14.1`; do not rely on Cloud-only APIs (`MoveParticipant`, `ForwardParticipant`, Krisp NC, Agent Insights).
+- Keep `mumbo-org/livekit` close to upstream OSS `v1.14.1`; do not rely on Cloud-only APIs (`MoveParticipant`, `ForwardParticipant`, Krisp NC, Agent Insights).
 - Keep SFrame E2EE parameters aligned across all SDKs (PBKDF2 for string passphrases vs. HKDF for raw keys; matching `ratchetSalt` / `ratchetWindowSize` / `keyRingSize` / `keySize`).
 - Keep `7881/tcp` ICE-TCP out from behind L7 TLS terminators, and preserve fail-closed E2EE mutual exclusion with server-side recording and AI Agents.
 - Preserve zero-dependency client MCP bridges and strict secret/JWT/IP redaction in logs and diagnostic event rings.
@@ -237,6 +237,6 @@ All clients share an OSS self-hosted, client-side architecture for 48 kHz neural
 - **Model manifest contract:** [`../protocol/voice-models.schema.json`](../protocol/voice-models.schema.json) (JSON Schema Draft 2020-12; HTTPS-only mirror URLs without userinfo, exact lowercase SHA-256 verification, bounded `size_bytes`, `sample_rate_hz: 48000`, `additionalProperties: false`).
 - **Key boundaries & integration:**
   - Feeds into the existing 4-fixed-track capture hook and `LKAudioBuffer` Int16-scale contract documented in [`architecture/audio-plugin-mixer-livekit.md`](architecture/audio-plugin-mixer-livekit.md).
-  - Respects the lean `core/` boundary (`#32-D1=A`) and OSS self-hosted guarantee in [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) (no Krisp Cloud dependency, no `HOTXIANG/livekit` SFU fork changes).
+  - Respects the lean `core/` boundary (`#32-D1=A`) and OSS self-hosted guarantee in [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) (no Krisp Cloud dependency, no `mumbo-org/livekit` SFU fork changes).
   - **Voiceprint zero-upload privacy:** embeddings stay strictly local (`0600` on POSIX, non-synced Keychain on Apple, DPAPI/Credential Locker on Windows, `noBackupFilesDir` + Keystore on Android) and are never uploaded to `mumbo-server`/LiveKit SFU or logged/exposed via MCP.
   - **Real-time safety:** SPSC lock-free worker isolation, `RTF > 0.5` automatic fallback ladder down to `RNNoise`/WebRTC NS, and automatic bypass in Hi-Res / `music_hifi` mode.

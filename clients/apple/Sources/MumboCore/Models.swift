@@ -6916,7 +6916,7 @@ public final class MumboAvatarCache: @unchecked Sendable {
     public static func defaultDiskDirectory() -> URL? {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("cn.hotxiang.mumbo/avatar-cache", isDirectory: true)
+        return base.appendingPathComponent("io.github.mumboorg.mumbo/avatar-cache", isDirectory: true)
     }
 
     /// Length-prefixed SHA-256 digest preventing delimiter-collision attacks across

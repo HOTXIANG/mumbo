@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
 )
 
 const snapshotSchemaVersion = 1

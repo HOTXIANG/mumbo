@@ -1,8 +1,8 @@
 # UI Design Rules / 统一 UI 设计与跨端复刻规范（Apple 基准）
 
-These rules are **mandatory** for every AI coding agent and human contributor working on end-user client UI in `HOTXIANG/mumbo`.
+These rules are **mandatory** for every AI coding agent and human contributor working on end-user client UI in `mumbo-org/mumbo`.
 
-本规范对所有参与 `HOTXIANG/mumbo` 客户端 UI 设计与开发的 AI Agent 与人类贡献者**强制生效**，确立以 **Apple 平台为唯一视觉与交互基准**、其他平台使用原生 SDK 模仿复刻 Apple UI 效果的统一流程。
+本规范对所有参与 `mumbo-org/mumbo` 客户端 UI 设计与开发的 AI Agent 与人类贡献者**强制生效**，确立以 **Apple 平台为唯一视觉与交互基准**、其他平台使用原生 SDK 模仿复刻 Apple UI 效果的统一流程。
 
 ---
 
@@ -15,7 +15,7 @@ These rules are **mandatory** for every AI coding agent and human contributor wo
   - **Native-First SDK boundary preserved ([ADR-0002](adr/0002-native-client-sdks.md)):** Replicating Apple's visual appearance is a *design* mandate, NOT permission to introduce Electron, Flutter, React Native, or WebView shells. Each platform MUST continue using its official native UI SDK and LiveKit SDK to render the Apple-benchmark experience.
   - **Scope:** Applies to all end-user clients (`clients/apple/`, `clients/android/`, `clients/windows/`, `clients/linux/`, `clients/web/`). The internal server operations console (`admin/`) is outside the end-user client replication mandate, though clean visual polish is encouraged.
 - **ZH:**
-  - **唯一设计基准**：Apple 平台（`clients/apple/`，iOS 17+ / macOS 14+）是 `HOTXIANG/mumbo` 所有终端用户客户端的唯一 UI/UX 基准。
+  - **唯一设计基准**：Apple 平台（`clients/apple/`，iOS 17+ / macOS 14+）是 `mumbo-org/mumbo` 所有终端用户客户端的唯一 UI/UX 基准。
   - **先按 Apple 规范、美学与人机工效设计**：所有新增页面、组件或视觉/交互改版，都必须先在 Apple 平台按 Apple HIG、SwiftUI + Liquid Glass / 半透明层次美学、清晰排版、留白节奏、微光与阴影、自然动效、触控/指针人机工效及自适应分栏规则完成设计与实现。
   - **其他平台模仿复刻 Apple 视觉效果**：Android（`clients/android/`）、Windows（`clients/windows/`）、Linux（`clients/linux/`）及可选 Web（`clients/web/`）必须**模仿并忠实复刻** Apple 端的视觉效果、布局比例、材质层次、语义色彩、图标层级与交互逻辑，而不是各自退回为风格迥异的 Material 3 / Fluent / Adwaita 默认视觉样式。
   - **坚持原生 SDK 技术边界（[ADR-0002](adr/0002-native-client-sdks.md)）**：复刻 Apple 视觉效果属于**设计与体验要求**，不代表放宽原生技术栈约束——禁止引入 Electron、Flutter、React Native 或 WebView 套壳，各平台仍须使用官方原生 UI SDK 与 LiveKit SDK 渲染统一体验。

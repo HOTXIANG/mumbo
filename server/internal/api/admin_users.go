@@ -8,10 +8,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/rbac"
-	"github.com/HOTXIANG/mumbo/server/internal/users"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
+	"github.com/mumbo-org/mumbo/server/internal/users"
 )
 
 // WithUserStore wires a custom users.Store for registered user management.

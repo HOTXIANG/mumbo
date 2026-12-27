@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/auth"
+	"github.com/mumbo-org/mumbo/server/internal/auth"
 )
 
 const maxAuthBodyBytes = 16 << 10 // 16 KiB
