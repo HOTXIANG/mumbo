@@ -217,7 +217,7 @@ func TestChannelWHIPLifecycleAndRedaction(t *testing.T) {
 
 	aliceTok := env.mintToken(t, "alice", env.plainCh.RoomName())
 	bobTok := env.mintToken(t, "bob", env.plainCh.RoomName())
-	modTok := env.mintToken(t, "mod", env.plainCh.RoomName())
+	modTok := env.mintToken(t, "usr_mod", env.plainCh.RoomName())
 	otherRoomTok := env.mintToken(t, "alice", env.otherCh.RoomName())
 
 	// Grant mod write_acl on plainCh.
@@ -225,7 +225,7 @@ func TestChannelWHIPLifecycleAndRedaction(t *testing.T) {
 		ChannelID:        env.plainCh.ID,
 		InheritParentACL: true,
 		Rules: []acl.Rule{
-			{TargetType: acl.TargetIdentity, Target: "mod", Allow: []acl.Permission{acl.PermWriteACL}},
+			{TargetType: acl.TargetIdentity, Target: "usr_mod", Allow: []acl.Permission{acl.PermWriteACL}},
 		},
 	}); err != nil {
 		t.Fatalf("put acl: %v", err)

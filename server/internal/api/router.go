@@ -988,7 +988,7 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			path = []channel.Channel{ch}
 		}
-		perms := rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj)
+		perms := evaluateSubject(path, rolesMap, overridesMap, allACLs, rbacSubj, false)
 		item.MyPermissions = &perms
 		if hasAuth && s.messages != nil {
 			if cur, err := s.messages.GetReadCursor(authIdentity, ch.ID); err == nil {

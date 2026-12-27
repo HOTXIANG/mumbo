@@ -180,6 +180,8 @@ paths:
         Returns all channels in deterministic tree order (by position, then name and id).
         Each channel includes `my_permissions` evaluated for the optional caller identity
         (`?identity=...` or `X-Mumbo-Identity` header), defaulting to the `everyone` rule set.
+        Roles and identity ACL rules grant permissions only to account identities (`usr_...`);
+        on a guest name they can only restrict.
       parameters:
         - name: identity
           in: query
