@@ -321,6 +321,22 @@
         }
       }
     },
+    "Copy Selected Text" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Selected Text"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制所选文本"
+          }
+        }
+      }
+    },
     "Dark" : {
       "localizations" : {
         "en" : {

@@ -2063,7 +2063,9 @@ public struct MessagesView: View {
                                         messageID: message.id,
                                         historySenderNames: historySenderNames
                                     )
-                                }
+                                },
+                                messageID: message.id,
+                                bubbleMenu: makeBubbleMenuDescriptor(for: message)
                             )
                             .padding(
                                 .leading,
@@ -2161,73 +2163,11 @@ public struct MessagesView: View {
                         .padding(-2)
                         .allowsHitTesting(false)
                 )
-                .contextMenu {
-                    if message.kind != .systemEvent && !message.isDeleted && !message.body.isEmpty {
-                        Button {
-                            Self.copyMessageBodyToPasteboard(message.body)
-                        } label: {
-                            Label(String(localized: "Copy"), systemImage: "doc.on.doc")
-                        }
-                    }
-                    if message.kind != .systemEvent && message.deliveryState == .sent && !message.isDeleted {
-                        if let onToggleReaction, message.serverMessageID != nil {
-                            Menu {
-                                ForEach(MumboReactionPolicy.quickEmojis, id: \.self) { emoji in
-                                    Button(emoji) {
-                                        Task {
-                                            let ok = await onToggleReaction(message, emoji)
-                                            if !ok {
-                                                uploadNotice = String(localized: "Could not update reaction. Please try again.")
-                                            }
-                                        }
-                                    }
-                                }
-                                Divider()
-                                Button {
-                                    let targetID = message.id
-                                    DispatchQueue.main.async {
-                                        reactionPickerMessageID = targetID
-                                    }
-                                } label: {
-                                    Label(String(localized: "More Emoji…"), systemImage: "plus.circle")
-                                }
-                            } label: {
-                                Label(String(localized: "Add Reaction"), systemImage: "face.smiling")
-                            }
-                        }
-                        if message.serverMessageID != nil {
-                            Button {
-                                startReplying(to: message)
-                            } label: {
-                                Label(String(localized: "Reply"), systemImage: "arrowshape.turn.up.left")
-                            }
-                        }
-                        if onEditMessage != nil && message.senderID == localIdentity && message.serverMessageID != nil {
-                            Button {
-                                startEditing(message)
-                            } label: {
-                                Label(String(localized: "Edit"), systemImage: "pencil")
-                            }
-                        }
-                        if onDeleteMessage != nil && message.serverMessageID != nil
-                            && (message.senderID == localIdentity || (message.kind != .directMessage && canManageMessages)) {
-                            Button(role: .destructive) {
-                                pendingDeleteMessage = message
-                            } label: {
-                                Label(String(localized: "Delete"), systemImage: "trash")
-                            }
-                        }
-                        Divider()
-                        Button {
-                            let targetID = message.id
-                            DispatchQueue.main.async {
-                                inspectedMessageID = targetID
-                            }
-                        } label: {
-                            Label(String(localized: "Read by…"), systemImage: "eye")
-                        }
-                    }
-                }
+                .modifier(
+                    MumboUnifiedBubbleContextMenuModifier(
+                        descriptor: makeBubbleMenuDescriptor(for: message)
+                    )
+                )
                 .popover(
                     isPresented: reactionPickerBinding(for: message.id),
                     attachmentAnchor: .rect(.bounds),
@@ -2319,6 +2259,56 @@ public struct MessagesView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { dismissComposerFocus() }
         }
+    }
+
+    private func makeBubbleMenuDescriptor(for message: MumboChatMessage) -> MumboMessageBubbleMenuDescriptor {
+        let canShowActions = message.kind != .systemEvent
+            && message.deliveryState == .sent
+            && !message.isDeleted
+        let hasServerID = message.serverMessageID != nil
+        let canDelete = onDeleteMessage != nil
+            && hasServerID
+            && (message.senderID == localIdentity || (message.kind != .directMessage && canManageMessages))
+        return MumboMessageBubbleMenuDescriptor(
+            messageID: message.id,
+            isSystemEvent: message.kind == .systemEvent,
+            isDeleted: message.isDeleted,
+            fullBody: message.body,
+            showsMessageActions: canShowActions,
+            onCopy: { payload in
+                Self.copyMessageBodyToPasteboard(payload)
+            },
+            onToggleReaction: (canShowActions && onToggleReaction != nil && hasServerID) ? { emoji in
+                guard let onToggleReaction else { return }
+                Task {
+                    let ok = await onToggleReaction(message, emoji)
+                    if !ok {
+                        uploadNotice = String(localized: "Could not update reaction. Please try again.")
+                    }
+                }
+            } : nil,
+            onMoreEmoji: (canShowActions && onToggleReaction != nil && hasServerID) ? {
+                let targetID = message.id
+                DispatchQueue.main.async {
+                    reactionPickerMessageID = targetID
+                }
+            } : nil,
+            onReply: (canShowActions && hasServerID) ? {
+                startReplying(to: message)
+            } : nil,
+            onEdit: (canShowActions && onEditMessage != nil && message.senderID == localIdentity && hasServerID) ? {
+                startEditing(message)
+            } : nil,
+            onDelete: (canShowActions && canDelete) ? {
+                pendingDeleteMessage = message
+            } : nil,
+            onShowReadBy: canShowActions ? {
+                let targetID = message.id
+                DispatchQueue.main.async {
+                    inspectedMessageID = targetID
+                }
+            } : nil
+        )
     }
 
     private static func copyMessageBodyToPasteboard(_ text: String) {
