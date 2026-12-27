@@ -72,19 +72,20 @@ use crate::chat_presentation::{
     mention_badge_a11y_label, next_typing_expiry_delay_ms, partition_image_filenames,
     paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
     resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, stable_text_hash, tokenize_message_mentions, typing_dot_offset,
-    typing_dot_opacity, BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey,
-    ChannelTreePatchOp, ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState,
-    MentionToken, MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey,
-    PasteDecision, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch,
-    TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags,
-    DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
-    DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT,
-    DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT,
-    HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH,
-    MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING, MENTION_POPOVER_MAX_HEIGHT,
-    PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
-    SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
+    should_show_time_separator, show_message_text_pref_label, stable_text_hash,
+    tokenize_message_mentions, typing_dot_offset, typing_dot_opacity, BubblePosition,
+    ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp, ChannelTreeSnapshotKey,
+    ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
+    ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision, TimelineDiffOp,
+    TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch, TypingComposerEmitter,
+    TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags, DM_BADGE_HEIGHT,
+    DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT,
+    DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT,
+    DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS,
+    MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE,
+    MENTION_POPOVER_BOTTOM_SPACING, MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH,
+    SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE,
+    TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
     TYPING_MAX_VISIBLE_MINI_AVATARS, TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE,
     TYPING_MINI_AVATAR_STEP,
 };
@@ -103,6 +104,7 @@ use crate::live_stage_view::{
     format_whip_error, GoLiveCallbacks, GoLiveDialog, LiveStageAction, LiveStageWidgets,
     LIVE_STAGE_CSS,
 };
+use crate::message_alerts::MessageAlertTarget;
 use crate::photo_stack::{
     build_media_group, clear_corner_tail_cache, widget_bounds_in_window, PhotoStackOptions,
 };
@@ -1849,6 +1851,7 @@ struct PreferencesWidgets {
     general_page: adw::PreferencesPage,
     audio_page: adw::PreferencesPage,
     chat_mention_row: adw::SwitchRow,
+    message_text_row: adw::SwitchRow,
     agc_row: adw::SwitchRow,
     vad_meter: gtk::DrawingArea,
     vad_level_state: Rc<Cell<f64>>,
@@ -3230,6 +3233,7 @@ pub fn build_main_window(app: &adw::Application) {
         if close_to_tray && tray_ready && !ctx_close.quitting.get() {
             if let Ok(mut guard) = ctx_close.session.lock() {
                 let _ = guard.handle_window_focus_lost();
+                guard.set_window_active(false);
             }
             win.set_visible(false);
             if let Some(tray) = ctx_close.tray.borrow().as_ref() {
@@ -3319,6 +3323,7 @@ pub fn build_main_window(app: &adw::Application) {
         while let Ok(update) = rx.try_recv() {
             apply_update(&ctx_poll, update);
         }
+        show_message_alerts(&ctx_poll);
         let mut pending_prompts = Vec::new();
         while let Ok(prompt) = ctx_poll.move_password_rx.borrow().try_recv() {
             pending_prompts.push(prompt);
@@ -3669,6 +3674,9 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
     // Force PTT release on focus loss when operating in WindowFocusFallback mode.
     let ctx_focus = Rc::clone(ctx);
     window.connect_is_active_notify(move |win| {
+        if let Ok(mut state) = ctx_focus.session.lock() {
+            state.set_window_active(win.is_active());
+        }
         if win.is_active() {
             return;
         }
@@ -3937,6 +3945,21 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     });
     app.add_action(&focus_search_action);
     app.set_accels_for_action("app.focus-search", &["<Ctrl>f"]);
+
+    let open_action = gio::SimpleAction::new(
+        "open-conversation",
+        Some(&<(String, String, String)>::static_variant_type()),
+    );
+    let ctx_open = Rc::clone(ctx);
+    open_action.connect_activate(move |_, parameter| {
+        let target = parameter
+            .and_then(|value| value.get())
+            .and_then(MessageAlertTarget::from_action_target);
+        if let Some(target) = target {
+            open_message_alert(&ctx_open, &target);
+        }
+    });
+    app.add_action(&open_action);
 
     let quit_action = gio::SimpleAction::new("quit", None);
     let ctx_q = Rc::clone(ctx);
@@ -4930,7 +4953,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         .build();
     let chat_mention_row = adw::SwitchRow::builder()
         .title(chat_mention_pref_label(ctx.reader_locale))
-        .subtitle("Show notifications when someone mentions you or @all")
+        .subtitle("Show notifications for mentions, @all, and direct messages")
         .active(settings.notify_chat_mention)
         .build();
     let ctx_cm = Rc::clone(ctx);
@@ -4944,6 +4967,27 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         }
     });
     notifications_group.add(&chat_mention_row);
+
+    let message_text_row = adw::SwitchRow::builder()
+        .title(show_message_text_pref_label(ctx.reader_locale))
+        .subtitle("Include the message in system notifications")
+        .active(settings.show_message_text_in_alerts)
+        .build();
+    chat_mention_row
+        .bind_property("active", &message_text_row, "sensitive")
+        .sync_create()
+        .build();
+    let ctx_text = Rc::clone(ctx);
+    message_text_row.connect_active_notify(move |row| {
+        let enabled = row.is_active();
+        if let Ok(mut guard) = ctx_text.session.lock() {
+            guard.audio_settings_mut().show_message_text_in_alerts = enabled;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_text.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    notifications_group.add(&message_text_row);
     general_page.add(&notifications_group);
     prefs.add(&general_page);
 
@@ -5600,6 +5644,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         general_page: general_page.clone(),
         audio_page: audio_page.clone(),
         chat_mention_row,
+        message_text_row,
         agc_row,
         vad_meter,
         vad_level_state,
@@ -5674,6 +5719,10 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     if pw.chat_mention_row.is_active() != snapshot.audio_settings.notify_chat_mention {
         pw.chat_mention_row
             .set_active(snapshot.audio_settings.notify_chat_mention);
+    }
+    if pw.message_text_row.is_active() != snapshot.audio_settings.show_message_text_in_alerts {
+        pw.message_text_row
+            .set_active(snapshot.audio_settings.show_message_text_in_alerts);
     }
 
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
@@ -13007,6 +13056,57 @@ fn open_direct_message_view(ctx: &Rc<UiContext>, peer_identity: &str, display_na
     ctx.timeline_cache.borrow_mut().rows.clear();
     ctx.last_rendered_msg_sig.borrow_mut().clear();
     apply_snapshot(ctx, snap);
+}
+
+/// Shows the system notifications that the session queued. Without a
+/// notification service, GLib drops them silently.
+fn show_message_alerts(ctx: &Rc<UiContext>) {
+    let alerts = match ctx.session.try_lock() {
+        Ok(mut guard) => guard.drain_message_alerts(),
+        Err(_) => return,
+    };
+    // GLib reports a critical error if it has no session bus to send on.
+    let Some(app) = ctx
+        .widgets
+        .window
+        .application()
+        .filter(|app| app.dbus_connection().is_some())
+    else {
+        return;
+    };
+    for alert in alerts {
+        let notification = gio::Notification::new(&alert.title);
+        notification.set_body(Some(&alert.body));
+        notification.set_default_action_and_target_value(
+            "app.open-conversation",
+            Some(&alert.target.to_action_target().to_variant()),
+        );
+        app.send_notification(Some(&alert.message_id), &notification);
+    }
+}
+
+/// Brings the window back and opens the conversation of a clicked notification.
+fn open_message_alert(ctx: &Rc<UiContext>, target: &MessageAlertTarget) {
+    ctx.widgets.window.set_visible(true);
+    ctx.widgets.window.present();
+    if let Some(tray) = ctx.tray.borrow().as_ref() {
+        tray.update(&ctx.latest_snapshot.borrow(), true);
+    }
+    let can_open = ctx
+        .session
+        .lock()
+        .is_ok_and(|guard| guard.can_open_alert_target(target));
+    if !can_open {
+        return;
+    }
+    if target.is_direct {
+        open_direct_message_view(ctx, &target.conversation_id, None);
+        return;
+    }
+    if let Ok(mut guard) = ctx.session.lock() {
+        guard.set_selected_channel_id(Some(target.conversation_id.clone()));
+    }
+    close_direct_message_view(ctx);
 }
 
 fn close_direct_message_view(ctx: &Rc<UiContext>) {

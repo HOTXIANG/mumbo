@@ -1929,6 +1929,13 @@ pub fn chat_mention_pref_label(locale: ReaderLocale) -> &'static str {
     }
 }
 
+pub fn show_message_text_pref_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Show message text",
+        ReaderLocale::ZhHans => "显示消息内容",
+    }
+}
+
 pub fn mention_badge_a11y_label(count: u64, locale: ReaderLocale) -> String {
     match (locale, count) {
         (ReaderLocale::En, 1) => "1 unread mention".to_string(),

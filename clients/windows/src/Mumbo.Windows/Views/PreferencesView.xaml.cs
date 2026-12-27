@@ -93,7 +93,8 @@ public sealed record NotificationPreferencesSnapshot(
     bool ChatMention,
     bool MutedAlert,
     bool ConnectionLost,
-    bool PushToTalkSoundCue);
+    bool PushToTalkSoundCue,
+    bool ShowMessageText = true);
 
 /// <summary>
 /// WinUI 3 replication of NeoMumble's macOS tabbed Preferences view
@@ -843,6 +844,8 @@ public sealed partial class PreferencesView : UserControl
             NotifyUserJoinToggle.IsOn = snapshot.UserJoined;
             NotifyUserLeaveToggle.IsOn = snapshot.UserLeft;
             NotifyChatMentionToggle.IsOn = snapshot.ChatMention;
+            NotifyMessageTextToggle.IsOn = snapshot.ShowMessageText;
+            NotifyMessageTextToggle.IsEnabled = snapshot.ChatMention;
             NotifyMutedAlertToggle.IsOn = snapshot.MutedAlert;
             NotifyConnectionLostToggle.IsOn = snapshot.ConnectionLost;
             NotifyPttCueToggle.IsOn = snapshot.PushToTalkSoundCue;
@@ -2038,6 +2041,7 @@ public sealed partial class PreferencesView : UserControl
             return;
         }
 
+        NotifyMessageTextToggle.IsEnabled = NotifyChatMentionToggle.IsOn;
         NotificationPreferencesChanged?.Invoke(
             this,
             new NotificationPreferencesSnapshot(
@@ -2046,7 +2050,8 @@ public sealed partial class PreferencesView : UserControl
                 ChatMention: NotifyChatMentionToggle.IsOn,
                 MutedAlert: NotifyMutedAlertToggle.IsOn,
                 ConnectionLost: NotifyConnectionLostToggle.IsOn,
-                PushToTalkSoundCue: NotifyPttCueToggle.IsOn));
+                PushToTalkSoundCue: NotifyPttCueToggle.IsOn,
+                ShowMessageText: NotifyMessageTextToggle.IsOn));
     }
 
     private void LogLevelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)

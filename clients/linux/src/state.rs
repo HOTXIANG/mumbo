@@ -45,6 +45,7 @@ use crate::hotkey::{
     probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
     PttReleaseReason, PttSource,
 };
+use crate::message_alerts::{self, MessageAlert, MessageAlertContext, MessageAlertTarget};
 use crate::read_receipts::{
     build_channel_reader_inspector_model, build_direct_reader_inspector_model,
     merge_reader_profile_metadata, normalize_optional_string, resolve_reader_display_name,
@@ -313,6 +314,8 @@ pub struct AudioSettings {
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
     pub notify_chat_mention: bool,
+    /// Whether system notifications include the message text.
+    pub show_message_text_in_alerts: bool,
 }
 
 impl Default for AudioSettings {
@@ -337,6 +340,7 @@ impl Default for AudioSettings {
             appearance: AppearanceMode::System,
             close_to_tray: true,
             notify_chat_mention: true,
+            show_message_text_in_alerts: true,
         }
     }
 }
@@ -1960,6 +1964,8 @@ pub struct MumboSessionState {
     dm_section_expanded: bool,
     ignored_identities: HashSet<String>,
     pending_mention_notifications: Vec<MentionNotificationEvent>,
+    pending_message_alerts: Vec<MessageAlert>,
+    window_active: bool,
     social_aliases: HashMap<String, String>,
     typing_tracker: TypingTracker,
 }
@@ -2061,6 +2067,8 @@ impl MumboSessionState {
             dm_section_expanded: true,
             ignored_identities: HashSet::new(),
             pending_mention_notifications: Vec::new(),
+            pending_message_alerts: Vec::new(),
+            window_active: true,
             social_aliases: HashMap::new(),
             typing_tracker: TypingTracker::default(),
         }
@@ -2391,6 +2399,81 @@ impl MumboSessionState {
         std::mem::take(&mut self.pending_mention_notifications)
     }
 
+    /// Records whether the main window has focus, so that the open conversation
+    /// is being read.
+    pub fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
+    }
+
+    /// Drains the system notifications due for new mentions and direct messages.
+    pub fn drain_message_alerts(&mut self) -> Vec<MessageAlert> {
+        std::mem::take(&mut self.pending_message_alerts)
+    }
+
+    /// Returns whether a clicked notification can still be opened: its server is
+    /// the connected one and, for a channel, the channel still exists.
+    pub fn can_open_alert_target(&self, target: &MessageAlertTarget) -> bool {
+        self.is_connected()
+            && self.server_key() == target.server_key
+            && (target.is_direct || self.channel_name(&target.conversation_id).is_some())
+    }
+
+    fn channel_name(&self, channel_id: &str) -> Option<&str> {
+        self.channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .map(|channel| channel.name.as_str())
+    }
+
+    /// Queues a system notification for a newly received live message if the
+    /// rules in [`message_alerts`] call for one.
+    fn queue_message_alert(
+        &mut self,
+        dto: &MessageDto,
+        sender_name: &str,
+        conversation_id: &str,
+        is_direct: bool,
+        is_mention: bool,
+        is_conversation_open: bool,
+    ) {
+        let sender = dto.sender_identity.trim();
+        let context = MessageAlertContext {
+            notifications_enabled: self.audio_settings.notify_chat_mention,
+            is_mention_or_direct: is_direct || is_mention,
+            is_new_message: true,
+            is_own_message: self.local_identity() == Some(sender),
+            is_sender_ignored: self.is_identity_ignored(sender),
+            is_conversation_open,
+            is_window_active: self.window_active,
+        };
+        if !message_alerts::should_alert(context) {
+            return;
+        }
+        let title = if is_direct {
+            message_alerts::direct_title(sender_name)
+        } else {
+            message_alerts::mention_title(
+                sender_name,
+                dto.mention_all,
+                self.channel_name(conversation_id),
+            )
+        };
+        self.pending_message_alerts.push(MessageAlert {
+            message_id: dto.id.trim().to_string(),
+            target: MessageAlertTarget {
+                server_key: self.server_key(),
+                is_direct,
+                conversation_id: conversation_id.to_string(),
+            },
+            title,
+            body: message_alerts::body(
+                &dto.body,
+                !dto.attachment_ids.is_empty(),
+                self.audio_settings.show_message_text_in_alerts,
+            ),
+        });
+    }
+
     /// Sets or clears a local display-name alias for `identity`.
     pub fn set_social_alias(&mut self, identity: &str, alias: Option<&str>) {
         let id = identity.trim();
@@ -2622,6 +2705,7 @@ impl MumboSessionState {
         self.active_direct_target = None;
         self.channel_mention_counts.clear();
         self.pending_mention_notifications.clear();
+        self.pending_message_alerts.clear();
         self.typing_tracker.clear_all();
     }
 
@@ -2850,6 +2934,10 @@ impl MumboSessionState {
             &dto.created_at,
             should_inc_unread,
         );
+        if increment_unread_if_background {
+            let sender_name = msg.sender_display_name;
+            self.queue_message_alert(dto, &sender_name, peer, true, false, is_viewing);
+        }
         true
     }
 
@@ -3570,6 +3658,14 @@ impl MumboSessionState {
                             .entry(ch.to_string())
                             .or_insert(0) += 1;
                     }
+                    self.queue_message_alert(
+                        dto,
+                        &display_name,
+                        ch,
+                        false,
+                        true,
+                        is_viewing_channel,
+                    );
                     if self.audio_settings.notify_chat_mention {
                         self.pending_mention_notifications
                             .push(MentionNotificationEvent {
@@ -9685,6 +9781,7 @@ mod join_latency_tests {
         ));
         assert_eq!(session.channel_mention_count("studio"), 0);
         assert!(session.drain_mention_notifications().is_empty());
+        assert!(session.drain_message_alerts().is_empty());
 
         // Ignored sender is suppressed.
         session.set_identity_ignored("spammer", true);
@@ -9695,6 +9792,7 @@ mod join_latency_tests {
         ));
         assert_eq!(session.channel_mention_count("studio"), 0);
         assert!(session.drain_mention_notifications().is_empty());
+        assert!(session.drain_message_alerts().is_empty());
 
         // Valid @jordan mention increments badge and emits toast notification.
         assert!(session.upsert_server_message(
@@ -9705,6 +9803,38 @@ mod join_latency_tests {
         assert_eq!(session.channel_mention_count("studio"), 1);
         assert_eq!(session.drain_mention_notifications().len(), 1);
 
+        // It also raises one system notification, and a replay raises none.
+        assert!(!session.upsert_server_message(
+            "studio",
+            &make_msg("m3", "maya", vec!["jordan"], false),
+            true
+        ));
+        let alerts = session.drain_message_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "maya mentioned you in #Studio");
+        assert_eq!(alerts[0].body, "ping");
+        assert!(session.can_open_alert_target(&alerts[0].target));
+        let deleted_channel = MessageAlertTarget {
+            conversation_id: "deleted".to_string(),
+            ..alerts[0].target.clone()
+        };
+        assert!(!session.can_open_alert_target(&deleted_channel));
+        let other_server = MessageAlertTarget {
+            server_key: "http://other.example".to_string(),
+            ..alerts[0].target.clone()
+        };
+        assert!(!session.can_open_alert_target(&other_server));
+
+        // A plain message and loaded history raise none.
+        for (id, mentions, live) in [("m3a", vec![], true), ("m3b", vec!["jordan"], false)] {
+            assert!(session.upsert_server_message(
+                "studio",
+                &make_msg(id, "maya", mentions, false),
+                live
+            ));
+        }
+        assert!(session.drain_message_alerts().is_empty());
+
         // Disabling `notify_chat_mention` keeps unread badge but suppresses toast notification.
         session.audio_settings_mut().notify_chat_mention = false;
         assert!(session.upsert_server_message(
@@ -9714,10 +9844,61 @@ mod join_latency_tests {
         ));
         assert_eq!(session.channel_mention_count("studio"), 2);
         assert!(session.drain_mention_notifications().is_empty());
+        assert!(session.drain_message_alerts().is_empty());
 
         // Viewing channel clears mention badge.
         session.set_selected_channel_id(Some("studio".to_string()));
         assert_eq!(session.channel_mention_count("studio"), 0);
+    }
+
+    #[test]
+    fn direct_message_alerts_follow_window_focus_and_privacy_setting() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let mut count = 0;
+        let mut receive = |session: &mut MumboSessionState, sender: &str, body: &str| {
+            count += 1;
+            let dto = MessageDto {
+                id: format!("dm-{count}"),
+                seq: count,
+                client_msg_id: format!("c-{count}"),
+                scope: crate::attachments::MessageScope::Direct,
+                channel_id: None,
+                sender_identity: sender.to_string(),
+                sender_display_name: "Maya".to_string(),
+                recipient_identity: Some("jordan".to_string()),
+                body: body.to_string(),
+                format: crate::attachments::MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: Vec::new(),
+                mention_identities: Vec::new(),
+                mention_all: false,
+                created_at: "2026-12-26T10:00:00Z".to_string(),
+            };
+            session.upsert_direct_message("maya", &dto, true);
+            session.upsert_direct_message("maya", &dto, true);
+            session.drain_message_alerts()
+        };
+
+        let alerts = receive(&mut session, "maya", "hello");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "Maya");
+        assert_eq!(alerts[0].body, "hello");
+        assert!(alerts[0].target.is_direct);
+        assert_eq!(alerts[0].target.conversation_id, "maya");
+
+        assert!(session.open_direct_message("maya", None));
+        assert!(receive(&mut session, "maya", "being read").is_empty());
+        session.set_window_active(false);
+        assert_eq!(receive(&mut session, "maya", "minimized").len(), 1);
+
+        session.audio_settings_mut().show_message_text_in_alerts = false;
+        assert_eq!(
+            receive(&mut session, "maya", "private")[0].body,
+            "New message"
+        );
+        session.set_identity_ignored("maya", true);
+        assert!(receive(&mut session, "maya", "ignored").is_empty());
     }
 
     #[test]

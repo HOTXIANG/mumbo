@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mumbo
+Comment=Voice and text chat
+Exec=mumbo-linux
+Icon=io.github.mumboorg.mumbo.linux
+Terminal=false
+Categories=Network;Chat;
+StartupNotify=true

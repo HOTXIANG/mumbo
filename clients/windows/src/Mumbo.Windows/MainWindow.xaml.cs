@@ -501,9 +501,63 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
-        if (!_isClosed && args.WindowActivationState == WindowActivationState.Deactivated)
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool isActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        _session.IsMainWindowActive = isActive;
+        if (!isActive)
         {
             FloatingPtt.ForceRelease();
+        }
+    }
+
+    /// <summary>Brings the window back and opens the conversation of a clicked notification.</summary>
+    public void OpenMessageAlert(MessageAlertTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (_isClosed)
+        {
+            return;
+        }
+
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+        {
+            presenter.Restore();
+        }
+
+        AppWindow.Show();
+        Activate();
+
+        // The user may have changed servers since the notification appeared.
+        if (!_session.CanOpenAlertTarget(target))
+        {
+            return;
+        }
+
+        if (target.IsDirectMessage)
+        {
+            OpenDirectConversationAndHydrate(target.ConversationId);
+        }
+        else
+        {
+            _session.CloseDirectConversation();
+            _session.SelectedChannelId = target.ConversationId;
+            if (!_session.HasLoadedChatHistory(target.ConversationId)
+                && !_session.IsLoadingChatHistory(target.ConversationId))
+            {
+                _ = _session.LoadChannelHistoryAsync(target.ConversationId);
+            }
+
+            UpdateUi();
+        }
+
+        if (_isCompactLayout)
+        {
+            _compactShowingMessages = true;
+            ApplyWorkspaceSplitLayout();
         }
     }
 
@@ -2629,7 +2683,7 @@ public sealed partial class MainWindow : Window
     private void PreferencesView_NotificationPreferencesChanged(object? sender, NotificationPreferencesSnapshot snapshot)
     {
         _notificationPreferences = snapshot;
-        _session.NotifyChatMention = snapshot.ChatMention;
+        ApplyNotificationPreferences();
         SaveNotificationPreferences(snapshot);
     }
 
@@ -2646,7 +2700,7 @@ public sealed partial class MainWindow : Window
             string path = GetNotificationPreferencesPath();
             if (!File.Exists(path))
             {
-                _session.NotifyChatMention = _notificationPreferences.ChatMention;
+                ApplyNotificationPreferences();
                 return;
             }
 
@@ -2663,7 +2717,13 @@ public sealed partial class MainWindow : Window
             // Keep safe defaults.
         }
 
+        ApplyNotificationPreferences();
+    }
+
+    private void ApplyNotificationPreferences()
+    {
         _session.NotifyChatMention = _notificationPreferences.ChatMention;
+        _session.ShowMessageTextInAlerts = _notificationPreferences.ShowMessageText;
     }
 
     private static void SaveNotificationPreferences(NotificationPreferencesSnapshot snapshot)

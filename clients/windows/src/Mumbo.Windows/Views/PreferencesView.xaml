@@ -2034,6 +2034,27 @@
 
                             <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
 
+                            <!-- Message text in notifications -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Show message text" FontSize="13" Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Include the message in Windows notifications. When off, they only say who sent it." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="NotifyMessageTextToggle"
+                                              Grid.Column="1"
+                                              IsOn="True"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              Toggled="NotificationToggle_Toggled" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
                             <!-- Muted Alert -->
                             <Grid>
                                 <Grid.ColumnDefinitions>

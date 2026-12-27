@@ -207,6 +207,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly Dictionary<string, int> _channelMentionUnreadByChannel = new(StringComparer.Ordinal);
     private readonly HashSet<string> _ignoredIdentities = new(StringComparer.Ordinal);
     private bool _notifyChatMention = true;
+    private bool _showMessageTextInAlerts = true;
+    private bool _isMainWindowActive = true;
     private readonly Dictionary<string, CancellationTokenSource> _channelCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _directCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly TypingIndicatorTracker _typingTracker = new();
@@ -286,6 +288,50 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     /// <summary>Raised when a non-ignored incoming @mention or DM triggers a notification while <see cref="NotifyChatMention"/> is enabled.</summary>
     public event EventHandler<MentionNotificationEventArgs>? MentionNotificationRaised;
+
+    /// <summary>
+    /// Raised once for each incoming mention or direct message that needs a system notification,
+    /// following <see cref="MessageAlertPolicy"/>.
+    /// </summary>
+    public event EventHandler<MessageAlert>? MessageAlertRaised;
+
+    /// <summary>Gets or sets whether system notifications include the message text (default: true).</summary>
+    public bool ShowMessageTextInAlerts
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _showMessageTextInAlerts;
+            }
+        }
+        set
+        {
+            lock (_stateSync)
+            {
+                _showMessageTextInAlerts = value;
+            }
+        }
+    }
+
+    /// <summary>Gets or sets whether the main window has focus, so that the open conversation is being read.</summary>
+    public bool IsMainWindowActive
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _isMainWindowActive;
+            }
+        }
+        set
+        {
+            lock (_stateSync)
+            {
+                _isMainWindowActive = value;
+            }
+        }
+    }
     private LoopbackMode _loopbackMode = LoopbackMode.Off;
     private double _loopbackGain = LoopbackDefaults.DefaultGain;
     private bool _isLoopbackUplinkPaused;
@@ -5855,6 +5901,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             bool typingCleared = false;
                             bool shouldNotifyMention = false;
                             string notifyChannelName = targetChannelId;
+                            MessageAlert? alert = null;
                             lock (_stateSync)
                             {
                                 if (!_disposed
@@ -5868,6 +5915,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                         ScheduleTypingExpiryLocked(uiContext);
                                     }
 
+                                    bool isNew = !IsKnownMessage(
+                                        _chatMessagesByChannel.GetValueOrDefault(targetChannelId),
+                                        incoming);
                                     changed = UpsertChatMessageUnderLock(incoming);
                                     if (changed)
                                     {
@@ -5885,7 +5935,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                             unreadChanged = true;
                                         }
 
-                                        if (!isIgnored && MentionMatcher.IsMentioningUser(incoming, localId, isDirectMessage: false))
+                                        bool isMentioned = MentionMatcher.IsMentioningUser(incoming, localId, isDirectMessage: false);
+                                        alert = CreateMessageAlertUnderLock(
+                                            incoming,
+                                            isDirectMessage: false,
+                                            targetChannelId,
+                                            new MessageAlertContext(
+                                                NotificationsEnabled: _notifyChatMention,
+                                                IsMentionOrDirectMessage: isMentioned,
+                                                IsNewMessage: isNew,
+                                                IsOwnMessage: isSelf,
+                                                IsSenderIgnored: isIgnored,
+                                                IsConversationOpen: isViewingChannel,
+                                                IsWindowActive: _isMainWindowActive));
+
+                                        if (!isIgnored && isMentioned)
                                         {
                                             if (!isViewingChannel)
                                             {
@@ -5924,6 +5988,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             {
                                 RaiseMentionNotification(isDirectMessage: false, channelId: targetChannelId, channelName: notifyChannelName);
                             }
+
+                            if (alert is not null)
+                            {
+                                MessageAlertRaised?.Invoke(this, alert);
+                            }
                         });
                     }
                 }
@@ -5941,6 +6010,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         bool unreadChanged = false;
                         bool typingCleared = false;
                         bool shouldNotifyDm = false;
+                        MessageAlert? alert = null;
                         lock (_stateSync)
                         {
                             if (!_disposed
@@ -5974,10 +6044,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                         }
                                     }
 
+                                    bool isNew = !IsKnownMessage(_directMessagesByPeer.GetValueOrDefault(peerId), mapped);
                                     dmChanged = UpsertDirectMessageUnderLock(peerId, mapped);
                                     if (dmChanged)
                                     {
                                         _directConversationsMutationGeneration++;
+                                        alert = CreateMessageAlertUnderLock(
+                                            mapped,
+                                            isDirectMessage: true,
+                                            peerId,
+                                            new MessageAlertContext(
+                                                NotificationsEnabled: _notifyChatMention,
+                                                IsMentionOrDirectMessage: true,
+                                                IsNewMessage: isNew,
+                                                IsOwnMessage: isSelf,
+                                                IsSenderIgnored: isIgnored,
+                                                IsConversationOpen: isFocused,
+                                                IsWindowActive: _isMainWindowActive));
                                         if (!isSelf && !isIgnored && !isFocused)
                                         {
                                             int prevUnread = _directUnreadCountsByPeer.GetValueOrDefault(peerId, 0);
@@ -6019,6 +6102,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         if (shouldNotifyDm)
                         {
                             RaiseMentionNotification(isDirectMessage: true, channelId: null, channelName: null);
+                        }
+
+                        if (alert is not null)
+                        {
+                            MessageAlertRaised?.Invoke(this, alert);
                         }
                     });
                 }
@@ -10245,6 +10333,59 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             return string.Compare(lhs.PeerIdentity, rhs.PeerIdentity, StringComparison.Ordinal);
         });
+    }
+
+    private static bool IsKnownMessage(List<ChatMessage>? messages, ChatMessage message) =>
+        messages is not null && messages.Exists(m =>
+            (!string.IsNullOrWhiteSpace(message.Id)
+                && string.Equals(m.Id, message.Id, StringComparison.Ordinal))
+            || (!string.IsNullOrWhiteSpace(message.ClientMsgId)
+                && string.Equals(m.ClientMsgId, message.ClientMsgId, StringComparison.OrdinalIgnoreCase)));
+
+    private MessageAlert? CreateMessageAlertUnderLock(
+        ChatMessage message,
+        bool isDirectMessage,
+        string conversationId,
+        MessageAlertContext context)
+    {
+        if (!MessageAlertPolicy.ShouldAlert(context))
+        {
+            return null;
+        }
+
+        string senderName = string.IsNullOrWhiteSpace(message.SenderDisplayName)
+            ? message.SenderIdentity
+            : message.SenderDisplayName;
+        string? channelName = isDirectMessage
+            ? null
+            : _channels.FirstOrDefault(c => string.Equals(c.Id, conversationId, StringComparison.Ordinal))?.Name;
+        return new MessageAlert(
+            new MessageAlertTarget(CurrentServerKeyUnderLock(), isDirectMessage, conversationId),
+            MessageAlertPolicy.FormatTitle(senderName, isDirectMessage, message.MentionAll, channelName),
+            MessageAlertPolicy.FormatBody(
+                message.Body,
+                message.AttachmentIds is { Count: > 0 },
+                _showMessageTextInAlerts));
+    }
+
+    private string CurrentServerKeyUnderLock() =>
+        _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+
+    /// <summary>
+    /// Returns whether <paramref name="target"/> can be opened now: its server is still the connected one
+    /// and, for a channel, the channel still exists.
+    /// </summary>
+    public bool CanOpenAlertTarget(MessageAlertTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        lock (_stateSync)
+        {
+            return !_disposed
+                && _apiClient is not null
+                && string.Equals(CurrentServerKeyUnderLock(), target.ServerKey, StringComparison.OrdinalIgnoreCase)
+                && (target.IsDirectMessage
+                    || _channels.Any(c => string.Equals(c.Id, target.ConversationId, StringComparison.Ordinal)));
+        }
     }
 
     private void RaiseMentionNotification(bool isDirectMessage, string? channelId, string? channelName)

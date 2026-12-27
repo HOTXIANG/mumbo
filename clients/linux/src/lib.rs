@@ -12,6 +12,7 @@ pub mod chat_presentation;
 pub mod hotkey;
 pub mod liquid_glass;
 pub mod mcp_bridge;
+pub mod message_alerts;
 pub mod read_receipts;
 pub mod state;
 pub mod voice;
