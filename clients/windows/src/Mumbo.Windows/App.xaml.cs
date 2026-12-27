@@ -52,7 +52,11 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+#if MAC_GALLERY
+        _mainWindow = new MacControls.Gallery.MacGalleryWindow();
+#else
         _mainWindow = new MainWindow(Session, _audioDeviceService);
+#endif
         _mainWindow.Activate();
 #if VISUAL_REVIEW
         ((MainWindow)_mainWindow).RunVisualReview();

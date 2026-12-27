@@ -1,0 +1,260 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Shared macOS look for the Windows client (sample, issue #860).
+    Colors are the macOS reference captures converted from the display profile to sRGB
+    (docs/ui-reference/apple-native-parity/screenshots/macos-612-chat-*.png).
+    Sizes come from PlatformTypes.swift, IMessageBubbleShape.swift and MessagesView.swift.
+-->
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+            <!-- Window & sidebar -->
+            <SolidColorBrush x:Key="MacWindowBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacSidebarBrush" Color="#E6E1E1E0" />
+            <SolidColorBrush x:Key="MacDividerBrush" Color="#FFCACAC9" />
+            <!-- Labels (SwiftUI .primary / .secondary / .tertiary) -->
+            <SolidColorBrush x:Key="MacLabelBrush" Color="#D9000000" />
+            <SolidColorBrush x:Key="MacSecondaryLabelBrush" Color="#80000000" />
+            <SolidColorBrush x:Key="MacTertiaryLabelBrush" Color="#5C000000" />
+            <!-- Sidebar rows (TintedGlassRowModifier, flattened: no live blur on scrolling rows) -->
+            <SolidColorBrush x:Key="MacRowFillBrush" Color="#4DFFFFFF" />
+            <SolidColorBrush x:Key="MacRowStrokeBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#80FFFFFF" />
+            <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#29000000" />
+            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF9BD1F0" />
+            <SolidColorBrush x:Key="MacActiveLabelBrush" Color="#FF00AE25" />
+            <SolidColorBrush x:Key="MacTalkingBrush" Color="#FF34C759" />
+            <SolidColorBrush x:Key="MacBadgeBrush" Color="#FFFF383C" />
+            <SolidColorBrush x:Key="MacBadgeLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacCountPillBrush" Color="#1F000000" />
+            <!-- Bubbles (ChatBubbleGlassModifier) -->
+            <SolidColorBrush x:Key="MacIncomingFillBrush" Color="#FFF2F2F2" />
+            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#12000000" />
+            <SolidColorBrush x:Key="MacIncomingLabelBrush" Color="#FF494949" />
+            <SolidColorBrush x:Key="MacOutgoingLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#0D007AFF" />
+            <SolidColorBrush x:Key="MacPillFillBrush" Color="#FFF8F8F8" />
+            <SolidColorBrush x:Key="MacPillStrokeBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="MacAvatarBrush" Color="#FFD0D0D0" />
+            <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="#FFFFFFFF" />
+            <!-- Composer (ChatComposerFieldGlassModifier, ChatSendButtonModifier) -->
+            <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C007AFF" />
+            <SolidColorBrush x:Key="MacAccentBrush" Color="#FF007AFF" />
+            <LinearGradientBrush x:Key="MacRowRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#CCFFFFFF" />
+                <GradientStop Offset="1" Color="#66FFFFFF" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#CCAEF3FF" />
+                <GradientStop Offset="1" Color="#66AEF3FF" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacOutgoingFillBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#FF148AFF" />
+                <GradientStop Offset="1" Color="#FF0570F5" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacOutgoingStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#52FFFFFF" />
+                <GradientStop Offset="1" Color="#14FFFFFF" />
+            </LinearGradientBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+            <SolidColorBrush x:Key="MacWindowBrush" Color="#FF1E1E1E" />
+            <SolidColorBrush x:Key="MacSidebarBrush" Color="#E6464646" />
+            <SolidColorBrush x:Key="MacDividerBrush" Color="#FF000000" />
+            <SolidColorBrush x:Key="MacLabelBrush" Color="#F2FFFFFF" />
+            <SolidColorBrush x:Key="MacSecondaryLabelBrush" Color="#8CFFFFFF" />
+            <SolidColorBrush x:Key="MacTertiaryLabelBrush" Color="#5CFFFFFF" />
+            <SolidColorBrush x:Key="MacRowFillBrush" Color="#20FFFFFF" />
+            <SolidColorBrush x:Key="MacRowStrokeBrush" Color="#33000000" />
+            <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#30FFFFFF" />
+            <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF007CB2" />
+            <SolidColorBrush x:Key="MacActiveLabelBrush" Color="#FF28FFBC" />
+            <SolidColorBrush x:Key="MacTalkingBrush" Color="#FF30D158" />
+            <SolidColorBrush x:Key="MacBadgeBrush" Color="#FFFF4245" />
+            <SolidColorBrush x:Key="MacBadgeLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacCountPillBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="MacIncomingFillBrush" Color="#FF494949" />
+            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="MacIncomingLabelBrush" Color="#FFECECEC" />
+            <SolidColorBrush x:Key="MacOutgoingLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#0D0A84FF" />
+            <SolidColorBrush x:Key="MacPillFillBrush" Color="#FF3B3B3B" />
+            <SolidColorBrush x:Key="MacPillStrokeBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="MacAvatarBrush" Color="#FF616161" />
+            <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C0A84FF" />
+            <SolidColorBrush x:Key="MacAccentBrush" Color="#FF0A84FF" />
+            <LinearGradientBrush x:Key="MacRowRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#40FFFFFF" />
+                <GradientStop Offset="0.5" Color="#14FFFFFF" />
+                <GradientStop Offset="1" Color="#33FFFFFF" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#FF00B0F1" />
+                <GradientStop Offset="1" Color="#8000B0F1" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacOutgoingFillBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#FF148AFF" />
+                <GradientStop Offset="1" Color="#FF0570F5" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="MacOutgoingStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#52FFFFFF" />
+                <GradientStop Offset="1" Color="#14FFFFFF" />
+            </LinearGradientBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+            <SolidColorBrush x:Key="MacWindowBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacSidebarBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacDividerBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacLabelBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacSecondaryLabelBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacTertiaryLabelBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacRowFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacRowStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="MacActiveLabelBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+            <SolidColorBrush x:Key="MacTalkingBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacBadgeBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="MacBadgeLabelBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+            <SolidColorBrush x:Key="MacCountPillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacIncomingFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacIncomingLabelBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacOutgoingLabelBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
+            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="MacPillFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacPillStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacAvatarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="MacAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="MacRowRimBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="MacRowActiveRimBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="MacOutgoingStrokeBrush" Color="Transparent" />
+            <SolidColorBrush x:Key="MacOutgoingFillBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- Type: Inter (SIL OFL 1.1) stands in for SF Pro. Chinese falls back to the system font. -->
+    <FontFamily x:Key="MacFontFamily">ms-appx:///MacControls/Fonts/InterVariable.ttf#Inter Variable, Segoe UI Variable Text, Microsoft YaHei UI</FontFamily>
+    <x:Double x:Key="MacBodyFontSize">13</x:Double>
+    <x:Double x:Key="MacCalloutFontSize">12</x:Double>
+    <x:Double x:Key="MacCaptionFontSize">10</x:Double>
+    <x:Double x:Key="MacBodyLineHeight">17</x:Double>
+    <x:Int32 x:Key="MacCharacterSpacing">-8</x:Int32>
+
+    <!-- Corner radii -->
+    <x:Double x:Key="MacRowRadius">12</x:Double>
+    <x:Double x:Key="MacBubbleRadius">18</x:Double>
+    <x:Double x:Key="MacFieldRadius">18</x:Double>
+    <x:Double x:Key="MacPillRadius">15</x:Double>
+
+    <!-- Sizes and spacing -->
+    <x:Double x:Key="MacRowHeight">32</x:Double>
+    <x:Double x:Key="MacPersonRowHeight">28</x:Double>
+    <x:Double x:Key="MacPillHeight">30</x:Double>
+    <x:Double x:Key="MacAvatarSize">24</x:Double>
+    <x:Double x:Key="MacCircleButtonSize">36</x:Double>
+    <x:Double x:Key="MacSendButtonSize">28</x:Double>
+    <Thickness x:Key="MacBubblePadding">14,9,14,9</Thickness>
+    <Thickness x:Key="MacComposerPadding">14,10,14,10</Thickness>
+
+    <!-- Icons: Phosphor (MIT) stands in for SF Symbols. Drawn on a 256 x 256 grid. -->
+    <x:String x:Key="MacIconHash">M224,84 L180.2,84 L187.81,42.15 C189,35.63 184.67,29.38 178.15,28.19 C171.63,27 165.38,31.33 164.19,37.85 L155.8,84 L116.2,84 L123.81,42.15 C125,35.63 120.67,29.38 114.15,28.19 C107.63,27 101.38,31.33 100.19,37.85 L91.8,84 L48,84 C41.37,84 36,89.37 36,96 C36,102.63 41.37,108 48,108 L87.44,108 L80.17,148 L32,148 C25.37,148 20,153.37 20,160 C20,166.63 25.37,172 32,172 L75.8,172 L68.19,213.85 C67.61,216.99 68.3,220.23 70.11,222.86 C71.92,225.48 74.71,227.28 77.85,227.85 C78.56,227.97 79.28,228.02 80,228 C85.8,228 90.77,223.85 91.8,218.14 L100.2,172 L139.8,172 L132.19,213.85 C131.61,216.99 132.3,220.23 134.11,222.86 C135.92,225.48 138.71,227.28 141.85,227.85 C142.56,227.98 143.29,228.05 144.01,228.05 C149.81,228.05 154.78,223.9 155.81,218.19 L164.2,172 L208,172 C214.63,172 220,166.63 220,160 C220,153.37 214.63,148 208,148 L168.56,148 L175.83,108 L224,108 C230.63,108 236,102.63 236,96 C236,89.37 230.63,84 224,84 Z M144.17,148 L104.56,148 L111.83,108 L151.44,108 L144.17,148 Z</x:String>
+    <x:String x:Key="MacIconChevronRight">M184.49,136.49 L104.49,216.49 C99.8,221.18 92.18,221.18 87.49,216.49 C82.8,211.8 82.8,204.18 87.49,199.49 L159,128 L87.51,56.49 C82.82,51.8 82.82,44.18 87.51,39.49 C92.2,34.8 99.82,34.8 104.51,39.49 L184.51,119.49 C186.77,121.74 188.03,124.8 188.03,127.99 C188.03,131.18 186.75,134.24 184.49,136.49 Z</x:String>
+    <x:String x:Key="MacIconPlus">M228,128 C228,134.63 222.63,140 216,140 L140,140 L140,216 C140,222.63 134.63,228 128,228 C121.37,228 116,222.63 116,216 L116,140 L40,140 C33.37,140 28,134.63 28,128 C28,121.37 33.37,116 40,116 L116,116 L116,40 C116,33.37 121.37,28 128,28 C134.63,28 140,33.37 140,40 L140,116 L216,116 C222.63,116 228,121.37 228,128 Z</x:String>
+    <x:String x:Key="MacIconArrowUp">M208.49,120.49 C206.24,122.75 203.18,124.02 199.99,124.02 C196.8,124.02 193.74,122.75 191.49,120.49 L140,69 L140,216 C140,222.63 134.63,228 128,228 C121.37,228 116,222.63 116,216 L116,69 L64.49,120.49 C59.8,125.18 52.18,125.18 47.49,120.49 C42.8,115.8 42.8,108.18 47.49,103.49 L119.49,31.49 C121.74,29.23 124.8,27.96 127.99,27.96 C131.18,27.96 134.24,29.23 136.49,31.49 L208.49,103.49 C210.75,105.74 212.02,108.8 212.02,111.99 C212.02,115.18 210.75,118.24 208.49,120.49 Z</x:String>
+    <x:String x:Key="MacIconPerson">M230.93,220 C229.5,222.48 226.86,224 224,224 L32,224 C29.14,224 26.51,222.47 25.08,220 C23.65,217.52 23.65,214.47 25.08,212 C40.31,185.67 63.78,166.79 91.17,157.84 C63.32,141.26 49.98,108.12 58.58,76.87 C67.18,45.63 95.59,23.97 128,23.97 C160.41,23.97 188.82,45.63 197.42,76.87 C206.02,108.12 192.68,141.26 164.83,157.84 C192.22,166.79 215.69,185.67 230.92,212 C232.35,214.47 232.36,217.52 230.93,220 Z</x:String>
+    <x:String x:Key="MacIconSun">M120,40 L120,16 C120,11.58 123.58,8 128,8 C132.42,8 136,11.58 136,16 L136,40 C136,44.42 132.42,48 128,48 C123.58,48 120,44.42 120,40 Z M128,64 C92.65,64 64,92.65 64,128 C64,163.35 92.65,192 128,192 C163.35,192 192,163.35 192,128 C191.96,92.67 163.33,64.04 128,64 Z M58.34,69.66 C61.47,72.79 66.53,72.79 69.66,69.66 C72.79,66.53 72.79,61.47 69.66,58.34 L53.66,42.34 C50.53,39.21 45.47,39.21 42.34,42.34 C39.21,45.47 39.21,50.53 42.34,53.66 L58.34,69.66 Z M58.34,186.34 L42.34,202.34 C39.21,205.47 39.21,210.53 42.34,213.66 C45.47,216.79 50.53,216.79 53.66,213.66 L69.66,197.66 C72.79,194.53 72.79,189.47 69.66,186.34 C66.53,183.21 61.47,183.21 58.34,186.34 Z M192,72 C194.12,72 196.16,71.16 197.66,69.66 L213.66,53.66 C216.79,50.53 216.79,45.47 213.66,42.34 C210.53,39.21 205.47,39.21 202.34,42.34 L186.34,58.34 C184.05,60.63 183.36,64.07 184.6,67.06 C185.84,70.05 188.76,72 192,72 Z M197.66,186.34 C194.53,183.21 189.47,183.21 186.34,186.34 C183.21,189.47 183.21,194.53 186.34,197.66 L202.34,213.66 C205.47,216.79 210.53,216.79 213.66,213.66 C216.79,210.53 216.79,205.47 213.66,202.34 L197.66,186.34 Z M48,128 C48,123.58 44.42,120 40,120 L16,120 C11.58,120 8,123.58 8,128 C8,132.42 11.58,136 16,136 L40,136 C44.42,136 48,132.42 48,128 Z M128,208 C123.58,208 120,211.58 120,216 L120,240 C120,244.42 123.58,248 128,248 C132.42,248 136,244.42 136,240 L136,216 C136,211.58 132.42,208 128,208 Z M240,120 L216,120 C211.58,120 208,123.58 208,128 C208,132.42 211.58,136 216,136 L240,136 C244.42,136 248,132.42 248,128 C248,123.58 244.42,120 240,120 Z</x:String>
+    <x:String x:Key="MacIconMoon">M235.54,150.21 C229.08,171.3 216.13,189.81 198.54,203.12 C167.04,226.83 124.84,230.69 89.56,213.08 C54.28,195.47 31.99,159.43 32,120 C31.93,97.44 39.27,75.47 52.88,57.48 C66.19,39.89 84.7,26.94 105.79,20.48 C108.62,19.61 111.71,20.37 113.8,22.47 C115.9,24.56 116.66,27.65 115.79,30.48 C106.39,61.56 114.86,95.29 137.82,118.25 C160.78,141.21 194.51,149.68 225.59,140.28 C228.42,139.41 231.51,140.17 233.6,142.27 C235.7,144.36 236.46,147.45 235.59,150.28 L235.54,150.21 Z</x:String>
+    <x:String x:Key="MacIconImage">M216,40 L40,40 C31.16,40 24,47.16 24,56 L24,200 C24,208.84 31.16,216 40,216 L216,216 C224.84,216 232,208.84 232,200 L232,56 C232,47.16 224.84,40 216,40 Z M216,56 L216,158.75 L189.93,132.69 C183.68,126.44 173.55,126.44 167.3,132.69 L147.3,152.69 L103.3,108.69 C97.05,102.45 86.93,102.45 80.68,108.69 L40,149.37 L40,56 L216,56 Z M40,172 L92,120 L172,200 L40,200 L40,172 Z M216,200 L194.63,200 L158.63,164 L178.63,144 L216,181.38 L216,200 Z M144,100 C144,93.37 149.37,88 156,88 C162.63,88 168,93.37 168,100 C168,106.63 162.63,112 156,112 C149.37,112 144,106.63 144,100 Z</x:String>
+    <x:String x:Key="MacIconFile">M213.66,82.34 L157.66,26.34 C156.16,24.84 154.12,24 152,24 L56,24 C47.16,24 40,31.16 40,40 L40,216 C40,224.84 47.16,232 56,232 L200,232 C208.84,232 216,224.84 216,216 L216,88 C216,85.88 215.16,83.84 213.66,82.34 Z M160,51.31 L188.69,80 L160,80 L160,51.31 Z M200,216 L56,216 L56,40 L144,40 L144,88 C144,92.42 147.58,96 152,96 L200,96 L200,216 Z</x:String>
+    <x:String x:Key="MacIconScreen">M208,40 L48,40 C34.75,40 24,50.75 24,64 L24,176 C24,189.25 34.75,200 48,200 L208,200 C221.25,200 232,189.25 232,176 L232,64 C232,50.75 221.25,40 208,40 Z M216,176 C216,180.42 212.42,184 208,184 L48,184 C43.58,184 40,180.42 40,176 L40,64 C40,59.58 43.58,56 48,56 L208,56 C212.42,56 216,59.58 216,64 L216,176 Z M168,224 C168,228.42 164.42,232 160,232 L96,232 C91.58,232 88,228.42 88,224 C88,219.58 91.58,216 96,216 L160,216 C164.42,216 168,219.58 168,224 Z M157.66,106.34 C160.79,109.47 160.79,114.53 157.66,117.66 C154.53,120.79 149.47,120.79 146.34,117.66 L136,107.31 L136,152 C136,156.42 132.42,160 128,160 C123.58,160 120,156.42 120,152 L120,107.31 L109.66,117.66 C106.53,120.79 101.47,120.79 98.34,117.66 C95.21,114.53 95.21,109.47 98.34,106.34 L122.34,82.34 C123.84,80.84 125.88,79.99 128,79.99 C130.12,79.99 132.16,80.84 133.66,82.34 L157.66,106.34 Z</x:String>
+
+    <!-- Text styles -->
+    <Style x:Key="MacBodyTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource MacFontFamily}" />
+        <Setter Property="FontSize" Value="{StaticResource MacBodyFontSize}" />
+        <Setter Property="CharacterSpacing" Value="{StaticResource MacCharacterSpacing}" />
+        <Setter Property="Foreground" Value="{ThemeResource MacLabelBrush}" />
+    </Style>
+    <Style x:Key="MacCaptionTextStyle" TargetType="TextBlock" BasedOn="{StaticResource MacBodyTextStyle}">
+        <Setter Property="FontSize" Value="{StaticResource MacCaptionFontSize}" />
+        <Setter Property="Foreground" Value="{ThemeResource MacSecondaryLabelBrush}" />
+    </Style>
+
+    <!-- A button with no chrome of its own; the content draws the surface. -->
+    <Style x:Key="MacPlainButtonStyle" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="FocusVisualMargin" Value="-2" />
+        <Setter Property="Foreground" Value="{ThemeResource MacLabelBrush}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="Content.Opacity" Value="0.82" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="Content.Opacity" Value="0.6" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="Content.Opacity" Value="0.35" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <ContentPresenter x:Name="Content"
+                                          Content="{TemplateBinding Content}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ListView container without Fluent selection chrome; MacSidebarRow draws the states. -->
+    <Style x:Key="MacSidebarItemStyle" TargetType="ListViewItem">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="IsTabStop" Value="True" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListViewItem">
+                    <Grid Background="Transparent" CornerRadius="12">
+                        <ContentPresenter HorizontalContentAlignment="Stretch"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

@@ -1,0 +1,38 @@
+name: Windows macOS controls sample
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "clients/windows/src/Mumbo.Windows/MacControls/**"
+      - ".github/workflows/windows-mac-gallery.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  gallery:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+      - name: Publish the gallery build
+        run: dotnet publish clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj -c Release -r win-x64 -p:Platform=x64 -p:MacGallery=true --self-contained true -o gallery
+      - name: Photograph the real window
+        shell: pwsh
+        run: ./scripts/capture-windows-mac-gallery.ps1 -Exe ./gallery/Mumbo.Windows.exe -Out ./shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mac-gallery-screenshots
+          path: shots
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-gallery-app
+          path: gallery
+          retention-days: 14

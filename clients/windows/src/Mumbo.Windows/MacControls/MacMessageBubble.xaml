@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.MacControls.MacMessageBubble"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:mac="using:Mumbo.Windows.MacControls"
+    IsTabStop="False">
+    <StackPanel x:Name="Root">
+        <!-- Sender pill -->
+        <Grid x:Name="Header" Height="{StaticResource MacPillHeight}" Margin="-7,0,0,6" HorizontalAlignment="Left" Visibility="Collapsed">
+            <mac:MacSurface Radius="{StaticResource MacPillRadius}"
+                            Fill="{ThemeResource MacPillFillBrush}"
+                            Stroke="{ThemeResource MacPillStrokeBrush}" />
+            <StackPanel Orientation="Horizontal" Spacing="7" Margin="3,0,12,0">
+                <Grid Width="{StaticResource MacAvatarSize}" Height="{StaticResource MacAvatarSize}" VerticalAlignment="Center">
+                    <Ellipse Fill="{ThemeResource MacAvatarBrush}" />
+                    <TextBlock x:Name="InitialText"
+                               Style="{StaticResource MacBodyTextStyle}"
+                               FontSize="{StaticResource MacCalloutFontSize}"
+                               FontWeight="Bold"
+                               Foreground="{ThemeResource MacAvatarLabelBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               AutomationProperties.AccessibilityView="Raw" />
+                </Grid>
+                <TextBlock x:Name="SenderText"
+                           Style="{StaticResource MacBodyTextStyle}"
+                           FontSize="{StaticResource MacCalloutFontSize}"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center" />
+                <TextBlock x:Name="TimeTextBlock"
+                           Style="{StaticResource MacCaptionTextStyle}"
+                           Foreground="{ThemeResource MacTertiaryLabelBrush}"
+                           Typography.NumeralAlignment="Tabular"
+                           VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Bubble -->
+        <Grid x:Name="BubbleRoot">
+            <mac:MacSurface x:Name="IncomingSurface"
+                            Radius="{StaticResource MacBubbleRadius}"
+                            Fill="{ThemeResource MacIncomingFillBrush}"
+                            Stroke="{ThemeResource MacIncomingStrokeBrush}" />
+            <mac:MacSurface x:Name="OutgoingSurface"
+                            Radius="{StaticResource MacBubbleRadius}"
+                            Fill="{ThemeResource MacOutgoingFillBrush}"
+                            Stroke="{ThemeResource MacOutgoingStrokeBrush}"
+                            StrokeWidth="0.75"
+                            Glow="{ThemeResource MacOutgoingGlowBrush}"
+                            Visibility="Collapsed" />
+            <TextBlock x:Name="IncomingText"
+                       Style="{StaticResource MacBodyTextStyle}"
+                       Foreground="{ThemeResource MacIncomingLabelBrush}"
+                       Margin="{StaticResource MacBubblePadding}"
+                       LineHeight="{StaticResource MacBodyLineHeight}"
+                       LineStackingStrategy="BlockLineHeight"
+                       TextWrapping="Wrap"
+                       IsTextSelectionEnabled="True" />
+            <TextBlock x:Name="OutgoingText"
+                       Style="{StaticResource MacBodyTextStyle}"
+                       Foreground="{ThemeResource MacOutgoingLabelBrush}"
+                       Margin="{StaticResource MacBubblePadding}"
+                       LineHeight="{StaticResource MacBodyLineHeight}"
+                       LineStackingStrategy="BlockLineHeight"
+                       TextWrapping="Wrap"
+                       IsTextSelectionEnabled="True"
+                       Visibility="Collapsed" />
+        </Grid>
+
+        <TextBlock x:Name="StatusTextBlock"
+                   Style="{StaticResource MacCaptionTextStyle}"
+                   Margin="0,5,0,0"
+                   HorizontalAlignment="Right"
+                   Visibility="Collapsed" />
+    </StackPanel>
+</UserControl>

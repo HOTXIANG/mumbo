@@ -33,6 +33,19 @@
     <Compile Include="../../tests/VisualReview.cs" />
   </ItemGroup>
 
+  <!-- Sample macOS-style controls (#860). Off by default: not compiled or packaged unless -p:MacGallery=true. -->
+  <PropertyGroup Condition="'$(MacGallery)' == 'true'">
+    <DefineConstants>$(DefineConstants);MAC_GALLERY</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MacGallery)' != 'true'">
+    <DefaultItemExcludes>$(DefaultItemExcludes);MacControls\**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MacGallery)' == 'true'">
+    <Content Include="MacControls\**\*.ttf;MacControls\**\*LICENSE.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>

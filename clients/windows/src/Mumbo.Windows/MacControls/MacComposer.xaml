@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.MacControls.MacComposer"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:mac="using:Mumbo.Windows.MacControls"
+    IsTabStop="False">
+    <Grid Padding="{StaticResource MacComposerPadding}" ColumnSpacing="8">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Button x:Name="PlusButton"
+                Style="{StaticResource MacPlainButtonStyle}"
+                Width="{StaticResource MacCircleButtonSize}"
+                Height="{StaticResource MacCircleButtonSize}"
+                CornerRadius="18"
+                VerticalAlignment="Bottom"
+                AutomationProperties.Name="Add">
+            <Grid Width="{StaticResource MacCircleButtonSize}" Height="{StaticResource MacCircleButtonSize}">
+                <mac:MacSurface x:Name="PlusSurface"
+                                Radius="18"
+                                Stroke="{ThemeResource MacFieldStrokeBrush}" />
+                <mac:MacIcon Data="{StaticResource MacIconPlus}"
+                             Width="17"
+                             Height="17"
+                             Foreground="{ThemeResource MacLabelBrush}"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center" />
+            </Grid>
+        </Button>
+
+        <Grid x:Name="Field" Grid.Column="1" MinHeight="{StaticResource MacCircleButtonSize}" VerticalAlignment="Bottom" Background="Transparent">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <mac:MacSurface x:Name="FieldSurface"
+                            Grid.ColumnSpan="2"
+                            Radius="{StaticResource MacFieldRadius}"
+                            Stroke="{ThemeResource MacFieldStrokeBrush}" />
+            <mac:MacSurface x:Name="FocusRing"
+                            Grid.ColumnSpan="2"
+                            Radius="{StaticResource MacFieldRadius}"
+                            Stroke="{ThemeResource MacFocusStrokeBrush}"
+                            StrokeWidth="1.5"
+                            Visibility="Collapsed" />
+
+            <!-- Native TextBox: input methods, spell check, undo and screen readers come from Windows. -->
+            <TextBox x:Name="Input"
+                     Margin="14,9,8,9"
+                     Padding="0"
+                     MinHeight="0"
+                     MaxHeight="90"
+                     BorderThickness="0"
+                     AcceptsReturn="True"
+                     TextWrapping="Wrap"
+                     VerticalAlignment="Center"
+                     UseSystemFocusVisuals="False"
+                     FontFamily="{StaticResource MacFontFamily}"
+                     FontSize="{StaticResource MacBodyFontSize}"
+                     CharacterSpacing="{StaticResource MacCharacterSpacing}"
+                     Foreground="{ThemeResource MacLabelBrush}"
+                     PlaceholderForeground="{ThemeResource MacTertiaryLabelBrush}"
+                     SelectionHighlightColor="{ThemeResource MacAccentBrush}"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     GotFocus="Input_FocusChanged"
+                     LostFocus="Input_FocusChanged"
+                     TextChanged="Input_TextChanged"
+                     PreviewKeyDown="Input_PreviewKeyDown"
+                     TextCompositionStarted="Input_TextCompositionStarted"
+                     TextCompositionEnded="Input_TextCompositionEnded">
+                <TextBox.Resources>
+                    <ResourceDictionary>
+                        <ResourceDictionary.ThemeDictionaries>
+                            <ResourceDictionary x:Key="Light">
+                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#5C000000" />
+                                <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#5C000000" />
+                                <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                            </ResourceDictionary>
+                            <ResourceDictionary x:Key="Dark">
+                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#5CFFFFFF" />
+                                <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#5CFFFFFF" />
+                                <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                            </ResourceDictionary>
+                        </ResourceDictionary.ThemeDictionaries>
+                    </ResourceDictionary>
+                </TextBox.Resources>
+            </TextBox>
+
+            <Button x:Name="SendButton"
+                    Grid.Column="1"
+                    Style="{StaticResource MacPlainButtonStyle}"
+                    Width="{StaticResource MacSendButtonSize}"
+                    Height="{StaticResource MacSendButtonSize}"
+                    Margin="0,4,4,4"
+                    CornerRadius="14"
+                    VerticalAlignment="Bottom"
+                    Click="SendButton_Click"
+                    Visibility="Collapsed"
+                    AutomationProperties.Name="Send message">
+                <Grid Width="{StaticResource MacSendButtonSize}" Height="{StaticResource MacSendButtonSize}">
+                    <mac:MacSurface Radius="14"
+                                    Fill="{ThemeResource MacOutgoingFillBrush}"
+                                    Stroke="{ThemeResource MacOutgoingStrokeBrush}"
+                                    StrokeWidth="0.75" />
+                    <mac:MacIcon Data="{StaticResource MacIconArrowUp}"
+                                 Width="15"
+                                 Height="15"
+                                 Foreground="{ThemeResource MacOutgoingLabelBrush}"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center" />
+                </Grid>
+            </Button>
+        </Grid>
+    </Grid>
+</UserControl>
