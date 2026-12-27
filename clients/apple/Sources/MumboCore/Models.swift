@@ -297,6 +297,23 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         return .open
     }
 
+    /// Whether the caller is allowed to enter this channel based on evaluated ACL permissions.
+    public var isEnterable: Bool {
+        lockState != .restricted
+    }
+
+    /// Pure sidebar display classification derived from ACL `lockState` and whether the node has children.
+    public func presentationKind(hasChildren: Bool) -> MumboChannelPresentationKind {
+        switch lockState {
+        case .restricted:
+            return hasChildren ? .categoryFolder : .restrictedChannel
+        case .passwordProtected:
+            return .passwordChannel
+        case .open:
+            return .channel
+        }
+    }
+
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
     }
@@ -4344,6 +4361,16 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
         self.children = children
     }
 
+    /// Pure sidebar display classification derived from `channel.lockState` and child presence.
+    public var presentationKind: MumboChannelPresentationKind {
+        channel.presentationKind(hasChildren: !children.isEmpty)
+    }
+
+    /// Whether the caller can enter this node directly.
+    public var isEnterable: Bool {
+        channel.isEnterable
+    }
+
     /// Builds a deterministic hierarchical tree sorted by `(position, lower(name), id)`.
     /// Channels whose `parentID` is nil or missing from `channels` become top-level roots.
     /// Cyclic parent graphs (including self-parenting) are not dropped: after building normal
@@ -4548,6 +4575,52 @@ public enum MumboChannelLockState: String, Equatable, Sendable {
         case .passwordProtected:
             return "Password required"
         case .restricted:
+            return "Restricted channel"
+        }
+    }
+}
+
+/// Pure sidebar display and interaction classification derived from ACL state and tree structure.
+/// No separate server-side category/folder entity is required.
+public enum MumboChannelPresentationKind: String, Equatable, Sendable {
+    /// Enterable channel without a password (`lockState == .open`).
+    case channel
+    /// Enterable channel requiring a password (`lockState == .passwordProtected`).
+    case passwordChannel
+    /// Non-enterable parent node (`lockState == .restricted` && has children), styled as a category/folder.
+    case categoryFolder
+    /// Non-enterable leaf node (`lockState == .restricted` && no children), styled as restricted.
+    case restrictedChannel
+
+    /// Whether the caller is permitted to join this node.
+    public var isEnterable: Bool {
+        switch self {
+        case .channel, .passwordChannel:
+            return true
+        case .categoryFolder, .restrictedChannel:
+            return false
+        }
+    }
+
+    /// Whether this node represents a structural folder/category grouping.
+    public var isCategoryFolder: Bool {
+        self == .categoryFolder
+    }
+
+    /// Whether the context menu should expose `Join Channel` / `Rejoin Channel`.
+    public var showsJoinAction: Bool {
+        isEnterable
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .channel:
+            return "Channel"
+        case .passwordChannel:
+            return "Password-protected channel"
+        case .categoryFolder:
+            return "Category folder"
+        case .restrictedChannel:
             return "Restricted channel"
         }
     }
