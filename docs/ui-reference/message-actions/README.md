@@ -12,7 +12,7 @@
 
 ## 1. Light & Dark Synthetic Reference Screenshots
 
-All screenshots are rendered directly from real `MumboUI` views (`MessagesView`, `MumboComposerActionBannerView`, `MumboReactionPillsView`, `MumboQuickReactionPickerView`, `MumboQuotedReplyHeaderView`, `MumboDeletedMessageBubbleView`) using **100% synthetic data** (`Maya`, `Alex`, `Sam`, `Pat`, `#Studio-Lobby`). Zero real credentials, hostnames, or PII.
+All screenshots are captured directly from real `MumboUI` views (`MessagesView`, `MumboComposerActionBannerView`, `MumboReactionPillsView`, `MumboQuickReactionPickerView`, `MumboQuotedReplyHeaderView`, `MumboDeletedMessageBubbleView`) on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_MESSAGE_ACTIONS_SCREENSHOTS=1`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1280 × 1040` and `1040 × 1000` px) with **100% synthetic data** (`Maya`, `Alex`, `Sam`, `Pat`, `#Studio-Lobby`). Zero real credentials, hostnames, or PII.
 
 | View / State | Light Mode | Dark Mode | Logical Size (pt) / PNG Scale |
 | --- | :---: | :---: | :---: |
