@@ -1622,7 +1622,7 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(10, 132, 255, 0.28);
 }
 .mumbo-dm-unread-badge {
-    background-color: #1d4ed8;
+    background-color: #d70015;
     color: #ffffff;
     border-radius: 999px;
     min-width: 18px;
@@ -1631,6 +1631,9 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
+}
+.mumbo-dm-unread-badge-single {
+    padding: 0;
 }
 .mumbo-dm-online-dot {
     min-width: 8px;
@@ -13731,6 +13734,15 @@ fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     if !snapshot.dm_section_expanded && total_unread > 0 {
         if let Some(text) = format_unread_badge(total_unread) {
             ctx.widgets.dm_header_unread_badge.set_text(&text);
+            if total_unread < 10 {
+                ctx.widgets
+                    .dm_header_unread_badge
+                    .add_css_class("mumbo-dm-unread-badge-single");
+            } else {
+                ctx.widgets
+                    .dm_header_unread_badge
+                    .remove_css_class("mumbo-dm-unread-badge-single");
+            }
             ctx.widgets.dm_header_unread_badge.update_property(&[
                 gtk::accessible::Property::Label(&dm_unread_a11y_label(total_unread, locale)),
             ]);
@@ -13856,6 +13868,9 @@ fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             if let Some(badge_text) = format_unread_badge(unread) {
                 let badge = gtk::Label::new(Some(&badge_text));
                 badge.add_css_class("mumbo-dm-unread-badge");
+                if unread < 10 {
+                    badge.add_css_class("mumbo-dm-unread-badge-single");
+                }
                 badge.set_size_request(DM_BADGE_MIN_WIDTH, DM_BADGE_HEIGHT);
                 badge.set_valign(gtk::Align::Center);
                 bottom.append(&badge);

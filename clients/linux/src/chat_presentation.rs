@@ -3613,10 +3613,67 @@ mod tests {
         // WCAG AA verification for mention/DM benchmark colors.
         use crate::read_receipts::wcag_contrast_ratio_hex;
         assert!(wcag_contrast_ratio_hex("#FFFFFF", "#B45309").unwrap() >= 4.5);
-        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#1D4ED8").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#D70015").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#92400E", "#FEF3C7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#1D4ED8", "#DDEAF7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#93C5FD", "#1F354D").unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn dm_unread_badge_css_uses_accessible_apple_red_and_single_digit_circle() {
+        let views_src = include_str!("views.rs");
+        let start = views_src
+            .find(".mumbo-dm-unread-badge {")
+            .expect(".mumbo-dm-unread-badge CSS rule must exist in views.rs");
+        let rest = &views_src[start..];
+        let end = rest
+            .find('}')
+            .expect(".mumbo-dm-unread-badge CSS rule must be closed");
+        let rule = &rest[..=end];
+        assert!(
+            rule.contains("background-color: #d70015;"),
+            "expected accessible Apple red #d70015 in DM unread badge rule, got:\n{rule}"
+        );
+        assert!(
+            !rule.to_ascii_lowercase().contains("#1d4ed8"),
+            "DM unread badge rule must not contain #1d4ed8, got:\n{rule}"
+        );
+        assert!(rule.contains("color: #ffffff;"));
+        assert!(rule.contains("border-radius: 999px;"));
+        assert!(rule.contains("min-width: 18px;"));
+        assert!(rule.contains("min-height: 18px;"));
+        assert!(rule.contains("padding: 0 5px;"));
+        assert!(rule.contains("font-size: 10px;"));
+        assert!(rule.contains("font-weight: 700;"));
+        assert!(rule.contains("font-variant-numeric: tabular-nums;"));
+
+        let single_start = views_src
+            .find(".mumbo-dm-unread-badge-single {")
+            .expect(".mumbo-dm-unread-badge-single CSS rule must exist in views.rs");
+        let single_rest = &views_src[single_start..];
+        let single_end = single_rest
+            .find('}')
+            .expect(".mumbo-dm-unread-badge-single CSS rule must be closed");
+        let single_rule = &single_rest[..=single_end];
+        assert!(
+            single_rule.contains("padding: 0;"),
+            "expected padding: 0; in single-digit modifier rule, got:\n{single_rule}"
+        );
+        assert!(
+            single_start > start,
+            ".mumbo-dm-unread-badge-single must follow .mumbo-dm-unread-badge for CSS cascade"
+        );
+        assert!(
+            views_src
+                .matches("add_css_class(\"mumbo-dm-unread-badge-single\")")
+                .count()
+                >= 2,
+            "expected both dm_header_unread_badge and DM row badges to toggle single-digit modifier"
+        );
+        assert!(
+            views_src.contains("remove_css_class(\"mumbo-dm-unread-badge-single\")"),
+            "expected reused dm_header_unread_badge to remove single-digit modifier for >= 10"
+        );
     }
 
     #[test]
