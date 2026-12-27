@@ -41,7 +41,7 @@ public sealed partial class WelcomeView : UserControl
 {
     // Apple HIG semantic palette (Dark / Light)
     private static readonly SolidColorBrush GreenDark = new(Color.FromArgb(0xFF, 0x30, 0xD1, 0x58));
-    private static readonly SolidColorBrush GreenLight = new(Color.FromArgb(0xFF, 0x34, 0xC7, 0x59));
+    private static readonly SolidColorBrush GreenLight = new(Color.FromArgb(0xFF, 0x13, 0xBA, 0x39));
     private static readonly SolidColorBrush YellowDark = new(Color.FromArgb(0xFF, 0xFF, 0xD6, 0x0A));
     private static readonly SolidColorBrush YellowLight = new(Color.FromArgb(0xFF, 0xFF, 0xCC, 0x00));
     private static readonly SolidColorBrush RedDark = new(Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A));
@@ -52,7 +52,7 @@ public sealed partial class WelcomeView : UserControl
 
     // Glass surface tokens (Dark / Light)
     private static readonly SolidColorBrush DarkGlassBg = new(Color.FromArgb(0xB3, 0x1E, 0x1E, 0x22));
-    private static readonly SolidColorBrush DarkClearGlassBg = new(Color.FromArgb(0x99, 0x1E, 0x1E, 0x22));
+    private static readonly SolidColorBrush DarkCardBg = new(Color.FromArgb(0xFF, 0x3A, 0x3A, 0x3A));
     private static readonly SolidColorBrush DarkSubtleBg = new(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush DarkGlassBorder = new(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush LightGlassBg = new(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
@@ -60,19 +60,22 @@ public sealed partial class WelcomeView : UserControl
     private static readonly SolidColorBrush LightRowBg = new(Color.FromArgb(0xFF, 0xE5, 0xE5, 0xEA));
     private static readonly SolidColorBrush LightGlassBorder = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
 
-    // White on this blue measures 5.2:1.
-    private static readonly SolidColorBrush SelectedNavBrush = new(Color.FromArgb(0xFF, 0x0A, 0x66, 0xD6));
-    private static readonly SolidColorBrush NavIconBrush = new(Color.FromArgb(0xFF, 0x13, 0x8B, 0xFF));
-    private static readonly SolidColorBrush WhiteBrush = new(Microsoft.UI.Colors.White);
+    // Sidebar, detail and card surfaces of the macOS welcome window.
+    private static readonly SolidColorBrush LightSidebarBg = new(Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEC));
+    private static readonly SolidColorBrush DarkSidebarBg = new(Color.FromArgb(0xFF, 0x26, 0x26, 0x28));
+    private static readonly SolidColorBrush LightDetailBg = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush DarkDetailBg = new(Color.FromArgb(0xFF, 0x1E, 0x1E, 0x1E));
+    private static readonly SolidColorBrush LightCardBg = new(Color.FromArgb(0xFF, 0xFD, 0xFD, 0xFD));
+    private static readonly SolidColorBrush LightSelectedNavBg = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
+    private static readonly SolidColorBrush DarkSelectedNavBg = new(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush TransparentBrush = new(Microsoft.UI.Colors.Transparent);
-
-    private static readonly FontFamily MonoFontFamily = new("Cascadia Mono, Consolas, Courier New");
 
     private readonly List<WelcomeServerItem> _favourites = [];
     private readonly List<WelcomeServerItem> _recents = [];
     private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _pingVisuals = new(StringComparer.Ordinal);
     private bool _sectionSeeded;
     private bool _isBusy;
+    private bool _sidebarHidden;
 
     public WelcomeView()
     {
@@ -264,11 +267,21 @@ public sealed partial class WelcomeView : UserControl
 
     private void ApplyResponsiveLayout(double availableWidth)
     {
-        bool wide = availableWidth >= 660;
+        bool roomForSidebar = availableWidth >= 660;
+        bool wide = roomForSidebar && !_sidebarHidden;
         NavigationColumn.Width = new GridLength(wide ? Math.Clamp(availableWidth * 0.24, 220, 260) : 0);
         NavigationPane.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
         CompactNavigation.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
-        DetailPanel.Padding = wide ? new Thickness(28, 24, 28, 24) : new Thickness(12);
+        ShowSidebarButton.Visibility = roomForSidebar && _sidebarHidden ? Visibility.Visible : Visibility.Collapsed;
+        DetailToolbar.Height = roomForSidebar ? 52 : double.NaN;
+        DetailPanel.Padding = roomForSidebar ? new Thickness(28, 8, 28, 24) : new Thickness(12, 0, 12, 12);
+    }
+
+    private void OnToggleSidebarClicked(object sender, RoutedEventArgs e)
+    {
+        _sidebarHidden = !_sidebarHidden;
+        ApplyResponsiveLayout(ActualWidth);
+        (_sidebarHidden ? ShowSidebarButton : HideSidebarButton).Focus(FocusState.Programmatic);
     }
 
     private void Navigate(object sender, RoutedEventArgs args)
@@ -311,37 +324,27 @@ public sealed partial class WelcomeView : UserControl
 
         ApplyNavigationSelection();
 
-        RefreshPingButton.Visibility = AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        FavouriteActions.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         RebuildRecentCards();
         DetailScroll.ChangeView(null, 0, null, true);
     }
 
-    /// <summary>The selected section is a solid accent row with white content, like a focused macOS sidebar.</summary>
+    /// <summary>The selected section is a neutral grey row that keeps its blue icon, like the macOS sidebar.</summary>
     private void ApplyNavigationSelection()
     {
+        bool isLight = ActualTheme == ElementTheme.Light;
         Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
         for (int i = 0; i < buttons.Length; i++)
         {
             bool selected = i == CompactNavigation.SelectedIndex;
-            buttons[i].Background = selected ? SelectedNavBrush : TransparentBrush;
+            buttons[i].Background = selected ? (isLight ? LightSelectedNavBg : DarkSelectedNavBg) : TransparentBrush;
             foreach (UIElement child in ((Grid)buttons[i].Content).Children)
             {
-                switch (child)
+                if (child is IconElement icon)
                 {
-                    case FontIcon icon:
-                        icon.Foreground = selected ? WhiteBrush : NavIconBrush;
-                        break;
-                    case TextBlock label when selected:
-                        label.Foreground = WhiteBrush;
-                        break;
-                    case TextBlock label:
-                        label.ClearValue(TextBlock.ForegroundProperty);
-                        break;
-                    case Border { Child: TextBlock count }:
-                        count.Foreground = selected ? WhiteBrush : SystemGray;
-                        break;
+                    icon.Foreground = isLight ? BlueLight : BlueDark;
                 }
             }
         }
@@ -358,6 +361,10 @@ public sealed partial class WelcomeView : UserControl
     {
         bool isLight = ActualTheme == ElementTheme.Light;
 
+        NavigationPane.Background = isLight ? LightSidebarBg : DarkSidebarBg;
+        DetailArea.Background = isLight ? LightDetailBg : DarkDetailBg;
+        ApplyNavigationSelection();
+
         QuickConnectCard.Background = isLight ? LightGlassBg : DarkGlassBg;
         QuickConnectCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
         QuickConnectButton.Background = isLight ? BlueLight : BlueDark;
@@ -369,10 +376,14 @@ public sealed partial class WelcomeView : UserControl
 
         RecentPanel.Background = isLight ? LightGlassBg : DarkGlassBg;
         RecentPanel.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        AddFavouriteButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        AddFavouriteButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        RefreshPingButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        RefreshPingButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        FavouriteActions.Background = isLight ? LightCardBg : DarkSubtleBg;
+        FavouriteActions.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        foreach (Button toggle in new[] { HideSidebarButton, ShowSidebarButton })
+        {
+            toggle.Background = isLight ? LightSubtleBg : DarkSubtleBg;
+            toggle.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        }
+
         VadRecommendedText.Foreground = new SolidColorBrush(isLight
             ? Color.FromArgb(0xFF, 0x4B, 0x49, 0xC8)
             : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
@@ -428,7 +439,7 @@ public sealed partial class WelcomeView : UserControl
         }
     }
 
-    private Button BuildServerCard(WelcomeServerItem item, bool isRecent)
+    private FrameworkElement BuildServerCard(WelcomeServerItem item, bool isRecent)
     {
         bool isLight = ActualTheme == ElementTheme.Light;
         ServerBookmark bookmark = item.Bookmark;
@@ -477,7 +488,6 @@ public sealed partial class WelcomeView : UserControl
             {
                 FontSize = 12,
                 FontWeight = FontWeights.Medium,
-                FontFamily = MonoFontFamily,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             Grid.SetColumn(latency, 2);
@@ -502,20 +512,39 @@ public sealed partial class WelcomeView : UserControl
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            CornerRadius = new CornerRadius(isRecent ? 12 : 16),
+            CornerRadius = new CornerRadius(isRecent ? 12 : 15),
             Padding = isRecent ? new Thickness(12, 8, 12, 8) : new Thickness(16, 12, 16, 12),
             Background = isRecent
                 ? (isLight ? LightRowBg : DarkSubtleBg)
-                : (isLight ? LightGlassBg : DarkClearGlassBg),
-            BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder,
-            BorderThickness = new Thickness(isRecent ? 0 : 1),
+                : TransparentBrush,
+            BorderThickness = new Thickness(0),
             ContextFlyout = BuildCardContextFlyout(bookmark, isRecent),
             IsEnabled = !_isBusy,
             Content = row,
         };
         AutomationProperties.SetName(card, $"Connect to {title}");
         card.Click += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
-        return card;
+        if (isRecent)
+        {
+            return card;
+        }
+
+        // The rounded border carries the surface and shadow; the button inside keeps its hover states.
+        var surface = new Border
+        {
+            CornerRadius = new CornerRadius(16),
+            Background = isLight ? LightCardBg : DarkCardBg,
+            BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder,
+            BorderThickness = new Thickness(1),
+            Child = card,
+        };
+        if (isLight)
+        {
+            surface.Shadow = new ThemeShadow();
+            surface.Translation = new System.Numerics.Vector3(0, 0, 12);
+        }
+
+        return surface;
     }
 
     private Grid BuildSavedServerRow(WelcomeServerItem item)
@@ -523,25 +552,25 @@ public sealed partial class WelcomeView : UserControl
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var statusDot = new Ellipse { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(statusDot);
         var name = new TextBlock
         {
             Text = item.Bookmark.Name,
             FontSize = 13,
+            FontWeight = FontWeights.Medium,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        Grid.SetColumn(name, 1);
-        row.Children.Add(name);
         var latency = new TextBlock
         {
             FontSize = 11,
-            Foreground = SystemGray,
-            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.65,
         };
-        Grid.SetColumn(latency, 2);
-        row.Children.Add(latency);
+        var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(name);
+        text.Children.Add(latency);
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
         BindPing(item, statusDot, latency, probing: null);
         return row;
     }
