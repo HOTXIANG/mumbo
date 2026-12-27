@@ -27,6 +27,7 @@ import { FloatingPttButton } from "./FloatingPttButton.tsx";
 import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
+import { UpdatePromptPill } from "./UpdatePromptPill.tsx";
 import {
   buildAllLiquidGlassFilterConfigs,
   detectLiquidGlassCapability,
@@ -588,6 +589,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       )}
 
       {renderToasts()}
+      <UpdatePromptPill
+        update={state.update}
+        inVoice={false}
+        onReload={(confirmedActiveCall) =>
+          void controller.reloadForUpdate({ confirmedActiveCall })
+        }
+        onDismiss={(version) => controller.dismissUpdatePrompt(version)}
+      />
       </>
     );
   }
@@ -1028,6 +1037,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             controller.closePreferences();
             controller.setWorkspacePage("mixer");
           }}
+          onCheckForUpdates={() => void controller.checkForUpdates()}
+          onUpdateChannelChange={(channel) => controller.setUpdateChannel(channel)}
+          onCustomManifestUrlApply={(url) => controller.setCustomUpdateManifestUrl(url)}
+          onAutoCheckForUpdatesChange={(enabled) => controller.setAutoCheckForUpdates(enabled)}
+          onClearDismissedUpdate={() => controller.clearDismissedUpdateVersion()}
+          onReloadForUpdate={(confirmedActiveCall) =>
+            void controller.reloadForUpdate({ confirmedActiveCall })
+          }
           onClose={() => controller.closePreferences()}
         />
       )}
@@ -1115,6 +1132,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       )}
 
       {renderToasts()}
+      <UpdatePromptPill
+        update={state.update}
+        inVoice={inVoice}
+        onReload={(confirmedActiveCall) =>
+          void controller.reloadForUpdate({ confirmedActiveCall })
+        }
+        onDismiss={(version) => controller.dismissUpdatePrompt(version)}
+      />
     </div>
   );
 }

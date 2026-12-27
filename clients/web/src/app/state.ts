@@ -48,13 +48,15 @@ import {
 import type { BubblePosition } from "./imessage.ts";
 import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
 import type { LoopbackStateSnapshot } from "../loopback.ts";
+import { createInitialWebUpdateState, getRuntimeWebVersion } from "../update-checker.ts";
+import type { WebUpdateCheckState } from "../update-checker.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type LatencyTone = "good" | "warn" | "bad" | "unknown";
 export type ToastTone = "info" | "success" | "error";
 export type CompactPane = "channels" | "chat";
 export type WorkspacePage = "channels" | "mixer";
-export type PreferencesTab = "general" | "audio";
+export type PreferencesTab = "general" | "audio" | "about";
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
@@ -393,6 +395,7 @@ export interface WebAppViewState {
   goLiveTab: GoLiveTab;
   ephemeralWhipSession: EphemeralWhipSession | null;
   videoQosByTrackSid: Record<string, VideoQoSSnapshot>;
+  update: WebUpdateCheckState;
   toasts: ToastNotice[];
 }
 
@@ -793,6 +796,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   goLiveTab: "screen_share",
   ephemeralWhipSession: null,
   videoQosByTrackSid: {},
+  update: createInitialWebUpdateState(getRuntimeWebVersion()),
   toasts: [],
 };
 
