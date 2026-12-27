@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,8 +62,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -79,6 +82,7 @@ import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -102,6 +106,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -112,11 +117,15 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -138,12 +147,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.voice.ChannelSwitchStatus
@@ -177,6 +188,278 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private class SplitLayoutRef(var isSplit: Boolean)
+
+/**
+ * ACL-derived lock state matching Apple `MumboChannelLockState`.
+ * Missing permissions (`myPermissions == null`) stay enterable to prevent false lockouts,
+ * and `restricted` (`enter == false`) takes precedence over `hasPassword`.
+ */
+enum class ChannelLockState {
+    OPEN,
+    PASSWORD_PROTECTED,
+    RESTRICTED,
+}
+
+/**
+ * Pure sidebar display and interaction classification derived from ACL permissions and tree shape.
+ * Matches Apple `MumboChannelPresentationKind` (`docs/ui-reference/channel-tree-categories/README.md`).
+ */
+enum class ChannelPresentationKind {
+    /** Enterable channel without a password (`lockState == OPEN`). */
+    CHANNEL,
+
+    /** Enterable channel requiring a password (`lockState == PASSWORD_PROTECTED`). */
+    PASSWORD_CHANNEL,
+
+    /** Non-enterable parent node (`enter == false && hasChildren`), rendered as a category folder. */
+    CATEGORY_FOLDER,
+
+    /** Non-enterable leaf node (`enter == false && !hasChildren`), rendered as restricted. */
+    RESTRICTED_CHANNEL,
+    ;
+
+    val isEnterable: Boolean
+        get() = when (this) {
+            CHANNEL, PASSWORD_CHANNEL -> true
+            CATEGORY_FOLDER, RESTRICTED_CHANNEL -> false
+        }
+
+    val isCategoryFolder: Boolean
+        get() = this == CATEGORY_FOLDER
+
+    val showsJoinAction: Boolean
+        get() = isEnterable
+
+    val accessibilityLabel: String
+        get() = when (this) {
+            CHANNEL -> "Channel"
+            PASSWORD_CHANNEL -> "Password-protected channel"
+            CATEGORY_FOLDER -> "Category folder"
+            RESTRICTED_CHANNEL -> "Restricted channel"
+        }
+}
+
+enum class ChannelLeadingIconKind {
+    HASH,
+    FOLDER_OPEN,
+    FOLDER_CLOSED,
+    LOCK_SLASH,
+}
+
+enum class ChannelRowTapAction {
+    SELECT,
+    SELECT_AND_JOIN,
+    TOGGLE_COLLAPSE,
+}
+
+data class ChannelRowTapDecision(
+    val action: ChannelRowTapAction,
+    val nextLastTapUptimeMs: Long,
+)
+
+/**
+ * Evaluates effective lock state from `channel.myPermissions?.enter` and `channel.hasPassword`.
+ * Missing permissions (`myPermissions == null`) remain enterable.
+ */
+fun resolveChannelLockState(channel: Channel): ChannelLockState = when {
+    channel.myPermissions?.enter == false -> ChannelLockState.RESTRICTED
+    channel.hasPassword -> ChannelLockState.PASSWORD_PROTECTED
+    else -> ChannelLockState.OPEN
+}
+
+/**
+ * Classifies a channel row into one of the 4 canonical Apple-benchmark presentation roles.
+ */
+fun resolveChannelPresentationKind(
+    channel: Channel,
+    hasChildren: Boolean,
+): ChannelPresentationKind = when (resolveChannelLockState(channel)) {
+    ChannelLockState.RESTRICTED -> if (hasChildren) {
+        ChannelPresentationKind.CATEGORY_FOLDER
+    } else {
+        ChannelPresentationKind.RESTRICTED_CHANNEL
+    }
+    ChannelLockState.PASSWORD_PROTECTED -> ChannelPresentationKind.PASSWORD_CHANNEL
+    ChannelLockState.OPEN -> ChannelPresentationKind.CHANNEL
+}
+
+/**
+ * Canonical visual and interaction tokens for Android channel tree rows across all 4 states.
+ * Faithful native Compose replication of Apple `MumboChannelRowPresentation`.
+ */
+data class ChannelRowPresentation(
+    val kind: ChannelPresentationKind,
+    val isCollapsed: Boolean = false,
+    val leadingIconKind: ChannelLeadingIconKind,
+    val leadingIconSizeDeltaDp: Float,
+    val leadingIconAlpha: Float,
+    val chevronAlpha: Float,
+    val titleFontSizeDeltaSp: Float,
+    val titleFontWeight: FontWeight,
+    val usesSecondaryTitle: Boolean,
+    val usesCardSurfaceWhenUnselected: Boolean,
+    val showsTrailingPasswordBadge: Boolean,
+    val showsTrailingRestrictedBadge: Boolean,
+    val showsJoinMenuAction: Boolean,
+    val restingRowAlpha: Float,
+    val topPaddingDp: Float,
+) {
+    companion object {
+        const val DEFAULT_DOUBLE_CLICK_INTERVAL_MS: Long = 350L
+
+        fun resolve(
+            kind: ChannelPresentationKind,
+            isCollapsed: Boolean = false,
+        ): ChannelRowPresentation = when (kind) {
+            ChannelPresentationKind.CHANNEL -> ChannelRowPresentation(
+                kind = ChannelPresentationKind.CHANNEL,
+                isCollapsed = isCollapsed,
+                leadingIconKind = ChannelLeadingIconKind.HASH,
+                leadingIconSizeDeltaDp = 0f,
+                leadingIconAlpha = 1.0f,
+                chevronAlpha = 1.0f,
+                titleFontSizeDeltaSp = 0f,
+                titleFontWeight = FontWeight.Medium,
+                usesSecondaryTitle = false,
+                usesCardSurfaceWhenUnselected = true,
+                showsTrailingPasswordBadge = false,
+                showsTrailingRestrictedBadge = false,
+                showsJoinMenuAction = true,
+                restingRowAlpha = 1.0f,
+                topPaddingDp = 0f,
+            )
+
+            ChannelPresentationKind.PASSWORD_CHANNEL -> ChannelRowPresentation(
+                kind = ChannelPresentationKind.PASSWORD_CHANNEL,
+                isCollapsed = isCollapsed,
+                leadingIconKind = ChannelLeadingIconKind.HASH,
+                leadingIconSizeDeltaDp = 0f,
+                leadingIconAlpha = 1.0f,
+                chevronAlpha = 1.0f,
+                titleFontSizeDeltaSp = 0f,
+                titleFontWeight = FontWeight.Medium,
+                usesSecondaryTitle = false,
+                usesCardSurfaceWhenUnselected = true,
+                showsTrailingPasswordBadge = true,
+                showsTrailingRestrictedBadge = false,
+                showsJoinMenuAction = true,
+                restingRowAlpha = 1.0f,
+                topPaddingDp = 0f,
+            )
+
+            ChannelPresentationKind.CATEGORY_FOLDER -> ChannelRowPresentation(
+                kind = ChannelPresentationKind.CATEGORY_FOLDER,
+                isCollapsed = isCollapsed,
+                leadingIconKind = if (isCollapsed) {
+                    ChannelLeadingIconKind.FOLDER_CLOSED
+                } else {
+                    ChannelLeadingIconKind.FOLDER_OPEN
+                },
+                leadingIconSizeDeltaDp = -0.5f,
+                leadingIconAlpha = 0.88f,
+                chevronAlpha = 0.85f,
+                titleFontSizeDeltaSp = -0.5f,
+                titleFontWeight = FontWeight.SemiBold,
+                usesSecondaryTitle = true,
+                usesCardSurfaceWhenUnselected = false,
+                showsTrailingPasswordBadge = false,
+                showsTrailingRestrictedBadge = false,
+                showsJoinMenuAction = false,
+                restingRowAlpha = 1.0f,
+                topPaddingDp = 2f,
+            )
+
+            ChannelPresentationKind.RESTRICTED_CHANNEL -> ChannelRowPresentation(
+                kind = ChannelPresentationKind.RESTRICTED_CHANNEL,
+                isCollapsed = isCollapsed,
+                leadingIconKind = ChannelLeadingIconKind.LOCK_SLASH,
+                leadingIconSizeDeltaDp = -0.5f,
+                leadingIconAlpha = 0.76f,
+                chevronAlpha = 1.0f,
+                titleFontSizeDeltaSp = 0f,
+                titleFontWeight = FontWeight.Normal,
+                usesSecondaryTitle = true,
+                usesCardSurfaceWhenUnselected = false,
+                showsTrailingPasswordBadge = false,
+                showsTrailingRestrictedBadge = false,
+                showsJoinMenuAction = false,
+                restingRowAlpha = 0.78f,
+                topPaddingDp = 0f,
+            )
+        }
+
+        fun resolve(
+            channel: Channel,
+            hasChildren: Boolean,
+            isCollapsed: Boolean = false,
+        ): ChannelRowPresentation = resolve(
+            kind = resolveChannelPresentationKind(channel = channel, hasChildren = hasChildren),
+            isCollapsed = isCollapsed,
+        )
+
+        /**
+         * Resolves pointer tap gating mirroring Apple `MumboChannelRowPresentation.resolveTap`.
+         * Category folders toggle collapse and never join; restricted leaves only select and never join.
+         */
+        fun resolveTap(
+            kind: ChannelPresentationKind,
+            lastTapUptimeMs: Long,
+            nowUptimeMs: Long,
+            doubleClickIntervalMs: Long = DEFAULT_DOUBLE_CLICK_INTERVAL_MS,
+        ): ChannelRowTapDecision = when (kind) {
+            ChannelPresentationKind.CATEGORY_FOLDER -> ChannelRowTapDecision(
+                action = ChannelRowTapAction.TOGGLE_COLLAPSE,
+                nextLastTapUptimeMs = 0L,
+            )
+
+            ChannelPresentationKind.RESTRICTED_CHANNEL -> ChannelRowTapDecision(
+                action = ChannelRowTapAction.SELECT,
+                nextLastTapUptimeMs = 0L,
+            )
+
+            ChannelPresentationKind.CHANNEL,
+            ChannelPresentationKind.PASSWORD_CHANNEL,
+            -> if (lastTapUptimeMs > 0L && (nowUptimeMs - lastTapUptimeMs) <= doubleClickIntervalMs) {
+                ChannelRowTapDecision(
+                    action = ChannelRowTapAction.SELECT_AND_JOIN,
+                    nextLastTapUptimeMs = 0L,
+                )
+            } else {
+                ChannelRowTapDecision(
+                    action = ChannelRowTapAction.SELECT,
+                    nextLastTapUptimeMs = nowUptimeMs,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Removes descendants of collapsed channels from a pre-order flattened channel tree.
+ * While searching (`isSearching == true`), all matching rows remain visible.
+ */
+fun filterCollapsedChannelRows(
+    rows: List<FlatChannelRow>,
+    collapsedChannelIds: Set<String>,
+    isSearching: Boolean = false,
+): List<FlatChannelRow> {
+    if (isSearching || collapsedChannelIds.isEmpty()) return rows
+    val visible = ArrayList<FlatChannelRow>(rows.size)
+    var collapsedDepth: Int? = null
+    for (row in rows) {
+        if (collapsedDepth != null) {
+            if (row.depth > collapsedDepth) {
+                continue
+            }
+            collapsedDepth = null
+        }
+        visible.add(row)
+        if (row.channel.id in collapsedChannelIds) {
+            collapsedDepth = row.depth
+        }
+    }
+    return visible
+}
 
 /**
  * Connected channel tree & room chat screen faithfully replicating:
@@ -278,6 +561,21 @@ fun ChannelTreeScreen(
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
     var inspectedMessageId by remember { mutableStateOf<String?>(null) }
     var inspectedMentionProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var collapsedChannelIds by rememberSaveable(
+        stateSaver = listSaver<Set<String>, String>(
+            save = { it.toList() },
+            restore = { it.toSet() },
+        ),
+    ) {
+        mutableStateOf(emptySet<String>())
+    }
+    val onToggleCollapseChannel: (String) -> Unit = { channelId ->
+        collapsedChannelIds = if (channelId in collapsedChannelIds) {
+            collapsedChannelIds - channelId
+        } else {
+            collapsedChannelIds + channelId
+        }
+    }
     val splitLayoutRef = remember { SplitLayoutRef(false) }
 
     val activeChatChannelId = state.currentChatChannelId
@@ -479,6 +777,8 @@ fun ChannelTreeScreen(
                         metrics = metrics,
                         bottomPadding = 96.dp,
                         listState = channelListState,
+                        collapsedChannelIds = collapsedChannelIds,
+                        onToggleCollapseChannel = onToggleCollapseChannel,
                         speakingStateFlow = speakingStateFlow,
                         onSearchQueryChange = onSearchQueryChange,
                         onJoinChannel = onRequestJoinChannel,
@@ -667,6 +967,8 @@ fun ChannelTreeScreen(
                                 metrics = metrics,
                                 bottomPadding = 112.dp,
                                 listState = channelListState,
+                                collapsedChannelIds = collapsedChannelIds,
+                                onToggleCollapseChannel = onToggleCollapseChannel,
                                 speakingStateFlow = speakingStateFlow,
                                 onSearchQueryChange = onSearchQueryChange,
                                 onJoinChannel = onRequestJoinChannel,
@@ -1366,6 +1668,8 @@ private fun ChannelListPane(
     onOpenDmConversation: (peerIdentity: String, displayName: String?) -> Unit = { _, _ -> },
     onToggleIgnoreUser: ((String) -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
+    collapsedChannelIds: Set<String> = emptySet(),
+    onToggleCollapseChannel: (String) -> Unit = {},
     speakingStateFlow: StateFlow<SpeakingState>? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1452,14 +1756,20 @@ private fun ChannelListPane(
     }
 
     val rootId = state.serverInfo?.rootChannelId ?: "root"
+    val isSearching = state.searchQuery.isNotBlank()
     val rows = remember(
         state.channels,
         state.presenceParticipants,
         state.voiceParticipants,
         state.activeChannelId,
         state.searchQuery,
+        collapsedChannelIds,
     ) {
-        state.visibleChannelRows
+        filterCollapsedChannelRows(
+            rows = state.visibleChannelRows,
+            collapsedChannelIds = collapsedChannelIds,
+            isSearching = isSearching,
+        )
     }
     val participantsMap = remember(
         state.presenceParticipants,
@@ -1619,6 +1929,7 @@ private fun ChannelListPane(
                         state.switchStatus.isActive
                     val participants = participantsMap[row.channel.id].orEmpty()
                     val hasChildren = row.channel.id in parentChannelIds
+                    val isCollapsed = !isSearching && hasChildren && row.channel.id in collapsedChannelIds
                     ChannelRowCard(
                         channel = row.channel,
                         depth = row.depth,
@@ -1627,17 +1938,19 @@ private fun ChannelListPane(
                         isSwitchingTarget = isSwitchingTarget,
                         reducedMotion = reducedMotion,
                         hasChildren = hasChildren,
+                        isCollapsed = isCollapsed,
                         canDelete = row.channel.id != rootId && !hasChildren,
                         liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
                         unreadCount = state.unreadCountForChannel(row.channel.id),
                         mentionUnreadCount = state.mentionUnreadCountForChannel(row.channel.id),
                         allowScreenShare = state.allowScreenShare,
-                        participants = participants,
+                        participants = if (isCollapsed) emptyList() else participants,
                         speakingStateFlow = speakingStateFlow,
                         localIdentity = state.activeBookmark?.identity,
                         ignoredIdentities = state.ignoredIdentities,
                         audioOverrideLookup = { state.userAudioOverride(it) },
                         onJoin = { onJoinChannel(row.channel) },
+                        onToggleCollapse = { onToggleCollapseChannel(row.channel.id) },
                         onDelete = { onDeleteChannel(row.channel.id) },
                         onOpenGoLive = onOpenGoLive,
                         onWatchLive = { onWatchChannelStream(row.channel) },
@@ -1875,6 +2188,51 @@ private fun ChannelSwitchRowIndicator(
     }
 }
 
+@Composable
+private fun RestrictedLockSlashIcon(
+    tint: Color,
+    description: String?,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier = modifier.semantics {
+            if (description != null) {
+                contentDescription = description
+            }
+        },
+    ) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val strokeWidth = (1.8f * ((sx + sy) * 0.5f)).coerceAtLeast(1f)
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+
+        val shackle = Path().apply {
+            moveTo(8f * sx, 10.5f * sy)
+            lineTo(8f * sx, 7.5f * sy)
+            cubicTo(8f * sx, 4.8f * sy, 9.8f * sx, 3.2f * sy, 12f * sx, 3.2f * sy)
+            cubicTo(14.2f * sx, 3.2f * sy, 16f * sx, 4.8f * sy, 16f * sx, 7.5f * sy)
+            lineTo(16f * sx, 10.5f * sy)
+        }
+        drawPath(path = shackle, color = tint, style = stroke)
+
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(5.5f * sx, 10.5f * sy),
+            size = Size(13f * sx, 10f * sy),
+            cornerRadius = CornerRadius(2.5f * sx, 2.5f * sy),
+            style = stroke,
+        )
+
+        drawLine(
+            color = tint,
+            start = Offset(4f * sx, 4f * sy),
+            end = Offset(20f * sx, 20f * sy),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChannelRowCard(
@@ -1885,6 +2243,7 @@ private fun ChannelRowCard(
     isSwitchingTarget: Boolean,
     reducedMotion: Boolean,
     hasChildren: Boolean,
+    isCollapsed: Boolean = false,
     canDelete: Boolean,
     liveStreamCount: Int = 0,
     unreadCount: Int = 0,
@@ -1896,6 +2255,7 @@ private fun ChannelRowCard(
     ignoredIdentities: Set<String> = emptySet(),
     audioOverrideLookup: (String) -> UserAudioOverride,
     onJoin: () -> Unit,
+    onToggleCollapse: () -> Unit = {},
     onDelete: () -> Unit,
     onOpenGoLive: () -> Unit = {},
     onWatchLive: () -> Unit = {},
@@ -1908,40 +2268,98 @@ private fun ChannelRowCard(
     val shape = glassRoundedShape(metrics.rowCornerRadius)
     var showContextMenu by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    val presentation = remember(channel.myPermissions?.enter, channel.hasPassword, hasChildren, isCollapsed) {
+        ChannelRowPresentation.resolve(
+            channel = channel,
+            hasChildren = hasChildren,
+            isCollapsed = isCollapsed,
+        )
+    }
+    val isHighlighted = isActive || isSwitchingTarget
+    val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
     val rowBg = when {
         isActive || isSwitchingTarget -> palette.activeChannelTint
-        else -> palette.normalRowTint
+        showsCardSurface -> palette.normalRowTint
+        else -> Color.Transparent
     }
     val borderColor = when {
         isActive -> palette.activeChannelBorder
         isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
         else -> palette.glassBorder
     }
+    val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
     val isFull = channel.maxUsers > 0 && participants.size >= channel.maxUsers
     val channelTitleColor = when {
         isActive -> palette.activeGreen
         isSwitchingTarget -> palette.accentBlue
+        presentation.usesSecondaryTitle -> palette.labelSecondary
         else -> palette.labelPrimary
     }
+    val leadingIconTint = when {
+        isActive -> palette.activeGreen
+        isSwitchingTarget -> palette.accentBlue
+        presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
+            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+        presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
+            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+        else -> palette.labelPrimary
+    }
+    val baseTitleSize = MaterialTheme.typography.bodyLarge.fontSize
+        .takeIf { it != TextUnit.Unspecified } ?: 16.sp
+    val titleFontSize = (baseTitleSize.value + presentation.titleFontSizeDeltaSp).sp
     val unreadBadgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount)
+    val onRowClick: () -> Unit = when (presentation.kind) {
+        ChannelPresentationKind.CATEGORY_FOLDER -> onToggleCollapse
+        ChannelPresentationKind.RESTRICTED_CHANNEL -> ({})
+        ChannelPresentationKind.CHANNEL,
+        ChannelPresentationKind.PASSWORD_CHANNEL,
+        -> onJoin
+    }
+    val onRowDoubleClick: (() -> Unit)? = when (presentation.kind) {
+        ChannelPresentationKind.CATEGORY_FOLDER -> onToggleCollapse
+        ChannelPresentationKind.RESTRICTED_CHANNEL -> ({})
+        ChannelPresentationKind.CHANNEL,
+        ChannelPresentationKind.PASSWORD_CHANNEL,
+        -> null
+    }
+    val rowClickLabel = when (presentation.kind) {
+        ChannelPresentationKind.CATEGORY_FOLDER -> if (isCollapsed) "Expand category" else "Collapse category"
+        ChannelPresentationKind.RESTRICTED_CHANNEL -> null
+        ChannelPresentationKind.CHANNEL,
+        ChannelPresentationKind.PASSWORD_CHANNEL,
+        -> if (isActive) "Rejoin channel" else "Join channel"
+    }
+    val hasLeadingMenuActions = presentation.showsJoinMenuAction ||
+        (isActive && allowScreenShare) ||
+        liveStreamCount > 0
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = metrics.indentUnit * depth),
+            .padding(start = metrics.indentUnit * depth, top = presentation.topPaddingDp.dp),
         verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
     ) {
         Box {
             Surface(
                 shape = shape,
                 color = rowBg,
-                border = palette.glassBorderStroke(borderColor),
+                border = rowBorder,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = metrics.rowMinHeight)
-                    .neoGlassShadow(palette, shape, elevation = 3.dp)
+                    .then(
+                        if (showsCardSurface) {
+                            Modifier.neoGlassShadow(palette, shape, elevation = 3.dp)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .graphicsLayer { alpha = presentation.restingRowAlpha }
                     .combinedClickable(
-                        onClick = onJoin,
+                        onClickLabel = rowClickLabel,
+                        onLongClickLabel = "Channel options",
+                        onClick = onRowClick,
+                        onDoubleClick = onRowDoubleClick,
                         onLongClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             showContextMenu = true
@@ -1959,29 +2377,65 @@ private fun ChannelRowCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (hasChildren) {
+                        val chevronRotation = if (isCollapsed) -90f else 0f
                         Icon(
                             imageVector = Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = if (isActive) palette.labelPrimary else palette.labelTertiary,
-                            modifier = Modifier.size(16.dp),
+                            contentDescription = if (isCollapsed) {
+                                "Expand ${channel.name}"
+                            } else {
+                                "Collapse ${channel.name}"
+                            },
+                            tint = when {
+                                isActive -> palette.labelPrimary
+                                presentation.kind.isCategoryFolder ->
+                                    palette.labelSecondary.copy(alpha = presentation.chevronAlpha)
+                                else -> palette.labelTertiary
+                            },
+                            modifier = Modifier
+                                .size(16.dp)
+                                .graphicsLayer { rotationZ = chevronRotation }
+                                .clickable(onClick = onToggleCollapse),
                         )
                     } else {
                         Spacer(modifier = Modifier.width(16.dp))
                     }
-                    Icon(
-                        imageVector = Icons.Default.Tag,
-                        contentDescription = null,
-                        tint = channelTitleColor,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    val iconSize = (16f + presentation.leadingIconSizeDeltaDp).dp
+                    when (presentation.leadingIconKind) {
+                        ChannelLeadingIconKind.HASH -> Icon(
+                            imageVector = Icons.Default.Tag,
+                            contentDescription = null,
+                            tint = leadingIconTint,
+                            modifier = Modifier.size(iconSize),
+                        )
+
+                        ChannelLeadingIconKind.FOLDER_OPEN -> Icon(
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = presentation.kind.accessibilityLabel,
+                            tint = leadingIconTint,
+                            modifier = Modifier.size(iconSize),
+                        )
+
+                        ChannelLeadingIconKind.FOLDER_CLOSED -> Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = presentation.kind.accessibilityLabel,
+                            tint = leadingIconTint,
+                            modifier = Modifier.size(iconSize),
+                        )
+
+                        ChannelLeadingIconKind.LOCK_SLASH -> RestrictedLockSlashIcon(
+                            tint = leadingIconTint,
+                            description = presentation.kind.accessibilityLabel,
+                            modifier = Modifier.size(iconSize),
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = channel.name,
-                            style = MaterialTheme.typography.bodyLarge,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = titleFontSize),
                             fontWeight = if (isActive || isSwitchingTarget || unreadBadgeText != null) {
                                 FontWeight.SemiBold
                             } else {
-                                FontWeight.Medium
+                                presentation.titleFontWeight
                             },
                             color = channelTitleColor,
                             maxLines = 1,
@@ -2001,6 +2455,14 @@ private fun ChannelRowCard(
                         ChannelSwitchRowIndicator(
                             reducedMotion = reducedMotion,
                             tint = palette.accentBlue,
+                        )
+                    }
+                    if (presentation.showsTrailingPasswordBadge) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Password required",
+                            tint = palette.warningOrange,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                     if (liveStreamCount > 0) {
@@ -2076,21 +2538,23 @@ private fun ChannelRowCard(
                 onDismissRequest = { showContextMenu = false },
                 containerColor = palette.secondaryBackground,
             ) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = if (isActive) "Rejoin Channel" else "Join Channel",
-                            color = palette.labelPrimary,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(Icons.Default.Login, contentDescription = null, tint = palette.accentBlue)
-                    },
-                    onClick = {
-                        showContextMenu = false
-                        onJoin()
-                    },
-                )
+                if (presentation.showsJoinMenuAction) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isActive) "Rejoin Channel" else "Join Channel",
+                                color = palette.labelPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Login, contentDescription = null, tint = palette.accentBlue)
+                        },
+                        onClick = {
+                            showContextMenu = false
+                            onJoin()
+                        },
+                    )
+                }
                 if (isActive && allowScreenShare) {
                     DropdownMenuItem(
                         text = { Text("Go Live…", color = palette.labelPrimary) },
@@ -2115,7 +2579,9 @@ private fun ChannelRowCard(
                         },
                     )
                 }
-                HorizontalDivider(color = palette.glassBorder)
+                if (hasLeadingMenuActions) {
+                    HorizontalDivider(color = palette.glassBorder)
+                }
                 DropdownMenuItem(
                     text = {
                         Text(
