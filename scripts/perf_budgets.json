@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "4355e368a4f39b8d507a07e2042060fc78ffa59d",
+  "baseline_release": "preview (built 2026-12-27T00:37:14Z)",
+  "size_budget_formula": "ceil(baseline_mib * 1.15) * 1024 * 1024 (+15% headroom rounded up to next whole MiB)",
+  "platforms": {
+    "windows-x64": {
+      "artifact_name": "mumbo-windows-x64.zip",
+      "fallback_artifact_name": "mumbo-core-windows-x64.zip",
+      "size": {
+        "compressed_bytes_max": 94371840,
+        "unpacked_bytes_max": 238026752,
+        "baseline_compressed_bytes": 81883233,
+        "baseline_unpacked_bytes": 206582171,
+        "headroom_note": "+15% rounded up to next MiB (90 MiB compressed, 227 MiB unpacked); Issue #699 tracks reducing compressed size to <= 50 MB and lowering this budget."
+      },
+      "runtime": {
+        "memory_metric": "private_working_set",
+        "cold_start_ms_max": null,
+        "idle_memory_mb_max": null,
+        "voice_5p_memory_mb_max": {
+          "limit": 290.0,
+          "op": "lt"
+        },
+        "voice_5p_60m_memory_mb_max": null,
+        "voice_5p_cpu_visible_pct_max": null,
+        "voice_5p_cpu_minimized_pct_max": null
+      }
+    },
+    "macos-arm64": {
+      "artifact_name": "mumbo-macos-arm64.zip",
+      "fallback_artifact_name": "mumbo-apple-mcp-macos-arm64.zip",
+      "size": {
+        "compressed_bytes_max": 32505856,
+        "unpacked_bytes_max": 95420416,
+        "baseline_compressed_bytes": 27492207,
+        "baseline_unpacked_bytes": 82516684,
+        "headroom_note": "+15% rounded up to next MiB (31 MiB compressed, 91 MiB unpacked)."
+      },
+      "runtime": {
+        "memory_metric": "physical_footprint",
+        "cold_start_ms_max": null,
+        "idle_memory_mb_max": null,
+        "voice_5p_memory_mb_max": null,
+        "voice_5p_60m_memory_mb_max": null,
+        "voice_5p_cpu_visible_pct_max": null,
+        "voice_5p_cpu_minimized_pct_max": null
+      }
+    },
+    "linux-x64": {
+      "artifact_name": "mumbo-linux-x64.tar.gz",
+      "fallback_artifact_name": "mumbo-core-linux-x64.tar.gz",
+      "size": {
+        "compressed_bytes_max": 19922944,
+        "unpacked_bytes_max": 56623104,
+        "baseline_compressed_bytes": 17184525,
+        "baseline_unpacked_bytes": 49222627,
+        "headroom_note": "+15% rounded up to next MiB (19 MiB compressed, 54 MiB unpacked)."
+      },
+      "runtime": {
+        "memory_metric": "pss",
+        "cold_start_ms_max": null,
+        "idle_memory_mb_max": null,
+        "voice_5p_memory_mb_max": null,
+        "voice_5p_60m_memory_mb_max": null,
+        "voice_5p_cpu_visible_pct_max": null,
+        "voice_5p_cpu_minimized_pct_max": null
+      }
+    }
+  }
+}
