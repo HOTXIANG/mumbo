@@ -2213,6 +2213,8 @@ public sealed class AttachmentTests
             MumboSessionStore.FormatAttachmentUploadFailureMessage(
                 new MumboApiException(HttpStatusCode.Conflict, "e2ee_attachment_plaintext_forbidden", rawDetails)),
             MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "attachment_scope_conflict", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
                 new MumboApiException(HttpStatusCode.Conflict, "attachment_scope_mismatch", rawDetails)),
             MumboSessionStore.FormatAttachmentUploadFailureMessage(
                 new MumboApiException(HttpStatusCode.RequestEntityTooLarge, "payload_too_large", rawDetails)),
@@ -2233,9 +2235,11 @@ public sealed class AttachmentTests
         Assert.Contains("expired", messages[2], StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Direct messages are disabled", messages[4], StringComparison.OrdinalIgnoreCase);
         Assert.Contains("encrypted channel", messages[5], StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("upload limit", messages[7], StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("PNG, JPEG, GIF, and WebP", messages[8], StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("500", messages[10], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("current conversation", messages[6], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("current conversation", messages[7], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("upload limit", messages[8], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("PNG, JPEG, GIF, and WebP", messages[9], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("500", messages[11], StringComparison.OrdinalIgnoreCase);
 
         foreach (string msg in messages)
         {

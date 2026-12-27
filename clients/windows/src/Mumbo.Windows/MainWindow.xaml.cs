@@ -280,7 +280,13 @@ public sealed partial class MainWindow : Window
 
         MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
         MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, target, ct) =>
-            target.IsDirect
+        {
+            if (!target.IsValid)
+            {
+                throw new ArgumentException("Attachment upload target must specify either a channel or a direct-message recipient.", nameof(target));
+            }
+
+            return target.IsDirect
                 ? _session.UploadPendingAttachmentAsync(
                     bytes,
                     mime,
@@ -295,6 +301,7 @@ public sealed partial class MainWindow : Window
                     channelId: target.ChannelId,
                     recipientIdentity: null,
                     cancellationToken: ct);
+        };
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;

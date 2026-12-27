@@ -88,7 +88,7 @@ public sealed partial class MessagesPane : UserControl
         Failed,
     }
 
-    private sealed class FileSizeLimitExceededException : InvalidDataException
+    private sealed class FileSizeLimitExceededException : Exception
     {
         public FileSizeLimitExceededException()
             : base("Image file exceeds local processing size limit.")
