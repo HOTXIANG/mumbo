@@ -21,7 +21,12 @@
             <SolidColorBrush x:Key="MacTertiaryLabelBrush" Color="#5C000000" />
             <!-- Sidebar rows (TintedGlassRowModifier, flattened: no live blur on scrolling rows) -->
             <SolidColorBrush x:Key="MacRowFillBrush" Color="#4DFFFFFF" />
-            <SolidColorBrush x:Key="MacRowStrokeBrush" Color="#1A000000" />
+            <LinearGradientBrush x:Key="MacRowStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#1A000000" />
+                <GradientStop Offset="0.3" Color="#33000000" />
+                <GradientStop Offset="0.7" Color="#33000000" />
+                <GradientStop Offset="1" Color="#1A000000" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#80FFFFFF" />
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#29000000" />
             <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF9BD1F0" />
@@ -47,7 +52,9 @@
             <SolidColorBrush x:Key="MacAccentBrush" Color="#FF007AFF" />
             <LinearGradientBrush x:Key="MacRowRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#CCFFFFFF" />
-                <GradientStop Offset="1" Color="#66FFFFFF" />
+                <GradientStop Offset="0.3" Color="#00FFFFFF" />
+                <GradientStop Offset="0.7" Color="#00FFFFFF" />
+                <GradientStop Offset="1" Color="#99FFFFFF" />
             </LinearGradientBrush>
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#CCAEF3FF" />
@@ -70,7 +77,12 @@
             <SolidColorBrush x:Key="MacSecondaryLabelBrush" Color="#8CFFFFFF" />
             <SolidColorBrush x:Key="MacTertiaryLabelBrush" Color="#5CFFFFFF" />
             <SolidColorBrush x:Key="MacRowFillBrush" Color="#20FFFFFF" />
-            <SolidColorBrush x:Key="MacRowStrokeBrush" Color="#33000000" />
+            <LinearGradientBrush x:Key="MacRowStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#26000000" />
+                <GradientStop Offset="0.3" Color="#59000000" />
+                <GradientStop Offset="0.7" Color="#59000000" />
+                <GradientStop Offset="1" Color="#26000000" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#30FFFFFF" />
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#40FFFFFF" />
             <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF007CB2" />
@@ -92,10 +104,12 @@
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C0A84FF" />
             <SolidColorBrush x:Key="MacAccentBrush" Color="#FF0A84FF" />
+            <!-- As on macOS, only the top and bottom edges catch light; the sides stay dark. -->
             <LinearGradientBrush x:Key="MacRowRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#40FFFFFF" />
-                <GradientStop Offset="0.5" Color="#14FFFFFF" />
-                <GradientStop Offset="1" Color="#33FFFFFF" />
+                <GradientStop Offset="0.3" Color="#00FFFFFF" />
+                <GradientStop Offset="0.7" Color="#00FFFFFF" />
+                <GradientStop Offset="1" Color="#40FFFFFF" />
             </LinearGradientBrush>
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#FF00B0F1" />

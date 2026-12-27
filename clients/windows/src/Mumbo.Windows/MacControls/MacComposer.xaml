@@ -16,12 +16,12 @@
                 Width="{StaticResource MacCircleButtonSize}"
                 Height="{StaticResource MacCircleButtonSize}"
                 CornerRadius="18"
-                                Fill="{ThemeResource MacFieldFillBrush}"
                 VerticalAlignment="Bottom"
                 AutomationProperties.Name="Add">
             <Grid Width="{StaticResource MacCircleButtonSize}" Height="{StaticResource MacCircleButtonSize}">
                 <mac:MacSurface x:Name="PlusSurface"
                                 Radius="18"
+                                Fill="{ThemeResource MacFieldFillBrush}"
                                 Stroke="{ThemeResource MacFieldStrokeBrush}" />
                 <mac:MacIcon Data="{StaticResource MacIconPlus}"
                              Width="17"
