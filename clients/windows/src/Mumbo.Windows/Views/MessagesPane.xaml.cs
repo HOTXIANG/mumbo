@@ -88,11 +88,20 @@ public sealed partial class MessagesPane : UserControl
         Failed,
     }
 
+    private sealed class FileSizeLimitExceededException : Exception
+    {
+        public FileSizeLimitExceededException()
+            : base("Image file exceeds local processing size limit.")
+        {
+        }
+    }
+
     private sealed class PendingAttachmentItem
     {
         public string LocalId { get; } = Guid.NewGuid().ToString("N");
         public required byte[] RawBytes { get; init; }
         public required string FileName { get; init; }
+        public required AttachmentUploadTarget Target { get; init; }
         public PendingAttachmentState State { get; set; } = PendingAttachmentState.Compressing;
         public AttachmentResponse? Uploaded { get; set; }
         public BitmapImage? Thumbnail { get; set; }
@@ -327,8 +336,26 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Optional callback emitting outgoing ephemeral typing state for channels or 1:1 DMs.</summary>
     public Func<bool, string?, string?, CancellationToken, Task>? SendTypingAsync { get; set; }
 
-    /// <summary>Active channel identifier used when emitting channel typing indicators.</summary>
-    public string? ActiveChannelId { get; set; }
+    private string? _activeChannelId;
+
+    /// <summary>Active channel identifier used when emitting channel typing indicators and binding image uploads.</summary>
+    public string? ActiveChannelId
+    {
+        get => _activeChannelId;
+        set
+        {
+            string? normalized = ReadReceiptPolicy.NonEmptyTrimmed(value);
+            if (!string.Equals(_activeChannelId, normalized, StringComparison.Ordinal))
+            {
+                bool hadPrevious = _activeChannelId is not null;
+                _activeChannelId = normalized;
+                if (hadPrevious && _pendingAttachments.Count > 0)
+                {
+                    ClearPendingAttachments();
+                }
+            }
+        }
+    }
 
     /// <summary>When <see langword="true"/>, suppresses channel unread sections and renders DM peer receipt rows.</summary>
     public bool IsDirectConversation { get; set; }
@@ -339,8 +366,8 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Provides the host window HWND required to initialize <c>FileOpenPicker</c>.</summary>
     public Func<nint>? WindowHandleProvider { get; set; }
 
-    /// <summary>Callback invoked to upload a compressed image payload to the Mumbo control plane.</summary>
-    public Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? UploadAttachmentAsync { get; set; }
+    /// <summary>Callback invoked to upload a compressed image payload bound to an explicit conversation target.</summary>
+    public Func<byte[], string, string, AttachmentUploadTarget, CancellationToken, Task<AttachmentResponse>>? UploadAttachmentAsync { get; set; }
 
     /// <summary>Callback invoked to fetch cached or authenticated thumbnail bytes for an attachment ID.</summary>
     public Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? LoadAttachmentBytesAsync { get; set; }
@@ -753,8 +780,14 @@ public sealed partial class MessagesPane : UserControl
         bool isOnline = false,
         string? backChannelName = null)
     {
+        bool prevIsDirect = IsDirectConversation;
+        string? prevPeer = DirectPeerIdentity;
         IsDirectConversation = isDirect;
         DirectPeerIdentity = isDirect ? ReadReceiptPolicy.NonEmptyTrimmed(peerIdentity) : null;
+        if (prevIsDirect != IsDirectConversation || !string.Equals(prevPeer, DirectPeerIdentity, StringComparison.Ordinal))
+        {
+            ClearPendingAttachments();
+        }
         _directPeerDisplayName = isDirect
             ? (ReadReceiptPolicy.NonEmptyTrimmed(peerDisplayName) ?? DirectPeerIdentity ?? string.Empty)
             : null;
@@ -3991,7 +4024,12 @@ public sealed partial class MessagesPane : UserControl
             ComposerTextBox.Text,
             _pendingAttachments.Count);
         bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
-        bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
+        AttachmentUploadTarget? currentTarget = CaptureCurrentUploadTarget();
+        bool hasReadyAttachments = _pendingAttachments.Any(p =>
+            p.State == PendingAttachmentState.Ready
+            && p.Uploaded is not null
+            && currentTarget is { } activeTarget
+            && p.Target.Matches(activeTarget));
         bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
         bool editingHasAttachments = _editingMessage?.AttachmentIds is { Count: > 0 };
         bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments || editingHasAttachments);
@@ -4261,10 +4299,37 @@ public sealed partial class MessagesPane : UserControl
             return;
         }
 
-        List<string> readyIds = _pendingAttachments
-            .Where(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null)
-            .Select(p => p.Uploaded!.Id)
-            .ToList();
+        AttachmentUploadTarget? currentTarget = CaptureCurrentUploadTarget();
+        bool hasMismatchedReady = false;
+        var readyIds = new List<string>();
+        foreach (PendingAttachmentItem item in _pendingAttachments)
+        {
+            if (item.State != PendingAttachmentState.Ready || item.Uploaded is null)
+            {
+                continue;
+            }
+
+            if (currentTarget is { } activeTarget && item.Target.Matches(activeTarget))
+            {
+                readyIds.Add(item.Uploaded.Id);
+            }
+            else
+            {
+                hasMismatchedReady = true;
+            }
+        }
+
+        if (hasMismatchedReady)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment target changed",
+                "An image was uploaded for a different conversation and was not sent.",
+                isWarning: true);
+            if (readyIds.Count == 0 && string.IsNullOrEmpty(trimmed))
+            {
+                return;
+            }
+        }
 
         if (string.IsNullOrEmpty(trimmed) && readyIds.Count == 0)
         {
@@ -4311,16 +4376,63 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    private void RaiseAttachmentFeedback(string title, string message, bool isWarning) =>
+        FeedbackRequested?.Invoke(this, new ComposerFeedbackEventArgs(title, message, IsWarning: isWarning));
+
+    private AttachmentUploadTarget? CaptureCurrentUploadTarget()
+    {
+        if (IsDirectConversation)
+        {
+            string? peer = ReadReceiptPolicy.NonEmptyTrimmed(DirectPeerIdentity);
+            return peer is null ? null : AttachmentUploadTarget.ForDirect(peer);
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(_activeChannelId);
+        return channelId is null ? null : AttachmentUploadTarget.ForChannel(channelId);
+    }
+
+    private bool IsUploadTargetCurrent(AttachmentUploadTarget target) =>
+        target.IsValid
+        && CaptureCurrentUploadTarget() is { } current
+        && current.Matches(target);
+
     private async void AttachImageButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Join a channel before attaching images.",
+                isWarning: true);
+            return;
+        }
+
+        if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
         nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
         if (hwnd == 0)
         {
+            RaiseAttachmentFeedback(
+                "Cannot open image picker",
+                "The window handle is unavailable. Please try again or paste an image.",
+                isWarning: false);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -4341,25 +4453,64 @@ public sealed partial class MessagesPane : UserControl
             IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
             if (files is { Count: > 0 })
             {
-                await EnqueueStorageFilesAsync(files);
+                if (!IsUploadTargetCurrent(target.Value))
+                {
+                    return;
+                }
+
+                await EnqueueStorageFilesAsync(files, target.Value);
             }
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Picker cancellation or restricted environment; ignore gracefully.
+            // User dismissed the picker.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not open image picker",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Unable to open the image picker."),
+                isWarning: false);
         }
     }
 
     private async void PlusSendFileMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach file",
+                "Join a channel before attaching images.",
+                isWarning: true);
+            return;
+        }
+
+        if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
         nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
         if (hwnd == 0)
         {
+            RaiseAttachmentFeedback(
+                "Cannot open file picker",
+                "The window handle is unavailable. Please try again or paste an image.",
+                isWarning: false);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach file",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -4374,7 +4525,7 @@ public sealed partial class MessagesPane : UserControl
             InitializeWithWindow.Initialize(picker, hwnd);
 
             IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
-            if (files is not { Count: > 0 })
+            if (files is not { Count: > 0 } || !IsUploadTargetCurrent(target.Value))
             {
                 return;
             }
@@ -4395,22 +4546,27 @@ public sealed partial class MessagesPane : UserControl
 
             if (unsupportedCount > 0)
             {
-                FeedbackRequested?.Invoke(
-                    this,
-                    new ComposerFeedbackEventArgs(
-                        "Unsupported file type",
-                        "Only PNG, JPEG, GIF, and WebP image files are currently supported for upload.",
-                        IsWarning: false));
+                RaiseAttachmentFeedback(
+                    "Unsupported file type",
+                    "Only PNG, JPEG, GIF, and WebP image files are currently supported for upload.",
+                    isWarning: false);
             }
 
             if (supportedImages.Count > 0)
             {
-                await EnqueueStorageFilesAsync(supportedImages);
+                await EnqueueStorageFilesAsync(supportedImages, target.Value);
             }
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Picker cancellation or restricted environment; ignore gracefully.
+            // User dismissed the picker.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not open file picker",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Unable to open the file picker."),
+                isWarning: false);
         }
     }
 
@@ -4448,8 +4604,31 @@ public sealed partial class MessagesPane : UserControl
     private async void PaneRootGrid_Drop(object sender, DragEventArgs e)
     {
         DropOverlay.Visibility = Visibility.Collapsed;
-        if (!_isConnected || !e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Join a channel before dropping images.",
+                isWarning: true);
+            return;
+        }
+
+        if (!e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach dropped item",
+                "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                isWarning: true);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -4457,15 +4636,33 @@ public sealed partial class MessagesPane : UserControl
         try
         {
             IReadOnlyList<global::Windows.Storage.IStorageItem> items = await e.DataView.GetStorageItemsAsync();
-            var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
-            if (files.Count > 0)
+            if (!IsUploadTargetCurrent(target.Value))
             {
-                await EnqueueStorageFilesAsync(files);
+                return;
             }
+
+            var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
+            if (files.Count == 0)
+            {
+                RaiseAttachmentFeedback(
+                    "Cannot attach dropped item",
+                    "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                    isWarning: true);
+                return;
+            }
+
+            await EnqueueStorageFilesAsync(files, target.Value);
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Ignore unreadable drop items.
+            // Drop operation cancelled.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not read dropped image",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "The dropped file could not be read."),
+                isWarning: false);
         }
         finally
         {
@@ -4479,6 +4676,7 @@ public sealed partial class MessagesPane : UserControl
         bool hasStorageItems,
         bool hasText)
     {
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
         try
         {
             IReadOnlyList<global::Windows.Storage.StorageFile>? storageFiles = null;
@@ -4503,41 +4701,72 @@ public sealed partial class MessagesPane : UserControl
             {
                 case ClipboardPasteDecision.AttachBitmap:
                 {
+                    if (target is null)
+                    {
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "Select an active channel or direct message before pasting images.",
+                            isWarning: true);
+                        break;
+                    }
+
                     global::Windows.Storage.Streams.RandomAccessStreamReference bitmapRef = await content.GetBitmapAsync();
                     using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await bitmapRef.OpenReadAsync();
                     byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
-                    if (bytes.Length > 0)
+                    if (!IsUploadTargetCurrent(target.Value))
                     {
-                        EnqueuePendingImage(bytes, $"paste-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png");
+                        break;
                     }
 
+                    if (bytes.Length == 0)
+                    {
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "The clipboard image was empty.",
+                            isWarning: false);
+                        break;
+                    }
+
+                    EnqueuePendingImage(bytes, $"paste-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png", target.Value);
                     break;
                 }
 
                 case ClipboardPasteDecision.AttachImageFiles:
-                    if (storageFiles is { Count: > 0 })
+                    if (target is null)
                     {
-                        await EnqueueStorageFilesAsync(storageFiles);
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "Select an active channel or direct message before pasting images.",
+                            isWarning: true);
+                        break;
+                    }
+
+                    if (storageFiles is { Count: > 0 } && IsUploadTargetCurrent(target.Value))
+                    {
+                        await EnqueueStorageFilesAsync(storageFiles, target.Value);
                     }
 
                     break;
 
                 case ClipboardPasteDecision.RejectDisconnected:
-                    FeedbackRequested?.Invoke(
-                        this,
-                        new ComposerFeedbackEventArgs(
-                            "Cannot paste image",
-                            "Join a channel before pasting images.",
-                            IsWarning: true));
+                    RaiseAttachmentFeedback(
+                        "Cannot paste image",
+                        "Join a channel before pasting images.",
+                        isWarning: true);
                     break;
 
                 case ClipboardPasteDecision.RejectOverLimit:
-                    FeedbackRequested?.Invoke(
-                        this,
-                        new ComposerFeedbackEventArgs(
-                            "Attachment limit reached",
-                            $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
-                            IsWarning: true));
+                    RaiseAttachmentFeedback(
+                        "Attachment limit reached",
+                        $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                        isWarning: true);
+                    break;
+
+                case ClipboardPasteDecision.RejectNoSupportedImage:
+                    RaiseAttachmentFeedback(
+                        "Unsupported file type",
+                        "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                        isWarning: false);
                     break;
 
                 case ClipboardPasteDecision.PasteTextNormally:
@@ -4550,9 +4779,23 @@ public sealed partial class MessagesPane : UserControl
                     break;
             }
         }
-        catch (Exception)
+        catch (FileSizeLimitExceededException)
         {
-            // Clipboard access can fail in restricted/headless sessions; never leak paths or secrets.
+            RaiseAttachmentFeedback(
+                "Image too large",
+                $"The clipboard image exceeds the {AttachmentUploadLimits.FormatFileSize(MaxRawFileBytes)} local size limit.",
+                isWarning: false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Paste cancelled.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not paste image",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "The clipboard image could not be read."),
+                isWarning: false);
         }
     }
 
@@ -4573,35 +4816,49 @@ public sealed partial class MessagesPane : UserControl
         UpdateSendButtonEnabled();
     }
 
-    private async Task EnqueueStorageFilesAsync(IReadOnlyList<global::Windows.Storage.StorageFile> files)
+    private async Task EnqueueStorageFilesAsync(
+        IReadOnlyList<global::Windows.Storage.StorageFile> files,
+        AttachmentUploadTarget expectedTarget)
     {
-        int remaining = AttachmentUploadLimits.MaxAttachmentsPerMessage - _pendingAttachments.Count;
-        if (remaining <= 0)
+        if (!IsUploadTargetCurrent(expectedTarget))
         {
-            FeedbackRequested?.Invoke(
-                this,
-                new ComposerFeedbackEventArgs(
-                    "Attachment limit reached",
-                    $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
-                    IsWarning: true));
             return;
         }
 
+        int remaining = AttachmentUploadLimits.MaxAttachmentsPerMessage - _pendingAttachments.Count;
+        if (remaining <= 0)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
+            return;
+        }
+
+        int unsupportedCount = 0;
+        int oversizedCount = 0;
+        int unreadableCount = 0;
+        int emptyCount = 0;
+
         foreach (global::Windows.Storage.StorageFile file in files)
         {
+            if (!IsUploadTargetCurrent(expectedTarget))
+            {
+                return;
+            }
+
             if (remaining <= 0)
             {
-                FeedbackRequested?.Invoke(
-                    this,
-                    new ComposerFeedbackEventArgs(
-                        "Attachment limit reached",
-                        $"Only the first {AttachmentUploadLimits.MaxAttachmentsPerMessage} images were attached.",
-                        IsWarning: true));
+                RaiseAttachmentFeedback(
+                    "Attachment limit reached",
+                    $"Only the first {AttachmentUploadLimits.MaxAttachmentsPerMessage} images were attached.",
+                    isWarning: true);
                 break;
             }
 
             if (!ClipboardPasteRouter.IsAllowedImageFileName(file.Name))
             {
+                unsupportedCount++;
                 continue;
             }
 
@@ -4609,16 +4866,61 @@ public sealed partial class MessagesPane : UserControl
             {
                 using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await file.OpenReadAsync();
                 byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
-                if (bytes.Length > 0)
+                if (!IsUploadTargetCurrent(expectedTarget))
                 {
-                    EnqueuePendingImage(bytes, file.Name);
-                    remaining--;
+                    return;
                 }
+
+                if (bytes.Length == 0)
+                {
+                    emptyCount++;
+                    continue;
+                }
+
+                EnqueuePendingImage(bytes, file.Name, expectedTarget);
+                remaining--;
+            }
+            catch (FileSizeLimitExceededException)
+            {
+                oversizedCount++;
             }
             catch (Exception)
             {
-                // Skip unreadable or oversized files without exposing local file paths.
+                // Never expose local file paths or raw filenames in error feedback.
+                unreadableCount++;
             }
+        }
+
+        if (unsupportedCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Unsupported file type",
+                "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                isWarning: false);
+        }
+
+        if (oversizedCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Image too large",
+                $"Skipped {oversizedCount} {(oversizedCount == 1 ? "image that exceeds" : "images that exceed")} the {AttachmentUploadLimits.FormatFileSize(MaxRawFileBytes)} local size limit.",
+                isWarning: false);
+        }
+
+        if (unreadableCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Could not read image",
+                $"Skipped {unreadableCount} unreadable {(unreadableCount == 1 ? "file" : "files")}. Check file permissions and try again.",
+                isWarning: false);
+        }
+
+        if (emptyCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Empty image file",
+                $"Skipped {emptyCount} empty {(emptyCount == 1 ? "file" : "files")}.",
+                isWarning: false);
         }
     }
 
@@ -4643,7 +4945,7 @@ public sealed partial class MessagesPane : UserControl
             total += read;
             if (total > maxBytes)
             {
-                throw new InvalidDataException("Image file exceeds local processing size limit.");
+                throw new FileSizeLimitExceededException();
             }
 
             output.Write(buffer, 0, read);
@@ -4652,10 +4954,19 @@ public sealed partial class MessagesPane : UserControl
         return output.ToArray();
     }
 
-    private void EnqueuePendingImage(byte[] rawBytes, string fileName)
+    private void EnqueuePendingImage(byte[] rawBytes, string fileName, AttachmentUploadTarget target)
     {
+        if (!target.IsValid || !IsUploadTargetCurrent(target))
+        {
+            return;
+        }
+
         if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
         {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
@@ -4663,6 +4974,7 @@ public sealed partial class MessagesPane : UserControl
         {
             RawBytes = rawBytes,
             FileName = string.IsNullOrWhiteSpace(fileName) ? "image.jpg" : fileName,
+            Target = target,
             State = PendingAttachmentState.Compressing,
         };
 
@@ -4674,6 +4986,16 @@ public sealed partial class MessagesPane : UserControl
 
     private async Task ProcessPendingAttachmentAsync(PendingAttachmentItem item)
     {
+        if (!IsUploadTargetCurrent(item.Target))
+        {
+            RemovePendingAttachment(item);
+            RaiseAttachmentFeedback(
+                "Attachment target changed",
+                "The conversation changed before this image could be uploaded.",
+                isWarning: true);
+            return;
+        }
+
         CancelPendingItem(item);
         var cts = new CancellationTokenSource();
         item.Cts = cts;
@@ -4689,7 +5011,7 @@ public sealed partial class MessagesPane : UserControl
                 item.RawBytes,
                 item.FileName,
                 cancellationToken: cts.Token);
-            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
@@ -4703,7 +5025,7 @@ public sealed partial class MessagesPane : UserControl
                 // Preview decode failure shouldn't block upload if image already compressed cleanly.
             }
 
-            Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? uploader = UploadAttachmentAsync;
+            Func<byte[], string, string, AttachmentUploadTarget, CancellationToken, Task<AttachmentResponse>>? uploader = UploadAttachmentAsync;
             if (uploader is null)
             {
                 throw new InvalidOperationException("Attachment uploader is not configured.");
@@ -4717,8 +5039,9 @@ public sealed partial class MessagesPane : UserControl
                 compressed.Data,
                 compressed.MimeType,
                 compressed.FileName,
+                item.Target,
                 cts.Token);
-            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
@@ -4732,13 +5055,15 @@ public sealed partial class MessagesPane : UserControl
         }
         catch (Exception ex)
         {
-            if (!_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
 
+            string reason = MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Image upload failed.");
             item.State = PendingAttachmentState.Failed;
-            item.ErrorMessage = ex.Message;
+            item.ErrorMessage = reason;
+            RaiseAttachmentFeedback("Image upload failed", reason, isWarning: false);
         }
         finally
         {
@@ -4771,9 +5096,39 @@ public sealed partial class MessagesPane : UserControl
         foreach (PendingAttachmentItem item in _pendingAttachments)
         {
             PendingAttachmentsPanel.Children.Add(CreatePendingThumbnailTile(item));
+            if (item.State == PendingAttachmentState.Failed)
+            {
+                PendingAttachmentsPanel.Children.Add(CreatePendingErrorCaption(item));
+            }
         }
 
         PendingStripEdgeOverlay.Refresh();
+    }
+
+    private Border CreatePendingErrorCaption(PendingAttachmentItem item)
+    {
+        string reason = string.IsNullOrWhiteSpace(item.ErrorMessage)
+            ? "Image upload failed."
+            : item.ErrorMessage;
+        return new Border
+        {
+            MaxWidth = 220,
+            Padding = new Thickness(8, 5, 8, 5),
+            CornerRadius = new CornerRadius(8),
+            Background = _failedBubbleBg,
+            BorderBrush = _failedBubbleBorder,
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = reason,
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 3,
+                Foreground = _failedCaptionBrush,
+            },
+        };
     }
 
     private Grid CreatePendingThumbnailTile(PendingAttachmentItem item)
@@ -4845,6 +5200,27 @@ public sealed partial class MessagesPane : UserControl
         }
         else if (item.State == PendingAttachmentState.Failed)
         {
+            var retryContent = new StackPanel
+            {
+                Spacing = 2,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            retryContent.Children.Add(new FontIcon
+            {
+                Glyph = "\uE72C",
+                FontSize = 14,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            });
+            retryContent.Children.Add(new TextBlock
+            {
+                Text = "Retry",
+                FontSize = 9,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            });
             var retryButton = new Button
             {
                 Padding = new Thickness(0),
@@ -4852,21 +5228,13 @@ public sealed partial class MessagesPane : UserControl
                 Background = _failedOverlayBg,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                Content = new FontIcon
-                {
-                    Glyph = "\uE72C",
-                    FontSize = 16,
-                    Foreground = _whiteBrush,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
+                Content = retryContent,
             };
-            ToolTipService.SetToolTip(
-                retryButton,
-                string.IsNullOrWhiteSpace(item.ErrorMessage)
-                    ? "Upload failed — click to retry"
-                    : $"{item.ErrorMessage} — click to retry");
-            AutomationProperties.SetName(retryButton, "Retry attachment upload");
+            string tooltipReason = string.IsNullOrWhiteSpace(item.ErrorMessage)
+                ? "Image upload failed."
+                : item.ErrorMessage;
+            ToolTipService.SetToolTip(retryButton, $"{tooltipReason} Click to retry.");
+            AutomationProperties.SetName(retryButton, $"Retry attachment upload. {tooltipReason}");
             retryButton.Click += (_, _) => _ = ProcessPendingAttachmentAsync(item);
             innerGrid.Children.Add(retryButton);
         }
@@ -5282,9 +5650,12 @@ public sealed partial class MessagesPane : UserControl
                         return;
                     }
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    // Ignore clipboard errors in restricted sessions.
+                    RaiseAttachmentFeedback(
+                        "Could not paste from clipboard",
+                        MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Clipboard access failed."),
+                        isWarning: false);
                 }
             }
         }
