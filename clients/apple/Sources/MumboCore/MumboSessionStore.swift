@@ -282,6 +282,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var pendingNotificationDestination: MumboNotificationDestination?
     /// Tracks whether the app's main conversation window is currently active/visible in the foreground.
     @Published public private(set) var isApplicationActive: Bool = true
+    /// Tracks whether the currently focused conversation timeline is pinned to the bottom.
+    @Published public private(set) var isFocusedConversationPinnedToBottom: Bool = true
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
     @Published public private(set) var directReadCursorsByPeer: [String: MumboDirectReadCursor] = [:]
     @Published public private(set) var directPeerReceiptsByPeer: [String: MumboPeerReadReceipt] = [:]
@@ -1556,19 +1558,110 @@ public final class MumboSessionStore: ObservableObject {
         isApplicationActive && focusedDirectPeerID == peerIdentity
     }
 
+    public func isFocusedChannelEligibleForAutoRead(_ channelID: String) -> Bool {
+        let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return isApplicationActive
+            && isFocusedConversationPinnedToBottom
+            && focusedDirectPeerID == nil
+            && focusedChannelID == trimmed
+    }
+
+    public func isFocusedDirectPeerEligibleForAutoRead(_ peerIdentity: String) -> Bool {
+        let trimmed = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return isApplicationActive
+            && isFocusedConversationPinnedToBottom
+            && focusedDirectPeerID == trimmed
+    }
+
+    /// Updates whether the focused conversation timeline is pinned to the bottom.
+    /// Re-entering the bottom advances the read cursor and clears unread state when eligible.
+    public func setFocusedConversationPinnedToBottom(_ isPinned: Bool) {
+        guard isFocusedConversationPinnedToBottom != isPinned else { return }
+        isFocusedConversationPinnedToBottom = isPinned
+        if isPinned {
+            reportLatestReadForFocusedConversationIfEligible()
+        }
+    }
+
+    /// Returns the latest server-backed readable message in `candidates` (preferring highest positive `seq`).
+    public static func latestReadableMessage(in candidates: [MumboChatMessage]) -> MumboChatMessage? {
+        let readable = candidates.filter {
+            !($0.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        guard !readable.isEmpty else { return nil }
+        if let bestWithSeq = readable
+            .filter({ ($0.seq ?? 0) > 0 })
+            .max(by: { ($0.seq ?? 0) < ($1.seq ?? 0) }) {
+            return bestWithSeq
+        }
+        return readable.last
+    }
+
+    private func latestReadableChannelMessage(for channelID: String) -> MumboChatMessage? {
+        Self.latestReadableMessage(in: timelineMessages(for: channelID).filter {
+            $0.kind != .systemEvent && $0.kind != .directMessage
+        })
+    }
+
+    private func latestReadableDirectMessage(for peerIdentity: String) -> MumboChatMessage? {
+        Self.latestReadableMessage(in: directMessages(for: peerIdentity).filter {
+            $0.kind == .directMessage
+                && ($0.senderID == peerIdentity || $0.recipientID == peerIdentity)
+        })
+    }
+
+    /// Clears local unread state and monotonically schedules `PUT /read-cursor` for the focused
+    /// conversation when the window is active and the timeline is pinned to the bottom.
+    @discardableResult
+    public func reportLatestReadForFocusedConversationIfEligible(
+        notifyConversationRead: Bool = true
+    ) -> Bool {
+        guard isApplicationActive, isFocusedConversationPinnedToBottom else { return false }
+        if let peerIdentity = focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !peerIdentity.isEmpty {
+            let hadUnread = unreadTracker.count(forDirectPeer: peerIdentity) > 0
+            if hadUnread {
+                unreadTracker.clearDirectPeer(peerIdentity)
+                syncUnreadCounts()
+            }
+            if notifyConversationRead || hadUnread {
+                onDirectConversationRead?(peerIdentity)
+            }
+            if let latest = latestReadableDirectMessage(for: peerIdentity),
+               let serverID = latest.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !serverID.isEmpty {
+                scheduleMarkDirectRead(peerIdentity: peerIdentity, messageID: serverID, seq: latest.seq)
+            }
+            return true
+        }
+        if let channelID = focusedChannelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !channelID.isEmpty {
+            let hadUnread = unreadTracker.count(forChannel: channelID) > 0
+                || unreadTracker.mentionCount(forChannel: channelID) > 0
+            if hadUnread {
+                unreadTracker.clearChannel(channelID)
+                syncUnreadCounts()
+            }
+            if notifyConversationRead || hadUnread {
+                onChannelConversationRead?(channelID)
+            }
+            if let latest = latestReadableChannelMessage(for: channelID),
+               let serverID = latest.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !serverID.isEmpty {
+                scheduleMarkChannelRead(channelID: channelID, messageID: serverID, seq: latest.seq)
+            }
+            return true
+        }
+        return false
+    }
+
     public func setApplicationActive(_ isActive: Bool) {
         guard isApplicationActive != isActive else { return }
         isApplicationActive = isActive
         guard isActive else { return }
-        if let peerIdentity = focusedDirectPeerID {
-            unreadTracker.clearDirectPeer(peerIdentity)
-            syncUnreadCounts()
-            onDirectConversationRead?(peerIdentity)
-        } else if let channelID = focusedChannelID {
-            unreadTracker.clearChannel(channelID)
-            syncUnreadCounts()
-            onChannelConversationRead?(channelID)
-        }
+        reportLatestReadForFocusedConversationIfEligible()
     }
 
     public func requestOpenNotificationDestination(_ destination: MumboNotificationDestination) {
@@ -1584,11 +1677,13 @@ public final class MumboSessionStore: ObservableObject {
         if case let .channel(activeID) = activeOutboundTypingTarget, activeID != channelID {
             stopOutboundTyping()
         }
+        let didChange = (focusedChannelID != channelID)
         focusedChannelID = channelID
-        if let channelID, isApplicationActive, focusedDirectPeerID == nil {
-            unreadTracker.clearChannel(channelID)
-            syncUnreadCounts()
-            onChannelConversationRead?(channelID)
+        if didChange && focusedDirectPeerID == nil {
+            isFocusedConversationPinnedToBottom = true
+        }
+        if channelID != nil, focusedDirectPeerID == nil {
+            reportLatestReadForFocusedConversationIfEligible()
         }
     }
 
@@ -1596,17 +1691,13 @@ public final class MumboSessionStore: ObservableObject {
         if case let .direct(activePeer) = activeOutboundTypingTarget, activePeer != peerIdentity {
             stopOutboundTyping()
         }
+        let didChange = (focusedDirectPeerID != peerIdentity)
         focusedDirectPeerID = peerIdentity
-        if let peerIdentity {
-            if isApplicationActive {
-                unreadTracker.clearDirectPeer(peerIdentity)
-                syncUnreadCounts()
-                onDirectConversationRead?(peerIdentity)
-            }
-        } else if isApplicationActive, let focusedChannelID {
-            unreadTracker.clearChannel(focusedChannelID)
-            syncUnreadCounts()
-            onChannelConversationRead?(focusedChannelID)
+        if didChange {
+            isFocusedConversationPinnedToBottom = true
+        }
+        if peerIdentity != nil || focusedChannelID != nil {
+            reportLatestReadForFocusedConversationIfEligible()
         }
     }
 
@@ -1849,7 +1940,8 @@ public final class MumboSessionStore: ObservableObject {
                 seq: cursor.lastReadSeq ?? seq
             )
             mergeChannelReadCursors([cursor], for: channelID)
-            unreadTracker.setChannelCount(cursor.unreadCount, for: channelID)
+            let effectiveUnread = isFocusedChannelEligibleForAutoRead(channelID) ? 0 : cursor.unreadCount
+            unreadTracker.setChannelCount(effectiveUnread, for: channelID)
             syncUnreadCounts()
         } catch {
             // Silent fail-safe; next focus/message retries cleanly.
@@ -1970,8 +2062,11 @@ public final class MumboSessionStore: ObservableObject {
         var didChange = false
         for channel in fetchedChannels {
             guard let authoritativeUnread = channel.unreadCount else { continue }
-            unreadTracker.setChannelCount(authoritativeUnread, for: channel.id)
-            didChange = true
+            let effectiveUnread = isFocusedChannelEligibleForAutoRead(channel.id) ? 0 : authoritativeUnread
+            if unreadTracker.count(forChannel: channel.id) != effectiveUnread {
+                unreadTracker.setChannelCount(effectiveUnread, for: channel.id)
+                didChange = true
+            }
         }
         if didChange {
             syncUnreadCounts()
@@ -2098,7 +2193,8 @@ public final class MumboSessionStore: ObservableObject {
             )
             if shouldUpdate {
                 directReadCursorsByPeer[peerIdentity] = selfCursor
-                unreadTracker.setDirectPeerCount(selfCursor.unreadCount, for: peerIdentity)
+                let effectiveUnread = isFocusedDirectPeerEligibleForAutoRead(peerIdentity) ? 0 : selfCursor.unreadCount
+                unreadTracker.setDirectPeerCount(effectiveUnread, for: peerIdentity)
                 syncUnreadCounts()
             }
             if !selfCursor.lastReadMessageID.isEmpty {
@@ -2764,6 +2860,7 @@ public final class MumboSessionStore: ObservableObject {
         ignoredParticipantIDs = []
         focusedChannelID = nil
         focusedDirectPeerID = nil
+        isFocusedConversationPinnedToBottom = true
         pendingNotificationDestination = nil
         lastSeenPublicEventID = 0
         attachmentsByID = [:]
@@ -4037,13 +4134,16 @@ public final class MumboSessionStore: ObservableObject {
                     candidateSeq: reportedSelf?.seq
                 )
                 mergeChannelReadCursors([readCursor], for: channelID)
-                if focusedChannelID != channelID, isAdvancingOrInitial, notBehindLocalReported {
+                if !isFocusedChannelEligibleForAutoRead(channelID), isAdvancingOrInitial, notBehindLocalReported {
                     unreadTracker.setChannelCount(readCursor.unreadCount, for: channelID)
                     syncUnreadCounts()
                 }
             }
             if let readCursors = response.readCursors, !readCursors.isEmpty {
                 mergeChannelReadCursors(readCursors, for: channelID)
+            }
+            if !loadMore, isFocusedChannelEligibleForAutoRead(channelID) {
+                reportLatestReadForFocusedConversationIfEligible()
             }
             return true
         } catch {
@@ -4793,7 +4893,7 @@ public final class MumboSessionStore: ObservableObject {
             let sorted = MumboDirectMessagePolicy.sortConversations(Array(mergedByPeer.values))
             for conv in sorted {
                 let effectiveUnread: Int
-                if focusedDirectPeerID == conv.peerIdentity || ignoredParticipantIDs.contains(conv.peerIdentity) {
+                if isFocusedDirectPeerEligibleForAutoRead(conv.peerIdentity) || ignoredParticipantIDs.contains(conv.peerIdentity) {
                     effectiveUnread = 0
                 } else if mutatedDuringFetch {
                     effectiveUnread = max(conv.unreadCount, unreadTracker.count(forDirectPeer: conv.peerIdentity))
@@ -4863,6 +4963,9 @@ public final class MumboSessionStore: ObservableObject {
                 selfCursor: response.selfCursor,
                 peerCursor: response.peerCursor
             )
+            if !loadMore, isFocusedDirectPeerEligibleForAutoRead(peer) {
+                reportLatestReadForFocusedConversationIfEligible()
+            }
             return true
         } catch {
             return false
@@ -6572,6 +6675,7 @@ public final class MumboSessionStore: ObservableObject {
             clearTypingParticipant(channelID: targetChannelID, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
             let isFocused = isChannelFocusedForNotifications(targetChannelID)
+            let isReadFocused = isFocusedChannelEligibleForAutoRead(targetChannelID)
             let isIgnored = isParticipantIgnored(message.senderID)
             let isMentioningMe = MumboMentionParser.isMentioning(
                 message: message,
@@ -6579,14 +6683,14 @@ public final class MumboSessionStore: ObservableObject {
             )
             unreadTracker.recordChannelMessage(
                 channelID: targetChannelID,
-                isFocused: isFocused,
+                isFocused: isReadFocused,
                 isFromSelf: isFromSelf,
                 isIgnored: isIgnored
             )
             if isMentioningMe {
                 unreadTracker.recordChannelMention(
                     channelID: targetChannelID,
-                    isFocused: isFocused,
+                    isFocused: isReadFocused,
                     isFromSelf: isFromSelf,
                     isIgnored: isIgnored
                 )
@@ -6775,11 +6879,12 @@ public final class MumboSessionStore: ObservableObject {
             clearDirectTypingParticipant(peerIdentity: peerIdentity, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
             let isFocused = isDirectPeerFocusedForNotifications(peerIdentity)
+            let isReadFocused = isFocusedDirectPeerEligibleForAutoRead(peerIdentity)
             let isIgnored = isParticipantIgnored(message.senderID)
             if !isReplayed {
                 unreadTracker.recordDirectMessage(
                     peerID: peerIdentity,
-                    isFocused: isFocused,
+                    isFocused: isReadFocused,
                     isFromSelf: isFromSelf,
                     isIgnored: isIgnored
                 )
@@ -7851,6 +7956,9 @@ public final class MumboSessionStore: ObservableObject {
                 let targetChannelID = event.channelID ?? message.channelID ?? activeChannelID ?? "root"
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
                 upsertChannelMessage(converted, fromHistory: false, isReplayed: isReplayed)
+                if !isReplayed, isFocusedChannelEligibleForAutoRead(targetChannelID) {
+                    reportLatestReadForFocusedConversationIfEligible(notifyConversationRead: false)
+                }
             }
         case "message_updated", "message_edited", "message_deleted":
             if let message = event.message, message.scope != .direct {
@@ -7873,6 +7981,9 @@ public final class MumboSessionStore: ObservableObject {
                 recipientName: peerDisplayName
             )
             upsertDirectMessage(converted, peerIdentity: peer, fromHistory: false, isReplayed: isReplayed)
+            if !isReplayed, isFocusedDirectPeerEligibleForAutoRead(peer) {
+                reportLatestReadForFocusedConversationIfEligible(notifyConversationRead: false)
+            }
         case "direct_message_updated", "direct_message_edited", "direct_message_deleted":
             guard let message = event.message,
                   let localID = activeBookmark?.identity,

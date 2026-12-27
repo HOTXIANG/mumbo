@@ -279,7 +279,9 @@ public struct MessagesView: View {
     public let onOpenWHIP: (() -> Void)?
     public let onToggleCamera: (() -> Void)?
     public let onOpenStreamsPanel: (() -> Void)?
+    public let isWindowActive: Bool
     public let onMarkConversationRead: ((String, UInt64?) -> Void)?
+    public let onBottomLockChanged: ((Bool) -> Void)?
     public let onComposerTypingChanged: ((Bool) -> Void)?
     public let onComposerDraftEdited: ((Bool) -> Void)?
     public let onClearDirectMessageTarget: (() -> Void)?
@@ -419,7 +421,9 @@ public struct MessagesView: View {
         onOpenWHIP: (() -> Void)? = nil,
         onToggleCamera: (() -> Void)? = nil,
         onOpenStreamsPanel: (() -> Void)? = nil,
+        isWindowActive: Bool = true,
         onMarkConversationRead: ((String, UInt64?) -> Void)? = nil,
+        onBottomLockChanged: ((Bool) -> Void)? = nil,
         onComposerTypingChanged: ((Bool) -> Void)? = nil,
         onComposerDraftEdited: ((Bool) -> Void)? = nil,
         onClearDirectMessageTarget: (() -> Void)? = nil,
@@ -486,7 +490,9 @@ public struct MessagesView: View {
         self.onOpenWHIP = onOpenWHIP
         self.onToggleCamera = onToggleCamera
         self.onOpenStreamsPanel = onOpenStreamsPanel
+        self.isWindowActive = isWindowActive
         self.onMarkConversationRead = onMarkConversationRead
+        self.onBottomLockChanged = onBottomLockChanged
         self.onComposerTypingChanged = onComposerTypingChanged
         self.onComposerDraftEdited = onComposerDraftEdited
         self.onClearDirectMessageTarget = onClearDirectMessageTarget
@@ -585,6 +591,7 @@ public struct MessagesView: View {
         }
         if locked != isLockedToBottom {
             isLockedToBottom = locked
+            onBottomLockChanged?(locked)
             if locked {
                 hasUnseenBelow = false
                 unseenCount = 0
@@ -690,23 +697,59 @@ public struct MessagesView: View {
         })?.id
     }
 
-    private func reportLatestReadIfVisible() {
-        guard scenePhase == .active, isLockedToBottom else { return }
-        let targetMessage: MumboChatMessage?
+    private struct LatestReadableMessageKey: Equatable {
+        let conversationID: String
+        let serverMessageID: String
+        let seq: UInt64?
+    }
+
+    private var isConversationWindowActive: Bool {
+        #if os(macOS)
+        return isWindowActive
+        #else
+        return isWindowActive && scenePhase == .active
+        #endif
+    }
+
+    private var latestReadableMessage: MumboChatMessage? {
         if let pmTarget = directMessageTarget {
-            targetMessage = visibleMessages.last(where: {
+            return MumboSessionStore.latestReadableMessage(in: visibleMessages.filter {
                 $0.kind == .directMessage
                     && ($0.senderID == pmTarget.identity || $0.recipientID == pmTarget.identity)
-                    && $0.serverMessageID?.isEmpty == false
             })
         } else {
-            targetMessage = visibleMessages.last(where: {
-                $0.kind != .systemEvent
-                    && $0.kind != .directMessage
-                    && $0.serverMessageID?.isEmpty == false
+            return MumboSessionStore.latestReadableMessage(in: visibleMessages.filter {
+                $0.kind != .systemEvent && $0.kind != .directMessage
             })
         }
-        guard let msg = targetMessage, let serverID = msg.serverMessageID, !serverID.isEmpty else { return }
+    }
+
+    private var latestReadableServerMessageKey: LatestReadableMessageKey? {
+        let conversationID: String
+        if let pmTarget = directMessageTarget {
+            conversationID = "dm:\(pmTarget.identity)"
+        } else {
+            conversationID = "ch:\(channel.id)"
+        }
+        guard let msg = latestReadableMessage,
+              let serverID = msg.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !serverID.isEmpty else {
+            return nil
+        }
+        return LatestReadableMessageKey(
+            conversationID: conversationID,
+            serverMessageID: serverID,
+            seq: msg.seq
+        )
+    }
+
+    private func reportLatestReadIfVisible() {
+        guard isConversationWindowActive, isLockedToBottom else { return }
+        guard let msg = latestReadableMessage,
+              let serverID = msg.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !serverID.isEmpty else {
+            return
+        }
         onMarkConversationRead?(serverID, msg.seq)
     }
 
@@ -987,11 +1030,19 @@ public struct MessagesView: View {
                             hasSeededInitialMessages = true
                         }
                         triggerEagerOriginalPrefetch(for: visibleMessages)
+                        onBottomLockChanged?(isLockedToBottom)
                         reportLatestReadIfVisible()
                         scheduleAutoFoldIfNeeded()
                     }
                     .onChange(of: timelineAttachmentIDs) { _, _ in
                         triggerEagerOriginalPrefetch(for: visibleMessages)
+                    }
+                    .onChange(of: isWindowActive) { _, nowActive in
+                        if nowActive {
+                            reportLatestReadIfVisible()
+                        } else {
+                            emitTypingChanged(false)
+                        }
                     }
                     .onChange(of: scenePhase) { _, newPhase in
                         if newPhase == .active {
@@ -1019,6 +1070,7 @@ public struct MessagesView: View {
                         unseenCount = 0
                         isScrolledUpFarEnough = false
                         isLatestMessageVisible = true
+                        onBottomLockChanged?(true)
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: directMessageTarget?.identity) { _, _ in
@@ -1040,6 +1092,7 @@ public struct MessagesView: View {
                         unseenCount = 0
                         isScrolledUpFarEnough = false
                         isLatestMessageVisible = true
+                        onBottomLockChanged?(true)
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: pendingScrollToMessageID) { _, targetID in
@@ -1091,6 +1144,9 @@ public struct MessagesView: View {
                             interactionStore.composerTopY = topY
                             recomputeScrollVisibility()
                         }
+                    }
+                    .onChange(of: latestReadableServerMessageKey) { _, _ in
+                        reportLatestReadIfVisible()
                     }
                     .onChange(of: filteredMessages.count) { oldCount, newCount in
                         guard let last = filteredMessages.last else { return }
@@ -1158,6 +1214,7 @@ public struct MessagesView: View {
                                 isLockedToBottom = true
                                 isScrolledUpFarEnough = false
                                 isLatestMessageVisible = true
+                                onBottomLockChanged?(true)
                                 withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
                                     proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                                 }
