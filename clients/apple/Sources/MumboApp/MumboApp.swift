@@ -358,7 +358,7 @@ struct MumboApp: App {
             transport: store.voiceTransport,
             channels: store.channels
         )
-        controller.bind(to: store)
+        controller.bind(to: store, preferences: preferences)
         controller.audioRackAdapter = LiveAudioRackMCPAdapter(rackManager: rackManager)
         let mcpServer = MumboClientMCPServer(session: controller)
         let bridge = MumboClientMCPHTTPBridge(server: mcpServer, port: port)

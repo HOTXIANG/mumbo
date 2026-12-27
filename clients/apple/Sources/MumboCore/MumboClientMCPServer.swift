@@ -202,6 +202,10 @@ public final class MumboClientMCPServer {
             else {
                 return wrapToolResult(.error("channel_id, room_name, url, token, and identity are required"))
             }
+            if let targetChannel = session.channels.first(where: { $0.id == channelID }),
+               !targetChannel.isEnterable {
+                return wrapToolResult(.error("channel is not enterable"))
+            }
             let displayName = args["display_name"]?.stringValue ?? identity
             let join = JoinTokenResponse(
                 url: url,
@@ -278,6 +282,23 @@ public final class MumboClientMCPServer {
                     guard let val = obj["parent_id"], val != .null else { return nil }
                     return val.stringValue
                 }()
+                let hasPassword = obj["has_password"]?.boolValue
+                let myPermissions: EffectivePermissions? = {
+                    guard let permObj = obj["my_permissions"]?.objectValue else { return nil }
+                    return EffectivePermissions(
+                        traverse: permObj["traverse"]?.boolValue ?? true,
+                        enter: permObj["enter"]?.boolValue ?? true,
+                        speak: permObj["speak"]?.boolValue ?? true,
+                        textMessage: permObj["text_message"]?.boolValue ?? true,
+                        screenShare: permObj["screen_share"]?.boolValue ?? false,
+                        screenShareAudio: permObj["screen_share_audio"]?.boolValue ?? false,
+                        camera: permObj["camera"]?.boolValue ?? false,
+                        writeACL: permObj["write_acl"]?.boolValue ?? false,
+                        move: permObj["move"]?.boolValue ?? false,
+                        manageMessages: permObj["manage_messages"]?.boolValue ?? false,
+                        createInvite: permObj["create_invite"]?.boolValue ?? false
+                    )
+                }()
                 parsed.append(
                     MumboChannel(
                         id: id,
@@ -286,8 +307,10 @@ public final class MumboClientMCPServer {
                         description: obj["description"]?.stringValue ?? "",
                         position: obj["position"]?.intValue ?? 0,
                         maxUsers: obj["max_users"]?.intValue ?? 0,
+                        hasPassword: hasPassword,
                         roomName: roomName,
-                        createdAt: obj["created_at"]?.stringValue ?? ""
+                        createdAt: obj["created_at"]?.stringValue ?? "",
+                        myPermissions: myPermissions
                     )
                 )
             }
@@ -409,11 +432,17 @@ public final class MumboClientMCPServer {
             guard mode == "text_stream" || mode == "legacy" else {
                 return wrapToolResult(.error("transport_mode must be 'text_stream' or 'legacy'"))
             }
+            let attachmentIDs = Self.stringArrayArg(args["attachment_ids"])
+            let mentionIdentities = Self.stringArrayArg(args["mention_identities"])
             let msg = session.sendChat(
                 channelID: args["channel_id"]?.stringValue,
                 text: text,
                 sender: args["sender"]?.stringValue,
-                transportMode: mode
+                transportMode: mode,
+                replyToID: args["reply_to_id"]?.stringValue,
+                attachmentIDs: attachmentIDs,
+                mentionAll: args["mention_all"]?.boolValue ?? false,
+                mentionIdentities: mentionIdentities
             )
             toolResult = .json(.object(msg))
 
@@ -518,6 +547,252 @@ public final class MumboClientMCPServer {
                 "method": .string(method),
                 "selected_channel_id": session.selectedChannelID.map(JSONValue.string) ?? .null
             ]))
+
+        case "client_send_dm":
+            guard let peerIdentity = args["peer_identity"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !peerIdentity.isEmpty,
+                  let text = args["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty
+            else {
+                return wrapToolResult(.error("peer_identity and text are required"))
+            }
+            toolResult = .json(session.sendDirectMessage(
+                peerIdentity: peerIdentity,
+                text: text,
+                sender: args["sender"]?.stringValue,
+                replyToID: args["reply_to_id"]?.stringValue,
+                attachmentIDs: Self.stringArrayArg(args["attachment_ids"])
+            ))
+
+        case "client_list_dms":
+            let limit = max(1, min(args["limit"]?.intValue ?? 50, 200))
+            toolResult = .json(session.listDirectMessages(
+                peerIdentity: args["peer_identity"]?.stringValue,
+                limit: limit
+            ))
+
+        case "client_edit_message":
+            guard let scope = args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let messageID = Self.messageIDArg(args["message_id"]),
+                  let text = args["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty
+            else {
+                return wrapToolResult(.error("scope, message_id, and non-empty text are required"))
+            }
+            do {
+                toolResult = .json(try session.editMessage(
+                    scope: scope,
+                    messageID: messageID,
+                    text: text,
+                    channelID: args["channel_id"]?.stringValue,
+                    peerIdentity: args["peer_identity"]?.stringValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_delete_message":
+            guard let scope = args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let messageID = Self.messageIDArg(args["message_id"])
+            else {
+                return wrapToolResult(.error("scope and message_id are required"))
+            }
+            do {
+                toolResult = .json(try session.deleteMessage(
+                    scope: scope,
+                    messageID: messageID,
+                    channelID: args["channel_id"]?.stringValue,
+                    peerIdentity: args["peer_identity"]?.stringValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_toggle_reaction":
+            guard let scope = args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let messageID = Self.messageIDArg(args["message_id"]),
+                  let emoji = args["emoji"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !emoji.isEmpty,
+                  let action = args["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            else {
+                return wrapToolResult(.error("scope, message_id, emoji, and action are required"))
+            }
+            do {
+                toolResult = .json(try session.toggleReaction(
+                    scope: scope,
+                    messageID: messageID,
+                    emoji: emoji,
+                    action: action,
+                    actor: args["actor"]?.stringValue,
+                    channelID: args["channel_id"]?.stringValue,
+                    peerIdentity: args["peer_identity"]?.stringValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_set_typing":
+            guard let scope = args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let targetID = args["target_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !targetID.isEmpty,
+                  let isTyping = args["is_typing"]?.boolValue
+            else {
+                return wrapToolResult(.error("scope, target_id, and is_typing are required"))
+            }
+            do {
+                toolResult = .json(try session.setTyping(
+                    scope: scope,
+                    targetID: targetID,
+                    isTyping: isTyping,
+                    identity: args["identity"]?.stringValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_mark_read":
+            guard let scope = args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let targetID = args["target_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !targetID.isEmpty,
+                  let lastReadID = Self.messageIDArg(args["last_read_message_id"])
+            else {
+                return wrapToolResult(.error("scope, target_id, and last_read_message_id are required"))
+            }
+            do {
+                toolResult = .json(try session.markRead(
+                    scope: scope,
+                    targetID: targetID,
+                    lastReadMessageID: lastReadID
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_set_social_relation":
+            guard let targetIdentity = args["identity"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !targetIdentity.isEmpty
+            else {
+                return wrapToolResult(.error("identity is required"))
+            }
+            let hasAlias = args.keys.contains("alias")
+            let aliasVal: String?
+            if hasAlias {
+                if let raw = args["alias"], raw != .null {
+                    guard let s = raw.stringValue else {
+                        return wrapToolResult(.error("alias must be a string or null"))
+                    }
+                    aliasVal = s
+                } else {
+                    aliasVal = nil
+                }
+            } else {
+                aliasVal = nil
+            }
+            let hasNote = args.keys.contains("note")
+            let noteVal: String?
+            if hasNote {
+                if let raw = args["note"], raw != .null {
+                    guard let s = raw.stringValue else {
+                        return wrapToolResult(.error("note must be a string or null"))
+                    }
+                    noteVal = s
+                } else {
+                    noteVal = nil
+                }
+            } else {
+                noteVal = nil
+            }
+            toolResult = .json(session.setSocialRelation(
+                identity: targetIdentity,
+                isFriend: args["is_friend"]?.boolValue,
+                isIgnored: args["is_ignored"]?.boolValue,
+                updateAlias: hasAlias,
+                alias: aliasVal,
+                updateNote: hasNote,
+                note: noteVal
+            ))
+
+        case "client_set_channel_preference":
+            do {
+                toolResult = .json(try session.setChannelPreference(
+                    channelID: args["channel_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    pinned: args["pinned"]?.boolValue,
+                    hidden: args["hidden"]?.boolValue,
+                    showHiddenChannels: args["show_hidden_channels"]?.boolValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_get_voice_ai":
+            toolResult = .json(session.voiceAIJSON())
+
+        case "client_set_voice_ai":
+            do {
+                let duckFactor = Self.doubleArg(args["duck_factor"])
+                toolResult = .json(try session.setVoiceAI(
+                    tier: args["tier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    bvcLevel: args["bvc_level"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    aecMode: args["aec_mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    rnnoiseEnabled: args["rnnoise_enabled"]?.boolValue,
+                    priorityDuckingEnabled: args["priority_ducking_enabled"]?.boolValue,
+                    duckFactor: duckFactor,
+                    ttsEnabled: args["tts_enabled"]?.boolValue
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_set_loopback":
+            guard let mode = args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !mode.isEmpty
+            else {
+                return wrapToolResult(.error("mode is required"))
+            }
+            do {
+                toolResult = .json(try session.setLoopback(
+                    mode: mode,
+                    gain: Self.doubleArg(args["gain"])
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_set_live_stage":
+            let hasFocused = args.keys.contains("focused_stream_id")
+            let focusedVal: String?
+            if hasFocused {
+                if let raw = args["focused_stream_id"], raw != .null {
+                    guard let s = raw.stringValue else {
+                        return wrapToolResult(.error("focused_stream_id must be a string or null"))
+                    }
+                    focusedVal = s
+                } else {
+                    focusedVal = nil
+                }
+            } else {
+                focusedVal = nil
+            }
+            var simStream: [String: JSONValue]?
+            if let rawSim = args["simulate_stream"], rawSim != .null {
+                guard let obj = rawSim.objectValue else {
+                    return wrapToolResult(.error("simulate_stream must be an object"))
+                }
+                simStream = obj
+            }
+            do {
+                toolResult = .json(try session.setLiveStage(
+                    layoutMode: args["layout_mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    updateFocusedStreamID: hasFocused,
+                    focusedStreamID: focusedVal,
+                    simulateStream: simStream
+                ))
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
+        case "client_get_unread_summary":
+            toolResult = .json(session.unreadSummaryJSON())
 
         case "client_get_audio_rack" where session.audioRackAdapter != nil:
             toolResult = .json(session.audioRackAdapter!.audioRackSnapshotJSON())
@@ -633,6 +908,14 @@ public final class MumboClientMCPServer {
             return .success(session.audioStateJSON().prettyJSONString())
         case "mumbo-client://audio-health":
             return .success(session.audioHealthJSON().prettyJSONString())
+        case "mumbo-client://direct-messages":
+            return .success(session.directMessagesResourceJSON().prettyJSONString())
+        case "mumbo-client://social":
+            return .success(session.socialResourceJSON().prettyJSONString())
+        case "mumbo-client://voice-ai":
+            return .success(session.voiceAIResourceJSON().prettyJSONString())
+        case "mumbo-client://live-stage":
+            return .success(session.liveStageJSON().prettyJSONString())
         default:
             return .failure(MCPError(code: MCPConstants.invalidParamsCode, message: "unknown resource: \(uri)"))
         }
@@ -675,11 +958,57 @@ public final class MumboClientMCPServer {
     private func encodeChannelNodes(_ nodes: [MumboChannelNode]) -> JSONValue {
         .array(nodes.map { node in
             let ch = (try? JSONValue.fromEncodable(node.channel)) ?? .null
+            let presentationKind = Self.canonicalPresentationKind(node.presentationKind)
             return .object([
                 "channel": ch,
+                "presentation_kind": .string(presentationKind),
+                "is_enterable": .bool(node.isEnterable),
                 "children": encodeChannelNodes(node.children)
             ])
         })
+    }
+
+    private static func canonicalPresentationKind(_ kind: MumboChannelPresentationKind) -> String {
+        switch kind {
+        case .channel:
+            return "channel"
+        case .passwordChannel:
+            return "password_channel"
+        case .categoryFolder:
+            return "category_folder"
+        case .restrictedChannel:
+            return "restricted_channel"
+        }
+    }
+
+    private static func stringArrayArg(_ value: JSONValue?) -> [String] {
+        guard let arr = value?.arrayValue else { return [] }
+        return arr.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    private static func messageIDArg(_ value: JSONValue?) -> String? {
+        guard let value else { return nil }
+        switch value {
+        case let .string(s):
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case let .int(i):
+            return i >= 0 ? String(i) : nil
+        default:
+            return nil
+        }
+    }
+
+    private static func doubleArg(_ value: JSONValue?) -> Double? {
+        guard let value else { return nil }
+        switch value {
+        case let .double(d):
+            return d
+        case let .int(i):
+            return Double(i)
+        default:
+            return nil
+        }
     }
 
     private func toolDefinitions() -> [MCPTool] {
@@ -784,6 +1113,23 @@ public final class MumboClientMCPServer {
                                     "position": .object(["type": .string("integer")]),
                                     "max_users": .object(["type": .string("integer")]),
                                     "room_name": .object(["type": .string("string")]),
+                                    "has_password": .object(["type": .string("boolean")]),
+                                    "my_permissions": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "traverse": .object(["type": .string("boolean")]),
+                                            "enter": .object(["type": .string("boolean")]),
+                                            "speak": .object(["type": .string("boolean")]),
+                                            "text_message": .object(["type": .string("boolean")]),
+                                            "screen_share": .object(["type": .string("boolean")]),
+                                            "screen_share_audio": .object(["type": .string("boolean")]),
+                                            "camera": .object(["type": .string("boolean")]),
+                                            "write_acl": .object(["type": .string("boolean")]),
+                                            "move": .object(["type": .string("boolean")]),
+                                            "manage_messages": .object(["type": .string("boolean")]),
+                                            "create_invite": .object(["type": .string("boolean")])
+                                        ])
+                                    ]),
                                     "created_at": .object(["type": .string("string")])
                                 ])
                             ])
@@ -836,7 +1182,11 @@ public final class MumboClientMCPServer {
                         "channel_id": .object(["type": .string("string")]),
                         "text": .object(["type": .string("string")]),
                         "sender": .object(["type": .string("string")]),
-                        "transport_mode": .object(["type": .string("string"), "enum": .array([.string("text_stream"), .string("legacy")])])
+                        "transport_mode": .object(["type": .string("string"), "enum": .array([.string("text_stream"), .string("legacy")])]),
+                        "reply_to_id": .object(["type": .string("string")]),
+                        "attachment_ids": .object(["type": .string("array"), "items": .object(["type": .string("string")])]),
+                        "mention_all": .object(["type": .string("boolean")]),
+                        "mention_identities": .object(["type": .string("array"), "items": .object(["type": .string("string")])])
                     ])
                 ])
             ),
@@ -942,6 +1292,219 @@ public final class MumboClientMCPServer {
                         ])
                     ])
                 ])
+            ),
+            MCPTool(
+                name: "client_send_dm",
+                description: "Send a cached 1:1 direct message to a peer identity (never logs message body in events).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("peer_identity"), .string("text")]),
+                    "properties": .object([
+                        "peer_identity": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "text": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "sender": .object(["type": .string("string")]),
+                        "reply_to_id": .object(["type": .string("string")]),
+                        "attachment_ids": .object(["type": .string("array"), "items": .object(["type": .string("string")])])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_list_dms",
+                description: "List cached direct-message conversations, or messages within a specific peer conversation.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "peer_identity": .object(["type": .string("string")]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "minimum": .int(1),
+                            "maximum": .int(200),
+                            "default": .int(50)
+                        ])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_edit_message",
+                description: "Edit a cached non-deleted channel or direct message.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("scope"), .string("message_id"), .string("text")]),
+                    "properties": .object([
+                        "scope": .object(["type": .string("string"), "enum": .array([.string("channel"), .string("direct")])]),
+                        "message_id": .object(["type": .array([.string("string"), .string("integer")])]),
+                        "text": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "channel_id": .object(["type": .string("string")]),
+                        "peer_identity": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_delete_message",
+                description: "Idempotently tombstone a cached channel or direct message.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("scope"), .string("message_id")]),
+                    "properties": .object([
+                        "scope": .object(["type": .string("string"), "enum": .array([.string("channel"), .string("direct")])]),
+                        "message_id": .object(["type": .array([.string("string"), .string("integer")])]),
+                        "channel_id": .object(["type": .string("string")]),
+                        "peer_identity": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_toggle_reaction",
+                description: "Idempotently add or remove an emoji reaction on a cached non-deleted message.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("scope"), .string("message_id"), .string("emoji"), .string("action")]),
+                    "properties": .object([
+                        "scope": .object(["type": .string("string"), "enum": .array([.string("channel"), .string("direct")])]),
+                        "message_id": .object(["type": .array([.string("string"), .string("integer")])]),
+                        "emoji": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "action": .object(["type": .string("string"), "enum": .array([.string("add"), .string("remove")])]),
+                        "actor": .object(["type": .string("string")]),
+                        "channel_id": .object(["type": .string("string")]),
+                        "peer_identity": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_typing",
+                description: "Update active typing indicator state for a channel or direct-message conversation.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("scope"), .string("target_id"), .string("is_typing")]),
+                    "properties": .object([
+                        "scope": .object(["type": .string("string"), "enum": .array([.string("channel"), .string("direct")])]),
+                        "target_id": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "is_typing": .object(["type": .string("boolean")]),
+                        "identity": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_mark_read",
+                description: "Monotonically advance the read cursor and recompute unread/mention counters for a channel or direct conversation.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("scope"), .string("target_id"), .string("last_read_message_id")]),
+                    "properties": .object([
+                        "scope": .object(["type": .string("string"), "enum": .array([.string("channel"), .string("direct")])]),
+                        "target_id": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "last_read_message_id": .object(["type": .array([.string("string"), .string("integer")])])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_social_relation",
+                description: "Upsert local social preferences (friend, ignored, alias, note) for a participant identity.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("identity")]),
+                    "properties": .object([
+                        "identity": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "is_friend": .object(["type": .string("boolean")]),
+                        "is_ignored": .object(["type": .string("boolean")]),
+                        "alias": .object(["type": .array([.string("string"), .string("null")])]),
+                        "note": .object(["type": .array([.string("string"), .string("null")])])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_channel_preference",
+                description: "Update local pinned/hidden channel preferences and show_hidden_channels flag.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "channel_id": .object(["type": .string("string")]),
+                        "pinned": .object(["type": .string("boolean")]),
+                        "hidden": .object(["type": .string("boolean")]),
+                        "show_hidden_channels": .object(["type": .string("boolean")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_get_voice_ai",
+                description: "Read Voice AI, BVC, AEC, RNNoise, priority ducking, and TTS configuration.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([:])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_voice_ai",
+                description: "Configure Voice AI tier, BVC level, AEC mode, RNNoise, priority ducking (duck_factor clamped 0.0..1.0), and TTS.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "tier": .object(["type": .string("string"), "enum": .array([.string("off"), .string("standard"), .string("enhanced"), .string("ultra")])]),
+                        "bvc_level": .object(["type": .string("string"), "enum": .array([.string("off"), .string("low"), .string("medium"), .string("high")])]),
+                        "aec_mode": .object(["type": .string("string"), "enum": .array([.string("software_aec3"), .string("system"), .string("off")])]),
+                        "rnnoise_enabled": .object(["type": .string("boolean")]),
+                        "priority_ducking_enabled": .object(["type": .string("boolean")]),
+                        "duck_factor": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                        "tts_enabled": .object(["type": .string("boolean")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_loopback",
+                description: "Configure audio loopback mode ('off', 'local', 'server') and gain (clamped 0.0..2.0).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("mode")]),
+                    "properties": .object([
+                        "mode": .object(["type": .string("string"), "enum": .array([.string("off"), .string("local"), .string("server")])]),
+                        "gain": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(2.0)])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_live_stage",
+                description: "Update Live Stage layout, focused stream, and simulated streams (never stores or returns WHIP stream keys or ingest URLs).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "layout_mode": .object(["type": .string("string"), "enum": .array([.string("hidden"), .string("grid"), .string("spotlight")])]),
+                        "focused_stream_id": .object(["type": .array([.string("string"), .string("null")])]),
+                        "simulate_stream": .object([
+                            "type": .string("object"),
+                            "required": .array([.string("action"), .string("id")]),
+                            "properties": .object([
+                                "action": .object(["type": .string("string"), "enum": .array([.string("upsert"), .string("remove")])]),
+                                "id": .object(["type": .string("string"), "minLength": .int(1)]),
+                                "participant_identity": .object(["type": .string("string")]),
+                                "source": .object(["type": .string("string"), "enum": .array([.string("screen_share"), .string("whip")])]),
+                                "title": .object(["type": .string("string")]),
+                                "status": .object(["type": .string("string"), "enum": .array([.string("live"), .string("pending"), .string("ended")])])
+                            ])
+                        ])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_get_unread_summary",
+                description: "Read aggregated unread and mention counts across channels and direct messages.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([:])
+                ])
             )
         ]
 
@@ -1009,6 +1572,26 @@ public final class MumboClientMCPServer {
                 uri: "mumbo-client://audio-health",
                 name: "Client Audio Health",
                 description: "Redacted 5s audio watchdog state, bidirectional P95/P99 callback latency histogram, and per-phase join timing breakdown without raw IPs, JWTs, passwords, secrets, or audio samples."
+            ),
+            MCPResource(
+                uri: "mumbo-client://direct-messages",
+                name: "Client Direct Messages",
+                description: "Cached 1:1 direct-message conversations, messages by peer, active DM typers, and total DM count."
+            ),
+            MCPResource(
+                uri: "mumbo-client://social",
+                name: "Client Social & Channel Preferences",
+                description: "Local participant social relations (friend/ignored/alias/note) and pinned/hidden channel preferences."
+            ),
+            MCPResource(
+                uri: "mumbo-client://voice-ai",
+                name: "Client Voice AI & Loopback",
+                description: "Voice AI, BVC, AEC, RNNoise, priority ducking, TTS, and loopback status."
+            ),
+            MCPResource(
+                uri: "mumbo-client://live-stage",
+                name: "Client Live Stage",
+                description: "Sanitized Live Stage layout, focused stream, and active streams (strictly omits WHIP stream keys and ingest URLs)."
             )
         ]
     }
