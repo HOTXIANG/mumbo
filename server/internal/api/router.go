@@ -582,8 +582,65 @@ func NewHandlerWithOptions(
 					s.publicEvents.PublishChannelMessageReactionsUpdated(msg, ch.RoomName(), emoji, count, actor, action)
 				}
 			},
-			WebhookDiag: webhookDiagFn,
-			StartedAt:   s.startedAt,
+			OnReadCursorUpdated: func(channelID, identity, lastReadID string) {
+				ch, err := s.channels.Get(channelID)
+				if err != nil || s.messages == nil {
+					return
+				}
+				cur, err := s.messages.GetReadCursor(identity, channelID)
+				if err != nil {
+					return
+				}
+				if cur.LastReadMessageID == "" {
+					cur.LastReadMessageID = lastReadID
+				}
+				cur = s.enrichReadCursor(context.Background(), cur)
+				s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+			},
+			OnDirectMessageCreated: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageCreated(msg)
+			},
+			OnDirectMessageUpdated: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageUpdated(msg)
+			},
+			OnDirectMessageDeleted: func(msg message.Message) {
+				s.publicEvents.PublishDirectMessageDeleted(msg)
+			},
+			OnDirectReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				s.publicEvents.PublishDirectMessageReactionsUpdated(msg, emoji, count, actor, action)
+			},
+			SetChannelTyping: func(channelID, identity string, isTyping bool) (*time.Time, bool, error) {
+				ch, err := s.channels.Get(channelID)
+				if err != nil {
+					return nil, false, err
+				}
+				exp, changed := s.typing.setChannelTyping(ch.ID, identity, isTyping, time.Now().UTC())
+				if changed {
+					rp := s.resolveReaderProfile(context.Background(), identity, nil)
+					s.publicEvents.PublishChannelTypingUpdated(ch.ID, ch.RoomName(), identity, isTyping, exp, rp)
+				}
+				return exp, changed, nil
+			},
+			SetDirectTyping: func(senderIdentity, peerIdentity string, isTyping bool) (*time.Time, bool, error) {
+				sender := strings.TrimSpace(senderIdentity)
+				peer := strings.TrimSpace(peerIdentity)
+				if sender == "" || peer == "" {
+					return nil, false, message.ErrInvalidInput
+				}
+				if sender == peer {
+					return nil, false, errors.New("cannot send typing indicator to yourself")
+				}
+				exp, changed := s.typing.setDirectTyping(sender, peer, isTyping, time.Now().UTC())
+				if changed {
+					rp := s.resolveReaderProfile(context.Background(), sender, nil)
+					s.publicEvents.PublishDirectTypingUpdated(sender, peer, isTyping, exp, rp)
+				}
+				return exp, changed, nil
+			},
+			AuthMode:       string(cfg.EffectiveAuthMode()),
+			AllowAnonymous: s.auth == nil || (!s.auth.RequiresSessionForToken() && !s.auth.HasInstancePassphrase()),
+			WebhookDiag:    webhookDiagFn,
+			StartedAt:      s.startedAt,
 		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)

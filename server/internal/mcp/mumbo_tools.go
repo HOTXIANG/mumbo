@@ -63,6 +63,11 @@ func NewMumboServer(
 	})
 
 	serverInfoSnapshot := func() map[string]any {
+		deps := srv.dependencies()
+		authMode := strings.TrimSpace(deps.AuthMode)
+		if authMode == "" {
+			authMode = string(cfg.EffectiveAuthMode())
+		}
 		return map[string]any{
 			"name":                    cfg.ServerName,
 			"version":                 cfg.ServerVersion,
@@ -72,6 +77,7 @@ func NewMumboServer(
 			"channel_count":           store.Count(),
 			"active_rooms":            presence.ActiveRoomCount(),
 			"server_loopback_enabled": cfg.ServerLoopbackEnabled,
+			"auth_mode":               authMode,
 			"uptime_seconds":          int64(time.Since(startedAt).Seconds()),
 			"mcp": map[string]any{
 				"protocol_version": ProtocolVersion,
@@ -85,8 +91,10 @@ func NewMumboServer(
 	}
 
 	registerMumboTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
+	registerMumboMessagingTools(srv, cfg, store, eventLog, presence)
 	if cfg.MCPAllowAdminTools {
 		registerMumboAdminTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
+		registerMumboDirectMessageTools(srv, eventLog)
 		registerMumboAdminResources(srv, cfg, store, eventLog, serverInfoSnapshot)
 	}
 	registerMumboResources(srv, cfg, store, eventLog, presence, serverInfoSnapshot)
@@ -1416,6 +1424,24 @@ func registerMumboPrompts(srv *Server) {
 					Content: ContentBlock{
 						Type: "text",
 						Text: "Verify all control-plane features via MCP: (1) server_info, get_readiness, get_overview, get_redacted_config, get_webhook_diagnostics, get_mcp_diagnostics; (2) create/update/list/get/delete channel with audio_profile, media ACLs, and E2EE; (3) test ban and allowlist CRUD plus mint_join_token enforcement; (4) verify start_egress, create_agent_dispatch, and mint_privileged_token(agent=true) fail closed on E2EE channels; (5) simulate webhooks and inspect list_presence, list_rooms, list_events, and list_audit_log; (6) confirm zero raw secrets or JWTs appear in logs/resources.",
+					},
+				},
+			},
+		}, nil
+	})
+
+	srv.RegisterPrompt(Prompt{
+		Name:        "e2e_messaging_and_dm_verification",
+		Description: "Guided end-to-end verification across tree broadcast messaging, read cursors, typing indicators, public status, and admin-gated 1:1 DM lifecycle.",
+	}, func(_ context.Context, _ map[string]string) (GetPromptResult, error) {
+		return GetPromptResult{
+			Description: "Verify messaging, read cursors, typing indicators, and admin-gated direct messaging via MCP.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: "Verify messaging and DM features via MCP: (1) call get_public_status and server_info to check auth_mode, allow_anonymous, server_loopback_enabled, and mcp.admin_tools; (2) create a child channel under root and call broadcast_tree_message with a unique client_msg_id, then repeat to confirm idempotency; (3) exercise get_channel_read_cursor, set_channel_read_cursor, list_channel_read_cursors, and set_channel_typing; (4) when admin tools are enabled, verify send_direct_message, list_direct_conversations, list_direct_messages, search_direct_messages, update_direct_message, add_direct_reaction, remove_direct_reaction, get_direct_read_cursor, set_direct_read_cursor, set_direct_typing, and delete_direct_message; (5) confirm list_channel_messages/search_channel_messages never return DMs and list_events/list_audit_log contain zero message bodies or search queries.",
 					},
 				},
 			},

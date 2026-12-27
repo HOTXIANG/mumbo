@@ -553,6 +553,368 @@ server:
         type: object
         additionalProperties: false
         properties: {}
+    - name: broadcast_tree_message
+      description: Broadcast a validated, sanitized message to a channel and all of its descendants with client_msg_id UUID idempotency.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, client_msg_id, sender_identity, body]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          client_msg_id:
+            type: string
+            minLength: 36
+            maxLength: 36
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          sender_display_name:
+            type: string
+            maxLength: 128
+          body:
+            type: string
+            minLength: 1
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+            default: plain
+          reply_to_id:
+            type: string
+            maxLength: 128
+          mention_identities:
+            type: array
+            maxItems: 50
+            items:
+              type: string
+          mention_all:
+            type: boolean
+    - name: get_channel_read_cursor
+      description: Get a participant's persisted read cursor and unread count for a public channel.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: set_channel_read_cursor
+      description: Persist a participant's monotonic read cursor for a public channel and broadcast read_cursor_updated when it advances.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity, last_read_message_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          last_read_message_id:
+            type: string
+            minLength: 1
+    - name: list_channel_read_cursors
+      description: List all persisted participant read cursors for a public channel sorted by updated_at DESC, identity ASC.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: set_channel_typing
+      description: Set or clear an ephemeral typing indicator for a participant in a public channel.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          is_typing:
+            type: boolean
+            default: true
+    - name: get_public_status
+      description: Return sanitized public status probe metadata equivalent to GET /api/v1/status.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: list_direct_conversations
+      admin_only: true
+      description: "Admin-only: list direct-message conversation summaries for an identity sorted by recency."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: list_direct_messages
+      admin_only: true
+      description: "Admin-only: list paginated direct-message history between two identities (newest-first)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: search_direct_messages
+      admin_only: true
+      description: "Admin-only: search non-deleted direct messages between two identities using literal substring matching (newest-first). Never logs query text."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, q]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          q:
+            type: string
+            minLength: 1
+            maxLength: 100
+          from:
+            type: string
+            maxLength: 128
+          has:
+            type: string
+            enum: [image]
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: send_direct_message
+      admin_only: true
+      description: "Admin-only: send a validated, sanitized 1:1 direct message with client_msg_id UUID idempotency. Never logs message body."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [client_msg_id, sender_identity, recipient_identity, body]
+        properties:
+          client_msg_id:
+            type: string
+            minLength: 36
+            maxLength: 36
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          sender_display_name:
+            type: string
+            maxLength: 128
+          recipient_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          body:
+            type: string
+            minLength: 1
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+            default: plain
+          reply_to_id:
+            type: string
+            maxLength: 128
+    - name: update_direct_message
+      admin_only: true
+      description: "Admin-only: edit a 1:1 direct message's body or format without changing seq or unread counts. Never logs message body."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, body]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          body:
+            type: string
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+    - name: delete_direct_message
+      admin_only: true
+      description: "Admin-only: delete a 1:1 direct message by leaving a tombstone and scrubbing body, mentions, and attachment references."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+    - name: add_direct_reaction
+      admin_only: true
+      description: "Admin-only: add a single Unicode emoji reaction to a 1:1 direct message (max 20 distinct emoji per message)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, identity, emoji]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: remove_direct_reaction
+      admin_only: true
+      description: "Admin-only: remove a user's emoji reaction from a 1:1 direct message."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, identity, emoji]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: get_direct_read_cursor
+      admin_only: true
+      description: "Admin-only: get a participant's DM read cursor, incoming unread count, and peer read receipt."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity, peer_identity]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: set_direct_read_cursor
+      admin_only: true
+      description: "Admin-only: persist a participant's monotonic DM read cursor and return updated cursor and peer read receipt."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity, peer_identity, last_read_message_id]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          last_read_message_id:
+            type: string
+            minLength: 1
+    - name: set_direct_typing
+      admin_only: true
+      description: "Admin-only: set or clear an ephemeral 1:1 DM typing indicator between two participants."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [sender_identity, peer_identity]
+        properties:
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          is_typing:
+            type: boolean
+            default: true
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
@@ -645,6 +1007,9 @@ server:
       arguments: []
     - name: e2e_full_feature_verification
       description: Run a complete AI-agent verification pass across channels, policy, tokens, rooms, E2EE fail-closed rules, diagnostics, and redaction.
+      arguments: []
+    - name: e2e_messaging_and_dm_verification
+      description: Guided end-to-end verification across tree broadcast messaging, read cursors, typing indicators, public status, and admin-gated 1:1 DM lifecycle.
       arguments: []
 
 client:
