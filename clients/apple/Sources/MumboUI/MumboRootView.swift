@@ -1812,6 +1812,7 @@ public struct MumboWorkspaceView: View {
                     onOpenStreamsPanel: {
                         showingStreamsPanel = true
                     },
+                    isWindowActive: store.isApplicationActive,
                     onMarkConversationRead: { messageID, seq in
                         if let pmTarget = directMessageTarget {
                             store.scheduleMarkDirectRead(
@@ -1826,6 +1827,9 @@ public struct MumboWorkspaceView: View {
                                 seq: seq
                             )
                         }
+                    },
+                    onBottomLockChanged: { isLocked in
+                        store.setFocusedConversationPinnedToBottom(isLocked)
                     },
                     onComposerTypingChanged: { isTyping in
                         if let pmTarget = directMessageTarget {
