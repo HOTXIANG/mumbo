@@ -2556,7 +2556,7 @@ public sealed partial class MainWindow : Window
                 && !_isClosed
                 && string.Equals(_session.FocusedDirectPeerIdentity, peerId, StringComparison.Ordinal))
             {
-                MessagesPane.RestoreFailedEdit(previous, request.Body);
+                MessagesPane.RestoreFailedEdit(previous, request.Body, onlyIfIdle: true);
             }
 
             return;
@@ -2582,7 +2582,7 @@ public sealed partial class MainWindow : Window
             && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
             && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
-            MessagesPane.RestoreFailedEdit(previousChannel, request.Body);
+            MessagesPane.RestoreFailedEdit(previousChannel, request.Body, onlyIfIdle: true);
         }
     }
 

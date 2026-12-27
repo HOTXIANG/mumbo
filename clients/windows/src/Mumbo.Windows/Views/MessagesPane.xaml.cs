@@ -993,7 +993,12 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
-        _highlightTimer?.Stop();
+        if (_highlightTimer is not null)
+        {
+            _highlightTimer.Stop();
+            _highlightTimer.Tick -= HighlightTimer_Tick;
+            _highlightTimer = null;
+        }
         _typingEmitter?.StopImmediately();
         CloseReaderInspector();
         ReleaseReadReceiptLoadScope();
@@ -4668,9 +4673,14 @@ public sealed partial class MessagesPane : UserControl
     }
 
     /// <summary>Restores the edit banner and draft text after a failed edit <c>PATCH</c> request.</summary>
-    public void RestoreFailedEdit(ChatMessage previousTarget, string draftText)
+    public void RestoreFailedEdit(ChatMessage previousTarget, string draftText, bool onlyIfIdle = false)
     {
         if (previousTarget is null)
+        {
+            return;
+        }
+
+        if (onlyIfIdle && (_editingMessage is not null || !string.IsNullOrEmpty(ComposerTextBox.Text)))
         {
             return;
         }
@@ -4733,7 +4743,7 @@ public sealed partial class MessagesPane : UserControl
             _highlightTimer = DispatcherQueue.CreateTimer();
             _highlightTimer.Interval = TimeSpan.FromSeconds(1.5);
             _highlightTimer.IsRepeating = false;
-            _highlightTimer.Tick += (_, _) => ClearMessageHighlight();
+            _highlightTimer.Tick += HighlightTimer_Tick;
         }
 
         if (_highlightTimer is not null)
@@ -4743,6 +4753,9 @@ public sealed partial class MessagesPane : UserControl
             _highlightTimer.Start();
         }
     }
+
+    private void HighlightTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) =>
+        ClearMessageHighlight();
 
     private void ClearMessageHighlight()
     {
