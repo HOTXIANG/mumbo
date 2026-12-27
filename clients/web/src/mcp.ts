@@ -82,6 +82,79 @@ export interface McpInitializeResult {
 
 export type TalkingState = "passive" | "talking";
 
+export type ChannelPresentationKind =
+  | "channel"
+  | "password_channel"
+  | "category_folder"
+  | "restricted_channel";
+
+export type MessageScope = "channel" | "direct";
+
+export type ReactionAction = "add" | "remove";
+
+export type VoiceAITier = "off" | "standard" | "enhanced" | "ultra";
+
+export type VoiceAIBvcLevel = "off" | "low" | "medium" | "high";
+
+export type VoiceAIAecMode = "software_aec3" | "system" | "off";
+
+export type LoopbackMode = "off" | "local" | "server";
+
+export type LiveStageLayoutMode = "hidden" | "grid" | "spotlight";
+
+export type LiveStageStreamSource = "screen_share" | "whip";
+
+export type LiveStageStreamStatus = "live" | "pending" | "ended";
+
+export interface MessageReactionSummary {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+}
+
+export interface VoiceAISnapshot {
+  tier: VoiceAITier;
+  bvc_level: VoiceAIBvcLevel;
+  aec_mode: VoiceAIAecMode;
+  rnnoise_enabled: boolean;
+  priority_ducking_enabled: boolean;
+  duck_factor: number;
+  tts_enabled: boolean;
+  runtime_active: boolean;
+  fallback_reason: string | null;
+}
+
+export interface LoopbackSnapshot {
+  mode: LoopbackMode;
+  gain: number;
+  is_active: boolean;
+  output_muted: boolean;
+  latency_ms?: number;
+}
+
+export interface LiveStageStreamSnapshot {
+  id: string;
+  participant_identity: string;
+  source: LiveStageStreamSource;
+  title: string;
+  status: LiveStageStreamStatus;
+}
+
+export interface LiveStageSnapshot {
+  layout_mode: LiveStageLayoutMode;
+  focused_stream_id?: string;
+  streams: LiveStageStreamSnapshot[];
+  stream_count: number;
+}
+
+export interface SocialRelationSnapshot {
+  identity: string;
+  is_friend: boolean;
+  is_ignored: boolean;
+  alias?: string;
+  note?: string;
+}
+
 export type MediaConnectionQuality = "unknown" | "excellent" | "good" | "poor" | "lost";
 
 export type MediaTransportType = "unknown" | "udp" | "tcp" | "turn" | "webtransport";
@@ -217,6 +290,12 @@ export interface WebClientDebugState {
   chat_count: number;
   bookmark_count: number;
   event_count: number;
+  dm_count: number;
+  total_unread_count: number;
+  total_unread_mention_count: number;
+  loopback_mode: LoopbackMode;
+  stage_layout_mode: LiveStageLayoutMode;
+  voice_ai_tier: VoiceAITier;
 }
 
 export interface MumboServerMCPClientOptions {
@@ -347,11 +426,21 @@ export class MumboServerMCPClient {
 
 const MAX_EVENT_LOG_CAPACITY = 256;
 const MAX_DIAGNOSTICS_LOG_CAPACITY = 512;
+const MAX_CHAT_HISTORY = 256;
+const MAX_DM_LIST_LIMIT = 200;
 const DEFAULT_EVENT_LIMIT = 50;
 const AUDIO_HEALTH_BUCKET_COUNT = 32;
 const DEFAULT_WATCHDOG_STALL_THRESHOLD_MS = 5000;
 const REDACTED_VALUE = "<redacted>";
 const REDACTED_IP = "<redacted-ip>";
+
+const VOICE_AI_TIERS: readonly VoiceAITier[] = ["off", "standard", "enhanced", "ultra"];
+const VOICE_AI_BVC_LEVELS: readonly VoiceAIBvcLevel[] = ["off", "low", "medium", "high"];
+const VOICE_AI_AEC_MODES: readonly VoiceAIAecMode[] = ["software_aec3", "system", "off"];
+const LOOPBACK_MODES: readonly LoopbackMode[] = ["off", "local", "server"];
+const STAGE_LAYOUT_MODES: readonly LiveStageLayoutMode[] = ["hidden", "grid", "spotlight"];
+const LIVE_STAGE_SOURCES: readonly LiveStageStreamSource[] = ["screen_share", "whip"];
+const LIVE_STAGE_STATUSES: readonly LiveStageStreamStatus[] = ["live", "pending", "ended"];
 
 const LOG_LEVEL_RANK: Record<DiagnosticsLogLevel, number> = {
   verbose: 0,
@@ -392,6 +481,14 @@ const SENSITIVE_DIAGNOSTICS_KEYS = new Set<string>([
   "refresh_token",
   "livekit_api_secret",
   "mumbo_mcp_auth_token",
+  "stream_key",
+  "streamkey",
+  "whip_url",
+  "whipurl",
+  "ingest_url",
+  "ingesturl",
+  "message_text",
+  "dm_text",
   "pcm",
   "audio_samples",
   "samples",
@@ -406,9 +503,9 @@ const SENSITIVE_DIAGNOSTICS_KEYS = new Set<string>([
 const BEARER_REGEX = /\b(Bearer)\s+([^\s,;"'<>\]\)]+)/gi;
 const JWT_REGEX = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])/g;
 const KEY_VALUE_SECRET_REGEX =
-  /(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)(\s*=\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)/gi;
+  /(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|stream[_-]?key|whip[_-]?url|ingest[_-]?url|api[_-]?key|password|secret|token|jwt|pcm)(\s*=\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)/gi;
 const COLON_SECRET_REGEX =
-  /(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)["']?)(\s*:\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)/gi;
+  /(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|stream[_-]?key|whip[_-]?url|ingest[_-]?url|api[_-]?key|password|secret|token|jwt|pcm)["']?)(\s*:\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)/gi;
 const IPV4_REGEX =
   /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g;
 const IPV6_REGEX =
@@ -549,6 +646,7 @@ function inferLogCategory(eventType: string): DiagnosticsLogCategory {
     eventType.startsWith("audio_") ||
     eventType === "transmit_mode_changed" ||
     eventType.startsWith("loopback_") ||
+    eventType.startsWith("voice_ai_") ||
     eventType === "participant_audio_updated"
   ) {
     return "audio";
@@ -562,6 +660,9 @@ function inferLogCategory(eventType: string): DiagnosticsLogCategory {
   }
   if (eventType.startsWith("mcp_") || eventType === "session_initialized") {
     return "mcp";
+  }
+  if (eventType.startsWith("live_stage_")) {
+    return "ui";
   }
   return "session";
 }
@@ -585,9 +686,42 @@ const ERR_INVALID_REQUEST = -32600;
 const ERR_METHOD_NOT_FOUND = -32601;
 const ERR_INVALID_PARAMS = -32602;
 
+interface ChannelPresentationMeta {
+  has_password: boolean;
+  my_permissions?: Record<string, unknown>;
+}
+
+interface CachedMessage {
+  id: string;
+  numeric_id: number | null;
+  scope: MessageScope;
+  channel_id: string | null;
+  peer_identity: string | null;
+  sender: string;
+  text: string;
+  transport_mode: string | null;
+  reply_to_id: string | null;
+  attachment_ids: string[];
+  reactions: Map<string, Set<string>>;
+  edited_at_ms: number | null;
+  deleted: boolean;
+  deleted_at_ms: number | null;
+  timestamp: string;
+  timestamp_ms: number;
+  mentioned_me: boolean;
+}
+
+interface SocialRelationEntry {
+  identity: string;
+  is_friend: boolean;
+  is_ignored: boolean;
+  alias: string | null;
+  note: string | null;
+}
+
 /**
- * In-browser canonical Mumbo Client MCP Debug Bridge.
- * Implements all 11 tools, 5 resources, and 2 prompts from `protocol/mcp.yaml`.
+ * In-browser canonical Mumbo Client MCP Debug Bridge (v2).
+ * Implements all 35 canonical tools, 12 resources, and 2 prompts.
  */
 export class MumboWebClientMCPBridge {
   private readonly platform: string;
@@ -600,15 +734,41 @@ export class MumboWebClientMCPBridge {
   private transmitMode: "vad" | "ptt" = "vad";
   private isTransmitting = false;
   private channels: Channel[] = [];
+  private channelMeta = new Map<string, ChannelPresentationMeta>();
   private participants: WebParticipant[] = [];
-  private chatMessages: Array<{
-    id: number;
-    channel_id: string;
-    sender: string;
-    text: string;
-    transport_mode: string;
-    timestamp: string;
-  }> = [];
+  private chatMessages: CachedMessage[] = [];
+  private dmMessagesByPeer = new Map<string, CachedMessage[]>();
+  private activeTypers = new Map<string, Set<string>>();
+  private channelReadCursors = new Map<string, string>();
+  private dmReadCursors = new Map<string, string>();
+  private channelUnreadCounts = new Map<string, number>();
+  private channelUnreadMentionCounts = new Map<string, number>();
+  private dmUnreadCounts = new Map<string, number>();
+  private pendingNotificationDestination: string | null = null;
+  private socialRelations = new Map<string, SocialRelationEntry>();
+  private ignoredIdentities = new Set<string>();
+  private pinnedChannelIds = new Set<string>();
+  private hiddenChannelIds = new Set<string>();
+  private showHiddenChannels = false;
+  private voiceAi: VoiceAISnapshot = {
+    tier: "off",
+    bvc_level: "off",
+    aec_mode: "software_aec3",
+    rnnoise_enabled: false,
+    priority_ducking_enabled: false,
+    duck_factor: 0.35,
+    tts_enabled: false,
+    runtime_active: false,
+    fallback_reason: null,
+  };
+  private loopback: { mode: LoopbackMode; gain: number; latency_ms: number | null } = {
+    mode: "off",
+    gain: 1.0,
+    latency_ms: null,
+  };
+  private stageLayoutMode: LiveStageLayoutMode = "hidden";
+  private focusedStreamId: string | null = null;
+  private liveStreams = new Map<string, LiveStageStreamSnapshot>();
   private participantAudio = new Map<string, { local_muted: boolean; local_volume: number }>();
   private inputDevices = [
     { id: "default-input", name: "System Default Microphone", kind: "input" },
@@ -634,6 +794,7 @@ export class MumboWebClientMCPBridge {
   private nextEventId = 1;
   private nextDiagnosticsLogId = 1;
   private nextChatId = 1;
+  private nextDmId = 1;
 
   constructor(options: { platform?: string; serverUrl?: string | null } = {}) {
     this.platform = options.platform ?? "web";
@@ -703,7 +864,12 @@ export class MumboWebClientMCPBridge {
     };
   }
 
+  isIdentityIgnored(identity: string): boolean {
+    return this.ignoredIdentities.has(identity.trim());
+  }
+
   getState(): WebClientDebugState {
+    const unread = this.computeUnreadTotals();
     return {
       platform: this.platform,
       server_url: this.serverUrl,
@@ -719,6 +885,12 @@ export class MumboWebClientMCPBridge {
       chat_count: this.chatMessages.length,
       bookmark_count: this.bookmarks.length,
       event_count: this.events.length,
+      dm_count: this.totalDmCount(),
+      total_unread_count: unread.total_unread_count,
+      total_unread_mention_count: unread.total_unread_mention_count,
+      loopback_mode: this.loopback.mode,
+      stage_layout_mode: this.stageLayoutMode,
+      voice_ai_tier: this.voiceAi.tier,
     };
   }
 
@@ -850,7 +1022,7 @@ export class MumboWebClientMCPBridge {
       case "client_get_channel_tree":
         return jsonToolResult({
           channel_count: this.channels.length,
-          tree: buildChannelTree(this.channels),
+          tree: this.buildEnrichedChannelTree(),
         });
 
       case "client_select_channel": {
@@ -872,6 +1044,9 @@ export class MumboWebClientMCPBridge {
         const identity = typeof args.identity === "string" ? args.identity.trim() : "";
         if (!channelId || !roomName || !url || !token || !identity) {
           return errorToolResult("channel_id, room_name, url, token, and identity are required");
+        }
+        if (this.channels.some((c) => c.id === channelId) && !this.isChannelEnterable(channelId)) {
+          return errorToolResult("channel is not enterable");
         }
         this.selectedChannelId = channelId;
         this.identity = identity;
@@ -919,13 +1094,31 @@ export class MumboWebClientMCPBridge {
           return errorToolResult("channels array is required");
         }
         const normalized: Channel[] = [];
+        const nextMeta = new Map<string, ChannelPresentationMeta>();
         for (const item of args.channels) {
-          if (!item || typeof item !== "object") {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
             return errorToolResult("each channel must be an object");
           }
           const rec = item as Record<string, unknown>;
           if (typeof rec.id !== "string" || typeof rec.name !== "string" || typeof rec.room_name !== "string") {
             return errorToolResult("each channel requires id, name, and room_name");
+          }
+          if (rec.has_password !== undefined && typeof rec.has_password !== "boolean") {
+            return errorToolResult("has_password must be a boolean");
+          }
+          let myPermissions: Record<string, unknown> | undefined;
+          if (rec.my_permissions !== undefined && rec.my_permissions !== null) {
+            if (typeof rec.my_permissions !== "object" || Array.isArray(rec.my_permissions)) {
+              return errorToolResult("my_permissions must be an object");
+            }
+            const permRec = rec.my_permissions as Record<string, unknown>;
+            if (permRec.enter !== undefined && typeof permRec.enter !== "boolean") {
+              return errorToolResult("my_permissions.enter must be a boolean");
+            }
+            if (permRec.speak !== undefined && typeof permRec.speak !== "boolean") {
+              return errorToolResult("my_permissions.speak must be a boolean");
+            }
+            myPermissions = { ...permRec };
           }
           normalized.push({
             id: rec.id,
@@ -937,15 +1130,27 @@ export class MumboWebClientMCPBridge {
             room_name: rec.room_name,
             created_at: typeof rec.created_at === "string" ? rec.created_at : "",
           });
+          nextMeta.set(rec.id, {
+            has_password: rec.has_password === true,
+            ...(myPermissions !== undefined ? { my_permissions: myPermissions } : {}),
+          });
         }
         this.channels = normalized;
+        this.channelMeta = nextMeta;
+        const validIds = new Set(normalized.map((c) => c.id));
+        for (const id of Array.from(this.pinnedChannelIds)) {
+          if (!validIds.has(id)) this.pinnedChannelIds.delete(id);
+        }
+        for (const id of Array.from(this.hiddenChannelIds)) {
+          if (!validIds.has(id)) this.hiddenChannelIds.delete(id);
+        }
         this.recordEvent("channels_synced", `synced ${normalized.length} channels`, {
           channel_count: normalized.length,
         });
         return jsonToolResult({
           synced: true,
           channel_count: normalized.length,
-          tree: buildChannelTree(this.channels),
+          tree: this.buildEnrichedChannelTree(),
         });
       }
 
@@ -1096,6 +1301,22 @@ export class MumboWebClientMCPBridge {
         if (mode !== "text_stream" && mode !== "legacy") {
           return errorToolResult("transport_mode must be 'text_stream' or 'legacy'");
         }
+        const replyToId = parseOptionalTrimmedString(args.reply_to_id);
+        if (replyToId === INVALID_ARG) {
+          return errorToolResult("reply_to_id must be a string or null");
+        }
+        const attachmentIds = parseOptionalStringArray(args.attachment_ids);
+        if (attachmentIds === INVALID_ARG) {
+          return errorToolResult("attachment_ids must be an array of strings");
+        }
+        const mentionIdentities = parseOptionalStringArray(args.mention_identities);
+        if (mentionIdentities === INVALID_ARG) {
+          return errorToolResult("mention_identities must be an array of strings");
+        }
+        if (args.mention_all !== undefined && typeof args.mention_all !== "boolean") {
+          return errorToolResult("mention_all must be a boolean");
+        }
+        const mentionAll = args.mention_all === true;
         const channelId =
           typeof args.channel_id === "string" && args.channel_id.trim().length > 0
             ? args.channel_id.trim()
@@ -1103,21 +1324,46 @@ export class MumboWebClientMCPBridge {
         const sender =
           typeof args.sender === "string" && args.sender.trim().length > 0
             ? args.sender.trim()
-            : (this.identity ?? "local-user");
-        const msg = {
-          id: this.nextChatId++,
+            : this.currentActorIdentity();
+        const nowMs = Date.now();
+        const numericId = this.nextChatId++;
+        const me = this.currentActorIdentity();
+        const mentionedMe = mentionAll || mentionIdentities.includes(me);
+        const msg: CachedMessage = {
+          id: String(numericId),
+          numeric_id: numericId,
+          scope: "channel",
           channel_id: channelId,
+          peer_identity: null,
           sender,
           text,
           transport_mode: mode,
-          timestamp: new Date().toISOString(),
+          reply_to_id: replyToId,
+          attachment_ids: attachmentIds,
+          reactions: new Map<string, Set<string>>(),
+          edited_at_ms: null,
+          deleted: false,
+          deleted_at_ms: null,
+          timestamp: new Date(nowMs).toISOString(),
+          timestamp_ms: nowMs,
+          mentioned_me: mentionedMe,
         };
-        if (this.chatMessages.length >= MAX_EVENT_LOG_CAPACITY) {
+        if (this.chatMessages.length >= MAX_CHAT_HISTORY) {
           this.chatMessages.shift();
         }
         this.chatMessages.push(msg);
+        if (!this.isSelfSender(sender) && channelId !== this.selectedChannelId) {
+          this.channelUnreadCounts.set(channelId, (this.channelUnreadCounts.get(channelId) ?? 0) + 1);
+          if (mentionedMe) {
+            this.channelUnreadMentionCounts.set(
+              channelId,
+              (this.channelUnreadMentionCounts.get(channelId) ?? 0) + 1,
+            );
+          }
+        }
+        // Security invariant: never record chat message text in event logs or diagnostics logs.
         this.recordEvent("chat_sent", channelId, { channel_id: channelId, transport_mode: mode });
-        return jsonToolResult(msg);
+        return jsonToolResult(this.serializeMessage(msg));
       }
 
       case "client_list_chat": {
@@ -1127,9 +1373,568 @@ export class MumboWebClientMCPBridge {
         const filtered = filter
           ? this.chatMessages.filter((m) => m.channel_id === filter)
           : this.chatMessages;
-        const items = filtered.slice(-limit);
+        const items = filtered.slice(-limit).map((m) => this.serializeMessage(m));
         return jsonToolResult({ count: items.length, messages: items });
       }
+
+      case "client_send_dm": {
+        const peerIdentity = typeof args.peer_identity === "string" ? args.peer_identity.trim() : "";
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (!peerIdentity || !text) {
+          return errorToolResult("peer_identity and text are required");
+        }
+        const replyToId = parseOptionalTrimmedString(args.reply_to_id);
+        if (replyToId === INVALID_ARG) {
+          return errorToolResult("reply_to_id must be a string or null");
+        }
+        const attachmentIds = parseOptionalStringArray(args.attachment_ids);
+        if (attachmentIds === INVALID_ARG) {
+          return errorToolResult("attachment_ids must be an array of strings");
+        }
+        const sender =
+          typeof args.sender === "string" && args.sender.trim().length > 0
+            ? args.sender.trim()
+            : this.currentActorIdentity();
+        const nowMs = Date.now();
+        const msg: CachedMessage = {
+          id: `dm-${this.nextDmId++}`,
+          numeric_id: null,
+          scope: "direct",
+          channel_id: null,
+          peer_identity: peerIdentity,
+          sender,
+          text,
+          transport_mode: null,
+          reply_to_id: replyToId,
+          attachment_ids: attachmentIds,
+          reactions: new Map<string, Set<string>>(),
+          edited_at_ms: null,
+          deleted: false,
+          deleted_at_ms: null,
+          timestamp: new Date(nowMs).toISOString(),
+          timestamp_ms: nowMs,
+          mentioned_me: false,
+        };
+        let list = this.dmMessagesByPeer.get(peerIdentity);
+        if (!list) {
+          list = [];
+          this.dmMessagesByPeer.set(peerIdentity, list);
+        }
+        if (list.length >= MAX_CHAT_HISTORY) {
+          list.shift();
+        }
+        list.push(msg);
+        if (!this.isSelfSender(sender)) {
+          this.dmUnreadCounts.set(peerIdentity, (this.dmUnreadCounts.get(peerIdentity) ?? 0) + 1);
+        }
+        // Security invariant: never record DM message text or peer identity in events/diagnostics logs.
+        this.recordEvent("dm_sent", "direct message sent", {
+          message_id: msg.id,
+          scope: "direct",
+        });
+        return jsonToolResult({
+          message: this.serializeMessage(msg),
+          dm_count: this.totalDmCount(),
+        });
+      }
+
+      case "client_list_dms": {
+        const peerFilter =
+          typeof args.peer_identity === "string" && args.peer_identity.trim().length > 0
+            ? args.peer_identity.trim()
+            : null;
+        const rawLimit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.floor(args.limit)
+            : DEFAULT_EVENT_LIMIT;
+        const limit = Math.max(1, Math.min(rawLimit, MAX_DM_LIST_LIMIT));
+        if (peerFilter === null) {
+          const conversations = this.buildDmConversations();
+          return jsonToolResult({ conversations, count: conversations.length });
+        }
+        const allMsgs = this.dmMessagesByPeer.get(peerFilter) ?? [];
+        const slice = allMsgs.slice(-limit).map((m) => this.serializeMessage(m));
+        const unreadCount = this.dmUnreadCounts.get(peerFilter) ?? 0;
+        const peerLastRead = this.dmReadCursors.get(peerFilter);
+        return jsonToolResult({
+          peer_identity: peerFilter,
+          messages: slice,
+          count: slice.length,
+          unread_count: unreadCount,
+          ...(peerLastRead !== undefined ? { peer_last_read_id: peerLastRead } : {}),
+        });
+      }
+
+      case "client_edit_message": {
+        const scope = typeof args.scope === "string" ? args.scope.trim() : "";
+        if (scope !== "channel" && scope !== "direct") {
+          return errorToolResult("scope must be 'channel' or 'direct'");
+        }
+        const messageId = parseMessageIdArg(args.message_id);
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (!messageId || !text) {
+          return errorToolResult("message_id and non-empty text are required");
+        }
+        const found = this.findMessage(scope, messageId, args);
+        if ("error" in found) return errorToolResult(found.error);
+        if (found.message.deleted) {
+          return errorToolResult("cannot edit a deleted message");
+        }
+        found.message.text = text;
+        found.message.edited_at_ms = Date.now();
+        // Security invariant: never record message text body in events/diagnostics logs.
+        this.recordEvent("message_edited", "message edited", {
+          message_id: found.message.id,
+          scope,
+        });
+        return jsonToolResult({ message: this.serializeMessage(found.message) });
+      }
+
+      case "client_delete_message": {
+        const scope = typeof args.scope === "string" ? args.scope.trim() : "";
+        if (scope !== "channel" && scope !== "direct") {
+          return errorToolResult("scope must be 'channel' or 'direct'");
+        }
+        const messageId = parseMessageIdArg(args.message_id);
+        if (!messageId) {
+          return errorToolResult("message_id is required");
+        }
+        const found = this.findMessage(scope, messageId, args);
+        if ("error" in found) return errorToolResult(found.error);
+        if (!found.message.deleted) {
+          found.message.deleted = true;
+          found.message.deleted_at_ms = Date.now();
+          found.message.text = "";
+          found.message.attachment_ids = [];
+        }
+        this.recordEvent("message_deleted", "message deleted", {
+          message_id: found.message.id,
+          scope,
+        });
+        return jsonToolResult({ message: this.serializeMessage(found.message), deleted: true });
+      }
+
+      case "client_toggle_reaction": {
+        const scope = typeof args.scope === "string" ? args.scope.trim() : "";
+        if (scope !== "channel" && scope !== "direct") {
+          return errorToolResult("scope must be 'channel' or 'direct'");
+        }
+        const messageId = parseMessageIdArg(args.message_id);
+        if (!messageId) {
+          return errorToolResult("message_id is required");
+        }
+        const emoji = typeof args.emoji === "string" ? args.emoji.trim() : "";
+        if (!emoji || emoji.includes("/") || emoji.includes("\\")) {
+          return errorToolResult("emoji must be a non-empty string without '/' or '\\'");
+        }
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        if (action !== "add" && action !== "remove") {
+          return errorToolResult("action must be 'add' or 'remove'");
+        }
+        const actor =
+          typeof args.actor === "string" && args.actor.trim().length > 0
+            ? args.actor.trim()
+            : this.currentActorIdentity();
+        const found = this.findMessage(scope, messageId, args);
+        if ("error" in found) return errorToolResult(found.error);
+        if (found.message.deleted) {
+          return errorToolResult("cannot react to a deleted message");
+        }
+        if (action === "add") {
+          let actors = found.message.reactions.get(emoji);
+          if (!actors) {
+            actors = new Set<string>();
+            found.message.reactions.set(emoji, actors);
+          }
+          actors.add(actor);
+        } else {
+          const actors = found.message.reactions.get(emoji);
+          if (actors) {
+            actors.delete(actor);
+            if (actors.size === 0) found.message.reactions.delete(emoji);
+          }
+        }
+        const reactions = this.serializeReactions(found.message.reactions);
+        this.recordEvent("reaction_toggled", action, {
+          message_id: found.message.id,
+          scope,
+          action,
+        });
+        return jsonToolResult({
+          message_id: found.message.id,
+          scope,
+          emoji,
+          action,
+          reactions,
+        });
+      }
+
+      case "client_set_typing": {
+        const scope = typeof args.scope === "string" ? args.scope.trim() : "";
+        if (scope !== "channel" && scope !== "direct") {
+          return errorToolResult("scope must be 'channel' or 'direct'");
+        }
+        const targetId = typeof args.target_id === "string" ? args.target_id.trim() : "";
+        if (!targetId) {
+          return errorToolResult("target_id is required");
+        }
+        if (typeof args.is_typing !== "boolean") {
+          return errorToolResult("is_typing must be a boolean");
+        }
+        const identity =
+          typeof args.identity === "string" && args.identity.trim().length > 0
+            ? args.identity.trim()
+            : this.currentActorIdentity();
+        const key = `${scope}:${targetId}`;
+        let typers = this.activeTypers.get(key);
+        if (args.is_typing) {
+          if (!typers) {
+            typers = new Set<string>();
+            this.activeTypers.set(key, typers);
+          }
+          typers.add(identity);
+        } else if (typers) {
+          typers.delete(identity);
+          if (typers.size === 0) this.activeTypers.delete(key);
+        }
+        const activeList = Array.from(this.activeTypers.get(key) ?? []).sort();
+        return jsonToolResult({
+          scope,
+          target_id: targetId,
+          identity,
+          is_typing: args.is_typing,
+          active_typers: activeList,
+        });
+      }
+
+      case "client_mark_read": {
+        const scope = typeof args.scope === "string" ? args.scope.trim() : "";
+        if (scope !== "channel" && scope !== "direct") {
+          return errorToolResult("scope must be 'channel' or 'direct'");
+        }
+        const targetId = typeof args.target_id === "string" ? args.target_id.trim() : "";
+        const lastReadId = parseMessageIdArg(args.last_read_message_id);
+        if (!targetId || !lastReadId) {
+          return errorToolResult("target_id and last_read_message_id are required");
+        }
+        let resultCursor: string;
+        let unreadCount = 0;
+        let unreadMentionCount = 0;
+        if (scope === "channel") {
+          const msgs = this.chatMessages.filter((m) => m.channel_id === targetId);
+          resultCursor = advanceReadCursor(this.channelReadCursors.get(targetId), lastReadId, msgs);
+          this.channelReadCursors.set(targetId, resultCursor);
+          const cursorIdx = msgs.findIndex(
+            (m) => m.id === resultCursor || (m.numeric_id !== null && String(m.numeric_id) === resultCursor),
+          );
+          if (cursorIdx >= 0) {
+            for (let i = cursorIdx + 1; i < msgs.length; i++) {
+              const m = msgs[i];
+              if (!this.isSelfSender(m.sender)) {
+                unreadCount++;
+                if (m.mentioned_me) unreadMentionCount++;
+              }
+            }
+          }
+          if (unreadCount === 0) {
+            this.channelUnreadCounts.delete(targetId);
+            this.channelUnreadMentionCounts.delete(targetId);
+          } else {
+            this.channelUnreadCounts.set(targetId, unreadCount);
+            if (unreadMentionCount === 0) {
+              this.channelUnreadMentionCounts.delete(targetId);
+            } else {
+              this.channelUnreadMentionCounts.set(targetId, unreadMentionCount);
+            }
+          }
+        } else {
+          const msgs = this.dmMessagesByPeer.get(targetId) ?? [];
+          resultCursor = advanceReadCursor(this.dmReadCursors.get(targetId), lastReadId, msgs);
+          this.dmReadCursors.set(targetId, resultCursor);
+          const cursorIdx = msgs.findIndex((m) => m.id === resultCursor);
+          if (cursorIdx >= 0) {
+            for (let i = cursorIdx + 1; i < msgs.length; i++) {
+              if (!this.isSelfSender(msgs[i].sender)) unreadCount++;
+            }
+          }
+          unreadMentionCount = 0;
+          if (unreadCount === 0) {
+            this.dmUnreadCounts.delete(targetId);
+          } else {
+            this.dmUnreadCounts.set(targetId, unreadCount);
+          }
+        }
+        return jsonToolResult({
+          scope,
+          target_id: targetId,
+          last_read_message_id: resultCursor,
+          unread_count: unreadCount,
+          unread_mention_count: unreadMentionCount,
+        });
+      }
+
+      case "client_set_social_relation": {
+        const targetIdentity = typeof args.identity === "string" ? args.identity.trim() : "";
+        if (!targetIdentity) {
+          return errorToolResult("identity is required");
+        }
+        if (args.is_friend !== undefined && typeof args.is_friend !== "boolean") {
+          return errorToolResult("is_friend must be a boolean");
+        }
+        if (args.is_ignored !== undefined && typeof args.is_ignored !== "boolean") {
+          return errorToolResult("is_ignored must be a boolean");
+        }
+        const aliasArg = "alias" in args ? parseOptionalTrimmedString(args.alias) : undefined;
+        if (aliasArg === INVALID_ARG) {
+          return errorToolResult("alias must be a string or null");
+        }
+        const noteArg = "note" in args ? parseOptionalTrimmedString(args.note) : undefined;
+        if (noteArg === INVALID_ARG) {
+          return errorToolResult("note must be a string or null");
+        }
+        const current = this.socialRelations.get(targetIdentity) ?? {
+          identity: targetIdentity,
+          is_friend: false,
+          is_ignored: false,
+          alias: null,
+          note: null,
+        };
+        const updated: SocialRelationEntry = {
+          identity: targetIdentity,
+          is_friend: typeof args.is_friend === "boolean" ? args.is_friend : current.is_friend,
+          is_ignored: typeof args.is_ignored === "boolean" ? args.is_ignored : current.is_ignored,
+          alias: aliasArg === undefined ? current.alias : aliasArg,
+          note: noteArg === undefined ? current.note : noteArg,
+        };
+        this.socialRelations.set(targetIdentity, updated);
+        if (updated.is_ignored) {
+          this.ignoredIdentities.add(targetIdentity);
+        } else {
+          this.ignoredIdentities.delete(targetIdentity);
+        }
+        return jsonToolResult(serializeSocialRelation(updated));
+      }
+
+      case "client_set_channel_preference": {
+        if (args.pinned !== undefined && typeof args.pinned !== "boolean") {
+          return errorToolResult("pinned must be a boolean");
+        }
+        if (args.hidden !== undefined && typeof args.hidden !== "boolean") {
+          return errorToolResult("hidden must be a boolean");
+        }
+        if (args.show_hidden_channels !== undefined && typeof args.show_hidden_channels !== "boolean") {
+          return errorToolResult("show_hidden_channels must be a boolean");
+        }
+        const hasChannelFlag = args.pinned !== undefined || args.hidden !== undefined;
+        const channelId =
+          typeof args.channel_id === "string" && args.channel_id.trim().length > 0
+            ? args.channel_id.trim()
+            : null;
+        if (hasChannelFlag && channelId === null) {
+          return errorToolResult("channel_id is required when setting pinned or hidden");
+        }
+        if (channelId !== null && !this.channels.some((c) => c.id === channelId)) {
+          return errorToolResult("unknown channel_id");
+        }
+        if (channelId !== null && typeof args.pinned === "boolean") {
+          if (args.pinned) this.pinnedChannelIds.add(channelId);
+          else this.pinnedChannelIds.delete(channelId);
+        }
+        if (channelId !== null && typeof args.hidden === "boolean") {
+          if (args.hidden) this.hiddenChannelIds.add(channelId);
+          else this.hiddenChannelIds.delete(channelId);
+        }
+        if (typeof args.show_hidden_channels === "boolean") {
+          this.showHiddenChannels = args.show_hidden_channels;
+        }
+        return jsonToolResult(this.buildChannelPreferences());
+      }
+
+      case "client_get_voice_ai":
+        return jsonToolResult({ ...this.voiceAi });
+
+      case "client_set_voice_ai": {
+        let tier = this.voiceAi.tier;
+        if (args.tier !== undefined) {
+          if (typeof args.tier !== "string" || !(VOICE_AI_TIERS as readonly string[]).includes(args.tier.trim())) {
+            return errorToolResult("tier must be one of: off, standard, enhanced, ultra");
+          }
+          tier = args.tier.trim() as VoiceAITier;
+        }
+        let bvcLevel = this.voiceAi.bvc_level;
+        if (args.bvc_level !== undefined) {
+          if (
+            typeof args.bvc_level !== "string" ||
+            !(VOICE_AI_BVC_LEVELS as readonly string[]).includes(args.bvc_level.trim())
+          ) {
+            return errorToolResult("bvc_level must be one of: off, low, medium, high");
+          }
+          bvcLevel = args.bvc_level.trim() as VoiceAIBvcLevel;
+        }
+        let aecMode = this.voiceAi.aec_mode;
+        if (args.aec_mode !== undefined) {
+          if (
+            typeof args.aec_mode !== "string" ||
+            !(VOICE_AI_AEC_MODES as readonly string[]).includes(args.aec_mode.trim())
+          ) {
+            return errorToolResult("aec_mode must be one of: software_aec3, system, off");
+          }
+          aecMode = args.aec_mode.trim() as VoiceAIAecMode;
+        }
+        if (args.rnnoise_enabled !== undefined && typeof args.rnnoise_enabled !== "boolean") {
+          return errorToolResult("rnnoise_enabled must be a boolean");
+        }
+        if (args.priority_ducking_enabled !== undefined && typeof args.priority_ducking_enabled !== "boolean") {
+          return errorToolResult("priority_ducking_enabled must be a boolean");
+        }
+        if (args.tts_enabled !== undefined && typeof args.tts_enabled !== "boolean") {
+          return errorToolResult("tts_enabled must be a boolean");
+        }
+        let duckFactor = this.voiceAi.duck_factor;
+        if (args.duck_factor !== undefined) {
+          if (typeof args.duck_factor !== "number" || !Number.isFinite(args.duck_factor)) {
+            return errorToolResult("duck_factor must be a finite number");
+          }
+          duckFactor = Math.max(0.0, Math.min(1.0, args.duck_factor));
+        }
+        const rnnoiseEnabled =
+          typeof args.rnnoise_enabled === "boolean" ? args.rnnoise_enabled : this.voiceAi.rnnoise_enabled;
+        const priorityDuckingEnabled =
+          typeof args.priority_ducking_enabled === "boolean"
+            ? args.priority_ducking_enabled
+            : this.voiceAi.priority_ducking_enabled;
+        const ttsEnabled =
+          typeof args.tts_enabled === "boolean" ? args.tts_enabled : this.voiceAi.tts_enabled;
+        this.voiceAi = {
+          tier,
+          bvc_level: bvcLevel,
+          aec_mode: aecMode,
+          rnnoise_enabled: rnnoiseEnabled,
+          priority_ducking_enabled: priorityDuckingEnabled,
+          duck_factor: duckFactor,
+          tts_enabled: ttsEnabled,
+          runtime_active: tier !== "off" || rnnoiseEnabled,
+          fallback_reason: this.voiceAi.fallback_reason,
+        };
+        this.recordEvent("voice_ai_updated", "voice ai updated", {
+          tier: this.voiceAi.tier,
+          bvc_level: this.voiceAi.bvc_level,
+          aec_mode: this.voiceAi.aec_mode,
+          rnnoise_enabled: this.voiceAi.rnnoise_enabled,
+          runtime_active: this.voiceAi.runtime_active,
+        });
+        return jsonToolResult({ ...this.voiceAi });
+      }
+
+      case "client_set_loopback": {
+        const mode = typeof args.mode === "string" ? args.mode.trim() : "";
+        if (!(LOOPBACK_MODES as readonly string[]).includes(mode)) {
+          return errorToolResult("mode must be one of: off, local, server");
+        }
+        let gain = this.loopback.gain;
+        if (args.gain !== undefined) {
+          if (typeof args.gain !== "number" || !Number.isFinite(args.gain)) {
+            return errorToolResult("gain must be a finite number");
+          }
+          gain = Math.max(0.0, Math.min(2.0, args.gain));
+        }
+        this.loopback = {
+          mode: mode as LoopbackMode,
+          gain,
+          latency_ms: this.loopback.latency_ms,
+        };
+        const snapshot = this.buildLoopbackSnapshot();
+        this.recordEvent("loopback_updated", snapshot.mode, {
+          mode: snapshot.mode,
+          gain: snapshot.gain,
+          is_active: snapshot.is_active,
+          output_muted: snapshot.output_muted,
+        });
+        return jsonToolResult(snapshot);
+      }
+
+      case "client_set_live_stage": {
+        let nextLayout = this.stageLayoutMode;
+        if ("layout_mode" in args && args.layout_mode !== undefined) {
+          const layoutArg = typeof args.layout_mode === "string" ? args.layout_mode.trim() : "";
+          if (!(STAGE_LAYOUT_MODES as readonly string[]).includes(layoutArg)) {
+            return errorToolResult("layout_mode must be one of: hidden, grid, spotlight");
+          }
+          nextLayout = layoutArg as LiveStageLayoutMode;
+        }
+        let nextFocused = this.focusedStreamId;
+        if ("focused_stream_id" in args) {
+          const parsedFocus = parseOptionalTrimmedString(args.focused_stream_id);
+          if (parsedFocus === INVALID_ARG) {
+            return errorToolResult("focused_stream_id must be a string or null");
+          }
+          nextFocused = parsedFocus;
+        }
+        let streamOp: (() => void) | null = null;
+        if ("simulate_stream" in args && args.simulate_stream !== null && args.simulate_stream !== undefined) {
+          if (typeof args.simulate_stream !== "object" || Array.isArray(args.simulate_stream)) {
+            return errorToolResult("simulate_stream must be an object");
+          }
+          const sim = args.simulate_stream as Record<string, unknown>;
+          const action = typeof sim.action === "string" ? sim.action.trim() : "";
+          const streamId = typeof sim.id === "string" ? sim.id.trim() : "";
+          if (!streamId) {
+            return errorToolResult("simulate_stream.id is required");
+          }
+          if (action === "remove") {
+            streamOp = () => {
+              this.liveStreams.delete(streamId);
+              if (this.focusedStreamId === streamId) {
+                this.focusedStreamId = null;
+              }
+            };
+          } else if (action === "upsert") {
+            const existing = this.liveStreams.get(streamId);
+            const rawSource =
+              sim.source === undefined ? (existing?.source ?? "screen_share") : typeof sim.source === "string" ? sim.source.trim() : "";
+            if (!(LIVE_STAGE_SOURCES as readonly string[]).includes(rawSource)) {
+              return errorToolResult("simulate_stream.source must be 'screen_share' or 'whip'");
+            }
+            const rawStatus =
+              sim.status === undefined ? (existing?.status ?? "live") : typeof sim.status === "string" ? sim.status.trim() : "";
+            if (!(LIVE_STAGE_STATUSES as readonly string[]).includes(rawStatus)) {
+              return errorToolResult("simulate_stream.status must be 'live', 'pending', or 'ended'");
+            }
+            const participantIdentity =
+              typeof sim.participant_identity === "string" && sim.participant_identity.trim().length > 0
+                ? sim.participant_identity.trim()
+                : (existing?.participant_identity ?? this.currentActorIdentity());
+            const title =
+              typeof sim.title === "string" && sim.title.trim().length > 0
+                ? sim.title.trim()
+                : (existing?.title ?? streamId);
+            // Security invariant: never store or return WHIP stream keys or ingest URLs.
+            const entry: LiveStageStreamSnapshot = {
+              id: streamId,
+              participant_identity: participantIdentity,
+              source: rawSource as LiveStageStreamSource,
+              title,
+              status: rawStatus as LiveStageStreamStatus,
+            };
+            streamOp = () => {
+              this.liveStreams.set(streamId, entry);
+            };
+          } else {
+            return errorToolResult("simulate_stream.action must be 'upsert' or 'remove'");
+          }
+        }
+        this.stageLayoutMode = nextLayout;
+        this.focusedStreamId = nextFocused;
+        streamOp?.();
+        this.recordEvent("live_stage_updated", this.stageLayoutMode, {
+          layout_mode: this.stageLayoutMode,
+          stream_count: this.liveStreams.size,
+        });
+        return jsonToolResult(this.buildLiveStageSnapshot());
+      }
+
+      case "client_get_unread_summary":
+        return jsonToolResult(this.buildUnreadSummary());
 
       case "client_set_participant_audio": {
         const pid = typeof args.participant_id === "string" ? args.participant_id.trim() : "";
@@ -1244,7 +2049,10 @@ export class MumboWebClientMCPBridge {
         return JSON.stringify(this.getState(), null, 2);
       case "mumbo-client://channels":
         return JSON.stringify(
-          { channels: this.channels, tree: buildChannelTree(this.channels) },
+          {
+            channels: this.channels.map((ch) => this.serializeChannel(ch)),
+            tree: this.buildEnrichedChannelTree(),
+          },
           null,
           2,
         );
@@ -1270,12 +2078,10 @@ export class MumboWebClientMCPBridge {
           null,
           2,
         );
-      case "mumbo-client://chat":
-        return JSON.stringify(
-          { count: this.chatMessages.length, messages: this.chatMessages },
-          null,
-          2,
-        );
+      case "mumbo-client://chat": {
+        const messages = this.chatMessages.map((m) => this.serializeMessage(m));
+        return JSON.stringify({ count: messages.length, messages }, null, 2);
+      }
       case "mumbo-client://audio":
         return JSON.stringify(
           {
@@ -1292,9 +2098,288 @@ export class MumboWebClientMCPBridge {
         );
       case "mumbo-client://audio-health":
         return JSON.stringify(this.buildAudioHealthPayload(), null, 2);
+      case "mumbo-client://direct-messages": {
+        const messagesByPeer: Record<string, Array<Record<string, unknown>>> = {};
+        for (const [peer, msgs] of Array.from(this.dmMessagesByPeer.entries()).sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        )) {
+          messagesByPeer[peer] = msgs.map((m) => this.serializeMessage(m));
+        }
+        const activeDmTypers: Record<string, string[]> = {};
+        for (const [key, typers] of this.activeTypers.entries()) {
+          if (key.startsWith("direct:") && typers.size > 0) {
+            activeDmTypers[key.slice("direct:".length)] = Array.from(typers).sort();
+          }
+        }
+        return JSON.stringify(
+          {
+            conversations: this.buildDmConversations(),
+            messages_by_peer: messagesByPeer,
+            active_dm_typers: activeDmTypers,
+            total_dm_count: this.totalDmCount(),
+          },
+          null,
+          2,
+        );
+      }
+      case "mumbo-client://social": {
+        const relations = Array.from(this.socialRelations.values())
+          .sort((a, b) => (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0))
+          .map((r) => serializeSocialRelation(r));
+        const prefs = this.buildChannelPreferences();
+        return JSON.stringify({ relations, ...prefs }, null, 2);
+      }
+      case "mumbo-client://voice-ai":
+        return JSON.stringify(
+          {
+            voice_ai: { ...this.voiceAi },
+            loopback: this.buildLoopbackSnapshot(),
+          },
+          null,
+          2,
+        );
+      case "mumbo-client://live-stage":
+        return JSON.stringify(this.buildLiveStageSnapshot(), null, 2);
       default:
         throw new RpcDispatchError(ERR_INVALID_PARAMS, `unknown resource: ${uri}`);
     }
+  }
+
+  private currentActorIdentity(): string {
+    return this.identity && this.identity.trim().length > 0 ? this.identity.trim() : "local";
+  }
+
+  private isSelfSender(sender: string): boolean {
+    return sender === this.currentActorIdentity();
+  }
+
+  private isChannelEnterable(channelId: string): boolean {
+    const meta = this.channelMeta.get(channelId);
+    return meta?.my_permissions?.enter !== false;
+  }
+
+  private serializeChannel(ch: Channel): Record<string, unknown> {
+    const meta = this.channelMeta.get(ch.id);
+    return {
+      id: ch.id,
+      parent_id: ch.parent_id,
+      name: ch.name,
+      description: ch.description,
+      position: ch.position,
+      max_users: ch.max_users,
+      has_password: meta?.has_password === true,
+      room_name: ch.room_name,
+      created_at: ch.created_at,
+      ...(meta?.my_permissions !== undefined ? { my_permissions: meta.my_permissions } : {}),
+    };
+  }
+
+  private buildEnrichedChannelTree(): Array<Record<string, unknown>> {
+    const convert = (node: { channel: Channel; children: Array<{ channel: Channel; children: unknown[] }> }): Record<string, unknown> => {
+      const enterable = this.isChannelEnterable(node.channel.id);
+      const hasPassword = this.channelMeta.get(node.channel.id)?.has_password === true;
+      let presentationKind: ChannelPresentationKind;
+      if (!enterable && node.children.length > 0) {
+        presentationKind = "category_folder";
+      } else if (!enterable) {
+        presentationKind = "restricted_channel";
+      } else if (hasPassword) {
+        presentationKind = "password_channel";
+      } else {
+        presentationKind = "channel";
+      }
+      return {
+        channel: this.serializeChannel(node.channel),
+        presentation_kind: presentationKind,
+        is_enterable: enterable,
+        children: node.children.map((child) =>
+          convert(child as { channel: Channel; children: Array<{ channel: Channel; children: unknown[] }> }),
+        ),
+      };
+    };
+    return buildChannelTree(this.channels).map((node) => convert(node));
+  }
+
+  private totalDmCount(): number {
+    let total = 0;
+    for (const msgs of this.dmMessagesByPeer.values()) {
+      total += msgs.length;
+    }
+    return total;
+  }
+
+  private serializeReactions(reactions: Map<string, Set<string>>): MessageReactionSummary[] {
+    const me = this.currentActorIdentity();
+    const out: MessageReactionSummary[] = [];
+    for (const emoji of Array.from(reactions.keys()).sort()) {
+      const actors = reactions.get(emoji);
+      if (actors && actors.size > 0) {
+        out.push({ emoji, count: actors.size, reacted_by_me: actors.has(me) });
+      }
+    }
+    return out;
+  }
+
+  private serializeMessage(msg: CachedMessage): Record<string, unknown> {
+    const out: Record<string, unknown> = {
+      id: msg.numeric_id !== null ? msg.numeric_id : msg.id,
+      scope: msg.scope,
+      ...(msg.channel_id !== null ? { channel_id: msg.channel_id } : {}),
+      ...(msg.peer_identity !== null ? { peer_identity: msg.peer_identity } : {}),
+      sender: msg.sender,
+      text: msg.text,
+      ...(msg.transport_mode !== null ? { transport_mode: msg.transport_mode } : {}),
+      ...(msg.reply_to_id !== null ? { reply_to_id: msg.reply_to_id } : {}),
+      attachment_ids: [...msg.attachment_ids],
+      reactions: this.serializeReactions(msg.reactions),
+      ...(msg.edited_at_ms !== null ? { edited_at_ms: msg.edited_at_ms } : {}),
+      deleted: msg.deleted,
+      ...(msg.deleted_at_ms !== null ? { deleted_at_ms: msg.deleted_at_ms } : {}),
+      ...(msg.scope === "channel" ? { timestamp: msg.timestamp } : {}),
+      timestamp_ms: msg.timestamp_ms,
+    };
+    return out;
+  }
+
+  private buildDmConversations(): Array<Record<string, unknown>> {
+    const entries = Array.from(this.dmMessagesByPeer.entries()).sort(([peerA, msgsA], [peerB, msgsB]) => {
+      const tsA = msgsA.length > 0 ? msgsA[msgsA.length - 1].timestamp_ms : Number.MIN_SAFE_INTEGER;
+      const tsB = msgsB.length > 0 ? msgsB[msgsB.length - 1].timestamp_ms : Number.MIN_SAFE_INTEGER;
+      if (tsA !== tsB) return tsB - tsA;
+      return peerA < peerB ? -1 : peerA > peerB ? 1 : 0;
+    });
+    return entries.map(([peer, msgs]) => {
+      const last = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+      const unreadCount = this.dmUnreadCounts.get(peer) ?? 0;
+      const peerLastRead = this.dmReadCursors.get(peer);
+      return {
+        peer_identity: peer,
+        message_count: msgs.length,
+        unread_count: unreadCount,
+        ...(last !== null
+          ? { last_message_id: last.id, last_timestamp_ms: last.timestamp_ms }
+          : {}),
+        ...(peerLastRead !== undefined ? { peer_last_read_id: peerLastRead } : {}),
+      };
+    });
+  }
+
+  private findMessage(
+    scope: MessageScope,
+    messageId: string,
+    args: Record<string, unknown>,
+  ): { message: CachedMessage } | { error: string } {
+    if (scope === "channel") {
+      const channelId = typeof args.channel_id === "string" ? args.channel_id.trim() : "";
+      if (!channelId) {
+        return { error: "channel_id is required when scope is 'channel'" };
+      }
+      const msg = this.chatMessages.find(
+        (m) =>
+          m.channel_id === channelId &&
+          (m.id === messageId || (m.numeric_id !== null && String(m.numeric_id) === messageId)),
+      );
+      return msg ? { message: msg } : { error: "message not found" };
+    }
+    const peerIdentity = typeof args.peer_identity === "string" ? args.peer_identity.trim() : "";
+    if (!peerIdentity) {
+      return { error: "peer_identity is required when scope is 'direct'" };
+    }
+    const msg = (this.dmMessagesByPeer.get(peerIdentity) ?? []).find((m) => m.id === messageId);
+    return msg ? { message: msg } : { error: "message not found" };
+  }
+
+  private buildChannelPreferences(): {
+    pinned_channel_ids: string[];
+    hidden_channel_ids: string[];
+    show_hidden_channels: boolean;
+  } {
+    return {
+      pinned_channel_ids: Array.from(this.pinnedChannelIds).sort(),
+      hidden_channel_ids: Array.from(this.hiddenChannelIds).sort(),
+      show_hidden_channels: this.showHiddenChannels,
+    };
+  }
+
+  private buildLoopbackSnapshot(): LoopbackSnapshot {
+    return {
+      mode: this.loopback.mode,
+      gain: this.loopback.gain,
+      is_active: this.loopback.mode !== "off",
+      output_muted: this.isDeafened,
+      ...(this.loopback.latency_ms !== null ? { latency_ms: this.loopback.latency_ms } : {}),
+    };
+  }
+
+  private buildLiveStageSnapshot(): LiveStageSnapshot {
+    const streams = Array.from(this.liveStreams.values())
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((s) => ({
+        id: s.id,
+        participant_identity: s.participant_identity,
+        source: s.source,
+        title: s.title,
+        status: s.status,
+      }));
+    return {
+      layout_mode: this.stageLayoutMode,
+      ...(this.focusedStreamId !== null ? { focused_stream_id: this.focusedStreamId } : {}),
+      streams,
+      stream_count: streams.length,
+    };
+  }
+
+  private computeUnreadTotals(): { total_unread_count: number; total_unread_mention_count: number } {
+    let totalUnread = 0;
+    let totalMentions = 0;
+    for (const count of this.channelUnreadCounts.values()) {
+      totalUnread += count;
+    }
+    for (const count of this.dmUnreadCounts.values()) {
+      totalUnread += count;
+    }
+    for (const count of this.channelUnreadMentionCounts.values()) {
+      totalMentions += count;
+    }
+    return {
+      total_unread_count: totalUnread,
+      total_unread_mention_count: totalMentions,
+    };
+  }
+
+  private buildUnreadSummary(): Record<string, unknown> {
+    const totals = this.computeUnreadTotals();
+    const channelIds = new Set<string>([
+      ...this.channelUnreadCounts.keys(),
+      ...this.channelUnreadMentionCounts.keys(),
+    ]);
+    const channelUnreads: Record<string, { unread_count: number; unread_mention_count: number }> = {};
+    for (const id of Array.from(channelIds).sort()) {
+      const unreadCount = this.channelUnreadCounts.get(id) ?? 0;
+      const mentionCount = this.channelUnreadMentionCounts.get(id) ?? 0;
+      if (unreadCount > 0 || mentionCount > 0) {
+        channelUnreads[id] = {
+          unread_count: unreadCount,
+          unread_mention_count: mentionCount,
+        };
+      }
+    }
+    const dmUnreads: Record<string, number> = {};
+    for (const peer of Array.from(this.dmUnreadCounts.keys()).sort()) {
+      const count = this.dmUnreadCounts.get(peer) ?? 0;
+      if (count > 0) {
+        dmUnreads[peer] = count;
+      }
+    }
+    return {
+      total_unread_count: totals.total_unread_count,
+      total_unread_mention_count: totals.total_unread_mention_count,
+      channel_unreads: channelUnreads,
+      dm_unreads: dmUnreads,
+      ...(this.pendingNotificationDestination !== null
+        ? { pending_notification_destination: this.pendingNotificationDestination }
+        : {}),
+    };
   }
 
   private recordEvent(type: string, summary: string, data?: Record<string, unknown>): void {
@@ -1319,6 +2404,67 @@ export class MumboWebClientMCPBridge {
     }
     this.recordDiagnosticsLog("info", inferLogCategory(type), `${type}: ${summary}`, metadata);
   }
+}
+
+const INVALID_ARG = Symbol("invalid_arg");
+
+function parseOptionalTrimmedString(raw: unknown): string | null | typeof INVALID_ARG {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") return INVALID_ARG;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseOptionalStringArray(raw: unknown): string[] | typeof INVALID_ARG {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) return INVALID_ARG;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return INVALID_ARG;
+    const trimmed = item.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out;
+}
+
+function parseMessageIdArg(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+    return String(raw);
+  }
+  return null;
+}
+
+function advanceReadCursor(
+  existing: string | undefined,
+  candidate: string,
+  messages: CachedMessage[],
+): string {
+  if (existing === undefined) return candidate;
+  const findIdx = (id: string) =>
+    messages.findIndex((m) => m.id === id || (m.numeric_id !== null && String(m.numeric_id) === id));
+  const curIdx = findIdx(existing);
+  const newIdx = findIdx(candidate);
+  if (curIdx >= 0 && newIdx >= 0) {
+    return newIdx >= curIdx ? candidate : existing;
+  }
+  if (curIdx >= 0 && newIdx < 0) {
+    return existing;
+  }
+  return candidate;
+}
+
+function serializeSocialRelation(entry: SocialRelationEntry): SocialRelationSnapshot {
+  return {
+    identity: entry.identity,
+    is_friend: entry.is_friend,
+    is_ignored: entry.is_ignored,
+    ...(entry.alias !== null ? { alias: entry.alias } : {}),
+    ...(entry.note !== null ? { note: entry.note } : {}),
+  };
 }
 
 class RpcDispatchError extends Error {
@@ -1446,6 +2592,14 @@ function webToolDefinitions(): McpToolDefinition[] {
                 max_users: { type: "integer" },
                 room_name: { type: "string" },
                 created_at: { type: "string" },
+                has_password: { type: "boolean" },
+                my_permissions: {
+                  type: "object",
+                  properties: {
+                    enter: { type: "boolean" },
+                    speak: { type: "boolean" },
+                  },
+                },
               },
             },
           },
@@ -1499,6 +2653,10 @@ function webToolDefinitions(): McpToolDefinition[] {
           text: { type: "string" },
           sender: { type: "string" },
           transport_mode: { type: "string", enum: ["text_stream", "legacy"] },
+          reply_to_id: { type: ["string", "null"] },
+          attachment_ids: { type: "array", items: { type: "string" } },
+          mention_all: { type: "boolean" },
+          mention_identities: { type: "array", items: { type: "string" } },
         },
       },
     },
@@ -1601,6 +2759,210 @@ function webToolDefinitions(): McpToolDefinition[] {
         },
       },
     },
+    {
+      name: "client_send_dm",
+      description:
+        "Send and cache a 1:1 direct message for a peer identity without recording message text in events or diagnostics logs.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["peer_identity", "text"],
+        properties: {
+          peer_identity: { type: "string", minLength: 1 },
+          text: { type: "string", minLength: 1 },
+          sender: { type: "string" },
+          reply_to_id: { type: ["string", "null"] },
+          attachment_ids: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+    {
+      name: "client_list_dms",
+      description:
+        "List DM conversation summaries (when peer_identity is omitted) or cached DM messages for a specific peer.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          peer_identity: { type: "string" },
+          limit: { type: "integer", minimum: 1, maximum: MAX_DM_LIST_LIMIT, default: DEFAULT_EVENT_LIMIT },
+        },
+      },
+    },
+    {
+      name: "client_edit_message",
+      description:
+        "Edit a cached non-deleted channel or direct message by ID without recording message text in events or diagnostics logs.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["scope", "message_id", "text"],
+        properties: {
+          scope: { type: "string", enum: ["channel", "direct"] },
+          message_id: { type: ["string", "integer"] },
+          text: { type: "string", minLength: 1 },
+          channel_id: { type: "string" },
+          peer_identity: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_delete_message",
+      description: "Idempotently tombstone a cached channel or direct message by ID.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["scope", "message_id"],
+        properties: {
+          scope: { type: "string", enum: ["channel", "direct"] },
+          message_id: { type: ["string", "integer"] },
+          channel_id: { type: "string" },
+          peer_identity: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_toggle_reaction",
+      description: "Idempotently add or remove an emoji reaction on a non-deleted channel or direct message.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["scope", "message_id", "emoji", "action"],
+        properties: {
+          scope: { type: "string", enum: ["channel", "direct"] },
+          message_id: { type: ["string", "integer"] },
+          emoji: { type: "string", minLength: 1 },
+          action: { type: "string", enum: ["add", "remove"] },
+          actor: { type: "string" },
+          channel_id: { type: "string" },
+          peer_identity: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_set_typing",
+      description: "Update active typing indicator state for a channel or direct conversation.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["scope", "target_id", "is_typing"],
+        properties: {
+          scope: { type: "string", enum: ["channel", "direct"] },
+          target_id: { type: "string", minLength: 1 },
+          is_typing: { type: "boolean" },
+          identity: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_mark_read",
+      description: "Advance the read cursor monotonically and recompute unread and mention counters.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["scope", "target_id", "last_read_message_id"],
+        properties: {
+          scope: { type: "string", enum: ["channel", "direct"] },
+          target_id: { type: "string", minLength: 1 },
+          last_read_message_id: { type: ["string", "integer"] },
+        },
+      },
+    },
+    {
+      name: "client_set_social_relation",
+      description: "Upsert friend, ignore, alias, and note social relation preferences for an identity.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["identity"],
+        properties: {
+          identity: { type: "string", minLength: 1 },
+          is_friend: { type: "boolean" },
+          is_ignored: { type: "boolean" },
+          alias: { type: ["string", "null"] },
+          note: { type: ["string", "null"] },
+        },
+      },
+    },
+    {
+      name: "client_set_channel_preference",
+      description: "Update pinned channels, hidden channels, and show_hidden_channels preference.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          channel_id: { type: "string" },
+          pinned: { type: "boolean" },
+          hidden: { type: "boolean" },
+          show_hidden_channels: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "client_get_voice_ai",
+      description: "Return the current Voice AI configuration and runtime snapshot.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "client_set_voice_ai",
+      description: "Update Voice AI tier, BVC level, AEC mode, RNNoise, ducking, and TTS settings.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          tier: { type: "string", enum: ["off", "standard", "enhanced", "ultra"] },
+          bvc_level: { type: "string", enum: ["off", "low", "medium", "high"] },
+          aec_mode: { type: "string", enum: ["software_aec3", "system", "off"] },
+          rnnoise_enabled: { type: "boolean" },
+          priority_ducking_enabled: { type: "boolean" },
+          duck_factor: { type: "number", minimum: 0.0, maximum: 1.0 },
+          tts_enabled: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "client_set_loopback",
+      description: "Configure local or server audio loopback mode and clamped gain (0.0..2.0).",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["mode"],
+        properties: {
+          mode: { type: "string", enum: ["off", "local", "server"] },
+          gain: { type: "number", minimum: 0.0, maximum: 2.0 },
+        },
+      },
+    },
+    {
+      name: "client_set_live_stage",
+      description:
+        "Configure Live Stage layout mode, focused stream, and simulated streams (never stores or returns WHIP stream keys or ingest URLs).",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          layout_mode: { type: "string", enum: ["hidden", "grid", "spotlight"] },
+          focused_stream_id: { type: ["string", "null"] },
+          simulate_stream: {
+            type: "object",
+            required: ["action", "id"],
+            properties: {
+              action: { type: "string", enum: ["upsert", "remove"] },
+              id: { type: "string", minLength: 1 },
+              participant_identity: { type: "string" },
+              source: { type: "string", enum: ["screen_share", "whip"] },
+              title: { type: "string" },
+              status: { type: "string", enum: ["live", "pending", "ended"] },
+            },
+          },
+        },
+      },
+    },
+    {
+      name: "client_get_unread_summary",
+      description: "Return total unread counts, unread mention counts, and per-channel / per-DM unread breakdowns.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
   ];
 }
 
@@ -1624,6 +2986,30 @@ function webResourceDefinitions(): McpResourceDefinition[] {
       mimeType: "application/json",
       description:
         "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples.",
+    },
+    {
+      uri: "mumbo-client://direct-messages",
+      name: "Client Direct Messages",
+      mimeType: "application/json",
+      description: "DM conversation summaries, cached messages by peer, active DM typers, and total DM count.",
+    },
+    {
+      uri: "mumbo-client://social",
+      name: "Client Social Relations & Channel Preferences",
+      mimeType: "application/json",
+      description: "Friend/ignore/alias/note social relations plus pinned/hidden channel preferences.",
+    },
+    {
+      uri: "mumbo-client://voice-ai",
+      name: "Client Voice AI & Loopback",
+      mimeType: "application/json",
+      description: "Current Voice AI configuration/runtime state and loopback status.",
+    },
+    {
+      uri: "mumbo-client://live-stage",
+      name: "Client Live Stage",
+      mimeType: "application/json",
+      description: "Live Stage layout mode, focused stream, and active streams without WHIP stream keys or ingest URLs.",
     },
   ];
 }
