@@ -32,6 +32,9 @@ type Service struct {
 	now                    func() time.Time
 }
 
+// UserIDPrefix starts every server-issued user ID.
+const UserIDPrefix = "usr_"
+
 // NewService constructs a validated auth Service.
 func NewService(opts Options) (*Service, error) {
 	mode := NormalizeAuthMode(string(opts.Mode))
@@ -201,7 +204,7 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 			s.rollbackInviteUse(ctx, inviteID)
 			return SessionResult{}, err
 		}
-		uid, err := GenerateID("usr_")
+		uid, err := GenerateID(UserIDPrefix)
 		if err != nil {
 			s.rollbackInviteUse(ctx, inviteID)
 			return SessionResult{}, err
@@ -234,7 +237,7 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 			return SessionResult{}, err
 		}
 		inviteID = inv.ID
-		uid, err := GenerateID("usr_")
+		uid, err := GenerateID(UserIDPrefix)
 		if err != nil {
 			return SessionResult{}, err
 		}
@@ -263,7 +266,7 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 		if err := s.VerifyInstancePassphrase(req.Passphrase); err != nil {
 			return SessionResult{}, err
 		}
-		uid, err := GenerateID("usr_")
+		uid, err := GenerateID(UserIDPrefix)
 		if err != nil {
 			return SessionResult{}, err
 		}
@@ -289,7 +292,7 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 		if s.mode == AuthModePassphrase || s.instancePassphraseHash != "" {
 			return SessionResult{}, ErrPassphraseRequired
 		}
-		uid, err := GenerateID("usr_")
+		uid, err := GenerateID(UserIDPrefix)
 		if err != nil {
 			return SessionResult{}, err
 		}
@@ -554,6 +557,12 @@ func (s *Service) AuthenticateAccessToken(ctx context.Context, rawAccessToken st
 		AccessExpiresAt: acc.ExpiresAt,
 		AuthMethod:      fam.AuthMethod,
 	}, nil
+}
+
+// HasUser reports whether userID is an account issued by this server.
+func (s *Service) HasUser(ctx context.Context, userID string) (bool, error) {
+	_, ok, err := s.store.GetUser(ctx, userID)
+	return ok, err
 }
 
 // CreateInvite creates a new admin invite code, persisting only its SHA-256 hash.

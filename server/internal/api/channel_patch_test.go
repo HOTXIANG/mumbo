@@ -39,16 +39,19 @@ func newChannelPatchTestServer(t *testing.T) (http.Handler, *channel.Store, *pre
 	pt := presence.NewTracker()
 	evLog := events.NewLog(64)
 	pubHub := NewPublicEventHub(64)
-	h := NewHandlerWithOptions(
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	h := withChannelOwner(NewHandlerWithOptions(
 		cfg,
 		store,
 		minter,
 		minter,
 		logger,
-		WithPresenceTracker(pt),
-		WithEventLog(evLog),
-		WithPublicEventHub(pubHub),
-	)
+		append(ownerOpts,
+			WithPresenceTracker(pt),
+			WithEventLog(evLog),
+			WithPublicEventHub(pubHub),
+		)...,
+	), ownerAuth)
 	return h, store, pt, evLog, pubHub, &logBuf
 }
 

@@ -18,7 +18,7 @@ transports:
 security:
   server:
     origin_policy: Allow absent Origin or loopback origins (localhost, 127.0.0.1, ::1) by default.
-    auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
+    auth: Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN. Without a configured token only direct requests from the same machine are served.
     redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, raw minted JWTs, or loopback publisher_token/subscriber_token values in event logs, audit logs, or MCP outputs. Exclude ephemeral mumbo-loopback-* rooms from public channel/presence summaries, SSE presence_updated events, active_users counts, and event ring buffers.
     debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
     admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to false, fail-closed; set true explicitly in local dev or trusted admin setups).
