@@ -2246,4 +2246,306 @@ public sealed class AttachmentTests
             Assert.DoesNotContain(dmBody, msg);
         }
     }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_ReadyObserverSeesAtomicTrackingInvariants()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxTotalBytes: 1024 * 1024,
+                maxEntries: 32,
+                maxDiskBytes: 1024 * 1024,
+                maxDiskEntries: 32,
+                maxConcurrentEagerDownloads: 2,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+            string[] ids = Enumerable.Range(1, 4).Select(MakeId).ToArray();
+            var started = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var release = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var readySnapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (int Active, int Queued, bool SelfReady)>(
+                StringComparer.Ordinal);
+            var readySignaled = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var eventSnapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (int Active, int Queued)>(
+                StringComparer.Ordinal);
+            var promotedStatesAtReady = new System.Collections.Concurrent.ConcurrentDictionary<string, OriginalDownloadStatus>(
+                StringComparer.Ordinal);
+            Exception? lockProbeError = null;
+
+            cache.OriginalDownloadStateChanged += (_, args) =>
+            {
+                if (args.State.Status == OriginalDownloadStatus.Ready)
+                {
+                    eventSnapshots[args.AttachmentId] = (cache.EagerActiveCount, cache.EagerQueuedCount);
+                }
+            };
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (state.Status != OriginalDownloadStatus.Ready)
+                {
+                    return;
+                }
+
+                int observedActive = cache.EagerActiveCount;
+                int observedQueued = cache.EagerQueuedCount;
+                bool selfReady = cache.GetOriginalDownloadState(id).IsReady;
+                readySnapshots[id] = (observedActive, observedQueued, selfReady);
+
+                if (id == ids[0])
+                {
+                    promotedStatesAtReady[ids[2]] = cache.GetOriginalDownloadState(ids[2]).Status;
+                }
+                else if (id == ids[1])
+                {
+                    promotedStatesAtReady[ids[3]] = cache.GetOriginalDownloadState(ids[3]).Status;
+                }
+
+                Task probe = Task.Run(() =>
+                {
+                    _ = cache.EagerActiveCount;
+                    _ = cache.EagerQueuedCount;
+                    _ = cache.GetOriginalDownloadState(id);
+                });
+                if (!probe.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    lockProbeError = new InvalidOperationException("Deadlock detected: Ready observer invoked while holding cache lock.");
+                }
+
+                readySignaled[id].TrySetResult();
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                ids,
+                async (id, ct) =>
+                {
+                    started[id].TrySetResult();
+                    return await release[id].Task.WaitAsync(ct);
+                });
+
+            await Task.WhenAll(started[ids[0]].Task, started[ids[1]].Task);
+            Assert.Equal(2, cache.EagerActiveCount);
+            Assert.Equal(2, cache.EagerQueuedCount);
+
+            // Completing id0 atomically removes id0 from _activeEager and promotes id2 from queue.
+            release[ids[0]].SetResult(validPng);
+            await readySignaled[ids[0]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await started[ids[2]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((2, 1, true), readySnapshots[ids[0]]);
+            Assert.Equal((2, 1), eventSnapshots[ids[0]]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, promotedStatesAtReady[ids[2]]);
+
+            // Completing id1 atomically removes id1 and promotes id3.
+            release[ids[1]].SetResult(validPng);
+            await readySignaled[ids[1]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await started[ids[3]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((2, 0, true), readySnapshots[ids[1]]);
+            Assert.Equal((2, 0), eventSnapshots[ids[1]]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, promotedStatesAtReady[ids[3]]);
+
+            // Completing id2 leaves only id3 active and queue empty.
+            release[ids[2]].SetResult(validPng);
+            await readySignaled[ids[2]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((1, 0, true), readySnapshots[ids[2]]);
+            Assert.Equal((1, 0), eventSnapshots[ids[2]]);
+
+            // Completing final item id3 exposes Active == 0 and Queued == 0 inside the Ready callback itself.
+            release[ids[3]].SetResult(validPng);
+            await readySignaled[ids[3]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((0, 0, true), readySnapshots[ids[3]]);
+            Assert.Equal((0, 0), eventSnapshots[ids[3]]);
+
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            Assert.Null(lockProbeError);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_Expired410ObserverSeesAtomicTrackingInvariants()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxConcurrentEagerDownloads: 1,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8];
+            var id1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var id2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId2 = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var id3Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (OriginalDownloadStatus Status, int Active, int Queued)>(
+                StringComparer.Ordinal);
+            var signaled = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource>(
+                StringComparer.Ordinal);
+            signaled[ValidAttachmentId1] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            signaled[ValidAttachmentId2] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            signaled[ValidAttachmentId3] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            OriginalDownloadStatus? id2StatusOnId1Expired = null;
+            Exception? lockProbeError = null;
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (state.Status is not (OriginalDownloadStatus.Expired or OriginalDownloadStatus.Ready))
+                {
+                    return;
+                }
+
+                snapshots[id] = (state.Status, cache.EagerActiveCount, cache.EagerQueuedCount);
+                if (id == ValidAttachmentId1 && state.Status == OriginalDownloadStatus.Expired)
+                {
+                    id2StatusOnId1Expired = cache.GetOriginalDownloadState(ValidAttachmentId2).Status;
+                }
+
+                Task probe = Task.Run(() =>
+                {
+                    _ = cache.EagerActiveCount;
+                    _ = cache.EagerQueuedCount;
+                    _ = cache.GetOriginalDownloadState(id);
+                });
+                if (!probe.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    lockProbeError = new InvalidOperationException("Deadlock detected: Expired/Ready observer invoked while holding cache lock.");
+                }
+
+                signaled[id].TrySetResult();
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1, ValidAttachmentId2],
+                async (id, ct) =>
+                {
+                    if (id == ValidAttachmentId1)
+                    {
+                        id1Started.TrySetResult();
+                        await releaseId1.Task.WaitAsync(ct);
+                        throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                    }
+
+                    id2Started.TrySetResult();
+                    return await releaseId2.Task.WaitAsync(ct);
+                });
+
+            await id1Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(1, cache.EagerActiveCount);
+            Assert.Equal(1, cache.EagerQueuedCount);
+
+            // HTTP 410 on id1 must atomically mark id1 Expired, remove it from _activeEager, and promote id2.
+            releaseId1.SetResult();
+            await signaled[ValidAttachmentId1].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await id2Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Expired, 1, 0), snapshots[ValidAttachmentId1]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, id2StatusOnId1Expired);
+
+            releaseId2.SetResult(validPng);
+            await signaled[ValidAttachmentId2].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Ready, 0, 0), snapshots[ValidAttachmentId2]);
+
+            // Sole HTTP 410 with empty queue must expose Active == 0 and Queued == 0 inside the Expired callback.
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId3],
+                async (_, ct) =>
+                {
+                    id3Started.TrySetResult();
+                    await releaseId3.Task.WaitAsync(ct);
+                    throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                });
+
+            await id3Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            releaseId3.SetResult();
+            await signaled[ValidAttachmentId3].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Expired, 0, 0), snapshots[ValidAttachmentId3]);
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            Assert.Null(lockProbeError);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_StaleEpoch410_NeverMarksNewEpochExpired()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(diskCacheBaseDirectory: tempDir);
+            var oldStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var newStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseNew = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 4, 5, 6];
+            int observedExpired = 0;
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (id == ValidAttachmentId1 && state.Status == OriginalDownloadStatus.Expired)
+                {
+                    Interlocked.Increment(ref observedExpired);
+                }
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, _) =>
+                {
+                    oldStarted.TrySetResult();
+                    await releaseOld.Task;
+                    throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                });
+
+            await oldStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            cache.ClearForChannelSwitch();
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, ct) =>
+                {
+                    newStarted.TrySetResult();
+                    return await releaseNew.Task.WaitAsync(ct);
+                });
+
+            await newStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            // Stale epoch hits 410 Gone after epoch switch; must not expire or remove new epoch entry.
+            releaseOld.SetResult();
+            await Task.Delay(50);
+
+            Assert.Equal(0, Volatile.Read(ref observedExpired));
+            Assert.Equal(OriginalDownloadStatus.Downloading, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(1, cache.EagerActiveCount);
+
+            releaseNew.SetResult(validPng);
+            await WaitUntilAsync(() => cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady);
+            Assert.Equal(0, Volatile.Read(ref observedExpired));
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
 }
