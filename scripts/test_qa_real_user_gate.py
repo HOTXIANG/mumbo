@@ -411,6 +411,343 @@ class RealUserGateTests(unittest.TestCase):
                 f"Found potential private LAN literal in {path.name}",
             )
 
+    def test_win_event_log_ps_scopes_path_and_time_cutoff(self) -> None:
+        ps = win_gate.build_event_log_check_ps(
+            r"C:/QA Builds/mumbo (preview)+v1.0/O'Brien/",
+            crash_lookback_hours=12.5,
+        )
+        # Single quote in directory is PowerShell-escaped by doubling.
+        self.assertIn("$d = 'C:/QA Builds/mumbo (preview)+v1.0/O''Brien/'", ps)
+        # Path normalization + regex escape + exact binary alternation + boundaries.
+        self.assertIn(".Replace('/', '\\').TrimEnd('\\')", ps)
+        self.assertIn("[regex]::Escape($normDir)", ps)
+        self.assertIn(r"Mumbo\.Windows\.exe|mumbo_core\.dll|mumbo_voice\.dll", ps)
+        self.assertIn("(?![A-Za-z0-9_.-])", ps)
+        self.assertIn("(?<![A-Za-z0-9_\\\\/.-])", ps)
+        # Both exe LastWriteTimeUtc and configurable lookback cutoff in UTC.
+        self.assertIn("LastWriteTimeUtc", ps)
+        self.assertIn(".ToUniversalTime().AddHours(-12.5)", ps)
+        self.assertIn("evTimeUtc -lt $cutoff", ps)
+        self.assertIn("if ($null -eq $ev) { continue }", ps)
+        self.assertIn("STALE_CRASHES=$stale;OTHER_DIR_CRASHES=$otherDir", ps)
+
+        # Lookback 0 disables time-window cutoff and uses only exe timestamp.
+        ps_zero = win_gate.build_event_log_check_ps(r"C:\qa\mumbo", crash_lookback_hours=0)
+        self.assertIn("$lookbackCutoff = $null;", ps_zero)
+
+        # Negative or non-finite lookback rejected.
+        for bad in (-1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                win_gate.build_event_log_check_ps(r"C:\qa\mumbo", crash_lookback_hours=bad)
+
+        # Verify regex semantics faithfully against normalized messages.
+        def compile_target_regex(win_dir: str) -> re.Pattern[str]:
+            norm = win_dir.strip().replace("/", "\\").rstrip("\\")
+            if re.match(r"^[A-Za-z]:$", norm):
+                norm += "\\"
+            sep = "" if norm.endswith("\\") else r"\\"
+            return re.compile(
+                r"(?i)(?<![A-Za-z0-9_\\/.-])"
+                + re.escape(norm)
+                + sep
+                + r"(?:Mumbo\.Windows\.exe|mumbo_core\.dll|mumbo_voice\.dll)(?![A-Za-z0-9_.-])"
+            )
+
+        pat = compile_target_regex(r"C:/qa/mumbo (v1.0)+/")
+        for should_match in (
+            r"Faulting application path: C:\qa\mumbo (v1.0)+\Mumbo.Windows.exe",
+            r"Faulting module path: c:\QA\MUMBO (V1.0)+\mumbo_core.dll",
+            r"Faulting module path: C:/qa/mumbo (v1.0)+/mumbo_voice.dll".replace("/", "\\"),
+        ):
+            self.assertIsNotNone(pat.search(should_match), f"Expected match: {should_match}")
+
+        for should_not_match in (
+            r"Faulting application path: C:\qa\mumbo (v1.0)+old\Mumbo.Windows.exe",
+            r"Faulting application path: C:\qa\mumbo (v1.0)+\sub\Mumbo.Windows.exe",
+            r"Faulting application path: C:\other\Mumbo.Windows.exe",
+            r"Faulting application path: C:\qa\mumbo (v1.0)+\Mumbo.Windows.exe.bak",
+            r"Faulting application path: C:\qa\mumboX(v1.0)+\Mumbo.Windows.exe",
+        ):
+            self.assertIsNone(pat.search(should_not_match), f"Unexpected match: {should_not_match}")
+
+        root_pat = compile_target_regex("C:\\")
+        self.assertIsNotNone(root_pat.search(r"Faulting path: C:\Mumbo.Windows.exe"))
+        self.assertIsNone(root_pat.search(r"Faulting path: C:\old\Mumbo.Windows.exe"))
+
+    def test_win_event_log_output_parsing_and_ssh_encoding(self) -> None:
+        ok, detail = win_gate.parse_event_log_check_output(
+            "FILES=True,True,True;CRASHES=0;STALE_CRASHES=4;OTHER_DIR_CRASHES=2\n",
+            0,
+        )
+        self.assertTrue(ok)
+        self.assertIn("files_present=True", detail)
+        self.assertIn("recent_app_eventlog_crashes=0", detail)
+        self.assertIn("filtered_stale_crashes=4", detail)
+        self.assertIn("filtered_out_of_scope_crashes=2", detail)
+
+        # Target-directory crash MUST still fail W-U0.
+        ok_crash, detail_crash = win_gate.parse_event_log_check_output(
+            "FILES=True,True,True;CRASHES=1;STALE_CRASHES=3;OTHER_DIR_CRASHES=5\n",
+            0,
+        )
+        self.assertFalse(ok_crash)
+        self.assertIn("recent_app_eventlog_crashes=1", detail_crash)
+        self.assertIn("filtered_stale_crashes=3", detail_crash)
+        self.assertIn("filtered_out_of_scope_crashes=5", detail_crash)
+
+        # Missing binary fails W-U0.
+        ok_missing, _ = win_gate.parse_event_log_check_output(
+            "FILES=True,False,True;CRASHES=0;STALE_CRASHES=0;OTHER_DIR_CRASHES=0\n",
+            0,
+        )
+        self.assertFalse(ok_missing)
+
+        # Legacy format without filtered fields still parses cleanly.
+        ok_legacy, detail_legacy = win_gate.parse_event_log_check_output("FILES=True,True,True;CRASHES=0\n", 0)
+        self.assertTrue(ok_legacy)
+        self.assertIn("filtered_stale_crashes=0", detail_legacy)
+        self.assertIn("filtered_out_of_scope_crashes=0", detail_legacy)
+
+        # Missing FILES= marker fails.
+        ok_bad, _ = win_gate.parse_event_log_check_output("no output", 1)
+        self.assertFalse(ok_bad)
+
+        # Verify check_event_log_and_exe encodes the scoped PS script in UTF-16LE.
+        captured_cmds: list[str] = []
+        orig_run_ssh = win_gate.run_ssh
+        try:
+            def fake_run_ssh(_host: str, cmd: str, timeout: int = 120):
+                captured_cmds.append(cmd)
+                return subprocess.CompletedProcess(
+                    ["ssh"],
+                    0,
+                    stdout="FILES=True,True,True;CRASHES=0;STALE_CRASHES=2;OTHER_DIR_CRASHES=1\n",
+                    stderr="",
+                )
+
+            win_gate.run_ssh = fake_run_ssh
+            ok_ssh, detail_ssh = win_gate.check_event_log_and_exe(
+                "win-host", r"C:\qa\target", crash_lookback_hours=6
+            )
+            self.assertTrue(ok_ssh)
+            self.assertIn("filtered_stale_crashes=2", detail_ssh)
+            self.assertIn("filtered_out_of_scope_crashes=1", detail_ssh)
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("-EncodedCommand ", captured_cmds[0])
+            b64_part = captured_cmds[0].split("-EncodedCommand ", 1)[1].strip()
+            decoded_ps = base64.b64decode(b64_part).decode("utf-16le")
+            self.assertIn(r"$d = 'C:\qa\target'", decoded_ps)
+            self.assertIn("AddHours(-6)", decoded_ps)
+        finally:
+            win_gate.run_ssh = orig_run_ssh
+
+    def test_win_wu1_admin_probe_orchestration_and_zero_token_leakage(self) -> None:
+        secret_token = "super-secret-admin-tok-851"
+        admin_url = "http://admin.internal:8090"
+        server_url = "http://mumbo.internal:8080"
+
+        self.assertTrue(win_gate.should_use_admin_channel_probe(admin_url, secret_token))
+        self.assertFalse(win_gate.should_use_admin_channel_probe(admin_url, None))
+        self.assertFalse(win_gate.should_use_admin_channel_probe(admin_url, "   "))
+        self.assertFalse(win_gate.should_use_admin_channel_probe("", secret_token))
+
+        # Remote command switches mode without ever containing the admin token.
+        cmd_admin = win_gate.build_remote_probe_command(r"C:\Temp\probe", server_url, "abc123", True)
+        self.assertTrue(cmd_admin.endswith(" external-channel-sync"))
+        self.assertNotIn(secret_token, cmd_admin)
+        self.assertNotIn(admin_url, cmd_admin)
+
+        cmd_fallback = win_gate.build_remote_probe_command(r"C:\Temp\probe", server_url, "abc123", False)
+        self.assertTrue(cmd_fallback.endswith(" client-channel-sync"))
+        self.assertNotIn(secret_token, cmd_fallback)
+
+        # Embedded C# keeps SSE auto-sync check (no RefreshChannelsAsync) and fallback path.
+        self.assertIn("READY_FOR_CHANNEL_SYNC:", win_gate.CSHARP_PROGRAM)
+        self.assertIn("CHANNEL_CREATED:", win_gate.CSHARP_PROGRAM)
+        self.assertIn("CHANNEL_SYNC_DONE", win_gate.CSHARP_PROGRAM)
+        self.assertIn("external-channel-sync", win_gate.CSHARP_PROGRAM)
+        self.assertIn("sessionA.CreateChannelAsync", win_gate.CSHARP_PROGRAM)
+        self.assertNotIn("RefreshChannelsAsync(", win_gate.CSHARP_PROGRAM)
+        self.assertNotIn("admin_token", win_gate.CSHARP_PROGRAM.lower())
+        self.assertNotIn("authorization", win_gate.CSHARP_PROGRAM.lower())
+        # .csproj also never embeds credentials.
+        csproj = win_gate.render_csproj(r"C:\qa\win")
+        self.assertNotIn(secret_token, csproj)
+
+        # End-to-end drive_probe_io handshake: create -> observe -> CHANNEL_SYNC_DONE -> delete.
+        calls: list[tuple[str, str, dict | None, str | None]] = []
+        orig_rest_json = win_gate.rest_json
+        try:
+            def fake_rest_json(method, url, body=None, timeout=10.0, bearer_token=None):
+                calls.append((method, url, body, bearer_token))
+                if method == "POST":
+                    return 201, {"id": "ch-probe-42", "name": body["name"]}
+                if method == "DELETE":
+                    return 204, None
+                raise AssertionError(f"Unexpected call: {method} {url}")
+
+            win_gate.rest_json = fake_rest_json
+            fake_stdout = io.StringIO(
+                "\n".join(
+                    [
+                        'READY_FOR_CHANNEL_SYNC:{"root_id":"root","channel_name":"qa-sync-abc123"}',
+                        "CHANNEL_SYNC_DONE",
+                        'READY_FOR_SFU:{"room":"mumbo-v","client_a":"qa-win-a-abc123"}',
+                        'RESULT_JSON:{"W-U1":{"passed":true,"detail":"Client B auto-synced channel ch-probe-42 within 3s"}}',
+                    ]
+                )
+                + "\n"
+            )
+            fake_stdin = io.StringIO()
+            results, sfu_check, stdout_lines, pending_id = win_gate.drive_probe_io(
+                stdout_stream=fake_stdout,
+                stdin_stream=fake_stdin,
+                timeout=30,
+                admin_url=admin_url,
+                admin_token=secret_token,
+                on_ready_for_sfu=lambda info: win_gate.CheckResult("W-M1", "Mic", True, f"room={info['room']}"),
+            )
+
+            self.assertEqual(pending_id, None)
+            self.assertIsNotNone(results)
+            self.assertTrue(results["W-U1"]["passed"])
+            self.assertTrue(sfu_check is not None and sfu_check.passed)
+
+            # Verify exact admin API calls with bearer token kept strictly in Python.
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], "POST")
+            self.assertEqual(calls[0][1], f"{admin_url}/api/v1/admin/channels")
+            self.assertEqual(calls[0][2]["parent_id"], "root")
+            self.assertEqual(calls[0][2]["name"], "qa-sync-abc123")
+            self.assertEqual(calls[0][3], secret_token)
+            self.assertEqual(calls[1][0], "DELETE")
+            self.assertEqual(calls[1][1], f"{admin_url}/api/v1/admin/channels/ch-probe-42")
+            self.assertEqual(calls[1][3], secret_token)
+
+            # Verify zero token leakage to remote stdin or captured stdout logs.
+            stdin_sent = fake_stdin.getvalue()
+            self.assertEqual(stdin_sent, "CHANNEL_CREATED:ch-probe-42\nCONTINUE\n")
+            self.assertNotIn(secret_token, stdin_sent)
+            self.assertNotIn(secret_token, "\n".join(stdout_lines))
+        finally:
+            win_gate.rest_json = orig_rest_json
+
+    def test_win_wu1_admin_probe_error_redacts_token_and_cleans_pending_channel(self) -> None:
+        secret_token = "leak-check-token-xyz"
+        admin_url = "http://admin.internal:8090"
+        orig_rest_json = win_gate.rest_json
+        try:
+            # Case 1: admin create fails with an exception echoing the token -> redacted before stdin.
+            def failing_rest_json(method, url, body=None, timeout=10.0, bearer_token=None):
+                raise RuntimeError(f"boom bearer {secret_token}")
+
+            win_gate.rest_json = failing_rest_json
+            fake_stdin = io.StringIO()
+            fake_stdout = io.StringIO(
+                'READY_FOR_CHANNEL_SYNC:{"root_id":"root","channel_name":"qa-sync-err"}\n'
+                "CHANNEL_SYNC_DONE\n"
+                'RESULT_JSON:{"W-U1":{"passed":false,"detail":"failed"}}\n'
+            )
+            _res, _sfu, _lines, pending_id = win_gate.drive_probe_io(
+                stdout_stream=fake_stdout,
+                stdin_stream=fake_stdin,
+                timeout=30,
+                admin_url=admin_url,
+                admin_token=secret_token,
+                on_ready_for_sfu=lambda _info: win_gate.CheckResult("W-M1", "Mic", False, "n/a"),
+            )
+            self.assertIsNone(pending_id)
+            sent = fake_stdin.getvalue()
+            self.assertTrue(sent.startswith("CHANNEL_CREATE_FAILED:"))
+            self.assertNotIn(secret_token, sent)
+            self.assertIn("[REDACTED]", sent)
+
+            # Case 2: probe crashes before CHANNEL_SYNC_DONE -> pending channel id returned for finally cleanup.
+            def ok_create(method, url, body=None, timeout=10.0, bearer_token=None):
+                return 201, {"id": "ch-orphan/id"}
+
+            win_gate.rest_json = ok_create
+            fake_stdin2 = io.StringIO()
+            fake_stdout2 = io.StringIO(
+                'READY_FOR_CHANNEL_SYNC:{"root_id":"root","channel_name":"qa-sync-orphan"}\n'
+            )
+            _res2, _sfu2, _lines2, pending_id2 = win_gate.drive_probe_io(
+                stdout_stream=fake_stdout2,
+                stdin_stream=fake_stdin2,
+                timeout=30,
+                admin_url=admin_url,
+                admin_token=secret_token,
+                on_ready_for_sfu=lambda _info: win_gate.CheckResult("W-M1", "Mic", False, "n/a"),
+            )
+            self.assertEqual(pending_id2, "ch-orphan/id")
+
+            # Verify DELETE URL-encodes channel ids containing slashes.
+            deleted_urls: list[str] = []
+
+            def capture_delete(method, url, body=None, timeout=10.0, bearer_token=None):
+                deleted_urls.append(url)
+                return 204, None
+
+            win_gate.rest_json = capture_delete
+            ok_del, err_del = win_gate.delete_admin_probe_channel(admin_url, secret_token, "ch-orphan/id")
+            self.assertTrue(ok_del, err_del)
+            self.assertEqual(deleted_urls, [f"{admin_url}/api/v1/admin/channels/ch-orphan%2Fid"])
+
+            # Case 3: unexpected exception mid-handshake cleans up active sync channel immediately.
+            calls3: list[tuple[str, str]] = []
+
+            def create_then_delete(method, url, body=None, timeout=10.0, bearer_token=None):
+                calls3.append((method, url))
+                if method == "POST":
+                    return 201, {"id": "ch-exc-99"}
+                return 204, None
+
+            win_gate.rest_json = create_then_delete
+            fake_stdin3 = io.StringIO()
+            fake_stdout3 = io.StringIO(
+                'READY_FOR_CHANNEL_SYNC:{"root_id":"root","channel_name":"qa-sync-exc"}\n'
+                'READY_FOR_SFU:not-valid-json\n'
+            )
+            with self.assertRaises(json.JSONDecodeError):
+                win_gate.drive_probe_io(
+                    stdout_stream=fake_stdout3,
+                    stdin_stream=fake_stdin3,
+                    timeout=30,
+                    admin_url=admin_url,
+                    admin_token=secret_token,
+                    on_ready_for_sfu=lambda _info: win_gate.CheckResult("W-M1", "Mic", False, "n/a"),
+                )
+            self.assertEqual(
+                calls3,
+                [
+                    ("POST", f"{admin_url}/api/v1/admin/channels"),
+                    ("DELETE", f"{admin_url}/api/v1/admin/channels/ch-exc-99"),
+                ],
+            )
+        finally:
+            win_gate.rest_json = orig_rest_json
+
+    def test_win_cli_rejects_negative_crash_lookback_hours(self) -> None:
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_SCRIPT),
+                "--win-host",
+                "dummy",
+                "--win-dir",
+                r"C:\qa",
+                "--crash-lookback-hours",
+                "-2",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("--crash-lookback-hours", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
