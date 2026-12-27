@@ -3252,31 +3252,29 @@ public sealed partial class MessagesPane : UserControl
         senderMenu.Items.Add(dmItem);
         pill.ContextFlyout = senderMenu;
 
-        // Keep avatar diameter (D = H - 2p) and capsule corner radius (R = H / 2) strictly concentric under DPI/font scaling.
-        pill.SizeChanged += (_, args) =>
+        // Grow the capsule and avatar with the text (font scaling). Never size them from the measured capsule:
+        // at 150% display scale, pixel rounding makes it slightly taller than its parts, so each layout pass
+        // would grow the avatar again until WinUI stops the app with a LayoutCycleException.
+        void FitToText()
         {
-            if (args.NewSize.Height <= 0)
-            {
-                return;
-            }
-
             ConcentricSenderPillMetrics scaled = ConcentricSenderPillMath.Compute(
-                contentHeight: args.NewSize.Height,
+                contentHeight: ConcentricSenderPillMath.HeightForText(
+                    Math.Max(nameText.ActualHeight, timeText.ActualHeight), SenderPillHeight),
                 uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
                 borderThickness: borderThickness,
                 trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
-            if (Math.Abs(pill.CornerRadius.TopLeft - scaled.CornerRadius) > 0.25)
-            {
-                pill.CornerRadius = new CornerRadius(scaled.CornerRadius);
-            }
-
             if (Math.Abs(avatar.Width - scaled.AvatarDiameter) > 0.25)
             {
+                pill.MinHeight = scaled.OuterHeight;
+                pill.CornerRadius = new CornerRadius(scaled.CornerRadius);
                 avatar.Width = scaled.AvatarDiameter;
                 avatar.Height = scaled.AvatarDiameter;
                 avatar.CornerRadius = new CornerRadius(scaled.AvatarRadius);
             }
-        };
+        }
+
+        nameText.SizeChanged += (_, _) => FitToText();
+        timeText.SizeChanged += (_, _) => FitToText();
 
         var headerButton = new Button
         {

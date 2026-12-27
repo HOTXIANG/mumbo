@@ -162,6 +162,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         new(StringComparer.Ordinal);
     private readonly HashSet<string> _isLoadingChatHistoryByChannel =
         new(StringComparer.Ordinal);
+
+    // Channels whose in-flight history request was sent without a join token, and whether a join asked for
+    // the history meanwhile. The server refuses such a request, so the joined load has to run after it.
+    private readonly Dictionary<string, bool> _joinedReloadWantedByChannel = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _chatHistoryGenerationByChannel =
         new(StringComparer.Ordinal);
     private long _chatSessionEpoch;
@@ -2907,8 +2911,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
+            string? channelToken = !string.IsNullOrEmpty(_activeJoinToken)
+                && string.Equals(_activeJoinTokenChannelId, trimmedChannelId, StringComparison.Ordinal)
+                ? _activeJoinToken
+                : null;
+
             if (_isLoadingChatHistoryByChannel.Contains(trimmedChannelId))
             {
+                if (channelToken is not null && _joinedReloadWantedByChannel.ContainsKey(trimmedChannelId))
+                {
+                    _joinedReloadWantedByChannel[trimmedChannelId] = true;
+                }
+
                 return false;
             }
 
@@ -2924,14 +2938,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 _chatHistoryCursorByChannel.TryGetValue(trimmedChannelId, out cursor);
             }
 
-            string? channelToken = !string.IsNullOrEmpty(_activeJoinToken)
-                && string.Equals(_activeJoinTokenChannelId, trimmedChannelId, StringComparison.Ordinal)
-                ? _activeJoinToken
-                : null;
             scope = CaptureSessionScopeUnderLock(channelToken);
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
             _isLoadingChatHistoryByChannel.Add(trimmedChannelId);
+            if (channelToken is null)
+            {
+                _joinedReloadWantedByChannel[trimmedChannelId] = false;
+            }
+            else
+            {
+                _joinedReloadWantedByChannel.Remove(trimmedChannelId);
+            }
         }
 
         MumboApiClient client = scope.Client!;
@@ -3038,6 +3056,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         finally
         {
+            bool reloadAfterJoin = false;
             lock (_stateSync)
             {
                 if (_chatSessionEpoch == expectedEpoch)
@@ -3046,8 +3065,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     if (currentChannelGeneration == expectedChannelGeneration)
                     {
                         _isLoadingChatHistoryByChannel.Remove(trimmedChannelId);
+                        _joinedReloadWantedByChannel.Remove(trimmedChannelId, out reloadAfterJoin);
                     }
                 }
+            }
+
+            if (reloadAfterJoin)
+            {
+                _ = LoadChannelHistoryCoreAsync(trimmedChannelId, loadMore: false, limit: 50, uiContext, CancellationToken.None);
             }
         }
     }
