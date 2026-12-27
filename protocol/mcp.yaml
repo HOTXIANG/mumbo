@@ -915,6 +915,427 @@ server:
           is_typing:
             type: boolean
             default: true
+    - name: get_user_profile
+      description: Return a user's public profile metadata (display name, bio, avatar metadata). Never returns raw avatar bytes.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: get_auth_status
+      description: Return instance authentication policy status without exposing passphrase hashes, access tokens, or refresh tokens.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: list_roles
+      admin_only: true
+      description: "Admin-only: list all hierarchical server RBAC roles (built-in and custom)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: get_role
+      admin_only: true
+      description: "Admin-only: get a single server RBAC role by ID."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: create_role
+      admin_only: true
+      description: "Admin-only: create a custom hierarchical server RBAC role (rank 1..99)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id, name, rank]
+        properties:
+          id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          name:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description:
+            type: string
+            maxLength: 256
+          rank:
+            type: integer
+            minimum: 1
+            maximum: 99
+          allow:
+            type: array
+            items:
+              type: string
+          deny:
+            type: array
+            items:
+              type: string
+    - name: update_role
+      admin_only: true
+      description: "Admin-only: update an existing server RBAC role with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          name:
+            type: string
+            maxLength: 64
+          description:
+            type: string
+            maxLength: 256
+          rank:
+            type: integer
+            minimum: 1
+            maximum: 99
+          allow:
+            type: array
+            items:
+              type: string
+          deny:
+            type: array
+            items:
+              type: string
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_role
+      admin_only: true
+      description: "Admin-only: delete a custom server RBAC role (built-in system roles are protected)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: get_channel_role_overrides
+      admin_only: true
+      description: "Admin-only: inspect explicit and inherited per-channel RBAC role overrides."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: set_channel_role_overrides
+      admin_only: true
+      description: "Admin-only: replace per-channel RBAC role overrides with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, overrides]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          inherit_parent:
+            type: boolean
+            default: true
+          expected_version:
+            type: integer
+            minimum: 0
+          overrides:
+            type: array
+            maxItems: 128
+            items:
+              type: object
+              additionalProperties: false
+              required: [role_id]
+              properties:
+                role_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                inherit_to_children:
+                  type: boolean
+                allow:
+                  type: array
+                  items:
+                    type: string
+                deny:
+                  type: array
+                  items:
+                    type: string
+    - name: list_users
+      admin_only: true
+      description: "Admin-only: list registered users with optional search, role, status, and pagination filters. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          search:
+            type: string
+            maxLength: 128
+          role:
+            type: string
+            maxLength: 64
+          status:
+            type: string
+            enum: [active, deactivated]
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          offset:
+            type: integer
+            minimum: 0
+            default: 0
+    - name: get_user
+      admin_only: true
+      description: "Admin-only: get a registered user record by user ID. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: create_user
+      admin_only: true
+      description: "Admin-only: create a registered user directory entry with optional role assignments."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity]
+        properties:
+          id:
+            type: string
+            maxLength: 64
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          roles:
+            type: array
+            maxItems: 32
+            items:
+              type: string
+    - name: update_user
+      admin_only: true
+      description: "Admin-only: update a registered user's display name, roles, or status. Invokes SessionRevoker on deactivation when wired."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          display_name:
+            type: string
+            maxLength: 128
+          roles:
+            type: array
+            maxItems: 32
+            items:
+              type: string
+          status:
+            type: string
+            enum: [active, deactivated]
+          reason:
+            type: string
+            maxLength: 512
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_user
+      admin_only: true
+      description: "Admin-only: delete a registered user and invoke SessionRevoker when wired. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          reason:
+            type: string
+            maxLength: 512
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: update_user_profile
+      admin_only: true
+      description: "Admin-only: update a user's display name or bio metadata. Never logs bio content."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          bio:
+            type: string
+            maxLength: 2048
+    - name: delete_user_avatar
+      admin_only: true
+      description: "Admin-only: delete a user's stored avatar image and clear avatar metadata."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          reason:
+            type: string
+            maxLength: 512
+    - name: reset_user_bio
+      admin_only: true
+      description: "Admin-only: reset a target user's bio with a redacted audit entry. Never logs old bio text."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          reason:
+            type: string
+            maxLength: 512
+    - name: list_invites
+      admin_only: true
+      description: "Admin-only: list public invite code metadata with optional include_revoked and channel_id filters. Never exposes plaintext codes or hashes."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          include_revoked:
+            type: boolean
+            default: true
+          channel_id:
+            type: string
+    - name: get_invite
+      admin_only: true
+      description: "Admin-only: get public metadata for a single invite code by ID. Never exposes plaintext codes or hashes."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+    - name: create_invite
+      admin_only: true
+      description: "Admin-only: create a global or channel-scoped invite code. The plaintext code is returned ONLY in this direct response and is never written to event logs, audit logs, or mumbo://server/invites."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          label:
+            type: string
+            maxLength: 128
+          note:
+            type: string
+            maxLength: 512
+          max_uses:
+            type: integer
+            minimum: 0
+          expires_at:
+            type: string
+            description: Optional RFC3339 expiration timestamp.
+          channel_id:
+            type: string
+            description: Optional target channel ID for a channel-scoped invite.
+    - name: update_invite
+      admin_only: true
+      description: "Admin-only: update invite code metadata with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          label:
+            type: string
+            maxLength: 128
+          note:
+            type: string
+            maxLength: 512
+          max_uses:
+            type: integer
+            minimum: 0
+          expires_at:
+            type: string
+            description: Optional RFC3339 expiration timestamp.
+          clear_expires_at:
+            type: boolean
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: revoke_invite
+      admin_only: true
+      description: "Admin-only: revoke an invite code immediately so it can no longer be consumed."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_invite
+      admin_only: true
+      description: "Admin-only: permanently delete an invite code record."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          expected_version:
+            type: integer
+            minimum: 0
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
@@ -982,6 +1403,21 @@ server:
       mime_type: application/json
       admin_only: true
       description: Current allowlist mode/entries and active bans.
+    - uri: mumbo://server/rbac
+      name: RBAC Roles & Overrides
+      mime_type: application/json
+      admin_only: true
+      description: Server RBAC roles and per-channel role permission overrides.
+    - uri: mumbo://server/users
+      name: Registered Users
+      mime_type: application/json
+      admin_only: true
+      description: Redacted registered user directory without password hashes or session tokens.
+    - uri: mumbo://server/invites
+      name: Invite Metadata
+      mime_type: application/json
+      admin_only: true
+      description: Public invite metadata without plaintext invite codes or hashes.
 
   prompts:
     - name: debug_channel_join
@@ -1010,6 +1446,9 @@ server:
       arguments: []
     - name: e2e_messaging_and_dm_verification
       description: Guided end-to-end verification across tree broadcast messaging, read cursors, typing indicators, public status, and admin-gated 1:1 DM lifecycle.
+      arguments: []
+    - name: audit_rbac_and_invites
+      description: Audit RBAC roles, channel role overrides, registered users, auth mode, invite metadata, and redaction invariants.
       arguments: []
 
 client:
