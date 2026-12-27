@@ -10,7 +10,12 @@ import {
   resolveLivePhotoAudioPolicy,
 } from "../attachments.ts";
 import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../index.ts";
-import { computeImagePreviewSize } from "./state.ts";
+import {
+  CHAT_IMAGE_FALLBACK_HEIGHT_PX,
+  CHAT_IMAGE_FALLBACK_WIDTH_PX,
+  rememberImageSize,
+  resolveChatImageSize,
+} from "./state.ts";
 import {
   IMESSAGE_PHOTO_STACK_METRICS,
   INITIAL_WHEEL_FLIP_STATE,
@@ -234,8 +239,8 @@ function SinglePhotoTail({
       {gradient && (
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={gradient.topColor} />
-            <stop offset="100%" stopColor={gradient.bottomColor} />
+            <stop offset="0%" stop-color={gradient.topColor} />
+            <stop offset="100%" stop-color={gradient.bottomColor} />
           </linearGradient>
         </defs>
       )}
@@ -846,11 +851,22 @@ function SinglePhotoCard({
 
   const boundedSize = showCaptionOverlay
     ? null
-    : computeImagePreviewSize(metadata?.width, metadata?.height);
+    : resolveChatImageSize(attachmentId, metadata);
 
-  const cardStyle = !displayUrl && boundedSize
-    ? { width: `${boundedSize.width}px`, height: `${boundedSize.height}px` }
+  // Reserve the final size on the first layout pass, before the bitmap decodes,
+  // so rows never change height while scrolling.
+  const reservedSize =
+    boundedSize ??
+    (showCaptionOverlay || displayUrl
+      ? null
+      : { width: CHAT_IMAGE_FALLBACK_WIDTH_PX, height: CHAT_IMAGE_FALLBACK_HEIGHT_PX });
+  const cardStyle = reservedSize
+    ? {
+        width: `${reservedSize.width}px`,
+        aspectRatio: `${reservedSize.width} / ${reservedSize.height}`,
+      }
     : undefined;
+  const sizedClass = reservedSize ? " sized" : "";
 
   const openOrHandleGate = (el: HTMLElement | null) => {
     const gate = evaluateQuickLookOpenGate(originalState);
@@ -900,7 +916,7 @@ function SinglePhotoCard({
   if (isExpired) {
     return (
       <div
-        class={`chat-attachment-card expired${tileClassName ? ` ${tileClassName}` : ""}`}
+        class={`chat-attachment-card expired${sizedClass}${tileClassName ? ` ${tileClassName}` : ""}`}
         style={cardStyle}
         data-original-state="expired"
       >
@@ -923,7 +939,7 @@ function SinglePhotoCard({
 
   return (
     <div
-      class={`chat-attachment-card${tileClassName ? ` ${tileClassName}` : ""}${displayUrl ? " loaded" : " placeholder"}`}
+      class={`chat-attachment-card${sizedClass}${tileClassName ? ` ${tileClassName}` : ""}${displayUrl ? " loaded" : " placeholder"}`}
       style={cardStyle}
       data-original-state={originalState.status}
       onPointerEnter={() => {
@@ -960,8 +976,10 @@ function SinglePhotoCard({
             loading="lazy"
             draggable={false}
             onLoad={(e) => {
+              const img = e.currentTarget as HTMLImageElement;
+              rememberImageSize(attachmentId, img.naturalWidth, img.naturalHeight);
               if (showsTail) {
-                setTailGradient(sampleImageCornerGradient(e.currentTarget as HTMLImageElement, isSelf));
+                setTailGradient(sampleImageCornerGradient(img, isSelf));
               }
             }}
           />

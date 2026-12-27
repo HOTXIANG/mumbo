@@ -528,6 +528,7 @@ public struct ChannelTreeView: View {
                     .background(alignment: .top) {
                         scrollOffsetProbe
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .scrollIndicators(.hidden)
             .coordinateSpace(name: Self.scrollCoordinateSpaceName)

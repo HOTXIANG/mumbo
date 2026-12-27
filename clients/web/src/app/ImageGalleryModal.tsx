@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   GALLERY_MIN_ZOOM,
   GALLERY_ZOOM_STEP,
@@ -14,11 +14,12 @@ import {
 import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../attachments.ts";
 import {
   clampStackIndex,
+  computeQuickLookContentSize,
   computeQuickLookFrameSize,
   computeQuickLookMorphOrigin,
   shouldHandleGalleryKey,
 } from "./imessage.ts";
-import type { RectLike, ThumbnailFrameResult } from "./imessage.ts";
+import type { QuickLookMorphOrigin, RectLike, ThumbnailFrameResult } from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
@@ -35,6 +36,9 @@ import {
   IconZoomOut,
 } from "./Icons.tsx";
 import { ExpiredMediaPlaceholder } from "./PhotoStackView.tsx";
+
+/** Matches the `.image-gallery-media-frame` transform transition in theme.css. */
+const QUICK_LOOK_MORPH_MS = 220;
 
 export interface ImageGalleryModalProps {
   attachmentIds: string[];
@@ -139,6 +143,13 @@ export function ImageGalleryModal({
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closingRef = useRef(false);
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [morphOrigin, setMorphOrigin] = useState<QuickLookMorphOrigin | null>(null);
+  const [loadedSize, setLoadedSize] = useState<{
+    id: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const safeIndex = clampStackIndex(currentIndex, attachmentIds.length);
   const currentId = attachmentIds[safeIndex] ?? null;
@@ -162,15 +173,53 @@ export function ImageGalleryModal({
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const liveOpenFrame = currentId && resolveOriginFrame
-    ? resolveOriginFrame(currentId)
-    : null;
+  const prefetchedDims = currentId && getPrefetchedDimensions ? getPrefetchedDimensions(currentId) : null;
+  const loadedDims = loadedSize?.id === currentId ? loadedSize : null;
+  const knownWidth = prefetchedDims?.width || currentMeta?.width || loadedDims?.width || 0;
+  const knownHeight = prefetchedDims?.height || currentMeta?.height || loadedDims?.height || 0;
+  const quickLookFrame = computeQuickLookFrameSize(
+    knownWidth,
+    knownHeight,
+    viewportSize.width,
+    viewportSize.height,
+  );
+
+  const liveOpenFrame =
+    currentId && resolveOriginFrame ? resolveOriginFrame(currentId) : null;
   const activeOriginFrame: ThumbnailFrameResult | null = closingOrigin.resolved
     ? closingOrigin.frame
     : (liveOpenFrame ??
         (originRect ? { rect: originRect, fillsBounds: originFillsBounds } : null));
-  const activeOriginRect = activeOriginFrame?.rect ?? null;
   const activeFillsBounds = activeOriginFrame?.fillsBounds ?? false;
+
+  // The frame rests centered in the viewport element, so its final rect is known
+  // without waiting for the image to decode.
+  const resolveMorph = (frame: ThumbnailFrameResult | null): QuickLookMorphOrigin | null => {
+    const host = viewportRef.current?.getBoundingClientRect();
+    if (prefersReducedMotion || !frame || !host) return null;
+    const content = computeQuickLookContentSize(knownWidth, knownHeight, quickLookFrame);
+    return computeQuickLookMorphOrigin(frame.rect, viewportSize, {
+      fillsBounds: frame.fillsBounds,
+      targetFrame: quickLookFrame,
+      target: {
+        left: host.left + (host.width - content.width) / 2,
+        top: host.top + (host.height - content.height) / 2,
+        width: content.width,
+        height: content.height,
+      },
+    });
+  };
+  const resolveMorphRef = useRef(resolveMorph);
+  resolveMorphRef.current = resolveMorph;
+
+  useLayoutEffect(() => {
+    const openFrame =
+      (currentIdRef.current && resolveOriginFrame
+        ? resolveOriginFrame(currentIdRef.current)
+        : null) ?? (originRect ? { rect: originRect, fillsBounds: originFillsBounds } : null);
+    setMorphOrigin(resolveMorphRef.current(openFrame));
+    // Only the opening rect matters here; closing reads the live rect.
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -270,17 +319,19 @@ export function ImageGalleryModal({
       return;
     }
     const closeTargetId = currentIdRef.current;
-    const liveCloseFrame = closeTargetId && resolveOriginFrame
-      ? resolveOriginFrame(closeTargetId)
-      : originRect
-        ? { rect: originRect, fillsBounds: originFillsBounds }
-        : null;
+    const liveCloseFrame =
+      closeTargetId && resolveOriginFrame
+        ? resolveOriginFrame(closeTargetId)
+        : originRect
+          ? { rect: originRect, fillsBounds: originFillsBounds }
+          : null;
     setClosingOrigin({ resolved: true, frame: liveCloseFrame });
+    setMorphOrigin(resolveMorphRef.current(liveCloseFrame));
     setMorphPhase("closing");
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
-    }, 180);
+    }, QUICK_LOOK_MORPH_MS);
   }, [onClose, originFillsBounds, originRect, prefersReducedMotion, resolveOriginFrame, revokeAllTempUrls, stopLivePlayback]);
 
   // Clamp index smoothly if attachmentIds shrinks while open.
@@ -568,15 +619,6 @@ export function ImageGalleryModal({
     dragStartRef.current = null;
   };
 
-  const prefetchedDims = currentId && getPrefetchedDimensions ? getPrefetchedDimensions(currentId) : null;
-  const knownWidth = prefetchedDims?.width || currentMeta?.width || 0;
-  const knownHeight = prefetchedDims?.height || currentMeta?.height || 0;
-  const quickLookFrame = computeQuickLookFrameSize(
-    knownWidth,
-    knownHeight,
-    viewportSize.width,
-    viewportSize.height,
-  );
   const dimensionsLabel =
     knownWidth > 0 && knownHeight > 0
       ? formatAttachmentDimensions(knownWidth, knownHeight)
@@ -584,12 +626,6 @@ export function ImageGalleryModal({
   const sizeLabel = currentMeta ? formatAttachmentBytes(currentMeta.size_bytes) : "";
 
   const isMorphedOut = morphPhase === "opening" || morphPhase === "closing";
-  const morphOrigin = !prefersReducedMotion
-    ? computeQuickLookMorphOrigin(activeOriginRect, viewportSize, {
-        fillsBounds: activeFillsBounds,
-        targetFrame: quickLookFrame,
-      })
-    : null;
   const imageTransform = isMorphedOut && morphOrigin && zoom <= 1.05
     ? `translate3d(${morphOrigin.translateX}px, ${morphOrigin.translateY}px, 0) scale(${morphOrigin.scale})`
     : `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${zoom})`;
@@ -599,7 +635,7 @@ export function ImageGalleryModal({
       ref={backdropRef}
       tabIndex={-1}
       data-quicklook-modal="true"
-      class={`image-gallery-backdrop phase-${morphPhase}`}
+      class={`image-gallery-backdrop phase-${morphPhase}${morphOrigin ? "" : " no-origin"}`}
       role="dialog"
       aria-modal="true"
       aria-label="Quick Look image preview"
@@ -757,7 +793,7 @@ export function ImageGalleryModal({
           </button>
         )}
 
-        <div class="image-gallery-viewport">
+        <div class="image-gallery-viewport" ref={viewportRef}>
           {isExpired && (
             <div class="image-gallery-expired">
               <ExpiredMediaPlaceholder
@@ -810,6 +846,16 @@ export function ImageGalleryModal({
                 data-morph-fit={activeFillsBounds ? "cover" : "contain"}
                 class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${isMorphedOut && activeFillsBounds ? " morph-cover" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
                 draggable={false}
+                onLoad={(e) => {
+                  const img = e.currentTarget as HTMLImageElement;
+                  if (currentId && img.naturalWidth > 0) {
+                    setLoadedSize({
+                      id: currentId,
+                      width: img.naturalWidth,
+                      height: img.naturalHeight,
+                    });
+                  }
+                }}
               />
               {isLivePhoto && (
                 <video

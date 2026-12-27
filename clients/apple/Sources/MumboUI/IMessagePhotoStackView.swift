@@ -240,6 +240,7 @@ public struct IMessagePhotoStackView: View {
     public let onHoverChange: ((String, Bool) -> Void)?
     public let onDragActiveChange: ((Bool) -> Void)?
     public let onInteractionLockChange: ((Bool) -> Void)?
+    public let onStackStateChange: ((IMessagePhotoStackState) -> Void)?
     public let loadData: ((String, MumboAttachmentVariant) async throws -> Data)?
     public let onLoadLivePhotoVideo: ((String) async throws -> Data)?
     public let isVoiceCallActive: Bool
@@ -284,6 +285,7 @@ public struct IMessagePhotoStackView: View {
         onHoverChange: ((String, Bool) -> Void)? = nil,
         onDragActiveChange: ((Bool) -> Void)? = nil,
         onInteractionLockChange: ((Bool) -> Void)? = nil,
+        onStackStateChange: ((IMessagePhotoStackState) -> Void)? = nil,
         loadData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
         onLoadLivePhotoVideo: ((String) async throws -> Data)? = nil,
         isVoiceCallActive: Bool = false,
@@ -303,6 +305,7 @@ public struct IMessagePhotoStackView: View {
         self.onHoverChange = onHoverChange
         self.onDragActiveChange = onDragActiveChange
         self.onInteractionLockChange = onInteractionLockChange
+        self.onStackStateChange = onStackStateChange
         self.loadData = loadData
         self.onLoadLivePhotoVideo = onLoadLivePhotoVideo
         self.isVoiceCallActive = isVoiceCallActive
@@ -362,6 +365,9 @@ public struct IMessagePhotoStackView: View {
                 )
             }
             startEagerOriginalDownloads()
+        }
+        .onChange(of: stackState) { _, newState in
+            onStackStateChange?(newState)
         }
         .onAppear {
             syncOriginalStatesFromCache()

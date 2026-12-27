@@ -285,9 +285,26 @@
                     </StackPanel>
 
                     <!-- Chat Bubble Stack + 3-Dot Typing Indicator (extra bottom padding above floating composer) -->
-                    <StackPanel Spacing="6"
+                    <StackPanel x:Name="TimelineStack"
+                                Spacing="6"
                                 Padding="16,12,16,78"
                                 VerticalAlignment="Top">
+                        <!-- Reveals one more window of folded history (Apple auto-fold parity) -->
+                        <Button x:Name="ShowEarlierButton"
+                                HorizontalAlignment="Center"
+                                Padding="12,5,12,5"
+                                CornerRadius="13"
+                                Background="{ThemeResource PaneUnreadPillBgBrush}"
+                                BorderBrush="{ThemeResource PaneUnreadPillBorderBrush}"
+                                BorderThickness="1"
+                                Visibility="Collapsed"
+                                Click="ShowEarlierButton_Click">
+                            <TextBlock x:Name="ShowEarlierText"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="{ThemeResource PaneSecondaryTextBrush}" />
+                        </Button>
+
                         <StackPanel x:Name="MessagesListPanel"
                                     Spacing="3" />
 
@@ -366,9 +383,9 @@
 
             <!-- Floating Circular 36x36 Glass Scroll-to-Bottom Button with Unread Capsule -->
             <Grid x:Name="JumpToLatestHost"
-                  HorizontalAlignment="Right"
+                  HorizontalAlignment="Center"
                   VerticalAlignment="Bottom"
-                  Margin="0,0,18,64"
+                  Margin="0,0,0,58"
                   Visibility="Collapsed">
                 <Button x:Name="JumpToLatestButton"
                         Width="36"
@@ -398,7 +415,7 @@
                         MinHeight="18"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Top"
-                        Margin="0,-7,-5,0"
+                        Margin="0,-5,-5,0"
                         IsHitTestVisible="False"
                         Background="{ThemeResource PaneUnreadRedBrush}">
                     <TextBlock x:Name="UnreadCountText"
@@ -521,43 +538,22 @@
                         </Grid>
                     </Border>
 
-                    <!-- Pending Attachment Thumbnail Strip (max 84x58, Stretch=Uniform, CornerRadius 12) -->
-                    <Grid>
-                        <ScrollViewer x:Name="PendingAttachmentsStrip"
-                                      HorizontalScrollBarVisibility="Auto"
-                                      HorizontalScrollMode="Auto"
-                                      VerticalScrollBarVisibility="Disabled"
-                                      VerticalScrollMode="Disabled"
-                                      Visibility="Collapsed">
-                            <StackPanel x:Name="PendingAttachmentsPanel"
-                                        Orientation="Horizontal"
-                                        Spacing="8"
-                                        Padding="2,2,2,4" />
-                        </ScrollViewer>
-                        <controls:SoftScrollEdgeOverlay x:Name="PendingStripEdgeOverlay"
-                                                        Axis="Horizontal"
-                                                        EdgeSize="20"
-                                                        FadeDistance="28"
-                                                        MaxOpacity="0.80"
-                                                        HasContent="False" />
-                    </Grid>
-
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
-                        <!-- Circular 34x34 Left '+' Consolidated Menu Button (iMessage v2) -->
+                        <!-- Circular 36x36 Left '+' Consolidated Menu Button (iMessage v2) -->
                         <Grid Grid.Column="0"
                               VerticalAlignment="Bottom"
-                              Width="34"
-                              Height="34">
+                              Width="36"
+                              Height="36">
                             <Button x:Name="ComposerPlusButton" Translation="0,0,6"
-                                    Width="34"
-                                    Height="34"
+                                    Width="36"
+                                    Height="36"
                                     Padding="0"
-                                    CornerRadius="17"
+                                    CornerRadius="18"
                                     Background="{ThemeResource PaneComposerButtonBgBrush}"
                                     BorderBrush="{ThemeResource PaneComposerBorderBrush}"
                                     BorderThickness="1"
@@ -627,17 +623,46 @@
                             </Border>
                         </Grid>
 
-                        <!-- Rounded Glass Capsule Text Field with Embedded Conditional 28x28 Send Button -->
+                        <!-- Unified glass capsule: attachment strip + divider + text field with embedded 28x28 Send button -->
                         <Border x:Name="ComposerFieldBorder" Translation="0,0,6"
                                 Grid.Column="1"
-                                CornerRadius="20"
-                                MinHeight="34"
-                                Padding="14,1,14,1"
+                                CornerRadius="18"
+                                MinHeight="36"
+                                Padding="0"
                                 Background="{ThemeResource PaneComposerFieldBgBrush}"
                                 BorderBrush="{ThemeResource PaneComposerBorderBrush}"
                                 BorderThickness="1">
                             <Border.Shadow><ThemeShadow /></Border.Shadow>
-                            <Grid ColumnSpacing="6">
+                            <StackPanel>
+                            <!-- Pending attachment strip (max 84x58, Stretch=Uniform, CornerRadius 12) -->
+                            <Grid>
+                                <ScrollViewer x:Name="PendingAttachmentsStrip"
+                                              HorizontalScrollBarVisibility="Auto"
+                                              HorizontalScrollMode="Auto"
+                                              VerticalScrollBarVisibility="Disabled"
+                                              VerticalScrollMode="Disabled"
+                                              Visibility="Collapsed">
+                                    <StackPanel x:Name="PendingAttachmentsPanel"
+                                                Orientation="Horizontal"
+                                                Spacing="10"
+                                                Padding="10,12,16,8" />
+                                </ScrollViewer>
+                                <controls:SoftScrollEdgeOverlay x:Name="PendingStripEdgeOverlay"
+                                                                Axis="Horizontal"
+                                                                EdgeSize="20"
+                                                                FadeDistance="28"
+                                                                MaxOpacity="0.80"
+                                                                HasContent="False" />
+                            </Grid>
+                            <Border x:Name="PendingAttachmentsDivider"
+                                    Height="1"
+                                    Margin="12,0,12,0"
+                                    Background="{ThemeResource PaneSubtleBorderBrush}"
+                                    Visibility="Collapsed" />
+                            <Grid x:Name="ComposerInputRow"
+                                  ColumnSpacing="6"
+                                  MinHeight="34"
+                                  Padding="13,0,13,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -648,14 +673,14 @@
                                          AcceptsReturn="True"
                                          TextWrapping="Wrap"
                                          MaxHeight="120"
-                                         MinHeight="30"
+                                         MinHeight="34"
                                          FontSize="14"
-                                         Padding="0,5,0,5"
+                                         Padding="0,7,0,7"
                                          BorderThickness="0"
                                          Background="Transparent"
                                          Foreground="{ThemeResource PanePrimaryTextBrush}"
                                          PlaceholderForeground="{ThemeResource PaneTertiaryTextBrush}"
-                                         PlaceholderText="Join a channel to send messages..."
+                                         PlaceholderText="Join channel to send messages…"
                                          IsEnabled="False"
                                          VerticalAlignment="Center"
                                          TextChanged="ComposerTextBox_TextChanged"
@@ -707,6 +732,7 @@
                                               VerticalAlignment="Center" />
                                 </Button>
                             </Grid>
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </StackPanel>

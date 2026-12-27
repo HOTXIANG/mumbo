@@ -1932,6 +1932,10 @@ public static class WorkspaceFormatting
     public static string FormatLatencyLabel(long? latencyMs) =>
         latencyMs is >= 0 ? $"{latencyMs.Value} ms" : "—";
 
+    /// <summary>Welcome card label: measured ping, "Offline", or an ellipsis while the first probe runs.</summary>
+    public static string FormatPingLabel(long? latencyMs, bool pingFailed) =>
+        pingFailed ? "Offline" : latencyMs is null ? "…" : FormatLatencyLabel(latencyMs);
+
     public static string FormatUserCountPill(int count, int maxUsers)
     {
         int safeCount = Math.Max(0, count);
@@ -2095,6 +2099,25 @@ public sealed class ChannelSwitchPhaseJsonConverter : JsonConverter<ChannelSwitc
 /// <summary>Apple-benchmark labels, progress fractions, and helpers for <see cref="ChannelSwitchPhase"/>.</summary>
 public static class ChannelSwitchPhaseExtensions
 {
+    /// <summary>Progress shown once the join token has been issued.</summary>
+    public const float TokenReceivedProgress = 0.28f;
+
+    /// <summary>Progress shown once local audio is prepared for the target room.</summary>
+    public const float AudioPreparedProgress = 0.40f;
+
+    /// <summary>Progress shown when the media connection starts.</summary>
+    public const float ConnectingStartedProgress = 0.50f;
+
+    /// <summary>Progress shown while the target room is being finalized.</summary>
+    public const float FinalizingProgress = 0.96f;
+
+    /// <summary>Delay between two <see cref="ConnectingMilestones"/>.</summary>
+    public static readonly TimeSpan ConnectingMilestoneInterval = TimeSpan.FromMilliseconds(110);
+
+    /// <summary>Steps shown while media connects so the progress bar glides instead of parking at one value.</summary>
+    public static IReadOnlyList<float> ConnectingMilestones { get; } =
+        [0.57f, 0.64f, 0.70f, 0.76f, 0.81f, 0.85f, 0.88f, 0.90f, 0.92f, 0.93f];
+
     public static bool IsInFlight(this ChannelSwitchPhase phase) =>
         phase is ChannelSwitchPhase.RequestingToken
             or ChannelSwitchPhase.ConnectingMedia

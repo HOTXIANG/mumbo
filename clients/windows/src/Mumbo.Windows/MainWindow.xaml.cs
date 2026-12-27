@@ -50,6 +50,8 @@ public sealed partial class MainWindow : Window
 
     private AudioPluginRackState _audioRackState;
     private AudioAppearancePreferences _appearancePrefs;
+    private readonly ServerLatencyBoard _serverLatency = new();
+    private bool _welcomePingsFresh;
 
     private PreferencesWindow? _preferencesWindow;
     private AudioMixerWindow? _audioMixerWindow;
@@ -60,6 +62,7 @@ public sealed partial class MainWindow : Window
     private int _needsFullUiUpdate;
     private int _needsMeterLeafUpdate;
     private int _needsSpeakingLeafUpdate;
+    private int _needsChannelSwitchUpdate;
     private int _needsChatUpdate;
     private int _needsReadReceiptUpdate;
     private int _needsTypingUpdate;
@@ -138,7 +141,6 @@ public sealed partial class MainWindow : Window
             new WindowsUpdateInstaller(),
             _appVersionDisplay);
         _updateService.StateChanged += UpdateService_StateChanged;
-        ApplyBrandLogos();
         LoadNotificationPreferences();
         SeedWelcomeDefaults();
         WireChildViewEvents();
@@ -234,16 +236,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ApplyBrandLogos()
-    {
-        ElementTheme theme = RootGrid.ActualTheme;
-        WelcomeView.TrySetLogoUri(NeoMumbleThemeHelper.GetWelcomeLogoUri(theme));
-    }
-
     private void SeedWelcomeDefaults()
     {
         ServerBookmark bookmark = _session.Bookmarks.FirstOrDefault() ?? ServerBookmark.CreateDefault();
         WelcomeView.SetQuickConnectDefaults(bookmark.BaseUrl, bookmark.DisplayName);
+        WelcomeView.SetMicrophoneCalibrated(_appearancePrefs.VadOnboardingCompleted);
         SyncWelcomeServers();
     }
 
@@ -252,6 +249,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.ConnectServerRequested += WelcomeView_ConnectServerRequested;
         WelcomeView.QuickConnectRequested += WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested += WelcomeView_AddFavouriteRequested;
+        WelcomeView.RefreshPingRequested += WelcomeView_RefreshPingRequested;
         WelcomeView.EditFavouriteRequested += WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested += WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested += WelcomeView_DeleteRecentRequested;
@@ -281,8 +279,29 @@ public sealed partial class MainWindow : Window
         LiveStageView.FullscreenToggleRequested += LiveStageView_FullscreenToggleRequested;
 
         MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
-        MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, ct) =>
-            _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.ActiveChannelId, ct);
+        MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, target, ct) =>
+        {
+            if (!target.IsValid)
+            {
+                throw new ArgumentException("Attachment upload target must specify either a channel or a direct-message recipient.", nameof(target));
+            }
+
+            return target.IsDirect
+                ? _session.UploadPendingAttachmentAsync(
+                    bytes,
+                    mime,
+                    fileName,
+                    channelId: null,
+                    recipientIdentity: target.RecipientIdentity,
+                    cancellationToken: ct)
+                : _session.UploadPendingAttachmentAsync(
+                    bytes,
+                    mime,
+                    fileName,
+                    channelId: target.ChannelId,
+                    recipientIdentity: null,
+                    cancellationToken: ct);
+        };
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
@@ -349,6 +368,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.ConnectServerRequested -= WelcomeView_ConnectServerRequested;
         WelcomeView.QuickConnectRequested -= WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested -= WelcomeView_AddFavouriteRequested;
+        WelcomeView.RefreshPingRequested -= WelcomeView_RefreshPingRequested;
         WelcomeView.EditFavouriteRequested -= WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested -= WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested -= WelcomeView_DeleteRecentRequested;
@@ -554,7 +574,6 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        ApplyBrandLogos();
         ApplyLiquidGlassChromeTheme();
         UpdateToolbarState(_session.IsConnected);
     }
@@ -776,6 +795,11 @@ public sealed partial class MainWindow : Window
                 Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
                 break;
 
+            case SessionPropertyRoute.ChannelSwitchProgress:
+                // Phase changes also raise SwitchPhase, which still takes the full path.
+                Interlocked.Exchange(ref _needsChannelSwitchUpdate, 1);
+                break;
+
             case SessionPropertyRoute.FullUi:
             default:
                 Interlocked.Exchange(ref _needsFullUiUpdate, 1);
@@ -803,6 +827,7 @@ public sealed partial class MainWindow : Window
             bool readReceiptUpdate = Interlocked.Exchange(ref _needsReadReceiptUpdate, 0) != 0;
             bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
             bool deviceSync = Interlocked.Exchange(ref _needsAudioDeviceSync, 0) != 0;
+            bool channelSwitchUpdate = Interlocked.Exchange(ref _needsChannelSwitchUpdate, 0) != 0;
 
             if (fullUpdate)
             {
@@ -837,6 +862,11 @@ public sealed partial class MainWindow : Window
                 if (deviceSync)
                 {
                     SyncPreferencesAudioDevices();
+                }
+
+                if (channelSwitchUpdate)
+                {
+                    UpdateChannelSwitchUi(_session.IsConnected);
                 }
             }
         }))
@@ -888,6 +918,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            _welcomePingsFresh = false;
             string? inboxScopeKey = _session.GetDirectInboxScopeKey();
             if (!string.IsNullOrEmpty(inboxScopeKey))
             {
@@ -1280,7 +1311,7 @@ public sealed partial class MainWindow : Window
                 backChannelName: backChannel);
             MessagesPane.SetConnected(
                 canSendDm,
-                canSendDm ? $"Message {peerName}..." : "Connect and join a channel to send direct messages...");
+                canSendDm ? $"Message {peerName}" : "Join channel to send messages…");
 
             IReadOnlyList<ChatMessage> dmMessages = _session.GetDirectMessages(peerId);
             long dmRevision = _session.ChatMessagesRevision;
@@ -1702,18 +1733,34 @@ public sealed partial class MainWindow : Window
     private void SyncWelcomeServers()
     {
         var items = _session.Bookmarks
-            .Select(b => new WelcomeServerItem(
-                Bookmark: b,
-                LatencyMs: _session.ActiveBookmark is not null
-                    && string.Equals(_session.ActiveBookmark.Id, b.Id, StringComparison.Ordinal)
-                    ? _session.LatencyMs
-                    : null))
+            .Select(b => (Bookmark: b, Ping: _serverLatency.GetResult(b)))
+            .Select(x => new WelcomeServerItem(
+                Bookmark: x.Bookmark,
+                LatencyMs: x.Ping?.RttMs,
+                PingFailed: x.Ping?.Failed == true))
             .ToList();
 
         WelcomeView.SetFavouriteServers(items);
 
         WelcomeView.SetRecentServers(_recentStore.Load());
+
+        // Measure once per visit to Welcome; later calls only probe servers that were added or moved.
+        bool refresh = !_welcomePingsFresh;
+        _welcomePingsFresh = true;
+        ProbeWelcomeServers(refresh);
     }
+
+    private void ProbeWelcomeServers(bool refresh) =>
+        _ = _serverLatency.ProbeAsync(_session.Bookmarks, refresh, (bookmark, result) =>
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_isClosed)
+                {
+                    WelcomeView.UpdateServerPing(bookmark.Id, result.RttMs, result.Failed);
+                }
+            }));
+
+    private void WelcomeView_RefreshPingRequested(object? sender, EventArgs e) => ProbeWelcomeServers(refresh: true);
 
     private void SyncToastBanner()
     {
@@ -2527,6 +2574,7 @@ public sealed partial class MainWindow : Window
                 request.MentionIdentities,
                 request.MentionAll)
             && !_isClosed
+            && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
             && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
             MessagesPane.ClearComposer();
@@ -2999,6 +3047,7 @@ public sealed partial class MainWindow : Window
         }
 
         _isGalleryOpen = true;
+        MessagesPane.IsAutoFoldSuspended = true;
         Control? origin = request.OriginElement;
         try
         {
@@ -3042,6 +3091,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _isGalleryOpen = false;
+            MessagesPane.IsAutoFoldSuspended = false;
         }
     }
 
@@ -3542,7 +3592,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _appearancePrefs = AudioAppearancePreferences.CreateDefault();
+        // The microphone calibration itself is kept, so the setup hint must not come back.
+        _appearancePrefs = AudioAppearancePreferences.CreateDefault() with
+        {
+            VadOnboardingCompleted = _appearancePrefs.VadOnboardingCompleted,
+        };
         _audioRackState = AudioPluginRackState.CreateDefault();
 
         try
@@ -3583,7 +3637,6 @@ public sealed partial class MainWindow : Window
             ApplyThemeToWindow(_audioMixerWindow, mode);
         }
 
-        ApplyBrandLogos();
     }
 
     private static void ApplyThemeToWindow(Window window, AppThemeMode mode)
@@ -4020,6 +4073,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void MarkVadOnboardingCompleted()
+    {
+        if (_appearancePrefs.VadOnboardingCompleted)
+        {
+            return;
+        }
+
+        _appearancePrefs = _appearancePrefs with { VadOnboardingCompleted = true };
+        WelcomeView.SetMicrophoneCalibrated(true);
+        _preferencesWindow?.View.SetAppearancePreferences(_appearancePrefs);
+        _audioRackStore.SaveAppearance(_appearancePrefs);
+    }
+
     private async Task ShowVadOnboardingDialogAsync()
     {
         if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
@@ -4050,6 +4116,7 @@ public sealed partial class MainWindow : Window
             {
                 _session.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold);
                 _preferencesWindow?.View.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold, dialog.SilenceHoldMs);
+                MarkVadOnboardingCompleted();
                 ToastBanner.Show(ToastKind.Success, "Microphone calibrated", "Updated VAD thresholds.");
             }
         }

@@ -628,6 +628,35 @@ class ChannelSessionViewModelTest {
     }
 
     @Test
+    fun `switch progress glides past the connect step and stops when connect fails`() = runTest {
+        val connectGate = CompletableDeferred<Unit>()
+        val slowVoice = object : VoiceTransport by fakeVoice {
+            override suspend fun connect(joinToken: JoinTokenResponse) = connectGate.await()
+        }
+        val slowViewModel = ChannelSessionViewModel(voiceTransport = slowVoice, apiClientFactory = { fakeApi })
+        slowViewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val general = slowViewModel.uiState.value.channels.first { it.id == "general" }
+        fun status() = slowViewModel.uiState.value.switchStatus
+
+        slowViewModel.joinChannel(general)
+        assertEquals(0.15f, status().progress, 0f)
+        testScheduler.runCurrent()
+        assertEquals(ChannelSwitchPhase.CONNECTING_MEDIA, status().phase)
+        assertEquals(0.50f, status().progress, 0f)
+
+        testScheduler.advanceTimeBy(111)
+        assertEquals(0.57f, status().progress, 0f)
+        testScheduler.advanceTimeBy(5_000)
+        assertEquals("never claims completion", 0.93f, status().progress, 0f)
+
+        connectGate.completeExceptionally(IllegalStateException("media unreachable"))
+        advanceUntilIdle()
+        assertEquals(ChannelSwitchPhase.FAILED, status().phase)
+        assertEquals(0.93f, status().progress, 0f)
+    }
+
+    @Test
     fun `refreshChannels uses isRefreshingChannels and does not toggle global isLoading`() = runTest {
         viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         advanceUntilIdle()

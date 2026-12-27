@@ -1095,6 +1095,20 @@ data class MessageMutationResponse(
     val deduplicated: Boolean = false,
 )
 
+/** Public profile returned by `GET /api/v1/users/{id}/profile`. */
+@Serializable
+data class UserProfile(
+    @SerialName("user_id")
+    val userId: String,
+    @SerialName("display_name")
+    val displayName: String? = null,
+    val bio: String,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
+)
+
 @Serializable
 data class ReadCursorDto(
     val identity: String,

@@ -323,15 +323,20 @@ export function bubbleShowsTail(position: BubblePosition): boolean {
 }
 
 /**
- * Tail suppression rule from docs/ui-reference/imessage-chat/README.md §2:
- * When a text bubble is immediately followed by one or more image attachments
- * inside the same message, the text bubble omits its tail.
+ * Tail placement for one message, matching Apple `MessagesView.messageRow`.
+ * Attachments render above the body text, so the text bubble is always the
+ * bottom element when present and owns the tail; an image only carries the
+ * tail when the message has no body.
  */
-export function computeEffectiveShowsTail(
+export function resolveMessageTails(
   position: BubblePosition,
-  hasAttachmentsInMessage: boolean,
-): boolean {
-  return bubbleShowsTail(position) && !hasAttachmentsInMessage;
+  hasBody: boolean,
+): { showsTextTail: boolean; showsImageTail: boolean } {
+  const showsTail = bubbleShowsTail(position);
+  return {
+    showsTextTail: showsTail,
+    showsImageTail: !hasBody && showsTail,
+  };
 }
 
 /**
@@ -1129,6 +1134,8 @@ export interface QuickLookMorphOriginOptions {
   fillsBounds?: boolean;
   /** Target preview frame size in CSS px; falls back to viewport * maxViewportFraction. */
   targetFrame?: { width: number; height: number } | null;
+  /** Exact resting rect of the preview image in viewport coordinates. */
+  target?: RectLike | null;
 }
 
 /**
@@ -1183,10 +1190,33 @@ export function computeQuickLookFrameSize(
   };
 }
 
+/**
+ * Size at which an image is drawn inside the Quick Look frame: 100% scale,
+ * shrunk proportionally only when it exceeds the frame. Falls back to the whole
+ * frame while the natural size is unknown.
+ */
+export function computeQuickLookContentSize(
+  naturalWidth: number | null | undefined,
+  naturalHeight: number | null | undefined,
+  frame: { width: number; height: number },
+): { width: number; height: number } {
+  if (!naturalWidth || !naturalHeight || !(naturalWidth > 0) || !(naturalHeight > 0)) {
+    return { width: frame.width, height: frame.height };
+  }
+  const scale = Math.min(1, frame.width / naturalWidth, frame.height / naturalHeight);
+  return { width: naturalWidth * scale, height: naturalHeight * scale };
+}
+
+/**
+ * Transform that places the Quick Look image over the clicked thumbnail.
+ * With `target` (the image's resting rect, passed directly or via options)
+ * the result lands exactly on `sourceRect`; without it the scale is
+ * approximated from `targetFrame` or the viewport.
+ */
 export function computeQuickLookMorphOrigin(
   sourceRect: RectLike | null | undefined,
   viewport: { width: number; height: number },
-  options?: QuickLookMorphOriginOptions,
+  targetOrOptions?: RectLike | QuickLookMorphOriginOptions | null,
 ): QuickLookMorphOrigin | null {
   if (!sourceRect) return null;
   if (
@@ -1201,8 +1231,22 @@ export function computeQuickLookMorphOrigin(
   ) {
     return null;
   }
+  const directTarget =
+    targetOrOptions && "left" in targetOrOptions ? targetOrOptions : null;
+  const options =
+    targetOrOptions && !("left" in targetOrOptions) ? targetOrOptions : undefined;
+  const target = directTarget ?? options?.target ?? null;
   const srcCenterX = sourceRect.left + sourceRect.width / 2;
   const srcCenterY = sourceRect.top + sourceRect.height / 2;
+  if (target && target.width > 0 && target.height > 0) {
+    const ratioW = sourceRect.width / target.width;
+    const ratioH = sourceRect.height / target.height;
+    return {
+      translateX: srcCenterX - (target.left + target.width / 2),
+      translateY: srcCenterY - (target.top + target.height / 2),
+      scale: options?.fillsBounds ? Math.max(ratioW, ratioH) : Math.min(ratioW, ratioH),
+    };
+  }
   const vpCenterX = viewport.width / 2;
   const vpCenterY = viewport.height / 2;
   const hasTarget =
@@ -1428,4 +1472,183 @@ export function isBlankAreaDomTarget(target: EventTarget | null): boolean {
     return false;
   }
   return target.closest(BLANK_AREA_INTERACTIVE_SELECTOR) === null;
+}
+
+// ---------------------------------------------------------------------------
+// Message bubble copy action & selection scoping (#866 / Apple #863 parity)
+// ---------------------------------------------------------------------------
+
+export type MessageCopyActionKind = "copy_message" | "copy_selected_text" | "none";
+
+export interface MessageCopyLabels {
+  copyMenuItem: string;
+  copySelectedMenuItem: string;
+}
+
+export function getMessageCopyLabels(locale: string = "en"): MessageCopyLabels {
+  const tag = (locale ?? "").trim().toLowerCase();
+  const isZh = tag === "zh" || tag.startsWith("zh-") || tag.startsWith("zh_");
+  if (isZh) {
+    return {
+      copyMenuItem: "复制",
+      copySelectedMenuItem: "复制所选文本",
+    };
+  }
+  return {
+    copyMenuItem: "Copy",
+    copySelectedMenuItem: "Copy Selected Text",
+  };
+}
+
+export interface BubbleNodeLike {
+  contains(node: unknown): boolean;
+}
+
+export interface BubbleRangeLike {
+  startContainer?: unknown;
+  endContainer?: unknown;
+  intersectsNode?(node: unknown): boolean;
+}
+
+export interface BubbleSelectionLike {
+  isCollapsed: boolean;
+  anchorNode: unknown;
+  focusNode: unknown;
+  rangeCount?: number;
+  getRangeAt?(index: number): BubbleRangeLike;
+  toString(): string;
+}
+
+/**
+ * Extracts selected text strictly scoped within `bubbleEl` without altering
+ * or clearing the DOM selection. Rejects collapsed, empty, out-of-bubble,
+ * and cross-bubble selections so unrelated text never leaks into
+ * "Copy Selected Text".
+ */
+export function extractBubbleSelectedText(
+  selection: BubbleSelectionLike | null | undefined,
+  bubbleEl: BubbleNodeLike | null | undefined,
+): string {
+  if (!selection || !bubbleEl || selection.isCollapsed) return "";
+  const text = selection.toString();
+  if (text.length === 0) return "";
+
+  if (selection.anchorNode != null && !bubbleEl.contains(selection.anchorNode)) {
+    return "";
+  }
+  if (selection.focusNode != null && !bubbleEl.contains(selection.focusNode)) {
+    return "";
+  }
+
+  const hasAnchorAndFocus =
+    selection.anchorNode != null && selection.focusNode != null;
+
+  if (typeof selection.rangeCount === "number" && selection.rangeCount <= 0) {
+    return "";
+  }
+
+  let hasVerifiedRangeEndpoints = false;
+  if (
+    typeof selection.rangeCount === "number" &&
+    selection.rangeCount > 0 &&
+    typeof selection.getRangeAt === "function"
+  ) {
+    hasVerifiedRangeEndpoints = true;
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      let range: BubbleRangeLike | null | undefined;
+      try {
+        range = selection.getRangeAt(i);
+      } catch {
+        return "";
+      }
+      if (!range) return "";
+      if (typeof range.intersectsNode === "function") {
+        let intersects = false;
+        try {
+          intersects = range.intersectsNode(bubbleEl);
+        } catch {
+          return "";
+        }
+        if (!intersects) return "";
+      }
+      if (range.startContainer != null && !bubbleEl.contains(range.startContainer)) {
+        return "";
+      }
+      if (range.endContainer != null && !bubbleEl.contains(range.endContainer)) {
+        return "";
+      }
+      if (range.startContainer == null || range.endContainer == null) {
+        hasVerifiedRangeEndpoints = false;
+      }
+    }
+  }
+
+  if (!hasAnchorAndFocus && !hasVerifiedRangeEndpoints) {
+    return "";
+  }
+  return text;
+}
+
+/**
+ * Resolves the effective in-bubble selection when executing the context-menu
+ * copy action: prefers the live in-bubble selection if present, refuses to
+ * fall back to a stale snapshot when a non-collapsed foreign/cross-bubble
+ * selection exists, and falls back to the open-time snapshot only when the
+ * selection collapsed during button activation.
+ */
+export function resolveEffectiveBubbleSelectedText(
+  selection: BubbleSelectionLike | null | undefined,
+  bubbleEl: BubbleNodeLike | null | undefined,
+  snapshotSelectedText: string,
+): string {
+  const liveSelectedText = bubbleEl
+    ? extractBubbleSelectedText(selection, bubbleEl)
+    : "";
+  if (liveSelectedText.length > 0) {
+    return liveSelectedText;
+  }
+  const hasActiveForeignSelection = Boolean(
+    selection &&
+      !selection.isCollapsed &&
+      (typeof selection.rangeCount !== "number" || selection.rangeCount > 0),
+  );
+  if (hasActiveForeignSelection) {
+    return "";
+  }
+  return snapshotSelectedText;
+}
+
+export interface ResolveMessageCopyActionInput {
+  body: string;
+  deletedAt?: string | null;
+  selectedText?: string | null;
+  locale?: string;
+}
+
+export interface MessageCopyAction {
+  kind: MessageCopyActionKind;
+  label: string;
+  text: string;
+}
+
+export function resolveMessageCopyAction(
+  input: ResolveMessageCopyActionInput,
+): MessageCopyAction {
+  if (input.deletedAt || input.body.length === 0) {
+    return { kind: "none", label: "", text: "" };
+  }
+  const labels = getMessageCopyLabels(input.locale);
+  const selected = input.selectedText ?? "";
+  if (selected.length > 0) {
+    return {
+      kind: "copy_selected_text",
+      label: labels.copySelectedMenuItem,
+      text: selected,
+    };
+  }
+  return {
+    kind: "copy_message",
+    label: labels.copyMenuItem,
+    text: input.body,
+  };
 }

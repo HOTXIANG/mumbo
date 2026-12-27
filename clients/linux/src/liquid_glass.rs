@@ -35,7 +35,7 @@ pub const MAX_GSK_BLUR_RADIUS_PX: f64 = 24.0;
 pub const AUDIO_PILL_CORNER_RADIUS: f64 = TOOLBAR_PILL_RADIUS as f64;
 
 /// Corner radius (px) matching `.mumbo-composer-capsule`.
-pub const COMPOSER_CAPSULE_CORNER_RADIUS: f64 = 22.0;
+pub const COMPOSER_CAPSULE_CORNER_RADIUS: f64 = 18.0;
 
 /// Corner radius (px) matching `.mumbo-glass-card` (`connect_card`).
 pub const CONNECT_CARD_CORNER_RADIUS: f64 = 27.0;

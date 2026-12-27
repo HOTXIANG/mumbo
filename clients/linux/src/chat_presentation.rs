@@ -17,7 +17,7 @@ pub use mumbo_core::{
     MentionToken,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// Outer corner radius (px) for standalone bubbles and non-grouped edges.
@@ -65,7 +65,7 @@ pub const TYPING_IDLE_TIMEOUT_MS: i64 = 4_000;
 /// Diameter (px) of the circular floating glass scroll-to-bottom button.
 pub const SCROLL_TO_BOTTOM_BUTTON_SIZE: i32 = 36;
 /// Distance (px) above the bottom before showing the scroll-to-bottom pill.
-pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f64 = 80.0;
+pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f64 = 152.0;
 
 /// Entrance animation durations (ms).
 pub const OUTGOING_ENTRANCE_DURATION_MS: f64 = 340.0;
@@ -196,10 +196,15 @@ impl BubblePosition {
         matches!(self, Self::Single | Self::Last)
     }
 
-    /// Suppresses the text bubble tail when image attachments immediately follow
-    /// inside the same message so the visual endpoint stays crisp.
-    pub const fn effective_shows_tail(self, has_trailing_attachments: bool) -> bool {
-        !has_trailing_attachments && self.shows_tail()
+    /// Tail rule for the text bubble. Attachments render above the text, so the
+    /// bubble is always the visual endpoint of its message and owns the tail.
+    pub const fn shows_text_tail(self) -> bool {
+        self.shows_tail()
+    }
+
+    /// Tail rule for a single image: only when no text bubble follows below it.
+    pub const fn shows_image_tail(self, body_is_empty: bool) -> bool {
+        body_is_empty && self.shows_tail()
     }
 
     /// CSS modifier class applied alongside `.mumbo-bubble-outgoing` / `.mumbo-bubble-incoming`.
@@ -807,13 +812,121 @@ pub const fn message_entrance_scale(is_outgoing: bool, reduced_motion: bool) -> 
     }
 }
 
+/// Distance (px) within which the timeline counts as settled at the bottom.
+pub const BOTTOM_LOCK_THRESHOLD_PX: f64 = 24.0;
+/// Newest messages kept mounted; `Show earlier messages` adds one more window.
+pub const AUTO_FOLD_MESSAGE_WINDOW: usize = 50;
+/// Idle delay (ms) at the bottom before older mounted messages fold away again.
+pub const AUTO_FOLD_IDLE_DELAY_MS: u64 = 15_000;
+
+fn distance_from_bottom(upper: f64, value: f64, page_size: f64) -> Option<f64> {
+    let distance = upper - (value + page_size);
+    distance.is_finite().then_some(distance)
+}
+
 /// Returns `true` when the chat scroll viewport is far enough above the bottom
 /// to reveal the floating glass scroll-to-bottom button.
 pub fn should_show_scroll_to_bottom(upper: f64, value: f64, page_size: f64) -> bool {
-    if !upper.is_finite() || !value.is_finite() || !page_size.is_finite() {
-        return false;
+    distance_from_bottom(upper, value, page_size)
+        .is_some_and(|distance| distance >= SCROLL_TO_BOTTOM_THRESHOLD_PX)
+}
+
+/// Returns `true` when the timeline is settled at its newest message.
+pub fn is_locked_to_bottom(upper: f64, value: f64, page_size: f64) -> bool {
+    distance_from_bottom(upper, value, page_size)
+        .is_some_and(|distance| distance <= BOTTOM_LOCK_THRESHOLD_PX)
+}
+
+/// Tracks which suffix of the timeline is mounted.
+///
+/// The window is anchored to its first visible message instead of a count, so
+/// appended messages grow it and never unmount rows while the user is reading.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimelineWindow {
+    first_visible_id: Option<u64>,
+}
+
+impl TimelineWindow {
+    /// Forgets the anchor so the next [`Self::start_index`] uses the newest window.
+    pub fn reset(&mut self) {
+        self.first_visible_id = None;
     }
-    (upper - (value + page_size)) > SCROLL_TO_BOTTOM_THRESHOLD_PX
+
+    /// Resolves the first mounted index for the current message `ids`.
+    pub fn start_index(&mut self, ids: &[u64]) -> usize {
+        let folded = Self::folded_start(ids.len());
+        let start = self
+            .first_visible_id
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .map_or(folded, |index| index.min(folded));
+        self.first_visible_id = ids.get(start).copied();
+        start
+    }
+
+    /// Mounts one more window of earlier messages and returns the new start index.
+    pub fn show_earlier(&mut self, ids: &[u64]) -> usize {
+        let start = self
+            .start_index(ids)
+            .saturating_sub(AUTO_FOLD_MESSAGE_WINDOW);
+        self.first_visible_id = ids.get(start).copied();
+        start
+    }
+
+    /// Folds back to the newest window. Returns how many mounted rows to drop.
+    pub fn fold(&mut self, ids: &[u64]) -> usize {
+        let start = self.start_index(ids);
+        let folded = Self::folded_start(ids.len());
+        self.first_visible_id = ids.get(folded).copied();
+        folded - start
+    }
+
+    /// Default start index when only the newest window is mounted.
+    pub const fn folded_start(len: usize) -> usize {
+        len.saturating_sub(AUTO_FOLD_MESSAGE_WINDOW)
+    }
+}
+
+/// Capacity of [`ImageDimensionMemory`].
+pub const REMEMBERED_IMAGE_DIMENSIONS_MAX: usize = 512;
+
+/// Bounded LRU of decoded image pixel sizes keyed by attachment ID, so a rebuilt
+/// row reserves its final height before the bitmap decodes again.
+#[derive(Debug, Default)]
+pub struct ImageDimensionMemory {
+    sizes: HashMap<String, (u32, u32)>,
+    order: VecDeque<String>,
+}
+
+impl ImageDimensionMemory {
+    pub fn remember(&mut self, attachment_id: &str, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.sizes
+            .insert(attachment_id.to_string(), (width, height));
+        self.touch(attachment_id);
+        while self.order.len() > REMEMBERED_IMAGE_DIMENSIONS_MAX {
+            if let Some(evicted) = self.order.pop_front() {
+                self.sizes.remove(&evicted);
+            }
+        }
+    }
+
+    pub fn get(&mut self, attachment_id: &str) -> Option<(u32, u32)> {
+        let size = self.sizes.get(attachment_id).copied()?;
+        self.touch(attachment_id);
+        Some(size)
+    }
+
+    pub fn clear(&mut self) {
+        self.sizes.clear();
+        self.order.clear();
+    }
+
+    fn touch(&mut self, attachment_id: &str) {
+        self.order.retain(|id| id != attachment_id);
+        self.order.push_back(attachment_id.to_string());
+    }
 }
 
 /// Display layout mode for multi-image attachments (2+ images).
@@ -1158,8 +1271,8 @@ pub fn gallery_transition_frame(
             opacity: eased,
         };
     }
-    let start_sx = (f64::from(ow) / f64::from(target_w)).clamp(0.16, 1.0);
-    let start_sy = (f64::from(oh) / f64::from(target_h)).clamp(0.16, 1.0);
+    let start_sx = (f64::from(ow) / f64::from(target_w)).clamp(0.02, 1.0);
+    let start_sy = (f64::from(oh) / f64::from(target_h)).clamp(0.02, 1.0);
     let start_cx = f64::from(ox) + f64::from(ow) * 0.5;
     let start_cy = f64::from(oy) + f64::from(oh) * 0.5;
     let target_cx = f64::from(target_w) * 0.5;
@@ -1694,6 +1807,110 @@ pub fn menu_edit_message_label(locale: ReaderLocale) -> &'static str {
     }
 }
 
+/// Dynamic copy action displayed at the top of a unified message bubble menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageCopyAction {
+    /// No copy item (deleted tombstone or empty raw body).
+    None,
+    /// Copy the full raw message body (`"Copy"` / `"复制"`).
+    CopyMessage { text: String },
+    /// Copy only the currently selected UTF-8 substring (`"Copy Selected Text"` / `"复制所选文本"`).
+    CopySelectedText { text: String },
+}
+
+impl MessageCopyAction {
+    /// Returns the localized menu label for this copy action, or `None` when omitted.
+    pub fn menu_label(&self, locale: ReaderLocale) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::CopyMessage { .. } => Some(menu_copy_message_label(locale)),
+            Self::CopySelectedText { .. } => Some(menu_copy_selected_text_label(locale)),
+        }
+    }
+
+    /// Returns the exact text payload to place on the clipboard, or `None` when omitted.
+    pub fn payload(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::CopyMessage { text } | Self::CopySelectedText { text } => Some(text.as_str()),
+        }
+    }
+}
+
+/// Localized context menu item label for copying the full message body.
+pub fn menu_copy_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy",
+        ReaderLocale::ZhHans => "复制",
+    }
+}
+
+/// Localized context menu item label for copying the active text selection.
+pub fn menu_copy_selected_text_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy Selected Text",
+        ReaderLocale::ZhHans => "复制所选文本",
+    }
+}
+
+/// Extracts a UTF-8-safe substring using Unicode scalar (`.chars()`) bounds matching
+/// GTK4's `Label::selection_bounds()` semantics.
+///
+/// Reversed bounds (`start_char > end_char`) are normalized, negative bounds clamp to `0`,
+/// and oversized bounds clamp to the end of `label_text`. Returns `None` when empty or
+/// collapsed; never slices raw UTF-8 byte offsets.
+pub fn extract_label_selected_text(
+    label_text: &str,
+    start_char: i32,
+    end_char: i32,
+) -> Option<String> {
+    if label_text.is_empty() || start_char == end_char {
+        return None;
+    }
+    let lo = start_char.min(end_char).max(0) as usize;
+    let hi = start_char.max(end_char).max(0) as usize;
+    if lo == hi {
+        return None;
+    }
+    let mut start_byte = label_text.len();
+    let mut end_byte = label_text.len();
+    for (idx, (byte_pos, _)) in label_text.char_indices().enumerate() {
+        if idx == lo {
+            start_byte = byte_pos;
+        }
+        if idx == hi {
+            end_byte = byte_pos;
+            break;
+        }
+    }
+    if start_byte >= end_byte {
+        return None;
+    }
+    Some(label_text[start_byte..end_byte].to_string())
+}
+
+/// Resolves whether a message bubble menu shows `Copy`, `Copy Selected Text`, or no copy item.
+///
+/// Always prefers `raw_body` (preserving exact whitespace and emoji spacing) for full-message
+/// copy so structured-mention Pango markup never alters the copied payload.
+pub fn resolve_message_copy_action(
+    raw_body: &str,
+    is_deleted: bool,
+    selected_text: Option<&str>,
+) -> MessageCopyAction {
+    if is_deleted || raw_body.is_empty() {
+        return MessageCopyAction::None;
+    }
+    if let Some(selected) = selected_text.filter(|s| !s.is_empty()) {
+        return MessageCopyAction::CopySelectedText {
+            text: selected.to_string(),
+        };
+    }
+    MessageCopyAction::CopyMessage {
+        text: raw_body.to_string(),
+    }
+}
+
 /// Arbitrates composer key events according to `docs/ui-reference/mentions-and-direct-messages/README.md` §4.
 pub fn decide_composer_mention_key(
     key_name: &str,
@@ -2192,6 +2409,58 @@ pub fn fitted_thumbnail_rect(
     (rx, ry, rw, rh)
 }
 
+/// Converts image pixels to logical units (100% scale) on a HiDPI display.
+pub fn logical_image_dimension(pixels: u32, scale_factor: i32) -> u32 {
+    let scale = scale_factor.max(1) as u32;
+    pixels.div_ceil(scale)
+}
+
+/// Geometry of the gallery window relative to the window it was opened from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GalleryStageGeometry {
+    pub parent_size: (i32, i32),
+    pub window_size: (i32, i32),
+    /// Stage rectangle inside the gallery window.
+    pub stage_rect: (i32, i32, i32, i32),
+}
+
+/// Rectangle, in stage coordinates, that the whole stage has to shrink to so the
+/// fitted image inside it lands exactly on the clicked thumbnail.
+///
+/// `thumbnail` is the visible image rect in parent-window coordinates. The
+/// gallery is modal and transient, which window managers center on the parent.
+pub fn gallery_stage_origin_rect(
+    thumbnail: (f64, f64, f64, f64),
+    image_size: Option<(u32, u32)>,
+    geometry: GalleryStageGeometry,
+) -> Option<(i32, i32, i32, i32)> {
+    let (tx, ty, tw, th) = thumbnail;
+    let (sx, sy, sw, sh) = geometry.stage_rect;
+    if tw <= 0.0 || th <= 0.0 || sw <= 0 || sh <= 0 {
+        return None;
+    }
+    let (stage_w, stage_h) = (f64::from(sw), f64::from(sh));
+    let fitted_w = match image_size {
+        Some((iw, ih)) if iw > 0 && ih > 0 => {
+            let (iw, ih) = (f64::from(iw), f64::from(ih));
+            iw * 1.0_f64.min(stage_w / iw).min(stage_h / ih)
+        }
+        _ => stage_w,
+    };
+    let scale = tw / fitted_w;
+    let window_x = f64::from(geometry.parent_size.0 - geometry.window_size.0) * 0.5;
+    let window_y = f64::from(geometry.parent_size.1 - geometry.window_size.1) * 0.5;
+    let center_x = tx + tw * 0.5 - window_x - f64::from(sx);
+    let center_y = ty + th * 0.5 - window_y - f64::from(sy);
+    let (w, h) = (stage_w * scale, stage_h * scale);
+    Some((
+        (center_x - w * 0.5).round() as i32,
+        (center_y - h * 0.5).round() as i32,
+        w.round().max(1.0) as i32,
+        h.round().max(1.0) as i32,
+    ))
+}
+
 /// Live thumbnail bounds returned alongside its fit mode (`Cover` vs `Contain`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailBoundsEntry {
@@ -2683,16 +2952,28 @@ pub const fn should_allow_latched_timeline_swipe(
 /// Hover timestamp dwell delay (ms) and max bubble width cap when hover timestamp is shown.
 pub const HOVER_TIMESTAMP_DWELL_MS: u64 = 80;
 pub const HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION: f64 = 0.90;
+/// Horizontal timeline padding and minimum gap opposite a bubble.
+pub const TIMELINE_H_PADDING: i32 = 16;
+pub const OPPOSITE_BUBBLE_MIN_SPACER: i32 = 48;
 
-pub fn max_bubble_width_for_hover(viewport_width: i32) -> i32 {
-    (f64::from(viewport_width.max(1)) * HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION).floor() as i32
+/// Resting bubble width cap for a timeline viewport.
+pub fn max_bubble_width(viewport_width: i32) -> i32 {
+    (viewport_width - TIMELINE_H_PADDING * 2 - OPPOSITE_BUBBLE_MIN_SPACER - TAIL_WIDTH - 16)
+        .max(180)
+}
+
+/// Narrower wrap width (in characters) applied while the hover timestamp shows.
+/// Derived from the resting value so leaving the row restores it exactly.
+pub fn hover_max_width_chars(resting_chars: i32) -> i32 {
+    ((f64::from(resting_chars.max(1)) * HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION).floor() as i32)
+        .max(1)
 }
 
 /// Concentric 3-button toolbar pill metrics & semantic palette tokens (`#610` / `#614`).
 pub const TOOLBAR_PILL_HEIGHT: i32 = 36;
 pub const TOOLBAR_PILL_RADIUS: i32 = 18;
 pub const TOOLBAR_SLOT_WIDTH: i32 = 36;
-pub const UNREAD_BADGE_RED_HEX: &str = "#ff3b30";
+pub const UNREAD_BADGE_RED_HEX: &str = "#d70015";
 pub const SELF_ACCENT_LIGHT_HEX: &str = "#0070b8";
 pub const SELF_ACCENT_DARK_HEX: &str = "#00e5ff";
 
@@ -3125,8 +3406,11 @@ mod tests {
         assert!(BubblePosition::Last.shows_tail());
         assert!(!BubblePosition::First.shows_tail());
         assert!(!BubblePosition::Middle.shows_tail());
-        assert!(!BubblePosition::Last.effective_shows_tail(true));
-        assert!(BubblePosition::Last.effective_shows_tail(false));
+        assert!(BubblePosition::Last.shows_text_tail());
+        assert!(!BubblePosition::Middle.shows_text_tail());
+        assert!(BubblePosition::Last.shows_image_tail(true));
+        assert!(!BubblePosition::Last.shows_image_tail(false));
+        assert!(!BubblePosition::First.shows_image_tail(true));
     }
 
     #[test]
@@ -3251,8 +3535,55 @@ mod tests {
         assert_eq!(message_entrance_offset(true, true), (0.0, 0.0));
         assert_eq!(message_entrance_scale(false, true), 1.0);
         assert_eq!(message_entrance_offset(true, false), (14.0, 18.0));
-        assert!(should_show_scroll_to_bottom(1000.0, 700.0, 200.0));
+        assert!(should_show_scroll_to_bottom(1000.0, 600.0, 200.0));
         assert!(!should_show_scroll_to_bottom(1000.0, 780.0, 200.0));
+        assert!(should_show_scroll_to_bottom(1000.0, 648.0, 200.0));
+        assert!(!should_show_scroll_to_bottom(1000.0, 649.0, 200.0));
+        assert!(!should_show_scroll_to_bottom(f64::NAN, 0.0, 200.0));
+        assert!(is_locked_to_bottom(1000.0, 776.0, 200.0));
+        assert!(!is_locked_to_bottom(1000.0, 775.0, 200.0));
+    }
+
+    #[test]
+    fn timeline_window_grows_with_appends_and_folds_on_request() {
+        let ids: Vec<u64> = (0..120).collect();
+        let mut window = TimelineWindow::default();
+        assert_eq!(window.start_index(&ids[..30]), 0);
+        window.reset();
+        assert_eq!(window.start_index(&ids[..100]), 50);
+        // Appends keep the first mounted row instead of sliding the window.
+        assert_eq!(window.start_index(&ids), 50);
+        assert_eq!(window.show_earlier(&ids), 0);
+        assert_eq!(window.start_index(&ids), 0);
+        assert_eq!(window.fold(&ids), 70);
+        assert_eq!(window.start_index(&ids), 70);
+        assert_eq!(window.fold(&ids), 0);
+    }
+
+    #[test]
+    fn timeline_window_never_hides_history_that_arrives_after_live_messages() {
+        let mut window = TimelineWindow::default();
+        assert_eq!(window.start_index(&[900, 901]), 0);
+        let merged: Vec<u64> = (0..60).chain([900, 901]).collect();
+        assert_eq!(window.start_index(&merged), 12);
+        assert_eq!(window.start_index(&[]), 0);
+        assert_eq!(window.start_index(&merged), 12);
+    }
+
+    #[test]
+    fn image_dimension_memory_is_bounded_and_evicts_least_recently_used() {
+        let mut memory = ImageDimensionMemory::default();
+        memory.remember("bad", 0, 10);
+        assert_eq!(memory.get("bad"), None);
+        for index in 0..REMEMBERED_IMAGE_DIMENSIONS_MAX {
+            memory.remember(&format!("att-{index}"), 40, 30);
+        }
+        assert_eq!(memory.get("att-0"), Some((40, 30)));
+        memory.remember("newest", 8, 6);
+        assert_eq!(memory.get("att-0"), Some((40, 30)));
+        assert_eq!(memory.get("att-1"), None);
+        memory.clear();
+        assert_eq!(memory.get("newest"), None);
     }
 
     #[test]
@@ -3809,7 +4140,10 @@ mod tests {
         assert!(latch.latch_start(false, false, false));
 
         assert_eq!(HOVER_TIMESTAMP_DWELL_MS, 80);
-        assert_eq!(max_bubble_width_for_hover(1000), 900);
+        assert_eq!(max_bubble_width(1000), 897);
+        assert_eq!(max_bubble_width(100), 180);
+        assert_eq!(hover_max_width_chars(100), 90);
+        assert_eq!(hover_max_width_chars(0), 1);
         assert_eq!(toolbar_pill_order(), ["deafen", "mute", "leave"]);
         assert_eq!(TOOLBAR_PILL_HEIGHT, 36);
         assert_eq!(TOOLBAR_PILL_RADIUS, 18);
@@ -3818,7 +4152,32 @@ mod tests {
         use crate::read_receipts::wcag_contrast_ratio_hex;
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_LIGHT_HEX, "#FFFFFF").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, "#1C1C1E").unwrap() >= 4.5);
-        assert_eq!(UNREAD_BADGE_RED_HEX, "#ff3b30");
+        assert!(wcag_contrast_ratio_hex(UNREAD_BADGE_RED_HEX, "#FFFFFF").unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn gallery_stage_origin_places_the_fitted_image_on_the_thumbnail() {
+        let geometry = GalleryStageGeometry {
+            parent_size: (1100, 820),
+            window_size: (848, 610),
+            stage_rect: (0, 56, 848, 500),
+        };
+        let thumb = (300.0, 200.0, 200.0, 125.0);
+        let (x, y, w, h) =
+            gallery_stage_origin_rect(thumb, Some((800, 500)), geometry).expect("origin");
+        // 800×500 image fits the stage at 100%, so the stage scales by 200 / 800.
+        assert_eq!((w, h), (212, 125));
+        // Thumbnail center (400, 262.5) minus window offset (126, 105) and stage y 56.
+        assert_eq!(x + w / 2, 274);
+        assert!((f64::from(y) + f64::from(h) * 0.5 - 101.5).abs() <= 1.0);
+        assert!(gallery_stage_origin_rect((0.0, 0.0, 0.0, 9.0), Some((8, 5)), geometry).is_none());
+    }
+
+    #[test]
+    fn quick_look_uses_logical_pixels_on_hidpi_displays() {
+        assert_eq!(logical_image_dimension(1600, 2), 800);
+        assert_eq!(logical_image_dimension(1601, 2), 801);
+        assert_eq!(logical_image_dimension(1600, 0), 1600);
     }
 
     #[test]
@@ -4516,5 +4875,131 @@ mod tests {
             plan_timeline_diff(&[base], &[deleted]),
             TimelineDiffOp::Reset
         );
+    }
+
+    #[test]
+    fn extract_label_selected_text_handles_utf8_bounds_safely() {
+        assert_eq!(extract_label_selected_text("", 0, 4), None);
+        assert_eq!(extract_label_selected_text("hello", 2, 2), None);
+        assert_eq!(
+            extract_label_selected_text("hello world", 0, 5).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello world", 5, 0).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello", 0, 99).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(extract_label_selected_text("hello", 20, 30), None);
+        assert_eq!(extract_label_selected_text("hello", -3, -1), None);
+        assert_eq!(
+            extract_label_selected_text("hello", -2, 3).as_deref(),
+            Some("hel")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello", i32::MIN, i32::MAX).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好世界", 1, 3).as_deref(),
+            Some("好世")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好🔥世界", 2, 3).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好🔥世界", 3, 2).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text(" 😀  🔥 ", 1, 2).as_deref(),
+            Some("😀")
+        );
+        assert_eq!(
+            extract_label_selected_text(" 😀  🔥 ", 4, 5).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("A👨‍👩‍👧‍👦B", 1, 8).as_deref(),
+            Some("👨‍👩‍👧‍👦")
+        );
+        assert_eq!(
+            extract_label_selected_text("🔥", 0, 1).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("Hey  @alice  check", 5, 11).as_deref(),
+            Some("@alice")
+        );
+    }
+
+    #[test]
+    fn resolve_message_copy_action_and_bilingual_labels() {
+        assert_eq!(menu_copy_message_label(ReaderLocale::En), "Copy");
+        assert_eq!(menu_copy_message_label(ReaderLocale::ZhHans), "复制");
+        assert_eq!(
+            menu_copy_selected_text_label(ReaderLocale::En),
+            "Copy Selected Text"
+        );
+        assert_eq!(
+            menu_copy_selected_text_label(ReaderLocale::ZhHans),
+            "复制所选文本"
+        );
+
+        let full = resolve_message_copy_action(" 😀  🔥 ", false, None);
+        assert_eq!(
+            full,
+            MessageCopyAction::CopyMessage {
+                text: " 😀  🔥 ".to_string()
+            }
+        );
+        assert_eq!(full.menu_label(ReaderLocale::En), Some("Copy"));
+        assert_eq!(full.menu_label(ReaderLocale::ZhHans), Some("复制"));
+        assert_eq!(full.payload(), Some(" 😀  🔥 "));
+
+        let full_empty_sel = resolve_message_copy_action("  hi @alice  \n", false, Some(""));
+        assert_eq!(
+            full_empty_sel,
+            MessageCopyAction::CopyMessage {
+                text: "  hi @alice  \n".to_string()
+            }
+        );
+
+        let selected = resolve_message_copy_action("Hey @alice check", false, Some("@alice"));
+        assert_eq!(
+            selected,
+            MessageCopyAction::CopySelectedText {
+                text: "@alice".to_string()
+            }
+        );
+        assert_eq!(
+            selected.menu_label(ReaderLocale::En),
+            Some("Copy Selected Text")
+        );
+        assert_eq!(
+            selected.menu_label(ReaderLocale::ZhHans),
+            Some("复制所选文本")
+        );
+        assert_eq!(selected.payload(), Some("@alice"));
+
+        let deleted_no_sel = resolve_message_copy_action("gone", true, None);
+        let deleted_with_sel = resolve_message_copy_action("gone", true, Some("go"));
+        let empty_body = resolve_message_copy_action("", false, None);
+        let empty_body_with_sel = resolve_message_copy_action("", false, Some("stale"));
+        for none_action in [
+            deleted_no_sel,
+            deleted_with_sel,
+            empty_body,
+            empty_body_with_sel,
+        ] {
+            assert_eq!(none_action, MessageCopyAction::None);
+            assert_eq!(none_action.menu_label(ReaderLocale::En), None);
+            assert_eq!(none_action.menu_label(ReaderLocale::ZhHans), None);
+            assert_eq!(none_action.payload(), None);
+        }
     }
 }

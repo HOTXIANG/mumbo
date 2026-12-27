@@ -44,7 +44,7 @@ import {
   TYPING_UI_TOKENS,
   bubbleShowsTail,
   computeBubblePosition,
-  computeEffectiveShowsTail,
+  resolveMessageTails,
   formatTimeSeparatorLabel,
   shouldInsertTimeSeparator,
 } from "./imessage.ts";
@@ -149,6 +149,22 @@ export const INITIAL_CHANNEL_SWITCH_STATE: Readonly<ChannelSwitchState> = Object
   phase: "idle",
   progress: 0,
   errorMessage: null,
+});
+
+/**
+ * Channel switch progress milestones, matching Apple `MumboSessionStore`. The
+ * media handshake reports no progress of its own, so the bar steps through
+ * `connectingSteps` until the room is connected.
+ */
+export const CHANNEL_SWITCH_PROGRESS = Object.freeze({
+  requestingToken: 0.15,
+  tokenReady: 0.28,
+  preflightReady: 0.4,
+  connectingMedia: 0.5,
+  connectingSteps: Object.freeze([0.57, 0.64, 0.7, 0.76, 0.81, 0.85, 0.88, 0.9, 0.92, 0.93] as const),
+  connectingStepIntervalMs: 110,
+  finalizing: 0.96,
+  ready: 1,
 });
 
 export function formatChannelSwitchPhaseLabel(phase: ChannelSwitchPhase): string {
@@ -451,6 +467,61 @@ export const SPLIT_ACTIVATE_WIDTH_PX = 626;
 export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
 export const CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX = 120;
+/** Allowance for the newest row before the reveal threshold starts counting. */
+export const CHAT_LATEST_ROW_ALLOWANCE_PX = 32;
+/** Mirrors Apple `MumboChatStyle.autoFoldMessageWindow` / `autoFoldIdleDelaySeconds`. */
+export const CHAT_AUTO_FOLD_MESSAGE_WINDOW = 50;
+export const CHAT_AUTO_FOLD_IDLE_DELAY_MS = 15_000;
+
+/**
+ * Bottom-lock and jump-to-latest visibility for a timeline scroll position.
+ * While a jump to the latest message is animating the button stays hidden and
+ * the timeline stays locked, so it cannot flash back mid-scroll.
+ */
+export function resolveScrollToBottomState(
+  distancePx: number,
+  isJumpingToLatest = false,
+): { locked: boolean; showButton: boolean } {
+  if (isJumpingToLatest) return { locked: true, showButton: false };
+  return {
+    locked: distancePx <= CHAT_AUTO_SCROLL_THRESHOLD_PX,
+    showButton:
+      distancePx >= CHAT_LATEST_ROW_ALLOWANCE_PX + CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
+  };
+}
+
+/** Whether centering a message in a timeline scrolls up far enough to unlock it from the bottom. */
+export function centeringLeavesBottom(
+  target: { top: number; height: number },
+  container: { top: number; height: number },
+  scrollTop: number,
+): boolean {
+  const scrollUpPx = container.top + container.height / 2 - (target.top + target.height / 2);
+  return Math.min(scrollUpPx, scrollTop) > CHAT_AUTO_SCROLL_THRESHOLD_PX;
+}
+
+/** Splits the loaded timeline into folded older messages and the visible tail. */
+export function foldTimelineEntries<T>(
+  entries: readonly T[],
+  windowLimit: number,
+): { visible: readonly T[]; foldedCount: number } {
+  const foldedCount = Math.max(0, entries.length - Math.max(1, windowLimit));
+  return { visible: foldedCount > 0 ? entries.slice(foldedCount) : entries, foldedCount };
+}
+
+export function shouldScheduleAutoFold(options: {
+  isLockedToBottom: boolean;
+  isQuickLookOpen: boolean;
+  windowLimit: number;
+  entryCount: number;
+}): boolean {
+  return (
+    options.isLockedToBottom &&
+    !options.isQuickLookOpen &&
+    options.windowLimit > CHAT_AUTO_FOLD_MESSAGE_WINDOW &&
+    options.entryCount > CHAT_AUTO_FOLD_MESSAGE_WINDOW
+  );
+}
 export const TOOLBAR_PILL_ORDER = Object.freeze(["deafen", "mute", "leave"] as const);
 export const TOOLBAR_PILL_METRICS = Object.freeze({
   heightPx: 36,
@@ -460,6 +531,8 @@ export const TOOLBAR_PILL_METRICS = Object.freeze({
 });
 export const CHAT_IMAGE_MAX_WIDTH_PX = 280;
 export const CHAT_IMAGE_MAX_HEIGHT_PX = 240;
+export const CHAT_IMAGE_FALLBACK_WIDTH_PX = 200;
+export const CHAT_IMAGE_FALLBACK_HEIGHT_PX = 150;
 export const CHAT_PENDING_IMAGE_MAX_WIDTH_PX = 84;
 export const CHAT_PENDING_IMAGE_MAX_HEIGHT_PX = 58;
 export const CHAT_IMAGE_MIN_TAP_PX = 44;
@@ -2868,10 +2941,9 @@ export function groupChatMessages(
       const curr = group.items[i];
       const next = group.items[i + 1];
       const position = computeBubblePosition(i, count);
-      const hasAttachments = Boolean(curr.entry.attachmentIds && curr.entry.attachmentIds.length > 0);
       curr.position = position;
       curr.showsTail = bubbleShowsTail(position);
-      curr.effectiveShowsTail = computeEffectiveShowsTail(position, hasAttachments);
+      curr.effectiveShowsTail = resolveMessageTails(position, curr.entry.body.length > 0).showsTextTail;
       if (!next) {
         curr.showTimestamp = true;
       } else if (formatMinuteKey(curr.entry.sentAtIso) !== formatMinuteKey(next.entry.sentAtIso)) {
@@ -3066,6 +3138,63 @@ export interface ImagePreviewSize {
  * chat image previews, mirroring Apple `MumboImageAspectSizer`.
  * Guards against invalid metadata and never upscales small images past 1×.
  */
+const REMEMBERED_IMAGE_SIZE_LIMIT = 512;
+const rememberedImageSizes = new Map<string, ImagePreviewSize>();
+
+/** Remembers a decoded image's natural size so its row keeps its height when remounted. */
+export function rememberImageSize(attachmentId: string, width: number, height: number): void {
+  if (!(width > 0) || !(height > 0)) return;
+  rememberedImageSizes.delete(attachmentId);
+  rememberedImageSizes.set(attachmentId, { width, height });
+  if (rememberedImageSizes.size > REMEMBERED_IMAGE_SIZE_LIMIT) {
+    const oldest = rememberedImageSizes.keys().next().value;
+    if (oldest !== undefined) rememberedImageSizes.delete(oldest);
+  }
+}
+
+export function clearRememberedImageSizes(): void {
+  rememberedImageSizes.clear();
+}
+
+/** Timeline size of a single image: metadata, then remembered size, else null when unknown. */
+export function resolveChatImageSize(
+  attachmentId: string,
+  metadata?: { width?: number; height?: number } | null,
+): ImagePreviewSize | null {
+  const known = computeImagePreviewSize(metadata?.width, metadata?.height);
+  if (known) return known;
+  const remembered = rememberedImageSizes.get(attachmentId);
+  return remembered ? computeImagePreviewSize(remembered.width, remembered.height) : null;
+}
+
+/**
+ * Estimated height of a timeline group that has not been laid out yet. Used as
+ * its `contain-intrinsic-size` so the scrollbar does not jump when groups with
+ * images scroll into view; the browser swaps in the measured height afterwards.
+ */
+export function estimateChatGroupHeight(
+  group: Pick<ChatMessageGroup, "items" | "isSelf" | "timeSeparatorLabel">,
+  attachmentsById: Readonly<Record<string, { width?: number; height?: number } | undefined>>,
+): number {
+  let height = (group.timeSeparatorLabel ? 32 : 0) + (group.isSelf ? 0 : 34);
+  for (const { entry } of group.items) {
+    const ids = entry.attachmentIds ?? [];
+    if (ids.length === 1) {
+      const size = resolveChatImageSize(ids[0], attachmentsById[ids[0]]);
+      height += (size?.height ?? CHAT_IMAGE_FALLBACK_HEIGHT_PX) + 3;
+    } else if (ids.length > 1) {
+      height += 216 + 3;
+    }
+    if (entry.body.length > 0) {
+      const lines = entry.body
+        .split("\n")
+        .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 60)), 0);
+      height += 20 + lines * 19 + 2;
+    }
+  }
+  return Math.round(height);
+}
+
 export function computeImagePreviewSize(
   naturalWidth: number | null | undefined,
   naturalHeight: number | null | undefined,
@@ -3835,7 +3964,7 @@ export function getDirectMessageLabels(locale: string): DirectMessageLabels {
       startConversation: (peerName) => `开始与 ${peerName} 对话`,
       privateNotice: (peerName) => `仅你与 ${peerName} 可见此私信会话。`,
       dmFooterPrivacy: (peerName) => `仅你与 ${peerName} 可见此私信会话，已禁用 @所有人。`,
-      messagePlaceholder: (peerName) => `发消息给 ${peerName}…`,
+      messagePlaceholder: (peerName) => `发消息给 ${peerName}`,
       youPrefix: (preview) => `你：${preview}`,
       imagePreviewFallback: "[图片]",
       online: "在线",
@@ -3861,7 +3990,7 @@ export function getDirectMessageLabels(locale: string): DirectMessageLabels {
     privateNotice: (peerName) => `Messages are private between you and ${peerName}.`,
     dmFooterPrivacy: (peerName) =>
       `Direct messages are private between you and ${peerName}. @all is disabled.`,
-    messagePlaceholder: (peerName) => `Message ${peerName}...`,
+    messagePlaceholder: (peerName) => `Message ${peerName}`,
     youPrefix: (preview) => `You: ${preview}`,
     imagePreviewFallback: "[Image]",
     online: "Online",

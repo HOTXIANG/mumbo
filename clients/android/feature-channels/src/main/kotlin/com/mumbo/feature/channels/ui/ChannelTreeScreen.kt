@@ -166,6 +166,7 @@ import com.mumbo.core.network.MediaNodeHealthStatus
 import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.UpdateChannel
+import com.mumbo.core.network.UserProfile
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
@@ -177,6 +178,7 @@ import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
+import com.mumbo.feature.channels.ChatHistoryWindowState
 import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ReadReceiptPolicy
@@ -530,6 +532,8 @@ fun ChannelTreeScreen(
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
+    loadUserProfile: (suspend (userId: String) -> UserProfile)? = null,
+    loadUserAvatar: (suspend (userId: String) -> ByteArray?)? = null,
     onDismissFeedback: () -> Unit = {},
     onVadModeChange: (VadDetectionMode) -> Unit = {},
     onVadThresholdsChange: (Float, Float) -> Unit = { _, _ -> },
@@ -586,7 +590,7 @@ fun ChannelTreeScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
     var inspectedMessageId by remember { mutableStateOf<String?>(null) }
-    var inspectedMentionProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var inspectedProfile by remember { mutableStateOf<ProfileInspectorTarget?>(null) }
     var collapsedChannelIds by rememberSaveable(
         stateSaver = listSaver<Set<String>, String>(
             save = { it.toList() },
@@ -622,6 +626,10 @@ fun ChannelTreeScreen(
         )
     }
     val chatListState = rememberSaveable(chatViewKey, saver = LazyListState.Saver) { LazyListState() }
+    // Kept next to the scroll position: a saved row index is only valid for the same history window.
+    val chatHistoryWindow = rememberSaveable(chatViewKey, saver = ChatHistoryWindowState.Saver) {
+        ChatHistoryWindowState()
+    }
     val activeDirectConv = activeDirectPeerId?.let { peerId ->
         state.directConversations.firstOrNull { it.peerIdentity == peerId }
     }
@@ -656,7 +664,7 @@ fun ChannelTreeScreen(
     // Dismiss any open Reader Inspector or profile sheet when switching rooms/DM peers.
     LaunchedEffect(activeChatChannelId, activeDirectPeerId) {
         inspectedMessageId = null
-        inspectedMentionProfile = null
+        inspectedProfile = null
     }
 
     // Ensure PTT mic is released immediately whenever leaving PTT mode or channel.
@@ -866,6 +874,7 @@ fun ChannelTreeScreen(
                             channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                             messages = dmMessages,
                             listState = chatListState,
+                            historyWindow = chatHistoryWindow,
                             conversationKey = chatViewKey,
                             typingEntries = state.activeTypingEntries(
                                 channelId = activeChatChannelId,
@@ -956,7 +965,10 @@ fun ChannelTreeScreen(
                             ignoredIdentities = state.ignoredIdentities,
                             onOpenDirectMessage = onOpenDirectConversation,
                             onTapMentionUser = { id, displayName ->
-                                inspectedMentionProfile = id to displayName
+                                inspectedProfile = ProfileInspectorTarget(id, displayName)
+                            },
+                            onInspectSender = { id, displayName, anchor ->
+                                inspectedProfile = ProfileInspectorTarget(id, displayName, anchor)
                             },
                             onToggleIgnoreUser = onToggleIgnoreUser,
                             watermarkReadersLookup = { msg ->
@@ -1065,6 +1077,7 @@ fun ChannelTreeScreen(
                                     channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                                     messages = dmMessages,
                                     listState = chatListState,
+                                    historyWindow = chatHistoryWindow,
                                     conversationKey = chatViewKey,
                                     typingEntries = state.activeTypingEntries(
                                         channelId = activeChatChannelId,
@@ -1155,7 +1168,10 @@ fun ChannelTreeScreen(
                                     ignoredIdentities = state.ignoredIdentities,
                                     onOpenDirectMessage = onOpenDirectConversation,
                                     onTapMentionUser = { id, displayName ->
-                                        inspectedMentionProfile = id to displayName
+                                        inspectedProfile = ProfileInspectorTarget(id, displayName)
+                                    },
+                                    onInspectSender = { id, displayName, _ ->
+                                        inspectedProfile = ProfileInspectorTarget(id, displayName)
                                     },
                                     onToggleIgnoreUser = onToggleIgnoreUser,
                                     watermarkReadersLookup = { msg ->
@@ -1352,22 +1368,24 @@ fun ChannelTreeScreen(
         )
     }
 
-    val openMentionProfile = inspectedMentionProfile
-    if (openMentionProfile != null) {
-        val (mentionId, mentionName) = openMentionProfile
-        MentionProfileSheet(
-            identity = mentionId,
-            displayName = mentionName,
-            isSelf = !localIdentity.isNullOrBlank() && mentionId.trim() == localIdentity,
-            isIgnored = mentionId.trim() in state.ignoredIdentities,
-            isOnline = state.isPeerOnline(mentionId),
+    inspectedProfile?.let { target ->
+        val identity = target.identity.trim()
+        val voiceParticipant = state.voiceParticipants.firstOrNull { it.id == identity }
+        UserProfileInspector(
+            target = target,
+            isSelf = !localIdentity.isNullOrBlank() && identity == localIdentity,
+            isIgnored = identity in state.ignoredIdentities,
+            isOnline = state.isPeerOnline(identity),
             onStartDirectMessage = {
-                onOpenDirectConversation?.invoke(mentionId, mentionName)
+                onOpenDirectConversation?.invoke(target.identity, target.displayName)
             },
+            onOpenAudioSettings = voiceParticipant?.let { { selectedUserForAudio = it } },
             onToggleIgnore = {
-                onToggleIgnoreUser?.invoke(mentionId)
+                onToggleIgnoreUser?.invoke(target.identity)
             },
-            onDismiss = { inspectedMentionProfile = null },
+            onDismiss = { inspectedProfile = null },
+            loadProfile = loadUserProfile,
+            loadAvatar = loadUserAvatar,
         )
     }
 
@@ -2138,7 +2156,8 @@ private fun ChannelSwitchTransitionBanner(
         animationSpec = if (reducedMotion) {
             tween(durationMillis = 160)
         } else {
-            spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+            // SwiftUI `spring(response: 0.42, dampingFraction: 0.92)`.
+            spring(dampingRatio = 0.92f, stiffness = 224f)
         },
         label = "channelSwitchProgress",
     )

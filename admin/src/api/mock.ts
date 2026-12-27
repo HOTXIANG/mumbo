@@ -1092,7 +1092,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Full server ownership and administrative authority.",
       rank: 100,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "manage_messages", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -1104,7 +1104,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Server administration, channel ACLs, and user management.",
       rank: 80,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "manage_messages", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -1116,7 +1116,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Room moderation and full participation permissions.",
       rank: 60,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "create_invite"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "manage_messages", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -3253,6 +3253,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
       screen_share_audio: ch.allow_screen_share ?? true,
       camera: ch.allow_video ?? true,
       write_acl: hasRole(this.#role, "admin") || opts?.role === "admin",
+      manage_messages: opts?.role === "admin" || opts?.role === "moderator",
       create_invite: opts?.role !== undefined && opts.role !== "guest",
     };
     if (existing) {
@@ -3316,6 +3317,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
         screen_share_audio: ch.allow_screen_share ?? true,
         camera: ch.allow_video ?? true,
         write_acl: true,
+        manage_messages: true,
         create_invite: true,
       },
     };

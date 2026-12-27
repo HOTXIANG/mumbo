@@ -571,6 +571,16 @@ private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
         onWindowStateChanged()
     }
 
+    func windowDidBecomeMain(_ notification: Notification) {
+        forwardedDelegate?.windowDidBecomeMain?(notification)
+        onWindowStateChanged()
+    }
+
+    func windowDidResignMain(_ notification: Notification) {
+        forwardedDelegate?.windowDidResignMain?(notification)
+        onWindowStateChanged()
+    }
+
     func windowDidResize(_ notification: Notification) {
         forwardedDelegate?.windowDidResize?(notification)
     }
@@ -621,8 +631,11 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     func refreshApplicationActiveState() {
         guard let store = boundStore else { return }
         let isMainActive: Bool = {
-            guard NSApp.isActive, let window = mainWindow else { return false }
-            return window.isVisible && !window.isMiniaturized && window.isKeyWindow
+            guard NSApp.isActive,
+                  let window = mainWindow ?? NSApp.mainWindow ?? NSApp.keyWindow else {
+                return false
+            }
+            return window.isVisible && !window.isMiniaturized && (window.isMainWindow || window.isKeyWindow)
         }()
         store.setApplicationActive(isMainActive)
     }

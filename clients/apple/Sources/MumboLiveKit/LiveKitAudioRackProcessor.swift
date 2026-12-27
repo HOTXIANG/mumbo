@@ -2,6 +2,10 @@ import AVFoundation
 import Foundation
 import LiveKit
 import MumboCore
+#if os(macOS)
+import AudioToolbox
+import CoreAudio
+#endif
 
 /// Dedicated local playback sink for processed `sidetone` (`MON`) audio.
 /// Pulls frames from `MumboLockFreePCMRingBuffer` inside an `AVAudioSourceNode` render callback
@@ -17,6 +21,13 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
     private var configuredChannels: Int = 0
     private var failedRate: Int = 0
     private var failedChannels: Int = 0
+    #if os(macOS)
+    private var configuredPreferredOutputUID: String?
+    private var configuredOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var failedPreferredOutputUID: String?
+    private var failedOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var hasAppliedCustomChannelMap: Bool = false
+    #endif
     private var _isRunning = false
 
     init(ringBuffer: MumboLockFreePCMRingBuffer) {
@@ -43,21 +54,70 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
         return _isRunning
     }
 
-    func ensureStarted(sampleRateHz: Int, channels: Int) {
+    func ensureStarted(sampleRateHz: Int, channels: Int, preferredOutputDeviceUID: String? = nil) {
         let clampedRate = max(8_000, sampleRateHz)
         let clampedChannels = max(1, min(ringBuffer.maxChannels, channels))
+        let normalizedUID = preferredOutputDeviceUID.flatMap {
+            MumboAudioDevice.isSystemDefaultSelection($0) ? nil : $0
+        }
 
         controlLock.lock()
         defer { controlLock.unlock() }
 
+        #if os(macOS)
+        if _isRunning
+            && configuredRate == clampedRate
+            && configuredChannels == clampedChannels
+            && configuredPreferredOutputUID == normalizedUID {
+            return
+        }
+        let targetDeviceID = MumboSystemOutputRouter.queryEffectiveOutputDeviceID(
+            preferredUID: normalizedUID
+        ) ?? AudioDeviceID(kAudioObjectUnknown)
+        ensureStartedLocked(
+            clampedRate: clampedRate,
+            clampedChannels: clampedChannels,
+            normalizedUID: normalizedUID,
+            targetDeviceID: targetDeviceID
+        )
+        #else
         if _isRunning && configuredRate == clampedRate && configuredChannels == clampedChannels {
             return
         }
         if !_isRunning && failedRate == clampedRate && failedChannels == clampedChannels {
             return
         }
+        ensureStartedLocked(
+            clampedRate: clampedRate,
+            clampedChannels: clampedChannels,
+            normalizedUID: normalizedUID
+        )
+        #endif
+    }
 
-        stopLocked(drainRing: configuredRate != clampedRate || configuredChannels != clampedChannels, clearFailure: true)
+    #if os(macOS)
+    private func ensureStartedLocked(
+        clampedRate: Int,
+        clampedChannels: Int,
+        normalizedUID: String?,
+        targetDeviceID: AudioDeviceID
+    ) {
+        if _isRunning
+            && configuredRate == clampedRate
+            && configuredChannels == clampedChannels
+            && configuredOutputDeviceID == targetDeviceID {
+            configuredPreferredOutputUID = normalizedUID
+            return
+        }
+        if !_isRunning
+            && failedRate == clampedRate
+            && failedChannels == clampedChannels
+            && failedPreferredOutputUID == normalizedUID
+            && failedOutputDeviceID == targetDeviceID {
+            return
+        }
+        let drainForFormatChange = configuredRate != clampedRate || configuredChannels != clampedChannels
+        stopLocked(drainRing: drainForFormatChange, clearFailure: true)
 
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -69,10 +129,112 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
         }
 
         let newEngine = AVAudioEngine()
+        if targetDeviceID != AudioDeviceID(kAudioObjectUnknown),
+           let outputUnit = newEngine.outputNode.audioUnit {
+            _ = MumboSystemOutputRouter.applyOutputDevice(targetDeviceID, to: outputUnit)
+        }
+
+        let node = makeSourceNode(format: format)
+        newEngine.attach(node)
+        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+        newEngine.prepare()
+
+        var appliedCustomMap = false
+        if targetDeviceID != AudioDeviceID(kAudioObjectUnknown),
+           let outputUnit = newEngine.outputNode.audioUnit {
+            let outputInputChannels = Int(newEngine.outputNode.inputFormat(forBus: 0).channelCount)
+            let effectiveInputChannels = outputInputChannels > 0 ? outputInputChannels : clampedChannels
+            appliedCustomMap = MumboSystemOutputRouter.applyChannelMap(
+                to: outputUnit,
+                deviceID: targetDeviceID,
+                inputChannelCount: effectiveInputChannels,
+                resetIfNil: true
+            )
+        }
+
+        do {
+            try newEngine.start()
+            engine = newEngine
+            sourceNode = node
+            configuredRate = clampedRate
+            configuredChannels = clampedChannels
+            failedRate = 0
+            failedChannels = 0
+            configuredPreferredOutputUID = normalizedUID
+            configuredOutputDeviceID = targetDeviceID
+            failedPreferredOutputUID = nil
+            failedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            hasAppliedCustomChannelMap = appliedCustomMap
+            _isRunning = true
+        } catch {
+            // Headless environments or unavailable output routes fail open without crashing.
+            // Record the failing format so the 100ms maintenance timer does not recreate engines endlessly.
+            newEngine.stop()
+            engine = nil
+            sourceNode = nil
+            configuredRate = 0
+            configuredChannels = 0
+            failedRate = clampedRate
+            failedChannels = clampedChannels
+            configuredPreferredOutputUID = nil
+            configuredOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            failedPreferredOutputUID = normalizedUID
+            failedOutputDeviceID = targetDeviceID
+            hasAppliedCustomChannelMap = false
+            _isRunning = false
+        }
+    }
+    #else
+    private func ensureStartedLocked(
+        clampedRate: Int,
+        clampedChannels: Int,
+        normalizedUID: String?
+    ) {
+        _ = normalizedUID
+        let drainForFormatChange = configuredRate != clampedRate || configuredChannels != clampedChannels
+        stopLocked(drainRing: drainForFormatChange, clearFailure: true)
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(clampedRate),
+            channels: AVAudioChannelCount(clampedChannels),
+            interleaved: false
+        ) else {
+            return
+        }
+
+        let newEngine = AVAudioEngine()
+        let node = makeSourceNode(format: format)
+        newEngine.attach(node)
+        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+
+        do {
+            try newEngine.start()
+            engine = newEngine
+            sourceNode = node
+            configuredRate = clampedRate
+            configuredChannels = clampedChannels
+            failedRate = 0
+            failedChannels = 0
+            _isRunning = true
+        } catch {
+            newEngine.stop()
+            engine = nil
+            sourceNode = nil
+            configuredRate = 0
+            configuredChannels = 0
+            failedRate = clampedRate
+            failedChannels = clampedChannels
+            _isRunning = false
+        }
+    }
+    #endif
+
+    private func makeSourceNode(format: AVAudioFormat) -> AVAudioSourceNode {
         let capturedRing = ringBuffer
         let capturedPtrs = renderChannelPtrs
         let capturedSentinel = sentinel
-        let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+        return AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             let totalFrames = Int(frameCount)
             let maxCh = min(abl.count, capturedRing.maxChannels)
@@ -89,31 +251,44 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
             capturedRing.readNonInterleaved(channels: capturedPtrs, channelCount: maxCh, frameCount: totalFrames)
             return noErr
         }
+    }
 
-        newEngine.attach(node)
-        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
-
-        do {
-            try newEngine.start()
-            engine = newEngine
-            sourceNode = node
-            configuredRate = clampedRate
-            configuredChannels = clampedChannels
-            failedRate = 0
-            failedChannels = 0
-            _isRunning = true
-        } catch {
-            // Headless environments or unavailable output routes fail open without crashing.
-            // Record the failing format so the 100ms maintenance timer does not recreate engines endlessly.
-            newEngine.stop()
-            engine = nil
-            sourceNode = nil
-            configuredRate = 0
-            configuredChannels = 0
-            failedRate = clampedRate
-            failedChannels = clampedChannels
-            _isRunning = false
+    func refreshOutputRouting(preferredOutputDeviceUID: String?) {
+        #if os(macOS)
+        let normalizedUID = preferredOutputDeviceUID.flatMap {
+            MumboAudioDevice.isSystemDefaultSelection($0) ? nil : $0
         }
+        let targetDeviceID = MumboSystemOutputRouter.queryEffectiveOutputDeviceID(
+            preferredUID: normalizedUID
+        ) ?? AudioDeviceID(kAudioObjectUnknown)
+
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard _isRunning else { return }
+
+        if configuredOutputDeviceID != targetDeviceID {
+            ensureStartedLocked(
+                clampedRate: configuredRate,
+                clampedChannels: configuredChannels,
+                normalizedUID: normalizedUID,
+                targetDeviceID: targetDeviceID
+            )
+            return
+        }
+
+        configuredPreferredOutputUID = normalizedUID
+        if targetDeviceID != AudioDeviceID(kAudioObjectUnknown),
+           let outputUnit = engine?.outputNode.audioUnit {
+            let outputInputChannels = Int(engine?.outputNode.inputFormat(forBus: 0).channelCount ?? 0)
+            let effectiveInputChannels = outputInputChannels > 0 ? outputInputChannels : max(1, configuredChannels)
+            hasAppliedCustomChannelMap = MumboSystemOutputRouter.applyChannelMap(
+                to: outputUnit,
+                deviceID: targetDeviceID,
+                inputChannelCount: effectiveInputChannels,
+                resetIfNil: hasAppliedCustomChannelMap
+            )
+        }
+        #endif
     }
 
     func stop() {
@@ -133,9 +308,18 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
         sourceNode = nil
         configuredRate = 0
         configuredChannels = 0
+        #if os(macOS)
+        configuredPreferredOutputUID = nil
+        configuredOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        hasAppliedCustomChannelMap = false
+        #endif
         if clearFailure {
             failedRate = 0
             failedChannels = 0
+            #if os(macOS)
+            failedPreferredOutputUID = nil
+            failedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            #endif
         }
         _isRunning = false
         if drainRing {
@@ -695,6 +879,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     private var _onAutoBypassed: (@Sendable (String, String) -> Void)?
     private var _activeRoutes: [TrackSendRoute] = []
     private var _sidetoneEnabled = false
+    private var _preferredOutputDeviceUID: String?
     private var _duckingConfig: MumboSidechainDuckingConfig = .default
     private var _master1SidechainGain: Float?
     private var _master2SidechainGain: Float?
@@ -778,6 +963,32 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     /// Updates lock-free multichannel input mapping clamped to the active input device channel count.
     public func syncInputChannelMapping(_ mapping: MumboInputChannelMapping, deviceChannelCount: Int) {
         inputChannelMapping.update(mapping, deviceChannelCount: deviceChannelCount)
+    }
+
+    /// Updates the preferred output device UID for local `MON` sidetone playback without
+    /// instantiating or starting an audio engine while idle.
+    public func setPreferredOutputDeviceUID(_ uid: String?) {
+        let normalized = uid.flatMap { MumboAudioDevice.isSystemDefaultSelection($0) ? nil : $0 }
+        lock.lock()
+        _preferredOutputDeviceUID = normalized
+        let shouldRefresh = _isAttached && !_isSafeModeEnabled && _sidetoneEnabled
+        lock.unlock()
+
+        if shouldRefresh {
+            sidetonePlayer.refreshOutputRouting(preferredOutputDeviceUID: normalized)
+        }
+    }
+
+    /// Re-evaluates the local `MON` sidetone output device and speaker channel map off the audio thread.
+    public func refreshSidetoneOutputRoute() {
+        lock.lock()
+        let shouldRefresh = _isAttached && !_isSafeModeEnabled && _sidetoneEnabled
+        let preferredUID = _preferredOutputDeviceUID
+        lock.unlock()
+
+        if shouldRefresh {
+            sidetonePlayer.refreshOutputRouting(preferredOutputDeviceUID: preferredUID)
+        }
     }
 
     public func setAutoBypassHandler(_ handler: (@Sendable (String, String) -> Void)?) {
@@ -1075,8 +1286,15 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
 
     private func reconcileSidetonePlayback(shouldRun: Bool) {
         if shouldRun {
+            lock.lock()
+            let preferredUID = _preferredOutputDeviceUID
+            lock.unlock()
             let fmt = inputProcessor.configuredFormat()
-            sidetonePlayer.ensureStarted(sampleRateHz: fmt.sampleRateHz, channels: fmt.channels)
+            sidetonePlayer.ensureStarted(
+                sampleRateHz: fmt.sampleRateHz,
+                channels: fmt.channels,
+                preferredOutputDeviceUID: preferredUID
+            )
         } else {
             sidetonePlayer.stop()
         }

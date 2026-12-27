@@ -222,16 +222,11 @@ object IMessageChatPresentation {
     }
 
     /**
-     * Tail suppression rule (`docs/ui-reference/imessage-chat/README.md` §2):
-     * suppress the curved tail on a text bubble when the same message also renders image attachments.
+     * Text bubble tail. Images render above the text, so the bubble keeps its tail even when the
+     * message has attachments; see [effectiveShowsSingleImageTail] for the image.
      */
-    fun effectiveShowsTail(
-        position: IMessageBubblePosition,
-        hasAttachmentsInMessage: Boolean,
-    ): Boolean {
-        if (hasAttachmentsInMessage) return false
-        return position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
-    }
+    fun effectiveShowsTail(position: IMessageBubblePosition): Boolean =
+        position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
 
     /**
      * v2 uniform bubble corner radii (`docs/ui-reference/imessage-chat-v2/README.md` §2):

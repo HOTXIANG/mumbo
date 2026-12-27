@@ -652,6 +652,7 @@ export type ACLPermission =
   | "screen_share_audio"
   | "camera"
   | "write_acl"
+  | "manage_messages"
   | "create_invite";
 
 export interface ACLSyncError {
@@ -866,6 +867,7 @@ export interface EffectivePermissions {
   screen_share_audio: boolean;
   camera: boolean;
   write_acl: boolean;
+  manage_messages?: boolean;
   create_invite?: boolean;
 }
 

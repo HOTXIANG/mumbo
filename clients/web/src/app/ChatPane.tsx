@@ -9,16 +9,19 @@ import {
 } from "../attachments.ts";
 import type { AttachmentVariant } from "../attachments.ts";
 import {
+  CHAT_AUTO_FOLD_IDLE_DELAY_MS,
+  CHAT_AUTO_FOLD_MESSAGE_WINDOW,
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
-  CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
   DIRECT_MESSAGE_UI_STYLE,
   MENTION_UI_STYLE,
   MESSAGE_EDIT_UI_STYLE,
   PASSIVE_SCROLL_LISTENER_OPTIONS,
   READ_RECEIPT_UI_STYLE,
   areChatGroupRowPropsEqual,
+  centeringLeavesBottom,
   buildHistorySenderNames,
   clearMessageTokenCache,
+  clearRememberedImageSizes,
   buildMentionCandidates,
   buildReaderInspectorModel,
   canSendComposerDraft,
@@ -26,12 +29,14 @@ import {
   computeWatermarkReadersByMessage,
   createRafCoalescer,
   detectPreferredLocale,
+  estimateChatGroupHeight,
   extractActiveMentionQuery,
   extractMentionsFromBody,
   filterMentionCandidates,
   formatReadReceiptCaption,
   formatReadTimestampHHmm,
   formatReaderSummary,
+  foldTimelineEntries,
   getActiveLiveStreams,
   getConcentricSenderPillMetrics,
   getDirectMessageLabels,
@@ -48,6 +53,8 @@ import {
   resolveComposerQuickEditKeyAction,
   resolveLatestEditableMessage,
   resolveReaderDisplayName,
+  resolveScrollToBottomState,
+  shouldScheduleAutoFold,
   messageTokenCache,
   resolveTypingDisplayName,
   tokenizeMessageWithCache,
@@ -66,13 +73,18 @@ import type {
 import type { PresenceParticipant } from "../index.ts";
 import {
   TYPING_UI_TOKENS,
+  clampContextMenuPosition,
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
   clipRectToViewport,
   createThumbnailFrameRegistry,
+  extractBubbleSelectedText,
   formatTypingSummary,
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
+  resolveEffectiveBubbleSelectedText,
+  resolveMessageCopyAction,
+  resolveMessageTails,
   shouldAllowTimelineSwipeStart,
   shouldBlurOnBlankAreaClick,
   shouldShowInlineSendButton,
@@ -104,7 +116,9 @@ import {
   IconArrowDown,
   IconBroadcast,
   IconChevronLeft,
+  IconClockHistory,
   IconClose,
+  IconCopy,
   IconEdit,
   IconImagePlus,
   IconLock,
@@ -196,6 +210,76 @@ interface MessageContextMenuState {
   x: number;
   y: number;
   anchorRect: AnchorRect;
+  selectedText: string;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  const savedRanges: Range[] = [];
+  if (selection && selection.rangeCount > 0) {
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      try {
+        savedRanges.push(selection.getRangeAt(i).cloneRange());
+      } catch {
+        // Ignore non-clonable ranges.
+      }
+    }
+  }
+  const activeEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  try {
+    document.body.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    if (typeof textarea.setSelectionRange === "function") {
+      textarea.setSelectionRange(0, text.length);
+    }
+    return typeof document.execCommand === "function"
+      ? document.execCommand("copy")
+      : false;
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+    if (selection && savedRanges.length > 0) {
+      try {
+        selection.removeAllRanges();
+        for (const range of savedRanges) {
+          selection.addRange(range);
+        }
+      } catch {
+        // Ignore restore failures if nodes detached.
+      }
+    }
+    if (activeEl && activeEl.isConnected) {
+      try {
+        activeEl.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus restore failures.
+      }
+    }
+  }
 }
 
 interface SenderContextMenuState {
@@ -396,7 +480,12 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
     const showSenderHeader = !group.isSelf || Boolean(variantClass);
 
     return (
-      <div class="chat-group-block">
+      <div
+        class="chat-group-block"
+        style={{
+          containIntrinsicSize: `auto ${estimateChatGroupHeight(group, attachmentsById)}px`,
+        }}
+      >
         {group.timeSeparatorLabel && (
           <div class="chat-time-separator" role="separator">
             <span>{group.timeSeparatorLabel}</span>
@@ -537,20 +626,33 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                 e.stopPropagation();
                 const target = e.currentTarget as HTMLElement;
                 const rect = target.getBoundingClientRect();
-                const menuW = 168;
+                const selectedText = extractBubbleSelectedText(
+                  typeof window !== "undefined" ? window.getSelection() : null,
+                  target,
+                );
+                const copyActionKind = resolveMessageCopyAction({
+                  body: entry.body,
+                  deletedAt: entry.deletedAt,
+                  selectedText,
+                  locale,
+                }).kind;
+                const menuW = 208;
+                const menuH = copyActionKind !== "none" ? 132 : 88;
                 const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
                 const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                const pos = clampContextMenuPosition(e.clientX, e.clientY, menuW, menuH, vw, vh);
                 onMsgContextMenuOpen(
                   {
                     messageId: entry.id,
-                    x: Math.max(8, Math.min(vw - menuW - 8, e.clientX)),
-                    y: Math.max(8, Math.min(vh - 48, e.clientY)),
+                    x: pos.left,
+                    y: pos.top,
                     anchorRect: {
                       top: rect.top,
                       left: rect.left,
                       bottom: rect.bottom,
                       right: rect.right,
                     },
+                    selectedText,
                   },
                   target,
                 );
@@ -586,6 +688,33 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                   data-message-id={entry.id}
                   class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail && !isEmojiOnly ? " has-tail" : ""}${isEmojiOnly ? " has-emoji-only" : ""}`}
                 >
+                  {hasAttachments && entry.attachmentIds && (
+                    <PhotoStackView
+                      attachmentIds={entry.attachmentIds}
+                      metadataById={attachmentsById as Record<string, typeof attachmentsById[string]>}
+                      originalDownloadStatesById={originalDownloadStatesById}
+                      cacheEpoch={cacheEpoch}
+                      isSelf={group.isSelf}
+                      showsSingleTail={resolveMessageTails(position, hasBody).showsImageTail}
+                      retentionSeconds={retentionSeconds}
+                      isVoiceCallActive={isVoiceCallActive}
+                      isDeafened={isDeafened}
+                      locale={locale}
+                      thumbnailFrameRegistry={thumbnailFrameRegistry}
+                      onLoadAttachmentUrl={onLoadAttachmentUrl}
+                      onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+                      onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
+                      onPrefetchOriginal={onPrefetchOriginal}
+                      onEnqueueOriginal={onEnqueueOriginal}
+                      onRetryOriginal={onRetryOriginal}
+                      onDownloadAttachment={onDownloadAttachment}
+                      onNotify={onNotify}
+                      onOpen={onOpenGallery}
+                      onStackDragChange={onStackDragChange}
+                      onStackInteractionLockChange={onStackInteractionLockChange}
+                    />
+                  )}
+
                   <div class="chat-item-row">
                     {hasBody &&
                       (isEmojiOnly ? (
@@ -638,33 +767,6 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                       </span>
                     )}
                   </div>
-
-                  {hasAttachments && entry.attachmentIds && (
-                    <PhotoStackView
-                      attachmentIds={entry.attachmentIds}
-                      metadataById={attachmentsById as Record<string, typeof attachmentsById[string]>}
-                      originalDownloadStatesById={originalDownloadStatesById}
-                      cacheEpoch={cacheEpoch}
-                      isSelf={group.isSelf}
-                      showsSingleTail={!hasBody && (position === "single" || position === "last")}
-                      retentionSeconds={retentionSeconds}
-                      isVoiceCallActive={isVoiceCallActive}
-                      isDeafened={isDeafened}
-                      locale={locale}
-                      thumbnailFrameRegistry={thumbnailFrameRegistry}
-                      onLoadAttachmentUrl={onLoadAttachmentUrl}
-                      onLoadLiveVideoUrl={onLoadLiveVideoUrl}
-                      onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
-                      onPrefetchOriginal={onPrefetchOriginal}
-                      onEnqueueOriginal={onEnqueueOriginal}
-                      onRetryOriginal={onRetryOriginal}
-                      onDownloadAttachment={onDownloadAttachment}
-                      onNotify={onNotify}
-                      onOpen={onOpenGallery}
-                      onStackDragChange={onStackDragChange}
-                      onStackInteractionLockChange={onStackInteractionLockChange}
-                    />
-                  )}
 
                   {showWatermarkStackOnly && (
                     <div class={`chat-meta chat-watermark-row ${group.isSelf ? "self" : "peer"}`}>
@@ -891,6 +993,7 @@ export function ChatPane({
   const [isLockedToBottom, setIsLockedToBottom] = useState(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
+  const [windowLimit, setWindowLimit] = useState(CHAT_AUTO_FOLD_MESSAGE_WINDOW);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [inspectorAnchorRect, setInspectorAnchorRect] = useState<AnchorRect | null>(null);
@@ -902,6 +1005,8 @@ export function ChatPane({
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [editingMessage, setEditingMessage] = useState<EditingMessageState | null>(null);
 
+  const paneRef = useRef<HTMLElement | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const activeViewKeyRef = useRef<string>("");
@@ -913,6 +1018,7 @@ export function ChatPane({
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const msgContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const msgContextMenuBubbleRef = useRef<HTMLElement | null>(null);
   const senderContextMenuRef = useRef<HTMLDivElement | null>(null);
   const profilePopoverRef = useRef<HTMLDivElement | null>(null);
   const lastInspectorTriggerRef = useRef<HTMLElement | null>(null);
@@ -920,6 +1026,11 @@ export function ChatPane({
   const pinnedRef = useRef(true);
   const prevEntriesLenRef = useRef(0);
   const prevViewKeyRef = useRef<string | null>(null);
+  const isJumpingRef = useRef(false);
+  /** Until this time, being near the bottom does not pin: a scroll away has just begun. */
+  const leavingBottomUntilRef = useRef(0);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const expandAnchorRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
   const stackDraggingRef = useRef(false);
   const stackInteractionLockRef = useRef(false);
@@ -1015,7 +1126,21 @@ export function ChatPane({
       ignoredSet,
     ],
   );
-  const groups = useMemo(() => groupChatMessages(entries, state.identity), [entries, state.identity]);
+  // While the reader is scrolled up, new messages widen the window instead of
+  // sliding it, so the rows being read never drop off the top.
+  const effectiveWindowLimit =
+    prevViewKeyRef.current !== viewKey
+      ? CHAT_AUTO_FOLD_MESSAGE_WINDOW
+      : windowLimit +
+        (pinnedRef.current ? 0 : Math.max(0, entries.length - prevEntriesLenRef.current));
+  const { visible: visibleEntries, foldedCount } = useMemo(
+    () => foldTimelineEntries(entries, effectiveWindowLimit),
+    [entries, effectiveWindowLimit],
+  );
+  const groups = useMemo(
+    () => groupChatMessages(visibleEntries, state.identity),
+    [visibleEntries, state.identity],
+  );
   const pendingScopeKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : activeChannelId;
   const pendingAttachments = pendingScopeKey
     ? (state.pendingAttachmentsByChannel[pendingScopeKey] ?? [])
@@ -1086,6 +1211,7 @@ export function ChatPane({
   useEffect(() => {
     if (!state.serverConnected) {
       clearMessageTokenCache();
+      clearRememberedImageSizes();
     }
   }, [state.serverConnected]);
 
@@ -1163,6 +1289,9 @@ export function ChatPane({
       setIsLockedToBottom(true);
       setShowScrollToBottom(false);
       setUnseenCount(0);
+      setWindowLimit(CHAT_AUTO_FOLD_MESSAGE_WINDOW);
+      isJumpingRef.current = false;
+      expandAnchorRef.current = null;
       pendingSwipeOffsetRef.current = 0;
       appliedSwipeOffsetRef.current = 0;
       swipeRafRef.current?.cancel();
@@ -1179,28 +1308,73 @@ export function ChatPane({
     const added = Math.max(0, entries.length - prevEntriesLenRef.current);
     prevEntriesLenRef.current = entries.length;
 
+    if (expandAnchorRef.current !== null) {
+      // Older messages were unfolded above: keep the row being read in place.
+      if (el) el.scrollTop = el.scrollHeight - expandAnchorRef.current;
+      expandAnchorRef.current = null;
+      updateChatScrollEdges();
+    }
+
     if (pinnedRef.current) {
       if (el) el.scrollTop = el.scrollHeight;
       if (unseenCount !== 0) setUnseenCount(0);
       updateChatScrollEdges();
     } else if (added > 0) {
       setUnseenCount((prev) => prev + added);
+      setWindowLimit((prev) => prev + added);
     }
-  }, [entries.length, viewKey, pendingAttachments.length, unseenCount, updateChatScrollEdges]);
+  }, [
+    entries.length,
+    viewKey,
+    windowLimit,
+    pendingAttachments.length,
+    unseenCount,
+    updateChatScrollEdges,
+  ]);
 
-  // Keep bottom-anchored chat pinned when images decode / expand height while pinned.
-  useEffect(() => {
+  // Publish the composer height and scrollbar width so the timeline padding and the
+  // jump button follow the expandable capsule, and the dock never covers the scrollbar.
+  // Also keeps a pinned timeline at the bottom when either one resizes.
+  useLayoutEffect(() => {
+    const pane = paneRef.current;
+    const dock = dockRef.current;
     const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (pinnedRef.current) {
+    if (!pane || !dock || !el) return;
+    const sync = () => {
+      pane.style.setProperty("--chat-dock-h", `${dock.offsetHeight}px`);
+      pane.style.setProperty("--chat-scrollbar-w", `${el.offsetWidth - el.clientWidth}px`);
+      if (pinnedRef.current && !isJumpingRef.current) {
         el.scrollTop = el.scrollHeight;
         updateChatScrollEdges();
       }
-    });
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(dock);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [viewKey, updateChatScrollEdges]);
+  }, [viewKey, groups.length > 0, updateChatScrollEdges]);
+
+  // Fold older messages again once the reader has settled at the bottom.
+  const isQuickLookOpen = galleryState !== null;
+  useEffect(() => {
+    if (
+      !shouldScheduleAutoFold({
+        isLockedToBottom,
+        isQuickLookOpen,
+        windowLimit,
+        entryCount: entries.length,
+      })
+    ) {
+      return;
+    }
+    const timer = setTimeout(
+      () => setWindowLimit(CHAT_AUTO_FOLD_MESSAGE_WINDOW),
+      CHAT_AUTO_FOLD_IDLE_DELAY_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [viewKey, isLockedToBottom, isQuickLookOpen, windowLimit, entries.length]);
 
   useEffect(() => {
     setIntakeError(null);
@@ -1268,7 +1442,10 @@ export function ChatPane({
   }, [profilePopover]);
 
   useEffect(() => {
-    if (!msgContextMenu) return;
+    if (!msgContextMenu) {
+      msgContextMenuBubbleRef.current = null;
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMsgContextMenu(null);
@@ -1352,19 +1529,44 @@ export function ChatPane({
     if (!el) return;
     const scrollCoalescer = createRafCoalescer(() => {
       const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      const locked = distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX;
-      const revealButton = distance > CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX;
-      pinnedRef.current = locked;
+      if (distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX) isJumpingRef.current = false;
+      const { locked, showButton } = resolveScrollToBottomState(distance, isJumpingRef.current);
+      pinnedRef.current = locked && performance.now() >= leavingBottomUntilRef.current;
       setIsLockedToBottom((prev) => (prev === locked ? prev : locked));
-      setShowScrollToBottom((prev) => (prev === revealButton ? prev : revealButton));
+      setShowScrollToBottom((prev) => (prev === showButton ? prev : showButton));
       if (locked) {
         setUnseenCount((prev) => (prev === 0 ? prev : 0));
       }
     });
     const onScroll = () => scrollCoalescer.schedule();
+    // Any reader input takes over from a running jump-to-latest animation.
+    const onUserInput = () => {
+      if (!isJumpingRef.current) return;
+      isJumpingRef.current = false;
+      scrollCoalescer.schedule();
+    };
+    const onScrollEnd = () => {
+      if (!isJumpingRef.current) return;
+      isJumpingRef.current = false;
+      el.scrollTop = el.scrollHeight;
+      scrollCoalescer.schedule();
+    };
+    const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     el.addEventListener("scroll", onScroll, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    el.addEventListener("scrollend", onScrollEnd);
+    for (const name of inputEvents) {
+      el.addEventListener(name, onUserInput, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    }
     return () => {
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scrollend", onScrollEnd);
+      for (const name of inputEvents) {
+        el.removeEventListener(name, onUserInput);
+      }
+      if (jumpTimerRef.current !== null) {
+        clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = null;
+      }
       scrollCoalescer.cancel();
       swipeRafRef.current?.cancel();
       swipeRafRef.current = null;
@@ -1378,8 +1580,17 @@ export function ChatPane({
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: el.scrollHeight, behavior: reduced ? "auto" : "smooth" });
+    if (typeof el.scrollTo === "function" && !reduced) {
+      isJumpingRef.current = true;
+      if (jumpTimerRef.current !== null) clearTimeout(jumpTimerRef.current);
+      // Fallback for browsers without `scrollend`.
+      jumpTimerRef.current = setTimeout(() => {
+        jumpTimerRef.current = null;
+        if (!isJumpingRef.current) return;
+        isJumpingRef.current = false;
+        el.scrollTop = el.scrollHeight;
+      }, 1500);
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
       el.scrollTop = el.scrollHeight;
     }
@@ -1387,6 +1598,14 @@ export function ChatPane({
     setIsLockedToBottom(true);
     setShowScrollToBottom(false);
     setUnseenCount(0);
+  }, []);
+
+  const showEarlierMessages = useCallback(() => {
+    const el = scrollRef.current;
+    expandAnchorRef.current = el ? el.scrollHeight - el.scrollTop : null;
+    pinnedRef.current = false;
+    setIsLockedToBottom(false);
+    setWindowLimit((prev) => prev + CHAT_AUTO_FOLD_MESSAGE_WINDOW);
   }, []);
 
   const intakeFiles = useCallback(
@@ -1587,7 +1806,7 @@ export function ChatPane({
   }, []);
 
   const flashEditTargetMessage = useCallback(
-    (messageId: string) => {
+    (messageId: string, afterUnfold = false) => {
       clearEditTargetHighlight();
       const container = scrollRef.current;
       if (!container) return;
@@ -1596,7 +1815,27 @@ export function ChatPane({
           ? CSS.escape(messageId)
           : messageId.replace(/["\\]/g, "\\$&");
       const target = container.querySelector(`[data-message-id="${escaped}"]`) as HTMLElement | null;
-      if (!target) return;
+      if (!target) {
+        // The message can be folded away: show it first, then try once more.
+        const index = entries.findIndex((entry) => entry.id === messageId);
+        if (index < 0 || afterUnfold) return;
+        setWindowLimit((prev) => Math.max(prev, entries.length - index));
+        requestAnimationFrame(() => flashEditTargetRef.current(messageId, true));
+        return;
+      }
+      // The edit banner resizes the dock, which would pull a pinned timeline back
+      // to the bottom and cancel this scroll.
+      if (
+        centeringLeavesBottom(
+          target.getBoundingClientRect(),
+          container.getBoundingClientRect(),
+          container.scrollTop,
+        )
+      ) {
+        isJumpingRef.current = false;
+        pinnedRef.current = false;
+        leavingBottomUntilRef.current = performance.now() + 300;
+      }
       const prefersReducedMotion =
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
@@ -1619,8 +1858,10 @@ export function ChatPane({
         }
       }, MESSAGE_EDIT_UI_STYLE.highlightDurationMs);
     },
-    [clearEditTargetHighlight],
+    [clearEditTargetHighlight, entries],
   );
+  const flashEditTargetRef = useRef(flashEditTargetMessage);
+  flashEditTargetRef.current = flashEditTargetMessage;
 
   const focusComposerAtEnd = useCallback((textLength: number) => {
     const el = composerRef.current;
@@ -2050,6 +2291,7 @@ export function ChatPane({
   const handleMsgContextMenuOpen = useCallback(
     (menuState: MessageContextMenuState, trigger: HTMLElement) => {
       lastInspectorTriggerRef.current = trigger;
+      msgContextMenuBubbleRef.current = trigger;
       setMsgContextMenu(menuState);
     },
     [],
@@ -2124,6 +2366,7 @@ export function ChatPane({
 
   return (
     <section
+      ref={paneRef}
       class={`chat-pane${isDirectMode ? " is-direct-mode" : ""}${isDragOver ? " drag-over" : ""}${pendingAttachments.length > 0 ? " has-pending" : ""}${intakeError ? " has-intake-error" : ""}`}
       aria-label={isDirectMode ? activeDirectPeerName : "Room chat"}
       onPointerDown={handlePanePointerDown}
@@ -2208,53 +2451,61 @@ export function ChatPane({
             </div>
           )
         ) : (
-          groups.map((group) => (
-            <ChatGroupRow
-              key={group.key}
-              group={group}
-              isDirectMode={isDirectMode}
-              activeDirectPeer={activeDirectPeer}
-              selfIdentity={state.identity}
-              locale={locale}
-              cacheEpoch={state.attachmentCacheEpoch}
-              retentionSeconds={retentionSeconds}
-              isVoiceCallActive={isVoiceCallActive}
-              isDeafened={state.isDeafened}
-              ignoredIdentities={state.ignoredIdentities}
-              displayNameByIdentity={displayNameByIdentity}
-              presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
-              attachmentsById={state.attachmentsById}
-              originalDownloadStatesById={state.originalDownloadStatesById}
-              watermarksByMessageId={watermarksByMessageId}
-              channelReadCursors={channelReadCursors}
-              directPeerReceiptsByPeer={state.directPeerReceiptsByPeer}
-              socialAliasesByIdentity={state.socialAliasesByIdentity}
-              participants={state.participants}
-              historySenderNames={historySenderNames}
-              receiptLabels={receiptLabels}
-              editLabels={editLabels}
-              canOpenDirectMessage={Boolean(onOpenDirectMessage)}
-              onProfilePopoverOpen={setProfilePopover}
-              onSenderContextMenuOpen={setSenderContextMenu}
-              onMsgContextMenuOpen={handleMsgContextMenuOpen}
-              onOpenReaderInspector={openReaderInspector}
-              onRetryMessage={handleRetryMessage}
-              onLoadAttachmentUrl={onLoadAttachmentUrl}
-              onLoadLiveVideoUrl={onLoadLiveVideoUrl}
-              onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
-              onPrefetchOriginal={onPrefetchOriginal}
-              onEnqueueOriginal={onEnqueueOriginal}
-              onRetryOriginal={onRetryOriginal}
-              onDownloadAttachment={onDownloadAttachment}
-              onNotify={onNotify}
-              onOpenGallery={handleOpenGallery}
-              thumbnailFrameRegistry={thumbnailFrameRegistryRef.current}
-              onStackDragChange={handleStackDragChange}
-              onStackInteractionLockChange={handleStackInteractionLockChange}
-              getCachedUserAvatarUrl={getCachedUserAvatarUrl}
-              onLoadUserAvatarUrl={onLoadUserAvatarUrl}
-            />
-          ))
+          <>
+            {foldedCount > 0 && (
+              <button type="button" class="chat-show-earlier" onClick={showEarlierMessages}>
+                <IconClockHistory size={12} />
+                <span>Show earlier messages ({foldedCount})</span>
+              </button>
+            )}
+            {groups.map((group) => (
+              <ChatGroupRow
+                key={group.key}
+                group={group}
+                isDirectMode={isDirectMode}
+                activeDirectPeer={activeDirectPeer}
+                selfIdentity={state.identity}
+                locale={locale}
+                cacheEpoch={state.attachmentCacheEpoch}
+                retentionSeconds={retentionSeconds}
+                isVoiceCallActive={isVoiceCallActive}
+                isDeafened={state.isDeafened}
+                ignoredIdentities={state.ignoredIdentities}
+                displayNameByIdentity={displayNameByIdentity}
+                presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+                attachmentsById={state.attachmentsById}
+                originalDownloadStatesById={state.originalDownloadStatesById}
+                watermarksByMessageId={watermarksByMessageId}
+                channelReadCursors={channelReadCursors}
+                directPeerReceiptsByPeer={state.directPeerReceiptsByPeer}
+                socialAliasesByIdentity={state.socialAliasesByIdentity}
+                participants={state.participants}
+                historySenderNames={historySenderNames}
+                receiptLabels={receiptLabels}
+                editLabels={editLabels}
+                canOpenDirectMessage={Boolean(onOpenDirectMessage)}
+                onProfilePopoverOpen={setProfilePopover}
+                onSenderContextMenuOpen={setSenderContextMenu}
+                onMsgContextMenuOpen={handleMsgContextMenuOpen}
+                onOpenReaderInspector={openReaderInspector}
+                onRetryMessage={handleRetryMessage}
+                onLoadAttachmentUrl={onLoadAttachmentUrl}
+                onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+                onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
+                onPrefetchOriginal={onPrefetchOriginal}
+                onEnqueueOriginal={onEnqueueOriginal}
+                onRetryOriginal={onRetryOriginal}
+                onDownloadAttachment={onDownloadAttachment}
+                onNotify={onNotify}
+                onOpenGallery={handleOpenGallery}
+                thumbnailFrameRegistry={thumbnailFrameRegistryRef.current}
+                onStackDragChange={handleStackDragChange}
+                onStackInteractionLockChange={handleStackInteractionLockChange}
+                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+              />
+            ))}
+          </>
         )}
 
         {activeTypingParticipants.length > 0 && (
@@ -2270,15 +2521,15 @@ export function ChatPane({
         <ScrollEdgeOverlays edges={chatScrollEdges} />
       </div>
 
-      {!isLockedToBottom && showScrollToBottom && entries.length > 0 && (
+      {showScrollToBottom && entries.length > 0 && (
         <button
           type="button"
           class="chat-scroll-to-bottom"
           onClick={scrollToBottom}
           aria-label={
             unseenCount > 0
-              ? `Scroll to latest messages (${unseenCount} new)`
-              : "Scroll to latest messages"
+              ? `Jump to ${unseenCount} new messages`
+              : "Jump to latest messages"
           }
           title="Jump to latest"
         >
@@ -2304,7 +2555,7 @@ export function ChatPane({
         </div>
       )}
 
-      <div class="chat-composer-dock">
+      <div class="chat-composer-dock" ref={dockRef}>
         {editingMessage && (
           <div
             class="chat-edit-banner"
@@ -2328,7 +2579,6 @@ export function ChatPane({
             </button>
           </div>
         )}
-
         {isDirectMode && activeDirectPeer && (
           <div class="dm-privacy-footer">
             <IconLock size={11} />
@@ -2419,74 +2669,6 @@ export function ChatPane({
             >
               <IconClose size={12} />
             </button>
-          </div>
-        )}
-
-        {pendingAttachments.length > 0 && pendingScopeKey && (
-          <div class="chat-pending-strip" role="region" aria-label="Pending image attachments">
-            {pendingAttachments.map((item) => (
-              <div key={item.localId} class={`chat-pending-card ${item.status}`}>
-                {item.previewUrl ? (
-                  <img src={item.previewUrl} alt={item.filename} class="chat-pending-img" />
-                ) : (
-                  <div class="chat-pending-placeholder">
-                    <IconImagePlus size={18} />
-                  </div>
-                )}
-
-                {(item.status === "compressing" || item.status === "uploading") && (
-                  <div class="chat-pending-overlay">
-                    <span class="chat-spinner light" aria-hidden="true" />
-                    <span>{item.status === "compressing" ? "Optimizing…" : "Uploading…"}</span>
-                    <div class="chat-pending-progress">
-                      <div
-                        class="chat-pending-progress-fill"
-                        style={{ width: `${Math.round(Math.max(0.08, item.progress) * 100)}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {item.status === "failed" && (
-                  <div class="chat-pending-overlay failed">
-                    <span class="chat-pending-error" title={item.errorMessage || "Upload failed"}>
-                      Failed
-                    </span>
-                    {onRetryAttachment && (
-                      <button
-                        type="button"
-                        class="chat-pending-retry"
-                        onClick={() => onRetryAttachment(pendingScopeKey, item.localId)}
-                        aria-label={`Retry uploading ${item.filename}`}
-                      >
-                        <IconRefresh size={11} /> Retry
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {onRemoveAttachment && (
-                  <button
-                    type="button"
-                    class="chat-pending-remove"
-                    onClick={() => onRemoveAttachment(pendingScopeKey, item.localId)}
-                    aria-label={`Remove ${item.filename}`}
-                    title="Remove attachment"
-                  >
-                    <IconClose size={11} />
-                  </button>
-                )}
-              </div>
-            ))}
-            <span
-              class={`chat-pending-count${
-                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-                  ? " full"
-                  : ""
-              }`}
-            >
-              {pendingAttachments.length}/{ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage}
-            </span>
           </div>
         )}
 
@@ -2609,6 +2791,77 @@ export function ChatPane({
             data-glass-surface="static-chrome"
             data-glass-role="composer"
           >
+            {pendingAttachments.length > 0 && pendingScopeKey && (
+              <>
+              <div class="chat-pending-strip" role="region" aria-label="Pending image attachments">
+                {pendingAttachments.map((item) => (
+                  <div key={item.localId} class={`chat-pending-card ${item.status}`}>
+                    {item.previewUrl ? (
+                      <img src={item.previewUrl} alt={item.filename} class="chat-pending-img" />
+                    ) : (
+                      <div class="chat-pending-placeholder">
+                        <IconImagePlus size={18} />
+                      </div>
+                    )}
+
+                    {(item.status === "compressing" || item.status === "uploading") && (
+                      <div class="chat-pending-overlay">
+                        <span class="chat-spinner light" aria-hidden="true" />
+                        <span>{item.status === "compressing" ? "Optimizing…" : "Uploading…"}</span>
+                        <div class="chat-pending-progress">
+                          <div
+                            class="chat-pending-progress-fill"
+                            style={{ width: `${Math.round(Math.max(0.08, item.progress) * 100)}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {item.status === "failed" && (
+                      <div class="chat-pending-overlay failed">
+                        <span class="chat-pending-error" title={item.errorMessage || "Upload failed"}>
+                          Failed
+                        </span>
+                        {onRetryAttachment && (
+                          <button
+                            type="button"
+                            class="chat-pending-retry"
+                            onClick={() => onRetryAttachment(pendingScopeKey, item.localId)}
+                            aria-label={`Retry uploading ${item.filename}`}
+                          >
+                            <IconRefresh size={11} /> Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {onRemoveAttachment && (
+                      <button
+                        type="button"
+                        class="chat-pending-remove"
+                        onClick={() => onRemoveAttachment(pendingScopeKey, item.localId)}
+                        aria-label={`Remove ${item.filename}`}
+                        title="Remove attachment"
+                      >
+                        <IconClose size={11} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                <span
+                  class={`chat-pending-count${
+                    pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+                      ? " full"
+                      : ""
+                  }`}
+                >
+                  {pendingAttachments.length}/{ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage}
+                </span>
+              </div>
+              <div class="chat-composer-divider" aria-hidden="true" />
+              </>
+            )}
+            <div class="chat-composer-input-row">
             <textarea
               ref={composerRef}
               class="chat-input"
@@ -2625,8 +2878,8 @@ export function ChatPane({
                   : isInVoiceChannel
                     ? inFlightUploads
                       ? "Uploading images…"
-                      : `Message #${activeChannel?.name ?? "channel"} (Shift+Return for newline)`
-                    : "Join channel to send messages..."
+                      : `Message #${activeChannel?.name ?? "channel"}`
+                    : "Join channel to send messages…"
               }
               onInput={(e) => {
                 const target = e.currentTarget as HTMLTextAreaElement;
@@ -2726,6 +2979,7 @@ export function ChatPane({
                 <IconSend size={14} />
               </button>
             )}
+            </div>
           </div>
         </div>
       </div>
@@ -2844,6 +3098,14 @@ export function ChatPane({
         const canEditCtxEntry = Boolean(
           ctxEntry && isMessageEditableByUser(ctxEntry, state.identity) && hasEditCallback,
         );
+        const copyAction = ctxEntry
+          ? resolveMessageCopyAction({
+              body: ctxEntry.body,
+              deletedAt: ctxEntry.deletedAt,
+              selectedText: msgContextMenu.selectedText,
+              locale,
+            })
+          : null;
         return (
           <div
             ref={msgContextMenuRef}
@@ -2852,6 +3114,40 @@ export function ChatPane({
             aria-label={receiptLabels.readReceiptsLabel}
             style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
           >
+            {copyAction && copyAction.kind !== "none" && ctxEntry && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="chat-plus-menu-item chat-msg-context-item"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const liveSelection =
+                      typeof window !== "undefined" ? window.getSelection() : null;
+                    const bubbleEl = msgContextMenuBubbleRef.current;
+                    const effectiveSelectedText = resolveEffectiveBubbleSelectedText(
+                      liveSelection,
+                      bubbleEl && bubbleEl.isConnected ? bubbleEl : null,
+                      msgContextMenu.selectedText,
+                    );
+                    const liveAction = resolveMessageCopyAction({
+                      body: ctxEntry.body,
+                      deletedAt: ctxEntry.deletedAt,
+                      selectedText: effectiveSelectedText,
+                      locale,
+                    });
+                    if (liveAction.kind !== "none") {
+                      void copyTextToClipboard(liveAction.text);
+                    }
+                    setMsgContextMenu(null);
+                  }}
+                >
+                  <IconCopy size={14} />
+                  <span>{copyAction.label}</span>
+                </button>
+                <div class="chat-menu-divider" role="separator" />
+              </>
+            )}
             {canEditCtxEntry && ctxEntry && (
               <>
                 <button

@@ -214,10 +214,16 @@ public static class BubbleGroupingHelper
     /// <summary>
     /// Returns whether a bubble renders a curved Bézier tail.
     /// Tail is shown only on <see cref="BubbleGroupPosition.Single"/> or <see cref="BubbleGroupPosition.Last"/>
-    /// and suppressed when image attachments immediately follow the text inside the same message.
+    /// Attachments render above the text, so the text bubble always owns the tail when it exists.
     /// </summary>
-    public static bool ShouldShowTail(BubbleGroupPosition position, bool hasTrailingAttachments) =>
-        (position is BubbleGroupPosition.Single or BubbleGroupPosition.Last) && !hasTrailingAttachments;
+    public static bool ShouldShowTail(BubbleGroupPosition position) =>
+        position is BubbleGroupPosition.Single or BubbleGroupPosition.Last;
+
+    /// <summary>
+    /// Returns whether a lone image carries the tail: only when the message has no text below it.
+    /// </summary>
+    public static bool ShouldShowSingleImageTail(BubbleGroupPosition position, string? body, int attachmentCount) =>
+        attachmentCount == 1 && string.IsNullOrEmpty(body) && ShouldShowTail(position);
 
     /// <summary>
     /// Formats a centered timeline time separator matching Apple:
@@ -501,14 +507,7 @@ public static class PhotoStackMath
         double viewportHeight)
     {
         double scale = double.IsFinite(backingScale) && backingScale >= 1.0 ? backingScale : 1.0;
-        double safeViewportW = double.IsFinite(viewportWidth) && viewportWidth > 0.0 ? viewportWidth : 1440.0;
-        double safeViewportH = double.IsFinite(viewportHeight) && viewportHeight > 0.0 ? viewportHeight : 900.0;
-        double maxW = Math.Max(
-            PhotoStackMetrics.QuickLookMinWidth,
-            Math.Floor(safeViewportW * PhotoStackMetrics.QuickLookMaxViewportFraction));
-        double maxH = Math.Max(
-            PhotoStackMetrics.QuickLookMinHeight,
-            Math.Floor(safeViewportH * PhotoStackMetrics.QuickLookMaxViewportFraction));
+        (double maxW, double maxH) = ComputeQuickLookMaxSize(viewportWidth, viewportHeight);
 
         if (!double.IsFinite(pixelWidth) || pixelWidth <= 0.0
             || !double.IsFinite(pixelHeight) || pixelHeight <= 0.0)
@@ -527,6 +526,50 @@ public static class PhotoStackMath
         return (
             Math.Clamp(targetW, PhotoStackMetrics.QuickLookMinWidth, maxW),
             Math.Clamp(targetH, PhotoStackMetrics.QuickLookMinHeight, maxH));
+    }
+
+    /// <summary>
+    /// Panel size that shows the image at 100% with room for the lightbox bars around it,
+    /// still clamped to <c>360×280</c>..<c>78%</c> of the viewport.
+    /// </summary>
+    public static (double Width, double Height) ComputeQuickLookPanelSize(
+        double pixelWidth,
+        double pixelHeight,
+        double backingScale,
+        double viewportWidth,
+        double viewportHeight,
+        double chromeWidth,
+        double chromeHeight)
+    {
+        (double maxW, double maxH) = ComputeQuickLookMaxSize(viewportWidth, viewportHeight);
+        if (!double.IsFinite(pixelWidth) || pixelWidth <= 0.0
+            || !double.IsFinite(pixelHeight) || pixelHeight <= 0.0)
+        {
+            return ComputeQuickLookSize(pixelWidth, pixelHeight, backingScale, viewportWidth, viewportHeight);
+        }
+
+        double scale = double.IsFinite(backingScale) && backingScale >= 1.0 ? backingScale : 1.0;
+        double logicalW = pixelWidth / scale;
+        double logicalH = pixelHeight / scale;
+        double fitScale = Math.Min(
+            1.0,
+            Math.Min((maxW - chromeWidth) / logicalW, (maxH - chromeHeight) / logicalH));
+        return (
+            Math.Clamp(Math.Ceiling(logicalW * fitScale) + chromeWidth, PhotoStackMetrics.QuickLookMinWidth, maxW),
+            Math.Clamp(Math.Ceiling(logicalH * fitScale) + chromeHeight, PhotoStackMetrics.QuickLookMinHeight, maxH));
+    }
+
+    private static (double Width, double Height) ComputeQuickLookMaxSize(double viewportWidth, double viewportHeight)
+    {
+        double safeViewportW = double.IsFinite(viewportWidth) && viewportWidth > 0.0 ? viewportWidth : 1440.0;
+        double safeViewportH = double.IsFinite(viewportHeight) && viewportHeight > 0.0 ? viewportHeight : 900.0;
+        return (
+            Math.Max(
+                PhotoStackMetrics.QuickLookMinWidth,
+                Math.Floor(safeViewportW * PhotoStackMetrics.QuickLookMaxViewportFraction)),
+            Math.Max(
+                PhotoStackMetrics.QuickLookMinHeight,
+                Math.Floor(safeViewportH * PhotoStackMetrics.QuickLookMaxViewportFraction)));
     }
 
     /// <summary>
@@ -1314,9 +1357,11 @@ public static class AvatarFallbackStyle
 /// <summary>Pure layout helpers for the iMessage v2 composer bar (<c>docs/ui-reference/imessage-chat-v2/</c>).</summary>
 public static class ComposerLayoutHelper
 {
-    public const double PlusButtonSize = 34.0;
+    public const double FieldMinHeight = 36.0;
+    public const double PlusButtonSize = 36.0;
     public const double EmbeddedSendButtonSize = 28.0;
-    public const double FieldCornerRadius = 20.0;
+    public const double SendButtonInset = 4.0;
+    public const double FieldCornerRadius = 18.0;
     public const double TrailingInsetWhenHidden = 14.0;
     public const double TrailingInsetWhenVisible = 4.0;
 
@@ -1329,6 +1374,67 @@ public static class ComposerLayoutHelper
     /// <summary>Returns the right inner padding of the composer capsule matching Apple v2 tokens.</summary>
     public static double GetFieldTrailingPadding(bool showSendButton) =>
         showSendButton ? TrailingInsetWhenVisible : TrailingInsetWhenHidden;
+
+    /// <summary>Composer placeholder matching Apple's <c>composerPlaceholder</c> (no newline hint).</summary>
+    public static string FormatPlaceholder(bool isJoined, string? channelName)
+    {
+        if (!isJoined)
+        {
+            return "Join channel to send messages…";
+        }
+
+        return string.IsNullOrEmpty(channelName) ? "Message" : $"Message #{channelName}";
+    }
+}
+
+/// <summary>
+/// Pure timeline scroll and auto-fold policy matching Apple's <c>MumboChatStyle</c> and
+/// <c>recomputeScrollVisibility()</c>.
+/// </summary>
+public static class TimelineScrollPolicy
+{
+    public const double BottomLockThreshold = 24.0;
+    public const double JumpButtonRevealThreshold = 120.0;
+    public const double LatestMessageHeight = 32.0;
+    public const double JumpButtonBottomSpacing = 12.0;
+    public const int FoldWindow = 50;
+    public const double FoldIdleDelaySeconds = 15.0;
+
+    /// <summary>Returns whether the timeline is close enough to the bottom to follow new messages.</summary>
+    public static bool IsLockedToBottom(double distanceFromBottom) =>
+        distanceFromBottom <= BottomLockThreshold;
+
+    /// <summary>Returns whether the latest message is far enough out of view to offer the jump button.</summary>
+    public static bool ShouldShowJumpButton(double distanceFromBottom, int messageCount) =>
+        messageCount > 0 && distanceFromBottom >= LatestMessageHeight + JumpButtonRevealThreshold;
+
+    /// <summary>Number of older messages to hide so only the newest <see cref="FoldWindow"/> stay rendered.</summary>
+    public static int ComputeFoldedCount(int messageCount) => Math.Max(0, messageCount - FoldWindow);
+
+    /// <summary>Folded count after revealing one more window of older messages.</summary>
+    public static int RevealOlder(int foldedCount) => Math.Max(0, foldedCount - FoldWindow);
+
+    /// <summary>
+    /// Folded count after the history is replaced: keeps the first rendered message in place when it
+    /// is still present, never rendering less than one window; otherwise starts from a fresh window.
+    /// </summary>
+    public static int PreserveFoldedCount(IReadOnlyList<ChatMessage> next, string? firstRenderedId)
+    {
+        ArgumentNullException.ThrowIfNull(next);
+        int freshFold = ComputeFoldedCount(next.Count);
+        if (!string.IsNullOrEmpty(firstRenderedId))
+        {
+            for (int i = 0; i < freshFold; i++)
+            {
+                if (string.Equals(next[i].Id, firstRenderedId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+        }
+
+        return freshFold;
+    }
 }
 
 /// <summary>Locked gesture axis for Photo Stack drag arbitration.</summary>

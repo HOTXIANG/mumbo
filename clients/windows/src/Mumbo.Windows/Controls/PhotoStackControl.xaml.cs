@@ -859,26 +859,7 @@ public sealed partial class PhotoStackControl : UserControl
             return;
         }
 
-        try
-        {
-            var stream = new global::Windows.Storage.Streams.InMemoryRandomAccessStream();
-            using (var writer = new global::Windows.Storage.Streams.DataWriter(stream.GetOutputStreamAt(0)))
-            {
-                writer.WriteBytes(bytes);
-                await writer.StoreAsync();
-                await writer.FlushAsync();
-                writer.DetachStream();
-            }
-
-            stream.Seek(0);
-            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-            package.SetBitmap(global::Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(stream));
-            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-        }
-        catch
-        {
-            // Clipboard access may be unavailable in restricted/headless sessions.
-        }
+        await ClipboardImageWriter.TryCopyAsync(bytes);
     }
 
     private void RenderStackDeck()

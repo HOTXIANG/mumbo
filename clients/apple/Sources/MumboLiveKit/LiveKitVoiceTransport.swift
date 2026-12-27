@@ -517,6 +517,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var localMonitorMeteringTask: Task<Void, Never>?
     private var lastLocalMonitorPollUptimeNs: UInt64 = 0
     private var isObservingAudioDevices: Bool = false
+    private let systemOutputObserver = MumboSystemOutputEngineObserver()
     private let streamConcurrencyGate = MumboStreamConcurrencyGate(maxConcurrent: MumboStreamLimits.maxConcurrentStreams)
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -525,6 +526,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         reconnectBackgroundTask.end()
         localMonitorMeteringTask?.cancel()
         audioSessionCoordinator.setModeChangeHandler(nil)
+        systemOutputObserver.detachIfAttached()
         #if os(macOS) || os(iOS)
         localMonitorDriver?.stopLocalMonitor()
         localLoopbackEngineHolder.stopAndDetach()
@@ -540,6 +542,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     ) {
         self.connectionOptions = connectionOptions
         self.prewarmConnectionHandler = prewarmConnectionHandler
+        self.systemOutputObserver.onLayoutChanged = {
+            LiveKitAudioRackBridge.shared.refreshSidetoneOutputRoute()
+        }
         self.audioEngineLifecycle = AudioEngineLifecycleCoordinator(
             driver: audioEngineAlwaysPreparedDriver ?? LiveKitAudioEngineAlwaysPreparedDriver()
         )
@@ -4378,9 +4383,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     // MARK: - Audio Devices & Route-Change Debounce
 
+    private var effectiveSelectedOutputDeviceUID: String? {
+        followsSystemDefaultOutput ? nil : selectedOutputDeviceID
+    }
+
+    private func syncOutputDeviceRouting() {
+        let outputUID = effectiveSelectedOutputDeviceUID
+        LiveKitAudioRackBridge.shared.setPreferredOutputDeviceUID(outputUID)
+        systemOutputObserver.updateSelectedOutputDeviceUID(outputUID)
+    }
+
     private func startObservingAudioDevices() {
         guard !isObservingAudioDevices else { return }
         isObservingAudioDevices = true
+        let outputUID = effectiveSelectedOutputDeviceUID
+        LiveKitAudioRackBridge.shared.setPreferredOutputDeviceUID(outputUID)
+        systemOutputObserver.attach(selectedOutputDeviceUID: outputUID)
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleAudioDeviceUpdate()
@@ -4390,6 +4408,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func stopObservingAudioDevices() {
         isObservingAudioDevices = false
+        systemOutputObserver.detach()
         AudioManager.shared.onDeviceUpdate = nil
         routeDebounceTask?.cancel()
         routeDebounceTask = nil
@@ -4677,6 +4696,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             in: outputDevices
         )?.name
         syncInputChannelMappingToBridge()
+        syncOutputDeviceRouting()
     }
 
     #if os(macOS)

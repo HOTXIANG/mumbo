@@ -12,6 +12,57 @@ using Mumbo.Core.Models;
 namespace Mumbo.Core.Services;
 
 /// <summary>
+/// Immutable upload conversation target ensuring image attachments are bound strictly
+/// to either a single channel (<c>channel_id</c>) or a single direct-message peer
+/// (<c>recipient_identity</c>), never both.
+/// </summary>
+public readonly record struct AttachmentUploadTarget
+{
+    public bool IsDirect { get; }
+    public string? ChannelId { get; }
+    public string? RecipientIdentity { get; }
+
+    public bool IsValid =>
+        IsDirect
+            ? !string.IsNullOrWhiteSpace(RecipientIdentity) && ChannelId is null
+            : !string.IsNullOrWhiteSpace(ChannelId) && RecipientIdentity is null;
+
+    private AttachmentUploadTarget(bool isDirect, string? channelId, string? recipientIdentity)
+    {
+        IsDirect = isDirect;
+        ChannelId = channelId;
+        RecipientIdentity = recipientIdentity;
+    }
+
+    public static AttachmentUploadTarget ForChannel(string channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        return new AttachmentUploadTarget(isDirect: false, channelId: channelId.Trim(), recipientIdentity: null);
+    }
+
+    public static AttachmentUploadTarget ForDirect(string recipientIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(recipientIdentity))
+        {
+            throw new ArgumentException("Recipient identity must not be empty.", nameof(recipientIdentity));
+        }
+
+        return new AttachmentUploadTarget(isDirect: true, channelId: null, recipientIdentity: recipientIdentity.Trim());
+    }
+
+    public bool Matches(AttachmentUploadTarget other) =>
+        IsDirect == other.IsDirect
+        && string.Equals(ChannelId, other.ChannelId, StringComparison.Ordinal)
+        && string.Equals(RecipientIdentity, other.RecipientIdentity, StringComparison.Ordinal);
+
+    public override string ToString() => IsDirect ? "Direct" : "Channel";
+}
+
+/// <summary>
 /// Persistence abstraction for saved server bookmarks.
 /// </summary>
 public interface IBookmarkStore
@@ -115,6 +166,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         new(StringComparer.Ordinal);
     private long _chatSessionEpoch;
     private readonly Dictionary<string, AttachmentResponse> _attachmentMetadataById =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AttachmentUploadTarget> _attachmentUploadTargetsById =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, ParticipantAudioPreference> _participantAudioPreferences =
         new(StringComparer.Ordinal);
@@ -3047,20 +3100,130 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
+    /// Maps attachment upload or picker exceptions to concise, visible, zero-secret error strings.
+    /// Never echoes local file paths, tokens, URLs, server error bodies, or direct-message content.
+    /// </summary>
+    public static string FormatAttachmentUploadFailureMessage(
+        Exception ex,
+        string fallback = "Image upload failed.") => ex switch
+    {
+        TimeoutException or TaskCanceledException => "Request timed out. Please try again.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.RequestEntityTooLarge =>
+            $"Image exceeds the {AttachmentUploadLimits.FormatFileSize(AttachmentUploadLimits.MaxUploadBytes)} upload limit.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.UnsupportedMediaType =>
+            "Only PNG, JPEG, GIF, and WebP images are supported.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.TooManyRequests =>
+            "Too many uploads right now. Please wait and try again.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Unauthorized =>
+            "Your session expired. Rejoin a channel and try again.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Forbidden =>
+            "You do not have permission to upload images here.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Conflict
+            && string.Equals(api.ErrorCode, "e2ee_attachment_plaintext_forbidden", StringComparison.OrdinalIgnoreCase) =>
+            "Plaintext images cannot be uploaded to an encrypted channel.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Conflict
+            && string.Equals(api.ErrorCode, "direct_messages_disabled", StringComparison.OrdinalIgnoreCase) =>
+            "Direct messages are disabled on this server.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.Conflict =>
+            "The server rejected this image for the current conversation. Remove and re-attach it.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.NotFound =>
+            "Upload endpoint or recipient was not found.",
+        MumboApiException api when api.StatusCode == HttpStatusCode.BadRequest =>
+            "The server rejected this image upload request.",
+        MumboApiException api when (int)api.StatusCode >= 500 =>
+            $"Server error ({(int)api.StatusCode}). Please try again.",
+        MumboApiException api => $"Upload failed ({(int)api.StatusCode}).",
+        HttpRequestException => "Unable to reach the server. Check your connection and try again.",
+        InvalidDataException => "The image file is invalid or exceeds the processing limit.",
+        UnauthorizedAccessException => "Permission denied while reading the file.",
+        IOException => "Could not read the image file or connection was lost.",
+        InvalidOperationException op when op.Message is
+            "Connect to a server first."
+            or "Join a channel to authenticate image attachment requests."
+            or "Join a channel before uploading image attachments." => op.Message,
+        ArgumentException => "Invalid image upload target or payload.",
+        _ => fallback,
+    };
+
+    /// <summary>
     /// Uploads an image attachment using the in-memory channel join JWT without logging or caching the token.
+    /// Sends strictly one of <c>channel_id</c> or <c>recipient_identity</c> (never both), and records the
+    /// bound target so an uploaded attachment cannot be sent to a different conversation after switching.
     /// </summary>
     public async Task<AttachmentResponse> UploadPendingAttachmentAsync(
         byte[] data,
         string mimeType,
         string fileName,
         string? channelId = null,
+        string? recipientIdentity = null,
         CancellationToken cancellationToken = default)
     {
-        MumboApiClient client = RequireClient();
-        string token = RequireJoinToken();
-        string? targetChannelId = !string.IsNullOrWhiteSpace(channelId)
-            ? channelId.Trim()
-            : (GetActiveJoinTokenChannelId() ?? ActiveChannelId);
+        string? trimmedChannelId = string.IsNullOrWhiteSpace(channelId) ? null : channelId.Trim();
+        string? trimmedRecipient = string.IsNullOrWhiteSpace(recipientIdentity) ? null : recipientIdentity.Trim();
+        if (trimmedChannelId is not null && trimmedRecipient is not null)
+        {
+            throw new ArgumentException(
+                "Specify either channelId or recipientIdentity, not both.",
+                nameof(recipientIdentity));
+        }
+
+        MumboApiClient client;
+        string token;
+        SessionScopeSnapshot scope;
+        long expectedAttachmentEpoch;
+        string? targetChannelId;
+        string? targetRecipientIdentity;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null)
+            {
+                throw new InvalidOperationException("Connect to a server first.");
+            }
+
+            if (string.IsNullOrEmpty(_activeJoinToken))
+            {
+                throw new InvalidOperationException("Join a channel to authenticate image attachment requests.");
+            }
+
+            client = _apiClient;
+            token = _activeJoinToken;
+            scope = CaptureSessionScopeUnderLock(token);
+            expectedAttachmentEpoch = Volatile.Read(ref _attachmentSessionEpoch);
+
+            if (trimmedRecipient is not null)
+            {
+                targetRecipientIdentity = trimmedRecipient;
+                targetChannelId = null;
+            }
+            else if (trimmedChannelId is not null)
+            {
+                targetRecipientIdentity = null;
+                targetChannelId = trimmedChannelId;
+            }
+            else if (!string.IsNullOrWhiteSpace(_focusedDirectPeerIdentity))
+            {
+                targetRecipientIdentity = _focusedDirectPeerIdentity.Trim();
+                targetChannelId = null;
+            }
+            else
+            {
+                string? fallbackChannel = !string.IsNullOrWhiteSpace(_activeJoinTokenChannelId)
+                    ? _activeJoinTokenChannelId.Trim()
+                    : (string.IsNullOrWhiteSpace(_transport.ActiveChannelId) ? null : _transport.ActiveChannelId.Trim());
+                targetRecipientIdentity = null;
+                targetChannelId = fallbackChannel;
+            }
+        }
+
+        if (targetChannelId is null && targetRecipientIdentity is null)
+        {
+            throw new InvalidOperationException("Join a channel before uploading image attachments.");
+        }
+
+        AttachmentUploadTarget boundTarget = targetRecipientIdentity is not null
+            ? AttachmentUploadTarget.ForDirect(targetRecipientIdentity)
+            : AttachmentUploadTarget.ForChannel(targetChannelId!);
 
         AttachmentResponse uploaded = await client.UploadAttachmentAsync(
             data: data,
@@ -3068,10 +3231,40 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             fileName: fileName,
             bearerToken: token,
             channelId: targetChannelId,
+            recipientIdentity: targetRecipientIdentity,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        RememberAttachmentMetadata(uploaded);
+        if (AttachmentUploadLimits.IsValidAttachmentId(uploaded.Id))
+        {
+            lock (_stateSync)
+            {
+                if (!_disposed
+                    && Volatile.Read(ref _attachmentSessionEpoch) == expectedAttachmentEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+                {
+                    _attachmentMetadataById[uploaded.Id] = uploaded;
+                    _attachmentUploadTargetsById[uploaded.Id] = boundTarget;
+                }
+            }
+        }
+
         return uploaded;
+    }
+
+    private bool HasMismatchedAttachmentTargetUnderLock(
+        IReadOnlyList<string> attachmentIds,
+        AttachmentUploadTarget expectedTarget)
+    {
+        foreach (string id in attachmentIds)
+        {
+            if (_attachmentUploadTargetsById.TryGetValue(id, out AttachmentUploadTarget boundTarget)
+                && !boundTarget.Matches(expectedTarget))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Gets whether a voice call session is currently active or connecting.</summary>
@@ -3419,6 +3612,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IReadOnlyList<string>? normalizedMentions = MentionTokenizer.NormalizeMentionIdentities(mentionIdentities);
         SessionScopeSnapshot scope;
         bool tokenChannelMismatch;
+        bool attachmentTargetMismatch;
         long expectedEpoch;
         long expectedChannelGeneration;
         string identity;
@@ -3430,6 +3624,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
+            attachmentTargetMismatch = HasMismatchedAttachmentTargetUnderLock(
+                validatedIds,
+                AttachmentUploadTarget.ForChannel(trimmedChannelId));
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
             identity = _activeBookmark?.Identity ?? "local";
@@ -3443,6 +3640,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             string? channelToken = tokenMatchesChannel ? _activeJoinToken : null;
             scope = CaptureSessionScopeUnderLock(channelToken);
             tokenChannelMismatch = hasToken && !tokenMatchesChannel;
+        }
+
+        if (attachmentTargetMismatch)
+        {
+            PushToast(
+                "Attachment target mismatch",
+                "An image was uploaded for a different conversation. Remove and re-attach it.",
+                ToastSeverity.Warning);
+            return false;
         }
 
         MumboApiClient? client = scope.Client;
@@ -4723,6 +4929,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return;
             }
 
+            AdvanceChannelSwitchProgress(
+                generation,
+                ChannelSwitchPhase.RequestingToken,
+                ChannelSwitchPhaseExtensions.TokenReceivedProgress);
+
             if (audioPrepTask is not null)
             {
                 audioPrepMs = await audioPrepTask.ConfigureAwait(false);
@@ -4737,6 +4948,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 }
             }
 
+            AdvanceChannelSwitchProgress(
+                generation,
+                ChannelSwitchPhase.RequestingToken,
+                ChannelSwitchPhaseExtensions.AudioPreparedProgress);
+
             bool isSameServerOrigin = hasActiveConnection
                 && ChannelSwitchStatus.IsSameServerOrigin(_activeVoiceServerUrl ?? targetServerUrl, token.Url);
             UpdateChannelSwitchPhase(
@@ -4746,6 +4962,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 targetRoomName: token.RoomName,
                 targetDisplayName: targetDisplayName,
                 sameServer: isSameServerOrigin);
+            _ = GlideConnectingProgressAsync(generation, switchToken);
 
             await StopLoopbackAsync(switchToken).ConfigureAwait(false);
             if (!IsCurrentSwitchGeneration(generation, switchToken))
@@ -5468,6 +5685,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _isLoadingChatHistoryByChannel.Clear();
             _chatHistoryGenerationByChannel.Clear();
             _attachmentMetadataById.Clear();
+            _attachmentUploadTargetsById.Clear();
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
             _sessionScopeGeneration++;
@@ -6737,6 +6955,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
             _attachmentMetadataById.Clear();
+            _attachmentUploadTargetsById.Clear();
             _directSelfCursorsByPeer.Clear();
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
@@ -6899,7 +7118,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return;
             }
 
-            float progress = Math.Max(_channelSwitchStatus.Progress, phase.GetDefaultProgress());
+            float phaseProgress = phase switch
+            {
+                ChannelSwitchPhase.ConnectingMedia => ChannelSwitchPhaseExtensions.ConnectingStartedProgress,
+                ChannelSwitchPhase.Finalizing => ChannelSwitchPhaseExtensions.FinalizingProgress,
+                _ => phase.GetDefaultProgress(),
+            };
+            float progress = Math.Max(_channelSwitchStatus.Progress, phaseProgress);
             _channelSwitchStatus = _channelSwitchStatus with
             {
                 Phase = phase,
@@ -6919,6 +7144,56 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (changed)
         {
             NotifyChannelSwitchStatusChanged();
+        }
+    }
+
+    /// <summary>
+    /// Raises the progress of the current switch without changing its phase. Returns <see langword="false"/>
+    /// when the switch was superseded or already left <paramref name="phase"/>.
+    /// </summary>
+    private bool AdvanceChannelSwitchProgress(ulong generation, ChannelSwitchPhase phase, float progress)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || _switchGeneration != generation || _channelSwitchStatus.Phase != phase)
+            {
+                return false;
+            }
+
+            if (progress <= _channelSwitchStatus.Progress)
+            {
+                return true;
+            }
+
+            _channelSwitchStatus = _channelSwitchStatus with
+            {
+                Progress = progress,
+                UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+        }
+
+        // Only the status changed, so the UI can move the progress bar without a full refresh.
+        OnPropertyChanged(nameof(ChannelSwitchStatus));
+        return true;
+    }
+
+    private async Task GlideConnectingProgressAsync(ulong generation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            foreach (float milestone in ChannelSwitchPhaseExtensions.ConnectingMilestones)
+            {
+                await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!AdvanceChannelSwitchProgress(generation, ChannelSwitchPhase.ConnectingMedia, milestone))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // The switch finished, failed or was superseded.
         }
     }
 
@@ -10015,6 +10290,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string identity;
         string displayName;
         long expectedEpoch;
+        bool dmAttachmentTargetMismatch = false;
 
         lock (_stateSync)
         {
@@ -10022,6 +10298,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 PushToast("Direct message could not be sent.", "Connect and join a channel first.", ToastSeverity.Warning);
                 return false;
+            }
+
+            if (HasMismatchedAttachmentTargetUnderLock(
+                    validatedIds,
+                    AttachmentUploadTarget.ForDirect(trimmedPeer)))
+            {
+                dmAttachmentTargetMismatch = true;
             }
 
             expectedEpoch = _chatSessionEpoch;
@@ -10035,6 +10318,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        if (dmAttachmentTargetMismatch)
+        {
+            PushToast(
+                "Attachment target mismatch",
+                "An image was uploaded for a different conversation. Remove and re-attach it.",
+                ToastSeverity.Warning);
+            return false;
         }
 
         string clientMsgId = Guid.NewGuid().ToString("D").ToLowerInvariant();

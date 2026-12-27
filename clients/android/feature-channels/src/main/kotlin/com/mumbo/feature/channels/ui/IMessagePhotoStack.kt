@@ -104,6 +104,8 @@ import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.BoundedBitmapCache
+import com.mumbo.feature.channels.ImagePixelSize
+import com.mumbo.feature.channels.ImageSizeMemory
 import com.mumbo.feature.channels.PhotoStackGestureAxis
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.SharedBitmapCacheRegistry
@@ -1129,7 +1131,7 @@ private fun SingleFramelessPhotoCard(
         }
     }
     val tailPadDp = if (showsTail) NeoMumbleTokens.IMessageTailWidth else 0.dp
-    var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var decodedSize by remember(attachmentId) { mutableStateOf<ImagePixelSize?>(null) }
     var sampledTailColors by remember(attachmentId) { mutableStateOf<SampledTailGradientColors?>(null) }
     var showContextMenu by remember(attachmentId) { mutableStateOf(false) }
     val singleOwnerKey = remember { nextThumbnailOwnerKey("single") }
@@ -1197,25 +1199,19 @@ private fun SingleFramelessPhotoCard(
         }
     }
 
-    val meta = metadata
-    val decoded = decodedSize
-    val sourceW = when {
-        meta != null && meta.width > 0 -> meta.width.toFloat()
-        decoded != null -> decoded.first
-        else -> 0f
-    }
-    val sourceH = when {
-        meta != null && meta.height > 0 -> meta.height.toFloat()
-        decoded != null -> decoded.second
-        else -> 0f
-    }
+    // Remembered sizes let a recycled row reserve its final height before the bitmap decodes.
+    val sourceSize = ImageSizeMemory.shared.resolve(
+        attachmentId = attachmentId,
+        metadataWidth = metadata?.width ?: 0,
+        metadataHeight = metadata?.height ?: 0,
+    ) ?: decodedSize
     val fitted = computeAspectFittedSize(
-        sourceWidth = sourceW,
-        sourceHeight = sourceH,
+        sourceWidth = sourceSize?.width?.toFloat() ?: 0f,
+        sourceHeight = sourceSize?.height?.toFloat() ?: 0f,
         maxWidth = NeoMumbleTokens.ChatImageMaxWidth,
         maxHeight = NeoMumbleTokens.ChatImageMaxHeight,
-        fallbackWidth = 180.dp,
-        fallbackHeight = 135.dp,
+        fallbackWidth = 200.dp,
+        fallbackHeight = 150.dp,
     )
     val cardWidth: Dp = fitted.width.coerceIn(
         NeoMumbleTokens.MinTouchTarget,
@@ -1364,7 +1360,11 @@ private fun SingleFramelessPhotoCard(
                     }
                 },
                 onExpired = onAttachmentExpired,
-                onDecoded = { w, h -> decodedSize = w.toFloat() to h.toFloat() },
+                onDecoded = { w, h ->
+                    val size = ImagePixelSize(w, h)
+                    ImageSizeMemory.shared.put(attachmentId, size)
+                    decodedSize = size
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(

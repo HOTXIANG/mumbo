@@ -1,10 +1,11 @@
 using System.Globalization;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
 using Color = global::Windows.UI.Color;
 using VirtualKey = global::Windows.System.VirtualKey;
@@ -27,7 +28,8 @@ public sealed record WelcomeServerItem(
     long? LatencyMs = null,
     int? UserCount = null,
     int? MaxUsers = null,
-    string? DefaultChannel = null);
+    string? DefaultChannel = null,
+    bool PingFailed = false);
 
 /// <summary>
 /// Apple/NeoMumble-inspired Welcome screen replicating <c>WelcomeView.swift</c> and
@@ -39,40 +41,41 @@ public sealed partial class WelcomeView : UserControl
 {
     // Apple HIG semantic palette (Dark / Light)
     private static readonly SolidColorBrush GreenDark = new(Color.FromArgb(0xFF, 0x30, 0xD1, 0x58));
-    private static readonly SolidColorBrush GreenLight = new(Color.FromArgb(0xFF, 0x34, 0xC7, 0x59));
+    private static readonly SolidColorBrush GreenLight = new(Color.FromArgb(0xFF, 0x13, 0xBA, 0x39));
     private static readonly SolidColorBrush YellowDark = new(Color.FromArgb(0xFF, 0xFF, 0xD6, 0x0A));
     private static readonly SolidColorBrush YellowLight = new(Color.FromArgb(0xFF, 0xFF, 0xCC, 0x00));
     private static readonly SolidColorBrush RedDark = new(Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A));
     private static readonly SolidColorBrush RedLight = new(Color.FromArgb(0xFF, 0xFF, 0x3B, 0x30));
     private static readonly SolidColorBrush BlueDark = new(Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF));
     private static readonly SolidColorBrush BlueLight = new(Color.FromArgb(0xFF, 0x00, 0x7A, 0xFF));
-    private static readonly SolidColorBrush IndigoDark = new(Color.FromArgb(0xFF, 0x5E, 0x5C, 0xE6));
-    private static readonly SolidColorBrush IndigoLight = new(Color.FromArgb(0xFF, 0x58, 0x56, 0xD6));
     private static readonly SolidColorBrush SystemGray = new(Color.FromArgb(0xFF, 0x8E, 0x8E, 0x93));
 
     // Glass surface tokens (Dark / Light)
     private static readonly SolidColorBrush DarkGlassBg = new(Color.FromArgb(0xB3, 0x1E, 0x1E, 0x22));
-    private static readonly SolidColorBrush DarkClearGlassBg = new(Color.FromArgb(0x99, 0x1E, 0x1E, 0x22));
+    private static readonly SolidColorBrush DarkCardBg = new(Color.FromArgb(0xFF, 0x3A, 0x3A, 0x3A));
     private static readonly SolidColorBrush DarkSubtleBg = new(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush DarkGlassBorder = new(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush LightGlassBg = new(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush LightSubtleBg = new(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush LightRowBg = new(Color.FromArgb(0xFF, 0xE5, 0xE5, 0xEA));
     private static readonly SolidColorBrush LightGlassBorder = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
 
-    // Pill backgrounds
-    private static readonly SolidColorBrush GreenPillBg = new(Color.FromArgb(0x24, 0x30, 0xD1, 0x58));
-    private static readonly SolidColorBrush YellowPillBg = new(Color.FromArgb(0x24, 0xFF, 0xD6, 0x0A));
-    private static readonly SolidColorBrush RedPillBg = new(Color.FromArgb(0x24, 0xFF, 0x45, 0x3A));
-    private static readonly SolidColorBrush GrayPillBg = new(Color.FromArgb(0x24, 0x8E, 0x8E, 0x93));
+    // Sidebar, detail and card surfaces of the macOS welcome window.
+    private static readonly SolidColorBrush LightSidebarBg = new(Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEC));
+    private static readonly SolidColorBrush DarkSidebarBg = new(Color.FromArgb(0xFF, 0x26, 0x26, 0x28));
+    private static readonly SolidColorBrush LightDetailBg = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush DarkDetailBg = new(Color.FromArgb(0xFF, 0x1E, 0x1E, 0x1E));
+    private static readonly SolidColorBrush LightCardBg = new(Color.FromArgb(0xFF, 0xFD, 0xFD, 0xFD));
+    private static readonly SolidColorBrush LightSelectedNavBg = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
+    private static readonly SolidColorBrush DarkSelectedNavBg = new(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush TransparentBrush = new(Microsoft.UI.Colors.Transparent);
-
-    private static readonly FontFamily MonoFontFamily = new("Cascadia Mono, Consolas, Courier New");
 
     private readonly List<WelcomeServerItem> _favourites = [];
     private readonly List<WelcomeServerItem> _recents = [];
+    private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _pingVisuals = new(StringComparer.Ordinal);
     private bool _sectionSeeded;
     private bool _isBusy;
-    private ImageSource? _logoSource;
+    private bool _sidebarHidden;
 
     public WelcomeView()
     {
@@ -98,6 +101,9 @@ public sealed partial class WelcomeView : UserControl
     /// <summary>Raised when the user requests to add a new favourite server.</summary>
     public event EventHandler? AddFavouriteRequested;
 
+    /// <summary>Raised when the user asks to measure the saved servers again.</summary>
+    public event EventHandler? RefreshPingRequested;
+
     /// <summary>Raised when the user requests to edit an existing favourite server.</summary>
     public event EventHandler<ServerBookmark>? EditFavouriteRequested;
 
@@ -112,44 +118,6 @@ public sealed partial class WelcomeView : UserControl
 
     /// <summary>Raised when the user clicks the Preferences button.</summary>
     public event EventHandler? OpenPreferencesRequested;
-
-    /// <summary>
-    /// Optional brand logo image source. When null or if image loading fails,
-    /// <see cref="WelcomeView"/> safely renders the glass fallback emblem.
-    /// </summary>
-    public ImageSource? LogoSource
-    {
-        get => _logoSource;
-        set
-        {
-            _logoSource = value;
-            LogoImage.Source = value;
-            if (value is null)
-            {
-                LogoImage.Visibility = Visibility.Collapsed;
-                LogoFallbackBadge.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                LogoImage.Visibility = Visibility.Visible;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Attempts to load a brand logo from a URI string (e.g. <c>ms-appx:///Assets/logo-dark-glass.png</c>).
-    /// Falls back cleanly to the vector glyph if the URI is invalid or the asset is not packaged.
-    /// </summary>
-    public void TrySetLogoUri(string? uriString)
-    {
-        if (string.IsNullOrWhiteSpace(uriString) || !Uri.TryCreate(uriString, UriKind.Absolute, out Uri? uri))
-        {
-            LogoSource = null;
-            return;
-        }
-
-        LogoSource = new BitmapImage(uri);
-    }
 
     /// <summary>Current Quick-Connect Server URL text.</summary>
     public string QuickConnectUrl
@@ -189,7 +157,13 @@ public sealed partial class WelcomeView : UserControl
     /// <summary>Updates the busy/connecting state of the Quick-Connect controls.</summary>
     public void SetBusy(bool isBusy, string? buttonLabel = null)
     {
-        _isBusy = isBusy;
+        if (_isBusy != isBusy)
+        {
+            _isBusy = isBusy;
+            RebuildFavouriteCards();
+            RebuildRecentCards();
+        }
+
         QuickConnectButton.IsEnabled = !isBusy;
         QuickConnectUrlBox.IsEnabled = !isBusy;
         QuickConnectUsernameBox.IsEnabled = !isBusy;
@@ -243,6 +217,33 @@ public sealed partial class WelcomeView : UserControl
         RebuildFavouriteCards();
     }
 
+    /// <summary>Updates the ping of one saved server in place, keeping focus and open menus.</summary>
+    public void UpdateServerPing(string bookmarkId, long? latencyMs, bool pingFailed)
+    {
+        int index = _favourites.FindIndex(i => string.Equals(i.Bookmark.Id, bookmarkId, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            return;
+        }
+
+        WelcomeServerItem item = _favourites[index] with { LatencyMs = latencyMs, PingFailed = pingFailed };
+        _favourites[index] = item;
+        if (_pingVisuals.TryGetValue(bookmarkId, out List<Action<WelcomeServerItem>>? visuals))
+        {
+            visuals.ForEach(apply => apply(item));
+        }
+    }
+
+    /// <summary>Shows the microphone setup as recommended until the user has calibrated it once.</summary>
+    public void SetMicrophoneCalibrated(bool calibrated)
+    {
+        Visibility recommended = calibrated ? Visibility.Collapsed : Visibility.Visible;
+        AudioSetupDot.Visibility = recommended;
+        VadRecommendedPill.Visibility = recommended;
+        VadOnboardingTitle.Text = calibrated ? "Show VAD Tutorial Again" : "Set Up Microphone";
+        AutomationProperties.SetName(VadOnboardingButton, VadOnboardingTitle.Text);
+    }
+
     /// <summary>Replaces the recent connections list from plain <see cref="ServerBookmark"/> models.</summary>
     public void SetRecentServers(IEnumerable<ServerBookmark> bookmarks)
     {
@@ -266,11 +267,21 @@ public sealed partial class WelcomeView : UserControl
 
     private void ApplyResponsiveLayout(double availableWidth)
     {
-        bool wide = availableWidth >= 660;
-        NavigationColumn.Width = new GridLength(wide ? Math.Clamp(availableWidth * 0.23, 210, 240) : 0);
+        bool roomForSidebar = availableWidth >= 660;
+        bool wide = roomForSidebar && !_sidebarHidden;
+        NavigationColumn.Width = new GridLength(wide ? Math.Clamp(availableWidth * 0.24, 220, 260) : 0);
         NavigationPane.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
         CompactNavigation.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
-        DetailPanel.Padding = wide ? new Thickness(28, 24, 28, 24) : new Thickness(12);
+        ShowSidebarButton.Visibility = roomForSidebar && _sidebarHidden ? Visibility.Visible : Visibility.Collapsed;
+        DetailToolbar.Height = roomForSidebar ? 52 : double.NaN;
+        DetailPanel.Padding = roomForSidebar ? new Thickness(28, 8, 28, 24) : new Thickness(12, 0, 12, 12);
+    }
+
+    private void OnToggleSidebarClicked(object sender, RoutedEventArgs e)
+    {
+        _sidebarHidden = !_sidebarHidden;
+        ApplyResponsiveLayout(ActualWidth);
+        (_sidebarHidden ? ShowSidebarButton : HideSidebarButton).Focus(FocusState.Programmatic);
     }
 
     private void Navigate(object sender, RoutedEventArgs args)
@@ -308,16 +319,35 @@ public sealed partial class WelcomeView : UserControl
         Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
         for (int i = 0; i < buttons.Length; i++)
         {
-            buttons[i].Background = i == index ? new SolidColorBrush(Color.FromArgb(52, 10, 132, 255)) : TransparentBrush;
             buttons[i].FontWeight = i == index ? FontWeights.SemiBold : FontWeights.Normal;
         }
 
-        AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ApplyNavigationSelection();
+
+        FavouriteActions.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
-        RecentHeading.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         RebuildRecentCards();
         DetailScroll.ChangeView(null, 0, null, true);
+    }
+
+    /// <summary>The selected section is a neutral grey row that keeps its blue icon, like the macOS sidebar.</summary>
+    private void ApplyNavigationSelection()
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            bool selected = i == CompactNavigation.SelectedIndex;
+            buttons[i].Background = selected ? (isLight ? LightSelectedNavBg : DarkSelectedNavBg) : TransparentBrush;
+            foreach (UIElement child in ((Grid)buttons[i].Content).Children)
+            {
+                if (child is IconElement icon)
+                {
+                    icon.Foreground = isLight ? BlueLight : BlueDark;
+                }
+            }
+        }
     }
 
     private void OnActualThemeChanged(FrameworkElement sender, object args)
@@ -331,6 +361,10 @@ public sealed partial class WelcomeView : UserControl
     {
         bool isLight = ActualTheme == ElementTheme.Light;
 
+        NavigationPane.Background = isLight ? LightSidebarBg : DarkSidebarBg;
+        DetailArea.Background = isLight ? LightDetailBg : DarkDetailBg;
+        ApplyNavigationSelection();
+
         QuickConnectCard.Background = isLight ? LightGlassBg : DarkGlassBg;
         QuickConnectCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
         QuickConnectButton.Background = isLight ? BlueLight : BlueDark;
@@ -340,8 +374,19 @@ public sealed partial class WelcomeView : UserControl
         PreferencesButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
         PreferencesButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
 
-        AddFavouriteButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        AddFavouriteButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        RecentPanel.Background = isLight ? LightGlassBg : DarkGlassBg;
+        RecentPanel.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        FavouriteActions.Background = isLight ? LightCardBg : DarkSubtleBg;
+        FavouriteActions.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        foreach (Button toggle in new[] { HideSidebarButton, ShowSidebarButton })
+        {
+            toggle.Background = isLight ? LightSubtleBg : DarkSubtleBg;
+            toggle.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        }
+
+        VadRecommendedText.Foreground = new SolidColorBrush(isLight
+            ? Color.FromArgb(0xFF, 0x4B, 0x49, 0xC8)
+            : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
         FavouritesEmptyCard.Background = isLight ? LightSubtleBg : DarkSubtleBg;
         FavouritesEmptyCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
     }
@@ -349,9 +394,12 @@ public sealed partial class WelcomeView : UserControl
     private void RebuildFavouriteCards()
     {
         FavouritesListPanel.Children.Clear();
+        _pingVisuals.Clear();
+        RefreshPingButton.IsEnabled = _favourites.Count > 0;
         bool hasItems = _favourites.Count > 0;
         FavouritesEmptyCard.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
         FavouritesCount.Text = _favourites.Count.ToString(CultureInfo.InvariantCulture);
+        FavouritesCountPill.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         SavedGroup.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         SavedServers.Children.Clear();
         foreach (WelcomeServerItem item in _favourites)
@@ -365,7 +413,7 @@ public sealed partial class WelcomeView : UserControl
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(10, 6, 10, 6),
                 ContextFlyout = BuildCardContextFlyout(bookmark, false),
-                Content = new TextBlock { Text = bookmark.Name, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis },
+                Content = BuildSavedServerRow(item),
             };
             button.Click += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
             ToolTipService.SetToolTip(button, bookmark.BaseUrl);
@@ -381,6 +429,7 @@ public sealed partial class WelcomeView : UserControl
         RecentsEmptyText.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
 
         RecentCount.Text = _recents.Count.ToString(CultureInfo.InvariantCulture);
+        RecentCountPill.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         bool quick = CompactNavigation.SelectedIndex == 1;
         RecentPanel.Visibility = CompactNavigation.SelectedIndex == 2 || (quick && hasItems)
             ? Visibility.Visible : Visibility.Collapsed;
@@ -390,249 +439,180 @@ public sealed partial class WelcomeView : UserControl
         }
     }
 
-    private Border BuildServerCard(WelcomeServerItem item, bool isRecent)
+    private FrameworkElement BuildServerCard(WelcomeServerItem item, bool isRecent)
     {
         bool isLight = ActualTheme == ElementTheme.Light;
         ServerBookmark bookmark = item.Bookmark;
+        string title = !string.IsNullOrWhiteSpace(bookmark.Name) ? bookmark.Name : "Unknown Server";
 
-        var card = new Border
+        var row = new Grid { ColumnSpacing = isRecent ? 12 : 14 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var statusDot = new Ellipse { Width = 10, Height = 10 };
+        FrameworkElement leading = isRecent
+            ? new FontIcon
+            {
+                Glyph = "\uE81C",
+                FontSize = 16,
+                Width = 24,
+                Foreground = isLight ? BlueLight : BlueDark,
+            }
+            : statusDot;
+        leading.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(leading);
+
+        var info = new StackPanel { Spacing = isRecent ? 2 : 3, VerticalAlignment = VerticalAlignment.Center };
+        info.Children.Add(new TextBlock
         {
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(16, 10, 14, 10),
-            Background = isLight ? LightGlassBg : DarkClearGlassBg,
-            BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder,
-            BorderThickness = new Thickness(1),
-        };
-
-        var rootGrid = new Grid { ColumnSpacing = 10 };
-        rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        // Left: Server name, URL, username
-        var infoStack = new StackPanel
-        {
-            Spacing = 3,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-        string titleText = !string.IsNullOrWhiteSpace(bookmark.Name)
-            ? bookmark.Name
-            : "Unknown Server";
-
-        infoStack.Children.Add(new TextBlock
-        {
-            Text = titleText,
-            FontSize = 14,
+            Text = title,
+            FontSize = isRecent ? 13 : 14,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
-
-        infoStack.Children.Add(new TextBlock
+        info.Children.Add(new TextBlock
         {
-            Text = bookmark.BaseUrl,
+            Text = $"{bookmark.DisplayName} (@{bookmark.Identity}) · {bookmark.BaseUrl}",
             FontSize = 12,
             Opacity = 0.72,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
-
-        string displayUser = !string.IsNullOrWhiteSpace(bookmark.DisplayName)
-            ? bookmark.DisplayName
-            : bookmark.Identity;
-
-        if (!string.IsNullOrWhiteSpace(displayUser))
-        {
-            var userRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 4,
-            };
-            userRow.Children.Add(new FontIcon
-            {
-                Glyph = "\uE77B",
-                FontSize = 11,
-                Opacity = 0.65,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            userRow.Children.Add(new TextBlock
-            {
-                Text = displayUser,
-                FontSize = 11,
-                Opacity = 0.65,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            infoStack.Children.Add(userRow);
-        }
-
-        Grid.SetColumn(infoStack, 0);
-        rootGrid.Children.Add(infoStack);
-
-        // Middle: Latency pill badge + optional user count
-        var metricsStack = new StackPanel
-        {
-            Spacing = 4,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-        metricsStack.Children.Add(BuildLatencyPill(item.LatencyMs, isLight));
-
-        if (item.UserCount is int userCount)
-        {
-            int maxUsers = item.MaxUsers ?? 0;
-            string userText = WorkspaceFormatting.FormatUserCountPill(userCount, maxUsers);
-            if (!string.IsNullOrEmpty(userText))
-            {
-                bool isFull = WorkspaceFormatting.IsChannelFull(userCount, maxUsers);
-                var usersRow = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 4,
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                };
-                usersRow.Children.Add(new TextBlock
-                {
-                    Text = userText,
-                    FontSize = 11,
-                    FontFamily = MonoFontFamily,
-                    Foreground = isFull ? (isLight ? RedLight : RedDark) : SystemGray,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                usersRow.Children.Add(new FontIcon
-                {
-                    Glyph = "\uE716",
-                    FontSize = 10,
-                    Foreground = SystemGray,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                metricsStack.Children.Add(usersRow);
-            }
-        }
-
-        Grid.SetColumn(metricsStack, 1);
-        rootGrid.Children.Add(metricsStack);
-
-        // Right: Connect / Edit / Delete action buttons
-        var actionsRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 4,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-        var connectBtn = CreateCardIconButton(
-            glyph: "\uE768",
-            tooltip: "Connect",
-            foreground: isLight ? IndigoLight : IndigoDark);
-        connectBtn.Click += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
-        actionsRow.Children.Add(connectBtn);
+        Grid.SetColumn(info, 1);
+        row.Children.Add(info);
 
         if (!isRecent)
         {
-            var editBtn = CreateCardIconButton(
-                glyph: "\uE70F",
-                tooltip: "Edit",
-                foreground: SystemGray);
-            editBtn.Click += (_, _) => EditFavouriteRequested?.Invoke(this, bookmark);
-            actionsRow.Children.Add(editBtn);
+            var latency = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(latency, 2);
+            row.Children.Add(latency);
+            var probing = new ProgressRing { Width = 16, Height = 16, MinWidth = 16, MinHeight = 16 };
+            Grid.SetColumn(probing, 2);
+            row.Children.Add(probing);
+            BindPing(item, statusDot, latency, probing);
         }
 
-        var deleteBtn = CreateCardIconButton(
-            glyph: "\uE74D",
-            tooltip: isRecent ? "Remove" : "Delete",
-            foreground: isLight ? RedLight : RedDark);
-        deleteBtn.Click += (_, _) =>
+        var chevron = new FontIcon
         {
-            if (isRecent)
-            {
-                DeleteRecentRequested?.Invoke(this, bookmark);
-            }
-            else
-            {
-                DeleteFavouriteRequested?.Invoke(this, bookmark);
-            }
-        };
-        actionsRow.Children.Add(deleteBtn);
-
-        Grid.SetColumn(actionsRow, 2);
-        rootGrid.Children.Add(actionsRow);
-
-        card.Child = rootGrid;
-        card.ContextFlyout = BuildCardContextFlyout(bookmark, isRecent);
-        card.DoubleTapped += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
-
-        return card;
-    }
-
-    private static Border BuildLatencyPill(long? latencyMs, bool isLight)
-    {
-        LatencyTier tier = WorkspaceFormatting.GetLatencyTier(latencyMs);
-        string label = WorkspaceFormatting.FormatLatencyLabel(latencyMs);
-
-        (SolidColorBrush fg, SolidColorBrush bg) = tier switch
-        {
-            LatencyTier.Good => (isLight ? GreenLight : GreenDark, GreenPillBg),
-            LatencyTier.Fair => (isLight ? YellowLight : YellowDark, YellowPillBg),
-            LatencyTier.Poor => (isLight ? RedLight : RedDark, RedPillBg),
-            _ => (SystemGray, GrayPillBg),
-        };
-
-        var pill = new Border
-        {
-            CornerRadius = new CornerRadius(999),
-            Padding = new Thickness(8, 3, 8, 3),
-            Background = bg,
-            HorizontalAlignment = HorizontalAlignment.Right,
-        };
-
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 4,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        row.Children.Add(new TextBlock
-        {
-            Text = label,
-            FontSize = 11,
-            FontWeight = FontWeights.Bold,
-            FontFamily = MonoFontFamily,
-            Foreground = fg,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        row.Children.Add(new FontIcon
-        {
-            Glyph = "\uE968",
+            Glyph = "\uE76C",
             FontSize = 10,
-            Foreground = fg,
+            Opacity = 0.45,
             VerticalAlignment = VerticalAlignment.Center,
-        });
-
-        pill.Child = row;
-        return pill;
-    }
-
-    private static Button CreateCardIconButton(string glyph, string tooltip, Brush foreground)
-    {
-        var button = new Button
-        {
-            Width = 30,
-            Height = 30,
-            Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(10),
-            Background = TransparentBrush,
-            BorderThickness = new Thickness(0),
-            Content = new FontIcon
-            {
-                Glyph = glyph,
-                FontSize = 13,
-                Foreground = foreground,
-            },
         };
-        ToolTipService.SetToolTip(button, tooltip);
-        return button;
+        Grid.SetColumn(chevron, 3);
+        row.Children.Add(chevron);
+
+        var card = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(isRecent ? 12 : 15),
+            Padding = isRecent ? new Thickness(12, 8, 12, 8) : new Thickness(16, 12, 16, 12),
+            Background = isRecent
+                ? (isLight ? LightRowBg : DarkSubtleBg)
+                : TransparentBrush,
+            BorderThickness = new Thickness(0),
+            ContextFlyout = BuildCardContextFlyout(bookmark, isRecent),
+            IsEnabled = !_isBusy,
+            Content = row,
+        };
+        AutomationProperties.SetName(card, $"Connect to {title}");
+        card.Click += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
+        if (isRecent)
+        {
+            return card;
+        }
+
+        // The rounded border carries the surface and shadow; the button inside keeps its hover states.
+        var surface = new Border
+        {
+            CornerRadius = new CornerRadius(16),
+            Background = isLight ? LightCardBg : DarkCardBg,
+            BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder,
+            BorderThickness = new Thickness(1),
+            Child = card,
+        };
+        if (isLight)
+        {
+            surface.Shadow = new ThemeShadow();
+            surface.Translation = new System.Numerics.Vector3(0, 0, 12);
+        }
+
+        return surface;
     }
+
+    private Grid BuildSavedServerRow(WelcomeServerItem item)
+    {
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var statusDot = new Ellipse { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(statusDot);
+        var name = new TextBlock
+        {
+            Text = item.Bookmark.Name,
+            FontSize = 13,
+            FontWeight = FontWeights.Medium,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var latency = new TextBlock
+        {
+            FontSize = 11,
+            Opacity = 0.65,
+        };
+        var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(name);
+        text.Children.Add(latency);
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
+        BindPing(item, statusDot, latency, probing: null);
+        return row;
+    }
+
+    /// <summary>Shows the item's ping now and registers the visuals for <see cref="UpdateServerPing"/>.</summary>
+    private void BindPing(WelcomeServerItem item, Ellipse dot, TextBlock label, ProgressRing? probing)
+    {
+        void Apply(WelcomeServerItem current)
+        {
+            SolidColorBrush brush = GetPingBrush(current, ActualTheme == ElementTheme.Light);
+            dot.Fill = brush;
+            bool pending = current.LatencyMs is null && !current.PingFailed;
+            dot.Opacity = pending ? 0.45 : 1.0;
+            label.Text = WorkspaceFormatting.FormatPingLabel(current.LatencyMs, current.PingFailed);
+            label.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
+            if (probing is not null)
+            {
+                // Only the detail card tints its label and shows the spinner, as on macOS.
+                label.Foreground = brush;
+                probing.IsActive = pending;
+                probing.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        Apply(item);
+        if (!_pingVisuals.TryGetValue(item.Bookmark.Id, out List<Action<WelcomeServerItem>>? visuals))
+        {
+            _pingVisuals[item.Bookmark.Id] = visuals = [];
+        }
+
+        visuals.Add(Apply);
+    }
+
+    private static SolidColorBrush GetPingBrush(WelcomeServerItem item, bool isLight) =>
+        WorkspaceFormatting.GetLatencyTier(item.LatencyMs) switch
+        {
+            _ when item.PingFailed => isLight ? RedLight : RedDark,
+            LatencyTier.Good => isLight ? GreenLight : GreenDark,
+            LatencyTier.Fair => isLight ? YellowLight : YellowDark,
+            LatencyTier.Poor => isLight ? RedLight : RedDark,
+            _ => SystemGray,
+        };
 
     private MenuFlyout BuildCardContextFlyout(ServerBookmark bookmark, bool isRecent)
     {
@@ -650,7 +630,7 @@ public sealed partial class WelcomeView : UserControl
         {
             var editItem = new MenuFlyoutItem
             {
-                Text = "Edit",
+                Text = "Edit…",
                 Icon = new FontIcon { Glyph = "\uE70F" },
             };
             editItem.Click += (_, _) => EditFavouriteRequested?.Invoke(this, bookmark);
@@ -661,7 +641,7 @@ public sealed partial class WelcomeView : UserControl
 
         var deleteItem = new MenuFlyoutItem
         {
-            Text = isRecent ? "Remove from Recents" : "Delete",
+            Text = "Delete",
             Icon = new FontIcon { Glyph = "\uE74D" },
         };
         deleteItem.Click += (_, _) =>
@@ -680,21 +660,14 @@ public sealed partial class WelcomeView : UserControl
         return flyout;
     }
 
-    private void OnLogoImageOpened(object sender, RoutedEventArgs e)
-    {
-        LogoImage.Visibility = Visibility.Visible;
-        LogoFallbackBadge.Visibility = Visibility.Collapsed;
-    }
-
-    private void OnLogoImageFailed(object sender, ExceptionRoutedEventArgs e)
-    {
-        LogoImage.Visibility = Visibility.Collapsed;
-        LogoFallbackBadge.Visibility = Visibility.Visible;
-    }
-
     private void OnAddFavouriteClicked(object sender, RoutedEventArgs e)
     {
         AddFavouriteRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnRefreshPingClicked(object sender, RoutedEventArgs e)
+    {
+        RefreshPingRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnQuickConnectClicked(object sender, RoutedEventArgs e)
