@@ -1473,3 +1473,182 @@ export function isBlankAreaDomTarget(target: EventTarget | null): boolean {
   }
   return target.closest(BLANK_AREA_INTERACTIVE_SELECTOR) === null;
 }
+
+// ---------------------------------------------------------------------------
+// Message bubble copy action & selection scoping (#866 / Apple #863 parity)
+// ---------------------------------------------------------------------------
+
+export type MessageCopyActionKind = "copy_message" | "copy_selected_text" | "none";
+
+export interface MessageCopyLabels {
+  copyMenuItem: string;
+  copySelectedMenuItem: string;
+}
+
+export function getMessageCopyLabels(locale: string = "en"): MessageCopyLabels {
+  const tag = (locale ?? "").trim().toLowerCase();
+  const isZh = tag === "zh" || tag.startsWith("zh-") || tag.startsWith("zh_");
+  if (isZh) {
+    return {
+      copyMenuItem: "复制",
+      copySelectedMenuItem: "复制所选文本",
+    };
+  }
+  return {
+    copyMenuItem: "Copy",
+    copySelectedMenuItem: "Copy Selected Text",
+  };
+}
+
+export interface BubbleNodeLike {
+  contains(node: unknown): boolean;
+}
+
+export interface BubbleRangeLike {
+  startContainer?: unknown;
+  endContainer?: unknown;
+  intersectsNode?(node: unknown): boolean;
+}
+
+export interface BubbleSelectionLike {
+  isCollapsed: boolean;
+  anchorNode: unknown;
+  focusNode: unknown;
+  rangeCount?: number;
+  getRangeAt?(index: number): BubbleRangeLike;
+  toString(): string;
+}
+
+/**
+ * Extracts selected text strictly scoped within `bubbleEl` without altering
+ * or clearing the DOM selection. Rejects collapsed, empty, out-of-bubble,
+ * and cross-bubble selections so unrelated text never leaks into
+ * "Copy Selected Text".
+ */
+export function extractBubbleSelectedText(
+  selection: BubbleSelectionLike | null | undefined,
+  bubbleEl: BubbleNodeLike | null | undefined,
+): string {
+  if (!selection || !bubbleEl || selection.isCollapsed) return "";
+  const text = selection.toString();
+  if (text.length === 0) return "";
+
+  if (selection.anchorNode != null && !bubbleEl.contains(selection.anchorNode)) {
+    return "";
+  }
+  if (selection.focusNode != null && !bubbleEl.contains(selection.focusNode)) {
+    return "";
+  }
+
+  const hasAnchorAndFocus =
+    selection.anchorNode != null && selection.focusNode != null;
+
+  if (typeof selection.rangeCount === "number" && selection.rangeCount <= 0) {
+    return "";
+  }
+
+  let hasVerifiedRangeEndpoints = false;
+  if (
+    typeof selection.rangeCount === "number" &&
+    selection.rangeCount > 0 &&
+    typeof selection.getRangeAt === "function"
+  ) {
+    hasVerifiedRangeEndpoints = true;
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      let range: BubbleRangeLike | null | undefined;
+      try {
+        range = selection.getRangeAt(i);
+      } catch {
+        return "";
+      }
+      if (!range) return "";
+      if (typeof range.intersectsNode === "function") {
+        let intersects = false;
+        try {
+          intersects = range.intersectsNode(bubbleEl);
+        } catch {
+          return "";
+        }
+        if (!intersects) return "";
+      }
+      if (range.startContainer != null && !bubbleEl.contains(range.startContainer)) {
+        return "";
+      }
+      if (range.endContainer != null && !bubbleEl.contains(range.endContainer)) {
+        return "";
+      }
+      if (range.startContainer == null || range.endContainer == null) {
+        hasVerifiedRangeEndpoints = false;
+      }
+    }
+  }
+
+  if (!hasAnchorAndFocus && !hasVerifiedRangeEndpoints) {
+    return "";
+  }
+  return text;
+}
+
+/**
+ * Resolves the effective in-bubble selection when executing the context-menu
+ * copy action: prefers the live in-bubble selection if present, refuses to
+ * fall back to a stale snapshot when a non-collapsed foreign/cross-bubble
+ * selection exists, and falls back to the open-time snapshot only when the
+ * selection collapsed during button activation.
+ */
+export function resolveEffectiveBubbleSelectedText(
+  selection: BubbleSelectionLike | null | undefined,
+  bubbleEl: BubbleNodeLike | null | undefined,
+  snapshotSelectedText: string,
+): string {
+  const liveSelectedText = bubbleEl
+    ? extractBubbleSelectedText(selection, bubbleEl)
+    : "";
+  if (liveSelectedText.length > 0) {
+    return liveSelectedText;
+  }
+  const hasActiveForeignSelection = Boolean(
+    selection &&
+      !selection.isCollapsed &&
+      (typeof selection.rangeCount !== "number" || selection.rangeCount > 0),
+  );
+  if (hasActiveForeignSelection) {
+    return "";
+  }
+  return snapshotSelectedText;
+}
+
+export interface ResolveMessageCopyActionInput {
+  body: string;
+  deletedAt?: string | null;
+  selectedText?: string | null;
+  locale?: string;
+}
+
+export interface MessageCopyAction {
+  kind: MessageCopyActionKind;
+  label: string;
+  text: string;
+}
+
+export function resolveMessageCopyAction(
+  input: ResolveMessageCopyActionInput,
+): MessageCopyAction {
+  if (input.deletedAt || input.body.length === 0) {
+    return { kind: "none", label: "", text: "" };
+  }
+  const labels = getMessageCopyLabels(input.locale);
+  const selected = input.selectedText ?? "";
+  if (selected.length > 0) {
+    return {
+      kind: "copy_selected_text",
+      label: labels.copySelectedMenuItem,
+      text: selected,
+    };
+  }
+  return {
+    kind: "copy_message",
+    label: labels.copyMenuItem,
+    text: input.body,
+  };
+}
