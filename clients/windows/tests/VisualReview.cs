@@ -389,6 +389,8 @@ public sealed partial class MainWindow
                 var avatars = new List<double>();
                 CollectAvatarSizes((DependencyObject)pane.FindName("MessagesListPanel"), avatars);
                 File.AppendAllText(report, $"  longest UI pause {worst} ms, avatar size {(avatars.Count == 0 ? 0 : avatars.Min()):0.##}-{(avatars.Count == 0 ? 0 : avatars.Max()):0.##}\n");
+                if (avatars.Count == 0 || avatars.Max() > 24.5 || worst > 3000)
+                    throw new InvalidOperationException($"First channel entry: {step}: pause {worst} ms, {avatars.Count} avatars");
             }
 
             await Step("preview", () => { pane.SetConnected(false); pane.SetMessages(history, "guest"); });
