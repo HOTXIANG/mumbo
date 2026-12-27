@@ -103,9 +103,6 @@ data class NeoMumblePalette(
     val vadRed: Color,
     val vadYellow: Color,
     val vadGreen: Color,
-    val logoGlowPrimary: Color,
-    val logoGlowInner: Color,
-    val logoOuterShadow: Color,
     val pttStandby: Color,
     val pttActive: Color,
 )
@@ -137,7 +134,6 @@ object NeoMumbleTokens {
     const val SPLIT_ACTIVATE_WIDTH_DP = 626
 
     // Fixed radii & sizes (`design-tokens.md` §§1, 3, 4)
-    val WelcomeCardCornerRadius: Dp = 27.dp
     val ToastCornerRadius: Dp = 24.dp
     val VadSplashCornerRadius: Dp = 32.dp
     val VadMeterHeight: Dp = 24.dp
@@ -172,9 +168,9 @@ object NeoMumbleTokens {
     val ChatPendingTileMaxWidth: Dp = 84.dp
     val ChatPendingTileMaxHeight: Dp = 58.dp
     val ChatPendingTileCornerRadius: Dp = 12.dp
-    val ChatComposerControlSize: Dp = 34.dp
+    val ChatComposerControlSize: Dp = 36.dp
     val ChatComposerEmbeddedSendButtonSize: Dp = 28.dp
-    val ChatComposerFieldCornerRadius: Dp = 20.dp
+    val ChatComposerFieldCornerRadius: Dp = 18.dp
     val ChatOppositeBubbleMinSpacer: Dp = 48.dp
 
     // iMessage grouped bubbles, motion & Photo Stack metrics (`docs/ui-reference/imessage-chat/README.md`)
@@ -192,6 +188,10 @@ object NeoMumbleTokens {
     val IMessageTypingMiniAvatarRingWidth: Dp = 1.5.dp
     const val IMessageTypingMaxVisibleAvatars: Int = 3
     val IMessageScrollToBottomSize: Dp = 36.dp
+    val IMessageScrollToBottomGap: Dp = 12.dp
+
+    /** White digits on this red reach `5.38:1` in both themes. */
+    val ScrollToBottomBadgeRed: Color = Color(0xFFD70015)
     const val IMessageStackMaxLayers: Int = 4
     val IMessageStackCornerRadius: Dp = 18.dp
     val IMessageStackCardMaxWidth: Dp = 248.dp
@@ -322,9 +322,6 @@ object NeoMumbleTokens {
         vadRed = Color(0xFFFF453A),
         vadYellow = Color(0xFFFFD60A),
         vadGreen = Color(0xFF30D158),
-        logoGlowPrimary = Color.White.copy(alpha = 0.18f),
-        logoGlowInner = Color.White.copy(alpha = 0.30f),
-        logoOuterShadow = Color.Black.copy(alpha = 0.22f),
         pttStandby = Color(0xFF0A84FF),
         pttActive = Color(0xFFFF453A),
     )
@@ -396,9 +393,6 @@ object NeoMumbleTokens {
         vadRed = Color(0xFFFF3B30),
         vadYellow = Color(0xFFFFCC00),
         vadGreen = Color(0xFF34C759),
-        logoGlowPrimary = Color(0xFF8C80FF).copy(alpha = 0.16f),
-        logoGlowInner = Color(0xFF8C80FF).copy(alpha = 0.30f),
-        logoOuterShadow = Color.Black.copy(alpha = 0.18f),
         pttStandby = Color(0xFF007AFF),
         pttActive = Color(0xFFFF3B30),
     )

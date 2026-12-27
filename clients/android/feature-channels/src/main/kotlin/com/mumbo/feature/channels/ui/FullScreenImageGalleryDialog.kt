@@ -61,10 +61,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -92,7 +96,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 private data class DecodedGalleryImage(
@@ -121,7 +124,7 @@ fun FullScreenImageGalleryDialog(
     loadAttachmentBytes: suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray,
     onDismiss: () -> Unit,
     onCleanup: () -> Unit = {},
-    originBounds: Rect? = null,
+    origin: GalleryOrigin? = null,
     reducedMotion: Boolean = false,
     readyOriginalFilesById: Map<String, File> = emptyMap(),
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
@@ -296,6 +299,8 @@ fun FullScreenImageGalleryDialog(
     val closeGallery: () -> Unit = {
         if (!isClosing) {
             isClosing = true
+            scale = 1f
+            panOffset = Offset.Zero
             coroutineScope.launch {
                 try {
                     if (reducedMotion) {
@@ -399,11 +404,21 @@ fun FullScreenImageGalleryDialog(
             }
         }
     }
-    val validOrigin = originBounds?.takeIf {
-        !it.isEmpty &&
-            it.width > 0f && it.height > 0f &&
-            it.left.isFinite() && it.top.isFinite() &&
-            it.width.isFinite() && it.height.isFinite()
+    var stageBounds by remember { mutableStateOf<Rect?>(null) }
+
+    // Prefer the decoded image, then server metadata, then the thumbnail; zero means unknown.
+    val sourceSizeOf: (String) -> Size = { id ->
+        val decoded = loadedImages[id]
+        val meta = metadataById[id]
+        val thumb = thumbnailImages[id]
+        when {
+            decoded != null && decoded.width > 0 && decoded.height > 0 ->
+                Size(decoded.width.toFloat(), decoded.height.toFloat())
+            meta != null && meta.width > 0 && meta.height > 0 ->
+                Size(meta.width.toFloat(), meta.height.toFloat())
+            thumb != null -> Size(thumb.width.toFloat(), thumb.height.toFloat())
+            else -> Size.Zero
+        }
     }
 
     Dialog(
@@ -483,7 +498,14 @@ fun FullScreenImageGalleryDialog(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .offset { IntOffset(0, animatedDismissY.roundToInt()) },
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) stageBounds = coords.boundsOnScreen()
+                        }
+                        .offset {
+                            // Fold the drag back in while closing so the image lands on its thumbnail.
+                            val dragShare = if (isClosing) safeProgress else 1f
+                            IntOffset(0, (animatedDismissY * dragShare).roundToInt())
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     val stageMaxWidth = maxWidth
@@ -491,42 +513,57 @@ fun FullScreenImageGalleryDialog(
                     val maxWidthPx = with(density) { stageMaxWidth.toPx() }.coerceAtLeast(1f)
                     val maxHeightPx = with(density) { stageMaxHeight.toPx() }.coerceAtLeast(1f)
 
-                    // Shared-transition scale & translation from origin thumbnail bounds.
-                    val stageTransitionScale: Float
-                    val stageTransitionTx: Float
-                    val stageTransitionTy: Float
-                    val stageTransitionAlpha: Float
-                    if (reducedMotion || validOrigin == null) {
-                        stageTransitionScale = 1f
-                        stageTransitionTx = 0f
-                        stageTransitionTy = 0f
-                        stageTransitionAlpha = safeProgress
-                    } else {
-                        val originScale = min(
-                            validOrigin.width / maxWidthPx,
-                            validOrigin.height / maxHeightPx,
-                        ).coerceIn(0.15f, 1f)
-                        val stageCenterX = maxWidthPx / 2f
-                        val stageCenterY = maxHeightPx / 2f
-                        val deltaX = validOrigin.center.x - stageCenterX
-                        val deltaY = validOrigin.center.y - stageCenterY
-                        stageTransitionScale = originScale + (1f - originScale) * safeProgress
-                        stageTransitionTx = deltaX * (1f - safeProgress)
-                        stageTransitionTy = deltaY * (1f - safeProgress)
-                        stageTransitionAlpha = safeProgress.coerceIn(0.15f, 1f)
+                    val fitSizeOf: (String) -> Pair<Float, Float> = { id ->
+                        val source = sourceSizeOf(id)
+                        IMessageChatPresentation.computeQuickLookFitBounds(
+                            sourceWidthPx = source.width,
+                            sourceHeightPx = source.height,
+                            viewportWidthDp = stageMaxWidth.value,
+                            viewportHeightDp = stageMaxHeight.value,
+                            density = density.density,
+                            maxFraction = IMessageChatPresentation.QUICK_LOOK_MAX_SCREEN_FRACTION,
+                        )
                     }
+
+                    // Zoom from and back to the thumbnail; fade when it can't be matched.
+                    val zoom = if (reducedMotion || currentId == null || sourceSizeOf(currentId).isEmpty()) {
+                        null
+                    } else {
+                        val (imageWidth, imageHeight) = fitSizeOf(currentId)
+                        GalleryZoomPolicy.resolve(
+                            origin = origin.takeIf { currentId == initialAttachmentId },
+                            stage = stageBounds,
+                            imageWidth = imageWidth * density.density,
+                            imageHeight = imageHeight * density.density,
+                            progress = safeProgress,
+                        )
+                    }
+                    // A matched image covers its own thumbnail, so it only needs a short blend.
+                    val stageAlpha = if (zoom != null) (safeProgress * 5f).coerceAtMost(1f) else safeProgress
 
                     HorizontalPager(
                         state = pagerState,
                         userScrollEnabled = scale <= 1.05f && !isClosing,
                         modifier = Modifier
                             .fillMaxSize()
+                            .drawWithContent {
+                                val clip = zoom?.clip
+                                if (clip == null) {
+                                    drawContent()
+                                } else {
+                                    clipRect(clip.left, clip.top, clip.right, clip.bottom) {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                }
+                            }
                             .graphicsLayer {
-                                scaleX = stageTransitionScale
-                                scaleY = stageTransitionScale
-                                translationX = stageTransitionTx
-                                translationY = stageTransitionTy
-                                alpha = stageTransitionAlpha
+                                if (zoom != null) {
+                                    scaleX = zoom.scale
+                                    scaleY = zoom.scale
+                                    translationX = zoom.translation.x
+                                    translationY = zoom.translation.y
+                                }
+                                alpha = stageAlpha
                             },
                     ) { page ->
                         val id = attachmentIds.getOrNull(page) ?: return@HorizontalPager
@@ -537,7 +574,6 @@ fun FullScreenImageGalleryDialog(
                             originalStatesById[id] is OriginalDownloadState.Expired
                         val retryCount = retryTokens[id] ?: 0
                         val isCurrentPage = page == pagerState.currentPage
-                        val pageMeta = metadataById[id]
 
                         LaunchedEffect(id, retryCount) {
                             if (id == initialAttachmentId && retryCount == 0) return@LaunchedEffect
@@ -596,26 +632,7 @@ fun FullScreenImageGalleryDialog(
                             }
                         }
 
-                        val sourceW = when {
-                            decoded != null && decoded.width > 0 -> decoded.width.toFloat()
-                            pageMeta != null && pageMeta.width > 0 -> pageMeta.width.toFloat()
-                            thumbPreview != null && thumbPreview.width > 0 -> thumbPreview.width.toFloat()
-                            else -> 0f
-                        }
-                        val sourceH = when {
-                            decoded != null && decoded.height > 0 -> decoded.height.toFloat()
-                            pageMeta != null && pageMeta.height > 0 -> pageMeta.height.toFloat()
-                            thumbPreview != null && thumbPreview.height > 0 -> thumbPreview.height.toFloat()
-                            else -> 0f
-                        }
-                        val (fitW, fitH) = IMessageChatPresentation.computeQuickLookFitBounds(
-                            sourceWidthPx = sourceW,
-                            sourceHeightPx = sourceH,
-                            viewportWidthDp = stageMaxWidth.value,
-                            viewportHeightDp = stageMaxHeight.value,
-                            density = density.density,
-                            maxFraction = IMessageChatPresentation.QUICK_LOOK_MAX_SCREEN_FRACTION,
-                        )
+                        val (fitW, fitH) = fitSizeOf(id)
 
                         Box(
                             modifier = Modifier

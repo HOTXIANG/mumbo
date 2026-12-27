@@ -61,6 +61,20 @@ data class JoinTimingDiagnostics(
 }
 
 /**
+ * Channel switch progress milestones (`docs/ui-reference/apple-native-parity/README.md`).
+ * The timed [CONNECT_MILESTONES] stop short of completion so the bar never claims a finished join.
+ */
+object ChannelSwitchProgress {
+    const val TOKEN_RECEIVED: Float = 0.28f
+    const val TRANSPORT_READY: Float = 0.40f
+    const val CONNECT_STARTED: Float = 0.50f
+    const val MEDIA_CONNECTED: Float = 0.96f
+    const val CONNECT_TICK_MS: Long = 110L
+    val CONNECT_MILESTONES: List<Float> =
+        listOf(0.57f, 0.64f, 0.70f, 0.76f, 0.81f, 0.85f, 0.88f, 0.90f, 0.92f, 0.93f)
+}
+
+/**
  * Monotonic-generation-guarded channel switch status model.
  * Secrets (JWTs, bearer tokens, E2EE keys, query strings) are strictly redacted in
  * [sanitizeErrorMessage] and [toString].
@@ -87,6 +101,24 @@ data class ChannelSwitchStatus(
 
     val clampedProgress: Float
         get() = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+
+    /**
+     * Moves an active switch forward. Returns this status unchanged for a superseded
+     * [generation] or a finished switch, and never lets [progress] go backwards.
+     */
+    fun advance(
+        generation: Long,
+        phase: ChannelSwitchPhase,
+        progress: Float,
+        timing: JoinTimingDiagnostics? = this.timing,
+    ): ChannelSwitchStatus {
+        if (generation != this.generation || !isActive) return this
+        return copy(
+            phase = if (phase.ordinal > this.phase.ordinal) phase else this.phase,
+            progress = maxOf(clampedProgress, progress.coerceIn(0f, 1f)),
+            timing = timing,
+        )
+    }
 
     val displayChannelName: String?
         get() = targetChannelName?.trim()?.takeIf { it.isNotEmpty() }

@@ -1,6 +1,5 @@
 package com.mumbo.feature.channels.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
@@ -35,14 +33,12 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
@@ -938,126 +934,6 @@ fun NewDirectMessageSheet(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Lightweight profile sheet opened when tapping an inline `@user` mention pill.
- * Provides `"Message"` / `"私聊"` entrypoint and `"Ignore"` / `"Unignore"` toggle.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun MentionProfileSheet(
-    identity: String,
-    displayName: String,
-    isSelf: Boolean,
-    isIgnored: Boolean,
-    isOnline: Boolean,
-    onStartDirectMessage: () -> Unit,
-    onToggleIgnore: () -> Unit,
-    onDismiss: () -> Unit,
-    isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
-    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
-) {
-    val palette = rememberNeoMumblePalette()
-    val reducedTransparency = LocalReducedTransparency.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
-        sheetState.targetValue == SheetValue.Expanded
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = mochiSheetShape(),
-        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
-        contentColor = palette.labelPrimary,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                DirectAvatarWithPresence(
-                    identity = identity,
-                    displayName = displayName,
-                    size = 52.dp,
-                    isOnline = isOnline,
-                    ringColor = palette.secondaryBackground,
-                    loadAvatar = loadAvatar,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "@$identity",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.labelSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (!isSelf) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Button(
-                        onClick = {
-                            onDismiss()
-                            onStartDirectMessage()
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accentBlue,
-                            contentColor = Color.White,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Message,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = if (isChinese) "私聊" else "Message")
-                    }
-                    OutlinedButton(
-                        onClick = onToggleIgnore,
-                        border = BorderStroke(1.dp, palette.glassBorder),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Block,
-                            contentDescription = null,
-                            tint = if (isIgnored) palette.warningOrange else palette.labelPrimary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isIgnored) {
-                                if (isChinese) "取消忽略" else "Unignore"
-                            } else {
-                                if (isChinese) "忽略" else "Ignore"
-                            },
-                            color = if (isIgnored) palette.warningOrange else palette.labelPrimary,
-                        )
                     }
                 }
             }

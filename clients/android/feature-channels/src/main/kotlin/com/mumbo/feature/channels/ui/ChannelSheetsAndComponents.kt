@@ -141,6 +141,23 @@ import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import java.io.File
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.delay
+import com.mumbo.feature.channels.ChatScrollPolicy
+import com.mumbo.feature.channels.ChatLinkPolicy
+import com.mumbo.feature.channels.ChatHistoryWindowState
+import com.mumbo.feature.channels.ChatHistoryWindowPolicy
+import com.mumbo.feature.channels.ChatComposerPolicy
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.expandVertically
+import android.widget.Toast
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -659,7 +676,7 @@ private fun BorderStrokeSafe(
 private data class GallerySelection(
     val attachmentIds: List<String>,
     val initialIndex: Int,
-    val originBounds: Rect? = null,
+    val origin: GalleryOrigin? = null,
 )
 
 private enum class ChatBubbleTone {
@@ -670,26 +687,50 @@ private enum class ChatBubbleTone {
     FAILED,
 }
 
-private val CHAT_URL_REGEX = Regex("https?://[^\\s<>()]+")
-
 private const val MENTION_USER_ANNOTATION_TAG = "MENTION_USER"
 
-private fun formatChatBodyWithLinks(
-    body: String,
+// SwiftUI `spring(response:)` converted to stiffness: `(2π / response)²`.
+private const val COMPOSER_STRIP_SPRING_STIFFNESS = 503f // response 0.28
+private const val COMPOSER_SEND_SPRING_STIFFNESS = 685f // response 0.24
+private val TYPING_ROW_ESTIMATED_HEIGHT = 48.dp
+
+/** Appends [text] with every allowlisted URL as a clickable link. */
+internal fun AnnotatedString.Builder.appendWithLinks(
+    text: String,
     linkColor: Color,
-): AnnotatedString = buildAnnotatedString {
-    append(body)
-    for (match in CHAT_URL_REGEX.findAll(body)) {
-        val raw = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')')
-        if (raw.isNotEmpty()) {
-            addStyle(
-                style = SpanStyle(
-                    color = linkColor,
-                    textDecoration = TextDecoration.Underline,
+    onOpenLink: (String) -> Unit,
+) {
+    val offset = length
+    append(text)
+    for (link in ChatLinkPolicy.findLinks(text)) {
+        addLink(
+            url = LinkAnnotation.Url(
+                url = link.url,
+                styles = TextLinkStyles(
+                    style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
                 ),
-                start = match.range.first,
-                end = match.range.first + raw.length,
-            )
+                linkInteractionListener = { onOpenLink(link.url) },
+            ),
+            start = offset + link.start,
+            end = offset + link.end,
+        )
+    }
+}
+
+/** Opens links externally, with a short notice when no app handles `mailto:` or `mumbo:`. */
+@Composable
+internal fun rememberLinkOpener(isChinese: Boolean): (String) -> Unit {
+    val uriHandler = LocalUriHandler.current
+    val context = LocalContext.current
+    return remember(uriHandler, context, isChinese) {
+        { url ->
+            runCatching { uriHandler.openUri(url) }.onFailure {
+                Toast.makeText(
+                    context,
+                    if (isChinese) "没有可打开此链接的应用" else "No app can open this link",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
 }
@@ -703,6 +744,7 @@ private fun formatChatBodyWithLinksAndMentions(
     linkColor: Color,
     localIdentity: String?,
     displayNameLookup: (String) -> String?,
+    onOpenLink: (String) -> Unit,
 ): AnnotatedString {
     val tokens = MentionsAndDmPolicy.tokenizeMessageMentions(
         body = body,
@@ -716,20 +758,7 @@ private fun formatChatBodyWithLinksAndMentions(
         for (token in tokens) {
             when (token) {
                 is MentionToken.PlainText -> {
-                    append(token.raw)
-                    for (match in CHAT_URL_REGEX.findAll(token.raw)) {
-                        val rawUrl = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')')
-                        if (rawUrl.isNotEmpty()) {
-                            addStyle(
-                                style = SpanStyle(
-                                    color = linkColor,
-                                    textDecoration = TextDecoration.Underline,
-                                ),
-                                start = cursor + match.range.first,
-                                end = cursor + match.range.first + rawUrl.length,
-                            )
-                        }
-                    }
+                    appendWithLinks(token.raw, linkColor, onOpenLink)
                     cursor += token.raw.length
                 }
 
@@ -895,6 +924,11 @@ fun RoomChatPane(
         initialFirstVisibleItemIndex = if (messages.isNotEmpty()) messages.lastIndex else 0,
     ),
     conversationKey: String? = null,
+    historyWindow: ChatHistoryWindowState = rememberSaveable(
+        conversationKey,
+        saver = ChatHistoryWindowState.Saver,
+    ) { ChatHistoryWindowState() },
+    onInspectSender: ((identity: String, displayName: String, anchorInWindow: Rect?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -929,12 +963,24 @@ fun RoomChatPane(
         mutableStateOf(false)
     }
 
+    val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
+    val hiddenMessageCount = historyWindow.hiddenCount(messages.size)
+    val visibleMessages = remember(messages, hiddenMessageCount) {
+        if (hiddenMessageCount == 0) messages else messages.subList(hiddenMessageCount, messages.size)
+    }
+    // The IME spacer is always the last timeline row, so scrolling to it reaches the true bottom.
+    val timelineBottomIndex = (if (hiddenMessageCount > 0) 1 else 0) +
+        (if (isDirectChat && messages.isEmpty()) 1 else 0) +
+        visibleMessages.size +
+        (if (hasTypingIndicator) 1 else 0)
+    val currentTimelineBottomIndex by rememberUpdatedState(timelineBottomIndex)
+
     LaunchedEffect(effectiveConversationKey) {
         photoStackBoundsByMsgId.clear()
         bubbleBoundsByMsgId.clear()
         if (!hasAnchoredInitialHistory && messages.isNotEmpty()) {
             if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
-                listState.scrollToItem(messages.lastIndex)
+                listState.scrollToItem(timelineBottomIndex)
             }
             hasAnchoredInitialHistory = true
         }
@@ -1088,21 +1134,70 @@ fun RoomChatPane(
     // Track pre-existing history IDs per conversation so only newly arriving messages animate in.
     val initialMessageIds = remember(effectiveConversationKey) { messages.mapTo(HashSet()) { it.id } }
 
-    // Scroll-to-bottom tracking & unseen counter for floating glass jump button.
-    val isAtBottom by remember(listState) {
-        derivedStateOf {
+    // Two thresholds: the jump button appears at 152dp, while new messages, unread counting, and
+    // history folding follow the tighter 24dp bottom lock.
+    val imeInsets = WindowInsets.ime
+    val currentHasTypingIndicator by rememberUpdatedState(hasTypingIndicator)
+    val timelineDistanceToBottomPx: () -> Int = remember(listState, density, imeInsets) {
+        {
             val layoutInfo = listState.layoutInfo
-            val totalItems = layoutInfo.totalItemsCount
-            if (totalItems <= 1) return@derivedStateOf true
-            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
-            lastVisible.index >= (totalItems - 2).coerceAtLeast(0)
+            val imeSpacerPx = imeInsets.getBottom(density)
+            ChatScrollPolicy.distanceToBottomPx(
+                visibleRows = layoutInfo.visibleItemsInfo.map {
+                    ChatScrollPolicy.VisibleRow(index = it.index, offset = it.offset, size = it.size)
+                },
+                totalRows = layoutInfo.totalItemsCount,
+                contentEndPx = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding,
+                trailingRowSizesPx = if (currentHasTypingIndicator) {
+                    listOf(with(density) { TYPING_ROW_ESTIMATED_HEIGHT.roundToPx() }, imeSpacerPx)
+                } else {
+                    listOf(imeSpacerPx)
+                },
+            )
         }
+    }
+    val isPastJumpThreshold by remember(timelineDistanceToBottomPx) {
+        derivedStateOf {
+            ChatScrollPolicy.shouldShowJumpButton(
+                distancePx = timelineDistanceToBottomPx(),
+                density = density.density,
+                hasMessages = true,
+            )
+        }
+    }
+    var isJumpingToBottom by remember(effectiveConversationKey) { mutableStateOf(false) }
+    var isLockedToBottom by remember(effectiveConversationKey) {
+        mutableStateOf(listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0)
+    }
+    LaunchedEffect(effectiveConversationKey, timelineDistanceToBottomPx) {
+        snapshotFlow {
+            ChatScrollPolicy.isLockedToBottom(timelineDistanceToBottomPx(), density.density) to
+                listState.isScrollInProgress
+        }.collect { (isNearBottom, isScrolling) ->
+            // Content that grows under a resting timeline must not release the lock.
+            if (isNearBottom) {
+                isLockedToBottom = true
+            } else if (isScrolling) {
+                isLockedToBottom = false
+            }
+        }
+    }
+    LaunchedEffect(effectiveConversationKey, isLockedToBottom) {
+        if (!isLockedToBottom) historyWindow.pin(messages.size)
+    }
+    var composerHeightPx by remember { mutableIntStateOf(0) }
+    LaunchedEffect(effectiveConversationKey, timelineDistanceToBottomPx) {
+        snapshotFlow { Triple(imeInsets.getBottom(density), composerHeightPx, currentHasTypingIndicator) }
+            .drop(1)
+            .collect {
+                if (isLockedToBottom) listState.scrollToItem(currentTimelineBottomIndex)
+            }
     }
     var lastSeenMessageCount by remember(effectiveConversationKey) { mutableIntStateOf(messages.size) }
     var unseenBelowCount by remember(effectiveConversationKey) { mutableIntStateOf(0) }
 
-    LaunchedEffect(isAtBottom, messages.size) {
-        if (isAtBottom) {
+    LaunchedEffect(isLockedToBottom, messages.size) {
+        if (isLockedToBottom) {
             unseenBelowCount = 0
             lastSeenMessageCount = messages.size
         } else if (messages.size > lastSeenMessageCount) {
@@ -1115,16 +1210,41 @@ fun RoomChatPane(
         if (messages.isEmpty()) return@LaunchedEffect
         if (!hasAnchoredInitialHistory) {
             hasAnchoredInitialHistory = true
-            listState.scrollToItem(messages.lastIndex)
+            listState.scrollToItem(timelineBottomIndex)
             return@LaunchedEffect
         }
         val latest = messages.last()
-        if (isAtBottom || latest.isLocal) {
+        if (isLockedToBottom || latest.isLocal) {
             if (reducedMotion) {
-                listState.scrollToItem(messages.lastIndex)
+                listState.scrollToItem(timelineBottomIndex)
             } else {
-                listState.animateScrollToItem(messages.lastIndex)
+                listState.animateScrollToItem(timelineBottomIndex)
             }
+        }
+    }
+
+    val shouldAutoFoldHistory = ChatHistoryWindowPolicy.shouldScheduleAutoFold(
+        hiddenCount = hiddenMessageCount,
+        totalMessages = messages.size,
+        isLockedToBottom = isLockedToBottom,
+        isGalleryOpen = gallerySelection != null,
+    )
+    LaunchedEffect(effectiveConversationKey, shouldAutoFoldHistory) {
+        if (shouldAutoFoldHistory) {
+            delay(ChatHistoryWindowPolicy.AUTO_FOLD_DELAY_MS)
+            historyWindow.fold()
+        }
+    }
+    val showEarlierMessages: () -> Unit = {
+        val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index > 0 }
+        historyWindow.showEarlier(messages.size)
+        val stillHidden = historyWindow.hiddenCount(messages.size)
+        if (anchor != null) {
+            // Keep the rows the user is reading in place while older ones are inserted above.
+            listState.requestScrollToItem(
+                index = anchor.index + (hiddenMessageCount - stillHidden) - (if (stillHidden > 0) 0 else 1),
+                scrollOffset = -anchor.offset,
+            )
         }
     }
 
@@ -1188,20 +1308,18 @@ fun RoomChatPane(
         }?.id
     }
 
-    val listBottomPadding = when {
-        bottomInsetForTabs && pendingAttachments.isNotEmpty() -> 212.dp
-        bottomInsetForTabs -> 144.dp
-        pendingAttachments.isNotEmpty() -> 144.dp
-        else -> 76.dp
+    val composerHeight = if (composerHeightPx > 0) {
+        with(density) { composerHeightPx.toDp() }
+    } else {
+        NeoMumbleTokens.ChatComposerControlSize + if (bottomInsetForTabs) 82.dp else 10.dp
     }
+    val listBottomPadding = composerHeight + 16.dp
+    val scrollJumpBottomPadding = composerHeight + NeoMumbleTokens.IMessageScrollToBottomGap
 
-    val scrollJumpBottomPadding = when {
-        bottomInsetForTabs && pendingAttachments.isNotEmpty() -> 208.dp
-        bottomInsetForTabs -> 136.dp
-        pendingAttachments.isNotEmpty() -> 136.dp
-        else -> 68.dp
-    }
-
+    val sendInset = ChatComposerPolicy.concentricInsetDp(
+        rowHeightDp = NeoMumbleTokens.ChatComposerControlSize.value,
+        buttonSizeDp = NeoMumbleTokens.ChatComposerEmbeddedSendButtonSize.value,
+    ).dp
     val currentPhotoStackDragging by rememberUpdatedState(isPhotoStackDragging)
     val currentPhotoStackLocked by rememberUpdatedState(isPhotoStackLocked)
     val currentTimelineRootOffset by rememberUpdatedState(timelineRootOffset)
@@ -1327,6 +1445,28 @@ fun RoomChatPane(
                 ),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (hiddenMessageCount > 0) {
+                    item(
+                        key = "show-earlier-messages",
+                        contentType = ChatTimelineContentType.SHOW_EARLIER,
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            TextButton(onClick = showEarlierMessages) {
+                                Text(
+                                    text = if (isChinese) {
+                                        "显示更早的消息（$hiddenMessageCount）"
+                                    } else {
+                                        "Show earlier messages ($hiddenMessageCount)"
+                                    },
+                                    color = palette.accentBlue,
+                                )
+                            }
+                        }
+                    }
+                }
                 if (isDirectChat && messages.isEmpty()) {
                     item(
                         key = "dm-empty-state",
@@ -1345,10 +1485,11 @@ fun RoomChatPane(
                     }
                 }
                 itemsIndexed(
-                    items = messages,
+                    items = visibleMessages,
                     key = { _, msg -> msg.id },
                     contentType = { _, msg -> chatMessageContentType(msg) },
-                ) { index, msg ->
+                ) { visibleIndex, msg ->
+                    val index = visibleIndex + hiddenMessageCount
                     if (msg.isSystem) {
                         SystemChatPill(message = msg)
                     } else {
@@ -1408,6 +1549,7 @@ fun RoomChatPane(
                                 isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
                                 mentionDisplayNameLookup = mentionDisplayNameLookup,
                                 onTapMentionUser = onTapMentionUser,
+                                onInspectSender = onInspectSender,
                                 onOpenDirectMessage = onOpenDirectMessage,
                                 onToggleIgnoreUser = onToggleIgnoreUser,
                                 swipeOffsetPxProvider = swipeOffsetProvider,
@@ -1459,9 +1601,9 @@ fun RoomChatPane(
                                 isDeafened = isDeafened,
                                 attachmentRetentionSeconds = attachmentRetentionSeconds,
                                 onAttachmentExpired = onAttachmentExpired,
-                                onOpenGallery = { ids, initialIndex, originBounds ->
+                                onOpenGallery = { ids, initialIndex, origin ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
-                                        gallerySelection = GallerySelection(ids, initialIndex, originBounds)
+                                        gallerySelection = GallerySelection(ids, initialIndex, origin)
                                     }
                                 },
                             )
@@ -1469,7 +1611,6 @@ fun RoomChatPane(
                     }
                 }
 
-                val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
                 if (hasTypingIndicator) {
                     item(
                         key = "imessage-typing-indicator",
@@ -1514,12 +1655,13 @@ fun RoomChatPane(
         // Floating glass scroll-to-bottom pill (`36.dp`, unread badge when new messages arrive below).
         CompositionLocalProvider(LocalMochiBackdrop provides timelineBackdrop) {
             AnimatedVisibility(
-                visible = !isAtBottom && messages.isNotEmpty(),
+                visible = isPastJumpThreshold && !isJumpingToBottom && messages.isNotEmpty(),
                 enter = if (reducedMotion) {
                     fadeIn(tween(150))
                 } else {
                     fadeIn(tween(150)) + scaleIn(
                         initialScale = 0.85f,
+                        transformOrigin = TransformOrigin(0.5f, 1f),
                         animationSpec = resolveLiquidGlassSpringSpec(
                             token = LiquidGlassMotionToken.POP,
                             reducedMotion = false,
@@ -1529,26 +1671,30 @@ fun RoomChatPane(
                 exit = if (reducedMotion) {
                     fadeOut(tween(120))
                 } else {
-                    fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
+                    fadeOut(tween(120)) + scaleOut(
+                        targetScale = 0.85f,
+                        transformOrigin = TransformOrigin(0.5f, 1f),
+                        animationSpec = tween(120),
+                    )
                 },
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
+                    .align(Alignment.BottomCenter)
                     .imePadding()
-                    .padding(end = 16.dp, bottom = scrollJumpBottomPadding),
+                    .padding(bottom = scrollJumpBottomPadding),
             ) {
                 FloatingScrollToBottomButton(
                     unreadCount = unseenBelowCount,
                     onClick = {
-                        val targetIndex = if (typingEntries.isNotEmpty() || typingUsers.isNotEmpty()) {
-                            messages.size
-                        } else {
-                            (messages.size - 1).coerceAtLeast(0)
-                        }
+                        isJumpingToBottom = true
                         coroutineScope.launch {
-                            if (reducedMotion) {
-                                listState.scrollToItem(targetIndex)
-                            } else {
-                                listState.animateScrollToItem(targetIndex)
+                            try {
+                                if (reducedMotion) {
+                                    listState.scrollToItem(currentTimelineBottomIndex)
+                                } else {
+                                    listState.animateScrollToItem(currentTimelineBottomIndex)
+                                }
+                            } finally {
+                                isJumpingToBottom = false
                             }
                         }
                     },
@@ -1616,6 +1762,7 @@ fun RoomChatPane(
                 )
             }
 
+            Column(modifier = Modifier.onSizeChanged { composerHeightPx = it.height }) {
             if (isDirectChat) {
                 val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
                 DirectMessagePrivacyFooter(
@@ -1625,38 +1772,14 @@ fun RoomChatPane(
                 )
             }
 
-            // Pending attachment strip preserving natural aspect ratios (`84×58dp` max, `12dp` radius)
-            if (pendingAttachments.isNotEmpty()) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 6.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(
-                        items = pendingAttachments,
-                        key = { it.localId },
-                        contentType = { ChatTimelineContentType.PENDING_ATTACHMENT },
-                    ) { pending ->
-                        PendingAttachmentThumbnail(
-                            item = pending,
-                            onRemove = { onRemovePendingAttachment(pending.localId) },
-                            onRetry = { onRetryPendingAttachment(pending.localId) },
-                        )
-                    }
-                }
-            }
-
-            // iMessage v2 capsule composer row: [34dp + menu] [20dp rounded pill field w/ embedded 28dp ↑]
+            // iMessage v2 capsule composer row: [36dp + menu] [18dp glass capsule: pending strip, divider, text + embedded 28dp ↑]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
                         start = 14.dp,
                         end = 14.dp,
-                        top = 4.dp,
-                        bottom = if (bottomInsetForTabs) 82.dp else 12.dp,
+                        bottom = if (bottomInsetForTabs) 82.dp else 10.dp,
                     ),
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1683,7 +1806,7 @@ fun RoomChatPane(
                                 imageVector = Icons.Default.Add,
                                 contentDescription = null,
                                 tint = palette.labelPrimary,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                     }
@@ -1807,6 +1930,13 @@ fun RoomChatPane(
                         .weight(1f)
                         .heightIn(min = NeoMumbleTokens.ChatComposerControlSize),
                 ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                    ComposerPendingStrip(
+                        attachments = pendingAttachments,
+                        reducedMotion = reducedMotion,
+                        onRemove = onRemovePendingAttachment,
+                        onRetry = onRetryPendingAttachment,
+                    )
                     Row(
                         verticalAlignment = Alignment.Bottom,
                         modifier = Modifier.fillMaxWidth(),
@@ -1836,12 +1966,16 @@ fun RoomChatPane(
                                         ),
                                 ) {
                                     if (draftText.isEmpty()) {
-                                        val placeholderName = if (isDirectChat) {
-                                            val peerDisplay = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
-                                            if (isChinese) "发送私信给 $peerDisplay…" else "Message $peerDisplay…"
-                                        } else {
-                                            "Message #$channelName"
-                                        }
+                                        val placeholderName = ChatComposerPolicy.placeholder(
+                                            channelName = channelName,
+                                            directPeerName = if (isDirectChat) {
+                                                directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
+                                            } else {
+                                                null
+                                            },
+                                            isJoined = isJoined,
+                                            isChinese = isChinese,
+                                        )
                                         Text(
                                             text = placeholderName,
                                             style = MaterialTheme.typography.bodyMedium,
@@ -1908,7 +2042,7 @@ fun RoomChatPane(
                                     initialScale = 0.72f,
                                     animationSpec = spring(
                                         dampingRatio = 0.80f,
-                                        stiffness = Spring.StiffnessMedium,
+                                        stiffness = COMPOSER_SEND_SPRING_STIFFNESS,
                                     ),
                                 )
                             },
@@ -1920,7 +2054,7 @@ fun RoomChatPane(
                                     animationSpec = tween(150),
                                 )
                             },
-                            modifier = Modifier.padding(end = 3.dp, bottom = 3.dp, top = 3.dp),
+                            modifier = Modifier.padding(end = sendInset, bottom = sendInset, top = sendInset),
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -1959,12 +2093,14 @@ fun RoomChatPane(
                                     imageVector = Icons.Default.ArrowUpward,
                                     contentDescription = null,
                                     tint = if (canSend) Color.White else palette.labelTertiary,
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(13.dp),
                                 )
                             }
                         }
                     }
+                    }
                 }
+            }
             }
         }
         }
@@ -1982,7 +2118,7 @@ fun RoomChatPane(
             initialIndex = activeGallery.initialIndex,
             metadataById = attachmentMetadataById,
             loadAttachmentBytes = loadAttachmentBytes,
-            originBounds = activeGallery.originBounds,
+            origin = activeGallery.origin,
             reducedMotion = reducedMotion,
             readyOriginalFilesById = readyOriginalFilesById,
             originalStatesById = originalStatesById,
@@ -2255,9 +2391,9 @@ private fun FloatingScrollToBottomButton(
                 .clickable(onClick = onClick)
                 .semantics {
                     contentDescription = if (unreadCount > 0) {
-                        "Scroll to bottom, $unreadCount unread messages"
+                        "Jump to $unreadCount new messages"
                     } else {
-                        "Scroll to bottom"
+                        "Jump to latest messages"
                     }
                 },
         ) {
@@ -2266,7 +2402,7 @@ private fun FloatingScrollToBottomButton(
                     imageVector = Icons.Default.ArrowDownward,
                     contentDescription = null,
                     tint = palette.labelPrimary,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(14.dp),
                 )
             }
         }
@@ -2274,9 +2410,9 @@ private fun FloatingScrollToBottomButton(
         if (unreadCount > 0) {
             Surface(
                 shape = CircleShape,
-                color = palette.unreadBadgeBackground,
+                color = NeoMumbleTokens.ScrollToBottomBadgeRed,
                 modifier = Modifier
-                    .offset(x = 4.dp, y = (-6).dp)
+                    .offset(x = 5.dp, y = (-5).dp)
                     .defaultMinSize(
                         minWidth = NeoMumbleTokens.UnreadBadgeMinSize,
                         minHeight = NeoMumbleTokens.UnreadBadgeMinSize,
@@ -2303,6 +2439,67 @@ private fun FloatingScrollToBottomButton(
                     )
                 }
             }
+        }
+    }
+}
+
+/** Pending thumbnails above the text row, inside the composer capsule, with their divider. */
+@Composable
+private fun ComposerPendingStrip(
+    attachments: List<PendingAttachment>,
+    reducedMotion: Boolean,
+    onRemove: (String) -> Unit,
+    onRetry: (String) -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    // Keep the last tiles composed while the strip animates out.
+    var shownAttachments by remember { mutableStateOf(attachments) }
+    if (attachments.isNotEmpty()) {
+        shownAttachments = attachments
+    }
+    AnimatedVisibility(
+        visible = attachments.isNotEmpty(),
+        enter = if (reducedMotion) {
+            fadeIn(tween(150))
+        } else {
+            fadeIn(tween(150)) + expandVertically(
+                spring(dampingRatio = 0.84f, stiffness = COMPOSER_STRIP_SPRING_STIFFNESS),
+            )
+        },
+        exit = if (reducedMotion) {
+            fadeOut(tween(120))
+        } else {
+            fadeOut(tween(120)) + shrinkVertically(
+                spring(dampingRatio = 0.84f, stiffness = COMPOSER_STRIP_SPRING_STIFFNESS),
+            )
+        },
+    ) {
+        Column {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp),
+                // Leaves room for the remove buttons that overhang each tile corner.
+                contentPadding = PaddingValues(top = 6.dp, end = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(
+                    items = shownAttachments,
+                    key = { it.localId },
+                    contentType = { ChatTimelineContentType.PENDING_ATTACHMENT },
+                ) { pending ->
+                    PendingAttachmentThumbnail(
+                        item = pending,
+                        onRemove = { onRemove(pending.localId) },
+                        onRetry = { onRetry(pending.localId) },
+                    )
+                }
+            }
+            HorizontalDivider(
+                color = palette.glassBorder,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
     }
 }
@@ -2335,8 +2532,8 @@ private fun PendingAttachmentThumbnail(
         sourceHeight = previewBitmap?.height?.toFloat() ?: 0f,
         maxWidth = NeoMumbleTokens.ChatPendingTileMaxWidth,
         maxHeight = NeoMumbleTokens.ChatPendingTileMaxHeight,
-        fallbackWidth = 58.dp,
-        fallbackHeight = 58.dp,
+        fallbackWidth = 56.dp,
+        fallbackHeight = 56.dp,
     )
 
     val tileWidth = fitted.width.coerceIn(
@@ -2359,7 +2556,11 @@ private fun PendingAttachmentThumbnail(
                 .align(Alignment.Center)
                 .clip(shape)
                 .background(palette.clearGlassSurface)
-                .border(width = 1.dp, color = borderColor, shape = shape),
+                .border(
+                    width = if (item.status == PendingAttachmentStatus.Failed) 1.5.dp else 1.dp,
+                    color = borderColor,
+                    shape = shape,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             previewBitmap?.let { bitmap ->
@@ -2417,7 +2618,7 @@ private fun PendingAttachmentThumbnail(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(2.dp)
+                .offset(x = 5.dp, y = (-5).dp)
                 .size(18.dp)
                 .background(Color.Black.copy(alpha = 0.72f), CircleShape)
                 .clickable(onClick = onRemove)
@@ -2494,6 +2695,7 @@ private fun ChatBubbleGroupItem(
     isPeerIgnored: Boolean = false,
     mentionDisplayNameLookup: (String) -> String? = { null },
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
+    onInspectSender: ((identity: String, displayName: String, anchorInWindow: Rect?) -> Unit)? = null,
     onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
     onToggleIgnoreUser: ((identity: String) -> Unit)? = null,
     swipeOffsetPxProvider: () -> Float,
@@ -2516,7 +2718,7 @@ private fun ChatBubbleGroupItem(
     isDeafened: Boolean = false,
     attachmentRetentionSeconds: Long? = null,
     onAttachmentExpired: ((String) -> Unit)? = null,
-    onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
+    onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, origin: GalleryOrigin?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
         message.deliveryState == MessageDeliveryState.FAILED -> ChatBubbleTone.FAILED
@@ -2549,10 +2751,7 @@ private fun ChatBubbleGroupItem(
         message.deliveryState == MessageDeliveryState.SENT &&
         onInspectReaders != null
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
-    val showsTail = IMessageChatPresentation.effectiveShowsTail(
-        position = position,
-        hasAttachmentsInMessage = message.attachmentIds.isNotEmpty(),
-    )
+    val showsTail = IMessageChatPresentation.effectiveShowsTail(position)
     val bubbleShape = remember(position, message.isLocal, showsTail) {
         IMessageBubbleShape(
             position = position,
@@ -2586,6 +2785,7 @@ private fun ChatBubbleGroupItem(
     val isOutgoingRegular = tone == ChatBubbleTone.OUTGOING
     val textColor = if (isOutgoingRegular) Color.White else palette.labelPrimary
     val linkColor = if (isOutgoingRegular) Color.White else palette.accentBlue
+    val openLink = rememberLinkOpener(isChinese)
     val formattedBody = remember(
         message.body,
         message.mentionIdentities,
@@ -2596,6 +2796,7 @@ private fun ChatBubbleGroupItem(
         linkColor,
         localIdentity,
         mentionDisplayNameLookup,
+        openLink,
     ) {
         formatChatBodyWithLinksAndMentions(
             body = message.body,
@@ -2606,6 +2807,7 @@ private fun ChatBubbleGroupItem(
             linkColor = linkColor,
             localIdentity = localIdentity,
             displayNameLookup = mentionDisplayNameLookup,
+            onOpenLink = openLink,
         )
     }
 
@@ -2734,7 +2936,8 @@ private fun ChatBubbleGroupItem(
                 val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
                 val avatarSize = pillMetrics.avatarDiameterDp.dp
                 val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
-                val canInspectSender = message.senderId.isNotBlank() && onTapMentionUser != null
+                val canInspectSender = message.senderId.isNotBlank() && onInspectSender != null
+                var senderPillBounds by remember(message.id) { mutableStateOf<Rect?>(null) }
                 val canMessageSender = !message.isLocal &&
                     !message.isSystem &&
                     message.senderId.isNotBlank() &&
@@ -2753,6 +2956,9 @@ private fun ChatBubbleGroupItem(
                                 top = 2.dp,
                             )
                             .height(pillMetrics.heightDp.dp)
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached) senderPillBounds = coords.boundsInWindow()
+                            }
                             .neoGlassShadow(palette, CircleShape, elevation = 2.dp)
                             .clip(CircleShape)
                             .then(
@@ -2760,7 +2966,7 @@ private fun ChatBubbleGroupItem(
                                     Modifier.combinedClickable(
                                         onClick = {
                                             if (canInspectSender) {
-                                                onTapMentionUser?.invoke(message.senderId, message.senderName)
+                                                onInspectSender?.invoke(message.senderId, message.senderName, senderPillBounds)
                                             }
                                         },
                                         onLongClick = {
@@ -2914,6 +3120,39 @@ private fun ChatBubbleGroupItem(
                 }
             }
 
+            if (message.attachmentIds.isNotEmpty()) {
+                val singleImageShowsTail = IMessageChatPresentation.effectiveShowsSingleImageTail(
+                    messageBodyIsBlank = message.body.isBlank(),
+                    showsTail = showsTail,
+                )
+                IMessagePhotoStack(
+                    attachmentIds = message.attachmentIds,
+                    metadataById = attachmentMetadataById,
+                    loadAttachmentBytes = loadAttachmentBytes,
+                    reducedMotion = reducedMotion,
+                    isOutgoing = message.isLocal,
+                    bubblePosition = position,
+                    showsTail = singleImageShowsTail,
+                    onOpenGallery = onOpenGallery,
+                    onDragActiveChange = onPhotoStackDragActiveChange,
+                    onInteractionLockChange = onPhotoStackInteractionLockChange,
+                    onStackBoundsChanged = onPhotoStackBoundsChanged,
+                    onPrefetchOriginal = onPrefetchOriginal,
+                    originalStatesById = originalStatesById,
+                    onEnqueueOriginal = onEnqueueOriginal,
+                    onRetryOriginal = onRetryOriginal,
+                    loadLiveVideoFile = loadLiveVideoFile,
+                    isInVoiceCall = isInVoiceCall,
+                    isDeafened = isDeafened,
+                    attachmentRetentionSeconds = attachmentRetentionSeconds,
+                    onAttachmentExpired = onAttachmentExpired,
+                    modifier = Modifier.padding(
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                    ),
+                )
+            }
+
             if (message.body.isNotBlank()) {
                 val bubbleCustomActions = remember(canInspectReaders, isChinese, onInspectReaders, onToggleTimestampReveal) {
                     buildList {
@@ -2933,7 +3172,11 @@ private fun ChatBubbleGroupItem(
                         )
                     }
                 }
-                Box {
+                Box(
+                    modifier = Modifier.padding(
+                        top = if (message.attachmentIds.isNotEmpty()) 4.dp else 0.dp,
+                    ),
+                ) {
                     Box(
                         modifier = bubbleModifier
                             .onGloballyPositioned { coords ->
@@ -3020,41 +3263,6 @@ private fun ChatBubbleGroupItem(
                         }
                     }
                 }
-            }
-
-            if (message.attachmentIds.isNotEmpty()) {
-                val baseShowsTail = position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
-                val singleImageShowsTail = IMessageChatPresentation.effectiveShowsSingleImageTail(
-                    messageBodyIsBlank = message.body.isBlank(),
-                    showsTail = baseShowsTail,
-                )
-                IMessagePhotoStack(
-                    attachmentIds = message.attachmentIds,
-                    metadataById = attachmentMetadataById,
-                    loadAttachmentBytes = loadAttachmentBytes,
-                    reducedMotion = reducedMotion,
-                    isOutgoing = message.isLocal,
-                    bubblePosition = position,
-                    showsTail = singleImageShowsTail,
-                    onOpenGallery = onOpenGallery,
-                    onDragActiveChange = onPhotoStackDragActiveChange,
-                    onInteractionLockChange = onPhotoStackInteractionLockChange,
-                    onStackBoundsChanged = onPhotoStackBoundsChanged,
-                    onPrefetchOriginal = onPrefetchOriginal,
-                    originalStatesById = originalStatesById,
-                    onEnqueueOriginal = onEnqueueOriginal,
-                    onRetryOriginal = onRetryOriginal,
-                    loadLiveVideoFile = loadLiveVideoFile,
-                    isInVoiceCall = isInVoiceCall,
-                    isDeafened = isDeafened,
-                    attachmentRetentionSeconds = attachmentRetentionSeconds,
-                    onAttachmentExpired = onAttachmentExpired,
-                    modifier = Modifier.padding(
-                        top = if (message.body.isNotBlank()) 6.dp else 0.dp,
-                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
-                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
-                    ),
-                )
             }
 
             val inspectHint = if (isChinese) "查看已读此消息的人员" else "Shows who has read this message"
