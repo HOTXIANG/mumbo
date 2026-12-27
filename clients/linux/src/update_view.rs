@@ -216,9 +216,6 @@ struct AboutUiHandles {
     view_update_button: gtk::Button,
     auto_check_row: adw::SwitchRow,
     channel_row: adw::ComboRow,
-    mirror_entry: gtk::Entry,
-    mirror_reset_button: gtk::Button,
-    mirror_error_label: gtk::Label,
     skipped_row: adw::ActionRow,
     skipped_value_label: gtk::Label,
     syncing_controls: Rc<Cell<bool>>,
@@ -585,9 +582,6 @@ impl UpdaterController {
             view_update_button: view_update_button.clone(),
             auto_check_row: auto_check_row.clone(),
             channel_row: channel_row.clone(),
-            mirror_entry: mirror_entry.clone(),
-            mirror_reset_button: mirror_reset_button.clone(),
-            mirror_error_label: mirror_error_label.clone(),
             skipped_row,
             skipped_value_label,
             syncing_controls: Rc::clone(&syncing_controls),
@@ -701,7 +695,7 @@ impl UpdaterController {
         let ctrl_reset = Rc::clone(self);
         let entry_reset = mirror_entry;
         let err_reset = mirror_error_label;
-        let reset_btn_clone = mirror_reset_button;
+        let reset_btn_clone = mirror_reset_button.clone();
         mirror_reset_button.connect_clicked(move |_| {
             let updated = {
                 let mut s = ctrl_reset.settings.borrow_mut();
