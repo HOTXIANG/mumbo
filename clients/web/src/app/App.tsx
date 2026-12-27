@@ -372,6 +372,24 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     },
     [controller],
   );
+  const handleEditMessage = useCallback(
+    (
+      channelId: string,
+      messageId: string,
+      body: string,
+      mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+    ) => controller.editChannelMessage(channelId, messageId, body, mentions),
+    [controller],
+  );
+  const handleEditDirectMessage = useCallback(
+    (
+      peerIdentity: string,
+      messageId: string,
+      body: string,
+      mentionIdentities?: string[],
+    ) => controller.editDirectMessage(peerIdentity, messageId, body, mentionIdentities),
+    [controller],
+  );
   const handleOpenDirectMessage = useCallback(
     (peerIdentity: string, displayName?: string) => {
       controller.openDirectMessage(peerIdentity, displayName);
@@ -974,6 +992,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onWatchStream={(streamId) => void controller.watchStream(streamId)}
                   onSendMessage={handleSendMessage}
                   onSendDirectMessage={handleSendDirectMessage}
+                  onEditMessage={handleEditMessage}
+                  onEditDirectMessage={handleEditDirectMessage}
                   onOpenDirectMessage={handleOpenDirectMessage}
                   onCloseDirectMessage={handleCloseDirectMessage}
                   onOpenParticipantAudio={(p) => setAudioModalUser(p)}

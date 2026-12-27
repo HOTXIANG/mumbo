@@ -87,14 +87,18 @@ import {
   clearMessageTokenCache,
   dedupeAndMergeMessages,
   describeMoveError,
+  detectPreferredLocale,
   dtoToChatMessageEntry,
   formatLiveStreamError,
   getActiveLiveStreams,
   getChannelMaxConcurrentStreams,
+  getMessageEditLabels,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
   isLocalMicPreviewStructuralChange,
+  isMessageEditableByUser,
   isSystemDefaultDeviceId,
+  isUnchangedMessageEdit,
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
@@ -115,6 +119,7 @@ import {
   sortDirectConversations,
   upsertDirectConversationFromMessage,
 } from "./state.ts";
+import type { MessageEditResult } from "./state.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
 import { TypingComposerEmitter } from "./imessage.ts";
 import type { TypingStopReason, TypingTarget } from "./imessage.ts";
@@ -3497,6 +3502,343 @@ export class MumboWebClientController {
     }
   }
 
+  async editChannelMessage(
+    channelId: string,
+    messageId: string,
+    rawBody: string,
+    explicitMentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+  ): Promise<MessageEditResult> {
+    const trimmedChannelId = channelId.trim();
+    const trimmedMessageId = messageId.trim();
+    const body = rawBody.trim();
+    const labels = getMessageEditLabels(detectPreferredLocale());
+    if (!trimmedChannelId || !trimmedMessageId) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+
+    const existingList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+      this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
+      return { ok: false, error: labels.editForbiddenDetail, status: 403 };
+    }
+    if (isUnchangedMessageEdit(prevEntry.body, body)) {
+      return { ok: true, unchanged: true };
+    }
+    const hasAttachments = Boolean(prevEntry.attachmentIds && prevEntry.attachmentIds.length > 0);
+    if (!body && !hasAttachments) {
+      return { ok: false, error: "Message body cannot be empty.", status: 400 };
+    }
+
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.editFailedTitle, "Join a channel to edit messages.");
+      return { ok: false, error: "Join a channel to edit messages.", status: 401 };
+    }
+
+    const knownIds = new Set<string>();
+    for (const p of this.state.participants) {
+      if (p.identity) knownIds.add(p.identity);
+    }
+    for (const m of existingList) {
+      if (m.senderId) knownIds.add(m.senderId);
+    }
+    if (prevEntry.mentionIdentities) {
+      for (const id of prevEntry.mentionIdentities) knownIds.add(id);
+    }
+
+    const extracted = extractMentionsFromBody(body, [...knownIds], false);
+    const mentionIdentities =
+      explicitMentions?.mentionIdentities !== undefined
+        ? sanitizeMentionIdentities(explicitMentions.mentionIdentities)
+        : extracted.mentionIdentities;
+    const mentionAll =
+      explicitMentions?.mentionAll !== undefined
+        ? explicitMentions.mentionAll === true
+        : extracted.mentionAll;
+
+    const prevMs = prevEntry.editedAt ? Date.parse(prevEntry.editedAt) : NaN;
+    const nowMs = Date.now();
+    const optimisticEditedAt = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs,
+    ).toISOString();
+
+    const optimisticEntry: ChatMessageEntry = {
+      ...prevEntry,
+      body,
+      editedAt: optimisticEditedAt,
+      mentionIdentities: mentionIdentities.length > 0 ? mentionIdentities : undefined,
+      mentionAll: mentionAll ? true : undefined,
+    };
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+
+    this.patch({
+      messagesByChannel: {
+        ...this.state.messagesByChannel,
+        [trimmedChannelId]: existingList.map((m) =>
+          m.id === trimmedMessageId ? optimisticEntry : m,
+        ),
+      },
+    });
+
+    try {
+      const res = await api.updateChannelMessage(
+        trimmedChannelId,
+        trimmedMessageId,
+        {
+          body,
+          mention_identities: mentionIdentities,
+          mention_all: mentionAll,
+        },
+        token,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry(res.message, trimmedChannelId);
+      const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+      const merged = dedupeAndMergeMessages(currentList, [canonical]).map((m) =>
+        m.id === canonical.id && m.editedAt === optimisticEditedAt
+          ? {
+              ...m,
+              ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
+              attachmentIds:
+                canonical.attachmentIds && canonical.attachmentIds.length > 0
+                  ? canonical.attachmentIds
+                  : m.attachmentIds,
+            }
+          : m,
+      );
+      this.patch({
+        messagesByChannel: {
+          ...this.state.messagesByChannel,
+          [trimmedChannelId]: merged,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const isDeleted = status === 409 || code === "message_deleted";
+      const detail =
+        isDeleted
+          ? labels.editDeletedDetail
+          : status === 403
+            ? labels.editForbiddenDetail
+            : status === 413
+              ? labels.editTooLargeDetail
+              : status === 429
+                ? labels.editRateLimitedDetail
+                : redactSecretsFromError(
+                    err instanceof Error ? err.message : String(err),
+                    [token],
+                  );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.state.identity
+      ) {
+        const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+        const rolledBack = currentList.map((m) =>
+          m.id === trimmedMessageId && m.editedAt === optimisticEditedAt ? prevEntry : m,
+        );
+        this.patch({
+          messagesByChannel: {
+            ...this.state.messagesByChannel,
+            [trimmedChannelId]: rolledBack,
+          },
+        });
+        if (isDeleted) {
+          void this.loadChannelHistory(trimmedChannelId);
+          this.pushToast("error", labels.editDeletedTitle, detail);
+        } else {
+          this.pushToast("error", labels.editFailedTitle, detail);
+        }
+      }
+      return { ok: false, error: detail, status, deleted: isDeleted };
+    }
+  }
+
+  async editDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+    rawBody: string,
+    explicitMentionIdentities?: string[],
+  ): Promise<MessageEditResult> {
+    const trimmedPeer = peerIdentity.trim();
+    const trimmedMessageId = messageId.trim();
+    const body = rawBody.trim();
+    const labels = getMessageEditLabels(detectPreferredLocale());
+    if (!trimmedPeer || !trimmedMessageId) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+
+    const existingList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+      this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
+      return { ok: false, error: labels.editForbiddenDetail, status: 403 };
+    }
+    if (isUnchangedMessageEdit(prevEntry.body, body)) {
+      return { ok: true, unchanged: true };
+    }
+    const hasAttachments = Boolean(prevEntry.attachmentIds && prevEntry.attachmentIds.length > 0);
+    if (!body && !hasAttachments) {
+      return { ok: false, error: "Message body cannot be empty.", status: 400 };
+    }
+
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.editFailedTitle, "Join a channel to activate direct messaging.");
+      return { ok: false, error: "Direct message unavailable.", status: 401 };
+    }
+
+    const knownIds = new Set<string>([trimmedPeer]);
+    if (this.state.identity) knownIds.add(this.state.identity);
+    for (const p of this.state.participants) {
+      if (p.identity) knownIds.add(p.identity);
+    }
+    if (prevEntry.mentionIdentities) {
+      for (const id of prevEntry.mentionIdentities) knownIds.add(id);
+    }
+
+    const extracted = extractMentionsFromBody(body, [...knownIds], true);
+    const mentionIdentities =
+      explicitMentionIdentities !== undefined
+        ? sanitizeMentionIdentities(explicitMentionIdentities)
+        : extracted.mentionIdentities;
+
+    const prevMs = prevEntry.editedAt ? Date.parse(prevEntry.editedAt) : NaN;
+    const nowMs = Date.now();
+    const optimisticEditedAt = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs,
+    ).toISOString();
+
+    const optimisticEntry: ChatMessageEntry = {
+      ...prevEntry,
+      body,
+      editedAt: optimisticEditedAt,
+      mentionIdentities: mentionIdentities.length > 0 ? mentionIdentities : undefined,
+      mentionAll: undefined,
+    };
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+
+    this.patch({
+      directMessagesByPeer: {
+        ...this.state.directMessagesByPeer,
+        [trimmedPeer]: existingList.map((m) =>
+          m.id === trimmedMessageId ? optimisticEntry : m,
+        ),
+      },
+    });
+
+    try {
+      const res = await api.updateDirectMessage(
+        trimmedPeer,
+        trimmedMessageId,
+        {
+          body,
+          mention_identities: mentionIdentities,
+        },
+        token,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry({ ...res.message, mention_all: undefined });
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      const merged = dedupeAndMergeMessages(currentList, [canonical]).map((m) =>
+        m.id === canonical.id && m.editedAt === optimisticEditedAt
+          ? {
+              ...m,
+              ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
+              attachmentIds:
+                canonical.attachmentIds && canonical.attachmentIds.length > 0
+                  ? canonical.attachmentIds
+                  : m.attachmentIds,
+            }
+          : m,
+      );
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: merged,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const isDeleted = status === 409 || code === "message_deleted";
+      const detail =
+        isDeleted
+          ? labels.editDeletedDetail
+          : status === 403
+            ? labels.editForbiddenDetail
+            : status === 413
+              ? labels.editTooLargeDetail
+              : status === 429
+                ? labels.editRateLimitedDetail
+                : redactSecretsFromError(
+                    err instanceof Error ? err.message : String(err),
+                    [token],
+                  );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.state.identity
+      ) {
+        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+        const rolledBack = currentList.map((m) =>
+          m.id === trimmedMessageId && m.editedAt === optimisticEditedAt ? prevEntry : m,
+        );
+        this.patch({
+          directMessagesByPeer: {
+            ...this.state.directMessagesByPeer,
+            [trimmedPeer]: rolledBack,
+          },
+        });
+        if (isDeleted) {
+          void this.loadDirectMessages(trimmedPeer);
+          this.pushToast("error", labels.editDeletedTitle, detail);
+        } else {
+          this.pushToast("error", labels.editFailedTitle, detail);
+        }
+      }
+      return { ok: false, error: detail, status, deleted: isDeleted };
+    }
+  }
+
   async sendDirectMessage(
     peerIdentity: string,
     rawBody: string,
@@ -5043,6 +5385,10 @@ export class MumboWebClientController {
           if (activeId) {
             void this.loadChannelHistory(activeId);
           }
+          const activePeer = this.state.activeDirectPeer;
+          if (activePeer) {
+            void this.loadDirectMessages(activePeer);
+          }
         },
         onStateChange: (eventStreamState) => {
           this.patch({ eventStreamState });
@@ -5174,6 +5520,48 @@ export class MumboWebClientController {
           }
         }
       }
+    }
+
+    if (next.messageUpdated) {
+      const { channelId, entry } = next.messageUpdated;
+      const existing = nextMessagesByChannel[channelId] ?? [];
+      const exists = existing.some(
+        (m) =>
+          m.id === entry.id ||
+          (entry.clientMsgId
+            ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+            : m.clientMsgId === entry.id),
+      );
+      if (exists) {
+        nextMessagesByChannel = {
+          ...nextMessagesByChannel,
+          [channelId]: dedupeAndMergeMessages(existing, [entry]),
+        };
+      }
+      // Strictly never bump unread counts, mention unread counts, or trigger notifications on edit.
+    }
+
+    if (next.directMessageUpdated) {
+      const { peerIdentity, entry } = next.directMessageUpdated;
+      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
+      if (!isIgnored) {
+        const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
+        const exists = existing.some(
+          (m) =>
+            m.id === entry.id ||
+            (entry.clientMsgId
+              ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+              : m.clientMsgId === entry.id),
+        );
+        if (exists) {
+          nextDirectMessagesByPeer = {
+            ...nextDirectMessagesByPeer,
+            [peerIdentity]: dedupeAndMergeMessages(existing, [entry]),
+          };
+        }
+      }
+      // Strictly never bump unread counts, log DM payloads, or trigger notifications on edit.
     }
 
     if (next.directMessageCreated) {
