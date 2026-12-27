@@ -18,6 +18,9 @@
  *   mumbo_core_model_registry_create() MUST be released with
  *   mumbo_core_model_registry_destroy(), and all non-null char* results from
  *   mumbo_core_model_registry_* MUST be released with mumbo_core_free_string().
+ * - All non-null char* results from mumbo_core_update_* allocating functions
+ *   (mumbo_core_update_check_json, mumbo_core_update_resolve_manifest_url) are
+ *   heap-allocated by Rust and MUST be released with mumbo_core_free_string().
  * - Voice-handle VAD/PTT controls (mumbo_voice_set_vad_config,
  *   mumbo_voice_set_ptt_active) are exported by libmumbo_voice and declared in
  *   core/crates/mumbo-voice/include/mumbo_voice.h.
@@ -320,6 +323,72 @@ int32_t mumbo_core_model_registry_set_cache_limit(
 char *mumbo_core_model_registry_get_resolved_path(
     const ModelRegistryHandle *handle,
     const char *model_id_utf8
+);
+
+/**
+ * Parses and validates manifest_json, evaluates it against
+ * (current_version_utf8, channel_utf8, platform_utf8, arch_utf8), and returns
+ * a heap-allocated JSON UpdateCheckResult string.
+ *
+ * Returns NULL on null pointers, invalid UTF-8, invalid manifest/enums/version,
+ * or internal panic. Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_update_check_json(
+    const char *manifest_json,
+    const char *current_version_utf8,
+    const char *channel_utf8,
+    const char *platform_utf8,
+    const char *arch_utf8
+);
+
+/**
+ * Compares two SemVer 2.0.0 strings and writes -1, 0, or 1 to *out_cmp.
+ *
+ * Returns MUMBO_CORE_OK (0) on success, MUMBO_CORE_ERR_NULL (-1) if any pointer
+ * is NULL, MUMBO_CORE_ERR_INVALID_INPUT (-10) on invalid UTF-8 or SemVer
+ * syntax, or MUMBO_CORE_ERR_INTERNAL (-5) if an internal panic is caught.
+ */
+int32_t mumbo_core_update_compare_semver(
+    const char *lhs_utf8,
+    const char *rhs_utf8,
+    int32_t *out_cmp
+);
+
+/**
+ * Validates that url_utf8 is a canonical HTTPS-only URL without embedded
+ * userinfo, whitespace, or control characters.
+ *
+ * Returns MUMBO_CORE_OK (0), MUMBO_CORE_ERR_NULL (-1),
+ * MUMBO_CORE_ERR_INVALID_INPUT (-10), or MUMBO_CORE_ERR_INTERNAL (-5).
+ */
+int32_t mumbo_core_update_validate_url(const char *url_utf8);
+
+/**
+ * Resolves the update manifest HTTPS URL for channel_utf8, honoring a
+ * non-empty custom_override_url_utf8 if valid (may be NULL or empty).
+ *
+ * Returns a heap-allocated NUL-terminated UTF-8 URL string, or NULL on invalid
+ * input or internal panic. Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_update_resolve_manifest_url(
+    const char *default_base_url_utf8,
+    const char *channel_utf8,
+    const char *custom_override_url_utf8
+);
+
+/**
+ * Verifies that the regular (non-symlink) file at path_utf8 matches
+ * expected_size_bytes and expected_sha256_hex in constant time.
+ *
+ * Returns MUMBO_CORE_OK (0), MUMBO_CORE_ERR_NULL (-1),
+ * MUMBO_CORE_ERR_INVALID_INPUT (-10), MUMBO_CORE_ERR_NOT_FOUND (-11),
+ * MUMBO_CORE_ERR_CHECKSUM (-12), MUMBO_CORE_ERR_IO (-15), or
+ * MUMBO_CORE_ERR_INTERNAL (-5).
+ */
+int32_t mumbo_core_update_verify_artifact_file(
+    const char *path_utf8,
+    uint64_t expected_size_bytes,
+    const char *expected_sha256_hex
 );
 
 #ifdef __cplusplus

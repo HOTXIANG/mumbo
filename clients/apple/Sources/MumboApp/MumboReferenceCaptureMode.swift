@@ -29,7 +29,11 @@ final class MumboReferenceCaptureContext {
         self.config = config
         let suiteName = "mumbo.ui-reference.\(UUID().uuidString)"
         self.defaultsSuiteName = suiteName
-        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            let msg = "[MumboCaptureError] Failed to create ephemeral UserDefaults suite '\(suiteName)'.\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+            exit(2)
+        }
         defaults.removePersistentDomain(forName: suiteName)
         self.userDefaults = defaults
 

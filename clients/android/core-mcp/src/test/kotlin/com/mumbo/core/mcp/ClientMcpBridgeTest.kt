@@ -86,7 +86,7 @@ class ClientMcpBridgeTest {
     }
 
     @Test
-    fun `lists all 13 canonical tools 6 resources and 2 prompts`() {
+    fun `lists all 35 canonical v2 tools 12 resources and 2 prompts`() {
         val bridge = ClientMcpBridge()
 
         val tools = callRpc(bridge, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")["result"]!!
@@ -94,6 +94,7 @@ class ClientMcpBridgeTest {
             .map { it.jsonObject["name"]!!.jsonPrimitive.content }
         assertEquals(
             setOf(
+                // Existing 13
                 "client_get_state",
                 "client_get_channel_tree",
                 "client_select_channel",
@@ -107,10 +108,34 @@ class ClientMcpBridgeTest {
                 "get_media_qos",
                 "get_audio_health",
                 "query_diagnostics_logs",
+                // Part A v1 gap (8)
+                "client_set_transmit_mode",
+                "client_send_chat",
+                "client_list_chat",
+                "client_set_participant_audio",
+                "client_list_audio_devices",
+                "client_select_audio_device",
+                "client_manage_bookmarks",
+                "client_simulate_rpc",
+                // Part B v2 additions (14)
+                "client_send_dm",
+                "client_list_dms",
+                "client_edit_message",
+                "client_delete_message",
+                "client_toggle_reaction",
+                "client_set_typing",
+                "client_mark_read",
+                "client_set_social_relation",
+                "client_set_channel_preference",
+                "client_get_voice_ai",
+                "client_set_voice_ai",
+                "client_set_loopback",
+                "client_set_live_stage",
+                "client_get_unread_summary",
             ),
             tools.toSet(),
         )
-        assertEquals(13, tools.size)
+        assertEquals(35, tools.size)
 
         val resources = callRpc(bridge, """{"jsonrpc":"2.0","id":2,"method":"resources/list"}""")["result"]!!
             .jsonObject["resources"]!!.jsonArray
@@ -122,11 +147,17 @@ class ClientMcpBridgeTest {
                 "mumbo-client://participants",
                 "mumbo-client://events",
                 "mumbo-client://media-qos",
+                "mumbo-client://chat",
+                "mumbo-client://audio",
                 "mumbo-client://audio-health",
+                "mumbo-client://direct-messages",
+                "mumbo-client://social",
+                "mumbo-client://voice-ai",
+                "mumbo-client://live-stage",
             ),
             resources.toSet(),
         )
-        assertEquals(6, resources.size)
+        assertEquals(12, resources.size)
 
         val prompts = callRpc(bridge, """{"jsonrpc":"2.0","id":3,"method":"prompts/list"}""")["result"]!!
             .jsonObject["prompts"]!!.jsonArray
@@ -538,5 +569,561 @@ class ClientMcpBridgeTest {
         callTool(bridge, 6, "client_disconnect")
         val afterDisc = callTool(bridge, 7, "get_audio_health")["structuredContent"]!!.jsonObject
         assertFalse(afterDisc["available"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `part A v1 tools transmit mode chat participant audio devices bookmarks and rpc prefix rules`() {
+        val bridge = ClientMcpBridge(clock = { Instant.parse("2026-12-27T01:00:00Z") })
+
+        // 1. Transmit mode.
+        val badMode = callTool(bridge, 1, "client_set_transmit_mode", """{"transmit_mode":"open"}""")
+        assertTrue(badMode["isError"]!!.jsonPrimitive.boolean)
+
+        val pttOn = callTool(
+            bridge,
+            2,
+            "client_set_transmit_mode",
+            """{"transmit_mode":"ptt","transmitting":true}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("ptt", pttOn["transmit_mode"]!!.jsonPrimitive.content)
+        assertTrue(pttOn["is_transmitting"]!!.jsonPrimitive.boolean)
+
+        val vadReset = callTool(bridge, 3, "client_set_transmit_mode", """{"transmit_mode":"vad"}""")["structuredContent"]!!.jsonObject
+        assertEquals("vad", vadReset["transmit_mode"]!!.jsonPrimitive.content)
+        assertFalse(vadReset["is_transmitting"]!!.jsonPrimitive.boolean)
+
+        // 2. Chat send/list + secret body redaction in events.
+        val secretBody = "super-secret-chat-body-987"
+        val sentChat = callTool(
+            bridge,
+            4,
+            "client_send_chat",
+            """{"channel_id":"gen","text":"$secretBody","transport_mode":"text_stream","attachment_ids":["att_1"],"reply_to_id":"0"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("channel", sentChat["scope"]!!.jsonPrimitive.content)
+        assertEquals("gen", sentChat["channel_id"]!!.jsonPrimitive.content)
+        assertEquals(secretBody, sentChat["text"]!!.jsonPrimitive.content)
+        assertEquals("att_1", sentChat["attachment_ids"]!!.jsonArray[0].jsonPrimitive.content)
+        assertFalse(sentChat["deleted"]!!.jsonPrimitive.boolean)
+        assertEquals(0, sentChat["reactions"]!!.jsonArray.size)
+
+        val badChatTransport = callTool(
+            bridge,
+            5,
+            "client_send_chat",
+            """{"text":"hi","transport_mode":"carrier_pigeon"}""",
+        )
+        assertTrue(badChatTransport["isError"]!!.jsonPrimitive.boolean)
+
+        val chatList = callTool(bridge, 6, "client_list_chat", """{"channel_id":"gen","limit":10}""")["structuredContent"]!!.jsonObject
+        assertEquals(1, chatList["count"]!!.jsonPrimitive.int)
+
+        val chatResText = callRpc(
+            bridge,
+            """{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"mumbo-client://chat"}}""",
+        )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(chatResText.contains(secretBody))
+
+        val eventsAfterChat = callTool(bridge, 8, "client_list_events")["structuredContent"]!!.toString()
+        assertFalse("chat body leaked into events", eventsAfterChat.contains(secretBody))
+
+        // 3. Per-participant audio clamping 0.0..2.0.
+        val pAudioHigh = callTool(
+            bridge,
+            9,
+            "client_set_participant_audio",
+            """{"participant_id":"bob","local_muted":true,"local_volume":3.5}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(pAudioHigh["local_muted"]!!.jsonPrimitive.boolean)
+        assertEquals(2.0, pAudioHigh["local_volume"]!!.jsonPrimitive.double, 0.001)
+
+        val pAudioLow = callTool(
+            bridge,
+            10,
+            "client_set_participant_audio",
+            """{"participant_id":"bob","local_volume":-0.8}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(pAudioLow["local_muted"]!!.jsonPrimitive.boolean)
+        assertEquals(0.0, pAudioLow["local_volume"]!!.jsonPrimitive.double, 0.001)
+
+        // 4. Audio devices listing & selection.
+        val devices = callTool(bridge, 11, "client_list_audio_devices")["structuredContent"]!!.jsonObject
+        assertEquals(
+            setOf("System Default Microphone", "Loopback Virtual Mic"),
+            devices["input_devices"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet(),
+        )
+        assertEquals(
+            setOf("System Default Speaker", "Loopback Virtual Output"),
+            devices["output_devices"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet(),
+        )
+
+        val selIn = callTool(
+            bridge,
+            12,
+            "client_select_audio_device",
+            """{"kind":"input","device_id":"loopback-input"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("loopback-input", selIn["selected_device_id"]!!.jsonPrimitive.content)
+
+        val badDev = callTool(
+            bridge,
+            13,
+            "client_select_audio_device",
+            """{"kind":"output","device_id":"does-not-exist"}""",
+        )
+        assertTrue(badDev["isError"]!!.jsonPrimitive.boolean)
+
+        val audioResText = callRpc(
+            bridge,
+            """{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"mumbo-client://audio"}}""",
+        )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(audioResText.contains("loopback-input"))
+
+        // 5. Bookmarks add/list/remove.
+        val bmAdd = callTool(
+            bridge,
+            15,
+            "client_manage_bookmarks",
+            """{"action":"add","id":"b1","name":"Dev","base_url":"http://127.0.0.1:8080","identity":"alice"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(1, bmAdd["count"]!!.jsonPrimitive.int)
+        assertEquals("alice", bmAdd["bookmark"]!!.jsonObject["display_name"]!!.jsonPrimitive.content)
+
+        val bmList = callTool(bridge, 16, "client_manage_bookmarks", """{"action":"list"}""")["structuredContent"]!!.jsonObject
+        assertEquals(1, bmList["count"]!!.jsonPrimitive.int)
+
+        val bmRm = callTool(bridge, 17, "client_manage_bookmarks", """{"action":"remove","id":"b1"}""")["structuredContent"]!!.jsonObject
+        assertTrue(bmRm["removed"]!!.jsonPrimitive.boolean)
+        assertEquals(0, bmRm["count"]!!.jsonPrimitive.int)
+
+        // 6. RPC prefix enforcement.
+        val rejectedLk = callTool(
+            bridge,
+            18,
+            "client_simulate_rpc",
+            """{"method":"lk.rpc.reserved","payload":"{}"}""",
+        )
+        assertTrue(rejectedLk["isError"]!!.jsonPrimitive.boolean)
+
+        val rejectedOther = callTool(
+            bridge,
+            19,
+            "client_simulate_rpc",
+            """{"method":"other.foo","payload":"{}"}""",
+        )
+        assertTrue(rejectedOther["isError"]!!.jsonPrimitive.boolean)
+
+        val rejectedBarePrefix = callTool(
+            bridge,
+            20,
+            "client_simulate_rpc",
+            """{"method":"mumbo.rpc.","payload":"{}"}""",
+        )
+        assertTrue(rejectedBarePrefix["isError"]!!.jsonPrimitive.boolean)
+
+        val acceptedRpc = callTool(
+            bridge,
+            21,
+            "client_simulate_rpc",
+            """{"method":"mumbo.rpc.ping","payload":"{}","target_channel_id":"root"}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(acceptedRpc["accepted"]!!.jsonPrimitive.boolean)
+        assertEquals("root", acceptedRpc["selected_channel_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `part B v2 dm edit delete reactions typing mark read and unread summary`() {
+        val bridge = ClientMcpBridge(clock = { Instant.parse("2026-12-27T02:00:00Z") })
+
+        // Sync channels and connect as alice in lobby.
+        callTool(
+            bridge,
+            1,
+            "client_sync_channels",
+            """{"channels":[{"id":"lobby","name":"Lobby","room_name":"mumbo-lobby"},{"id":"ops","name":"Ops","room_name":"mumbo-ops"}]}""",
+        )
+        callTool(
+            bridge,
+            2,
+            "client_connect",
+            """{"channel_id":"lobby","room_name":"mumbo-lobby","url":"ws://127.0.0.1:7880","token":"eyJhbGciOiJIUzI1NiJ9.AAA.BBB","identity":"alice"}""",
+        )
+
+        // Channel messages in non-active channel ops trigger unread & @mention counts.
+        val m1 = callTool(
+            bridge,
+            3,
+            "client_send_chat",
+            """{"channel_id":"ops","sender":"bob","text":"ping alice","mention_identities":["alice"]}""",
+        )["structuredContent"]!!.jsonObject
+        val m1Id = m1["id"]!!.jsonPrimitive.content
+        callTool(
+            bridge,
+            4,
+            "client_send_chat",
+            """{"channel_id":"ops","sender":"charlie","text":"heads up everyone","mention_all":true}""",
+        )
+
+        // DM messages from bob (secret body must not leak to events or diagnostics logs).
+        val dmSecret = "TOP_SECRET_DM_TEXT_42"
+        val dmSent = callTool(
+            bridge,
+            5,
+            "client_send_dm",
+            """{"peer_identity":"bob","sender":"bob","text":"$dmSecret","attachment_ids":["att_dm_1"]}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(1, dmSent["dm_count"]!!.jsonPrimitive.int)
+        val dmMsg = dmSent["message"]!!.jsonObject
+        val dmId = dmMsg["id"]!!.jsonPrimitive.content
+        assertEquals("direct", dmMsg["scope"]!!.jsonPrimitive.content)
+        assertEquals("bob", dmMsg["peer_identity"]!!.jsonPrimitive.content)
+        assertFalse(dmMsg["deleted"]!!.jsonPrimitive.boolean)
+
+        val emptyDmErr = callTool(bridge, 6, "client_send_dm", """{"peer_identity":"","text":"hi"}""")
+        assertTrue(emptyDmErr["isError"]!!.jsonPrimitive.boolean)
+
+        // Unread summary reflects 2 channel unreads (2 mentions) + 1 DM unread.
+        val summaryBefore = callTool(bridge, 7, "client_get_unread_summary")["structuredContent"]!!.jsonObject
+        assertEquals(3, summaryBefore["total_unread_count"]!!.jsonPrimitive.int)
+        assertEquals(2, summaryBefore["total_unread_mention_count"]!!.jsonPrimitive.int)
+        assertEquals(2, summaryBefore["channel_unreads"]!!.jsonObject["ops"]!!.jsonObject["unread_count"]!!.jsonPrimitive.int)
+        assertEquals(1, summaryBefore["dm_unreads"]!!.jsonObject["bob"]!!.jsonPrimitive.int)
+
+        // Edit DM and channel message (accepts numeric id as integer or string).
+        val editedDmSecret = "EDITED_SECRET_DM_99"
+        val editedDm = callTool(
+            bridge,
+            8,
+            "client_edit_message",
+            """{"scope":"direct","peer_identity":"bob","message_id":"$dmId","text":"$editedDmSecret"}""",
+        )["structuredContent"]!!.jsonObject["message"]!!.jsonObject
+        assertEquals(editedDmSecret, editedDm["text"]!!.jsonPrimitive.content)
+        assertNotNull(editedDm["edited_at_ms"])
+
+        val editedChannel = callTool(
+            bridge,
+            9,
+            "client_edit_message",
+            """{"scope":"channel","channel_id":"ops","message_id":$m1Id,"text":"edited ops"}""",
+        )["structuredContent"]!!.jsonObject["message"]!!.jsonObject
+        assertEquals("edited ops", editedChannel["text"]!!.jsonPrimitive.content)
+
+        // Reactions: invalid slash rejected; idempotent add/remove sorted deterministically.
+        val badEmoji = callTool(
+            bridge,
+            10,
+            "client_toggle_reaction",
+            """{"scope":"channel","channel_id":"ops","message_id":"$m1Id","emoji":"bad/emoji","action":"add"}""",
+        )
+        assertTrue(badEmoji["isError"]!!.jsonPrimitive.boolean)
+
+        callTool(
+            bridge,
+            11,
+            "client_toggle_reaction",
+            """{"scope":"channel","channel_id":"ops","message_id":"$m1Id","emoji":"🔥","action":"add"}""",
+        )
+        callTool(
+            bridge,
+            12,
+            "client_toggle_reaction",
+            """{"scope":"channel","channel_id":"ops","message_id":"$m1Id","emoji":"👍","action":"add"}""",
+        )
+        val reacted = callTool(
+            bridge,
+            13,
+            "client_toggle_reaction",
+            """{"scope":"channel","channel_id":"ops","message_id":"$m1Id","emoji":"👍","action":"add"}""",
+        )["structuredContent"]!!.jsonObject
+        val reactionsArr = reacted["reactions"]!!.jsonArray
+        assertEquals(2, reactionsArr.size)
+        assertEquals(listOf("👍", "🔥"), reactionsArr.map { it.jsonObject["emoji"]!!.jsonPrimitive.content }.sorted().let {
+            reactionsArr.map { r -> r.jsonObject["emoji"]!!.jsonPrimitive.content }
+        })
+        val thumbs = reactionsArr.first { it.jsonObject["emoji"]!!.jsonPrimitive.content == "👍" }.jsonObject
+        assertEquals(1, thumbs["count"]!!.jsonPrimitive.int)
+        assertTrue(thumbs["reacted_by_me"]!!.jsonPrimitive.boolean)
+
+        val afterRemove = callTool(
+            bridge,
+            14,
+            "client_toggle_reaction",
+            """{"scope":"channel","channel_id":"ops","message_id":"$m1Id","emoji":"👍","action":"remove"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(1, afterRemove["reactions"]!!.jsonArray.size)
+
+        // Delete is idempotent tombstone; edit & react on deleted message fail.
+        val deleted1 = callTool(
+            bridge,
+            15,
+            "client_delete_message",
+            """{"scope":"direct","peer_identity":"bob","message_id":"$dmId"}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(deleted1["deleted"]!!.jsonPrimitive.boolean)
+        val tomb = deleted1["message"]!!.jsonObject
+        assertTrue(tomb["deleted"]!!.jsonPrimitive.boolean)
+        assertEquals("", tomb["text"]!!.jsonPrimitive.content)
+        assertEquals(0, tomb["attachment_ids"]!!.jsonArray.size)
+
+        val deleted2 = callTool(
+            bridge,
+            16,
+            "client_delete_message",
+            """{"scope":"direct","peer_identity":"bob","message_id":"$dmId"}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(deleted2["deleted"]!!.jsonPrimitive.boolean)
+
+        assertTrue(
+            callTool(
+                bridge,
+                17,
+                "client_edit_message",
+                """{"scope":"direct","peer_identity":"bob","message_id":"$dmId","text":"nope"}""",
+            )["isError"]!!.jsonPrimitive.boolean,
+        )
+        assertTrue(
+            callTool(
+                bridge,
+                18,
+                "client_toggle_reaction",
+                """{"scope":"direct","peer_identity":"bob","message_id":"$dmId","emoji":"👍","action":"add"}""",
+            )["isError"]!!.jsonPrimitive.boolean,
+        )
+
+        // Typing indicators.
+        val typingOn = callTool(
+            bridge,
+            19,
+            "client_set_typing",
+            """{"scope":"direct","target_id":"bob","is_typing":true,"identity":"bob"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(listOf("bob"), typingOn["active_typers"]!!.jsonArray.map { it.jsonPrimitive.content })
+
+        // DM resource & list clamping (1..200).
+        val convList = callTool(bridge, 20, "client_list_dms", """{"limit":999}""")["structuredContent"]!!.jsonObject
+        assertEquals(1, convList["count"]!!.jsonPrimitive.int)
+        val peerMsgs = callTool(bridge, 21, "client_list_dms", """{"peer_identity":"bob","limit":0}""")["structuredContent"]!!.jsonObject
+        assertEquals(1, peerMsgs["count"]!!.jsonPrimitive.int)
+
+        val dmResText = callRpc(
+            bridge,
+            """{"jsonrpc":"2.0","id":22,"method":"resources/read","params":{"uri":"mumbo-client://direct-messages"}}""",
+        )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        val dmRes = json.parseToJsonElement(dmResText).jsonObject
+        assertEquals(1, dmRes["total_dm_count"]!!.jsonPrimitive.int)
+        assertTrue(dmRes["active_dm_typers"]!!.jsonObject.containsKey("bob"))
+
+        // Mark read advances monotonically (marking m1 clears m1, leaves m2; moving back doesn't regress).
+        val mark1 = callTool(
+            bridge,
+            23,
+            "client_mark_read",
+            """{"scope":"channel","target_id":"ops","last_read_message_id":"$m1Id"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(1, mark1["unread_count"]!!.jsonPrimitive.int)
+        assertEquals(1, mark1["unread_mention_count"]!!.jsonPrimitive.int)
+
+        val markDm = callTool(
+            bridge,
+            24,
+            "client_mark_read",
+            """{"scope":"direct","target_id":"bob","last_read_message_id":"$dmId"}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(0, markDm["unread_count"]!!.jsonPrimitive.int)
+
+        // Ensure DM text bodies never leaked into events or diagnostics logs.
+        val allEvents = callTool(bridge, 25, "client_list_events", """{"limit":256}""")["structuredContent"]!!.toString()
+        val allLogs = callTool(bridge, 26, "query_diagnostics_logs", """{"limit":256}""")["structuredContent"]!!.toString()
+        for (secret in listOf(dmSecret, editedDmSecret, "edited ops", "ping alice")) {
+            assertFalse("message body leaked to events: $secret", allEvents.contains(secret))
+            assertFalse("message body leaked to logs: $secret", allLogs.contains(secret))
+        }
+    }
+
+    @Test
+    fun `part B v2 social channel preferences voice ai loopback live stage category presentation and state`() {
+        val bridge = ClientMcpBridge(clock = { Instant.parse("2026-12-27T03:00:00Z") })
+
+        // 1. Channel category/folder presentation (no is_category field) & connect rejection.
+        val sync = callTool(
+            bridge,
+            1,
+            "client_sync_channels",
+            """{"channels":[
+                {"id":"cat-1","parent_id":null,"name":"Gaming","room_name":"mumbo-cat-1","my_permissions":{"enter":false}},
+                {"id":"sub-1","parent_id":"cat-1","name":"FPS","room_name":"mumbo-sub-1","has_password":true,"my_permissions":{"enter":true}},
+                {"id":"locked-empty","parent_id":null,"name":"Staff","room_name":"mumbo-staff","my_permissions":{"enter":false}},
+                {"id":"open","parent_id":null,"name":"Lobby","room_name":"mumbo-open"}
+            ]}""",
+        )["structuredContent"]!!.jsonObject
+        val tree = sync["tree"]!!.jsonArray
+        assertFalse("must not emit is_category", sync.toString().contains("is_category"))
+
+        val nodeById = tree.associateBy { it.jsonObject["channel"]!!.jsonObject["id"]!!.jsonPrimitive.content }
+        val catNode = nodeById["cat-1"]!!.jsonObject
+        assertEquals("category_folder", catNode["presentation_kind"]!!.jsonPrimitive.content)
+        assertFalse(catNode["is_enterable"]!!.jsonPrimitive.boolean)
+
+        val subNode = catNode["children"]!!.jsonArray[0].jsonObject
+        assertEquals("password_channel", subNode["presentation_kind"]!!.jsonPrimitive.content)
+        assertTrue(subNode["is_enterable"]!!.jsonPrimitive.boolean)
+
+        val staffNode = nodeById["locked-empty"]!!.jsonObject
+        assertEquals("restricted_channel", staffNode["presentation_kind"]!!.jsonPrimitive.content)
+        assertFalse(staffNode["is_enterable"]!!.jsonPrimitive.boolean)
+
+        val openNode = nodeById["open"]!!.jsonObject
+        assertEquals("channel", openNode["presentation_kind"]!!.jsonPrimitive.content)
+        assertTrue(openNode["is_enterable"]!!.jsonPrimitive.boolean)
+
+        val connectDenied = callTool(
+            bridge,
+            2,
+            "client_connect",
+            """{"channel_id":"cat-1","room_name":"mumbo-cat-1","url":"ws://127.0.0.1:7880","token":"tok","identity":"alice"}""",
+        )
+        assertTrue(connectDenied["isError"]!!.jsonPrimitive.boolean)
+        assertTrue(connectDenied["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content.contains("not enterable"))
+
+        // 2. Social relation + ignore suppression helper + alias/note clearing.
+        val rel1 = callTool(
+            bridge,
+            3,
+            "client_set_social_relation",
+            """{"identity":"mallory","is_friend":false,"is_ignored":true,"alias":"Mal","note":"noisy"}""",
+        )["structuredContent"]!!.jsonObject
+        assertTrue(rel1["is_ignored"]!!.jsonPrimitive.boolean)
+        assertEquals("Mal", rel1["alias"]!!.jsonPrimitive.content)
+        assertTrue(bridge.isSenderIgnored("mallory"))
+
+        val relCleared = callTool(
+            bridge,
+            4,
+            "client_set_social_relation",
+            """{"identity":"mallory","is_ignored":false,"alias":"","note":null}""",
+        )["structuredContent"]!!.jsonObject
+        assertFalse(relCleared["is_ignored"]!!.jsonPrimitive.boolean)
+        assertNull(relCleared["alias"])
+        assertNull(relCleared["note"])
+        assertFalse(bridge.isSenderIgnored("mallory"))
+
+        // 3. Channel preferences validation.
+        assertTrue(
+            callTool(bridge, 5, "client_set_channel_preference", """{"pinned":true}""")["isError"]!!.jsonPrimitive.boolean,
+        )
+        assertTrue(
+            callTool(bridge, 6, "client_set_channel_preference", """{"channel_id":"ghost","pinned":true}""")["isError"]!!.jsonPrimitive.boolean,
+        )
+        val prefs = callTool(
+            bridge,
+            7,
+            "client_set_channel_preference",
+            """{"channel_id":"open","pinned":true,"hidden":false,"show_hidden_channels":true}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals(listOf("open"), prefs["pinned_channel_ids"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertTrue(prefs["show_hidden_channels"]!!.jsonPrimitive.boolean)
+
+        val socialRes = json.parseToJsonElement(
+            callRpc(
+                bridge,
+                """{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"mumbo-client://social"}}""",
+            )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        ).jsonObject
+        assertEquals(1, socialRes["relations"]!!.jsonArray.size)
+
+        // 4. Voice AI defaults, enum validation, duck_factor clamping 0.0..1.0.
+        val vaiDefault = callTool(bridge, 9, "client_get_voice_ai")["structuredContent"]!!.jsonObject
+        assertEquals("off", vaiDefault["tier"]!!.jsonPrimitive.content)
+        assertEquals("off", vaiDefault["bvc_level"]!!.jsonPrimitive.content)
+        assertEquals("software_aec3", vaiDefault["aec_mode"]!!.jsonPrimitive.content)
+        assertEquals(0.35, vaiDefault["duck_factor"]!!.jsonPrimitive.double, 0.001)
+        assertFalse(vaiDefault["runtime_active"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, vaiDefault["fallback_reason"])
+
+        assertTrue(callTool(bridge, 10, "client_set_voice_ai", """{"tier":"turbo"}""")["isError"]!!.jsonPrimitive.boolean)
+
+        val vaiSet = callTool(
+            bridge,
+            11,
+            "client_set_voice_ai",
+            """{"tier":"enhanced","bvc_level":"high","rnnoise_enabled":true,"priority_ducking_enabled":true,"duck_factor":2.5,"tts_enabled":true}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("enhanced", vaiSet["tier"]!!.jsonPrimitive.content)
+        assertEquals(1.0, vaiSet["duck_factor"]!!.jsonPrimitive.double, 0.001)
+        assertTrue(vaiSet["runtime_active"]!!.jsonPrimitive.boolean)
+
+        // 5. Loopback clamping 0.0..2.0 and output_muted reflects deafened.
+        callTool(bridge, 12, "client_set_audio_state", """{"deafened":true}""")
+        val lb = callTool(
+            bridge,
+            13,
+            "client_set_loopback",
+            """{"mode":"local","gain":5.0}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("local", lb["mode"]!!.jsonPrimitive.content)
+        assertEquals(2.0, lb["gain"]!!.jsonPrimitive.double, 0.001)
+        assertTrue(lb["is_active"]!!.jsonPrimitive.boolean)
+        assertTrue(lb["output_muted"]!!.jsonPrimitive.boolean)
+
+        val voiceAiRes = json.parseToJsonElement(
+            callRpc(
+                bridge,
+                """{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"mumbo-client://voice-ai"}}""",
+            )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        ).jsonObject
+        assertEquals("enhanced", voiceAiRes["voice_ai"]!!.jsonObject["tier"]!!.jsonPrimitive.content)
+        assertEquals("local", voiceAiRes["loopback"]!!.jsonObject["mode"]!!.jsonPrimitive.content)
+
+        // 6. Live Stage simulation without stream keys or ingest URLs.
+        assertTrue(
+            callTool(bridge, 15, "client_set_live_stage", """{"layout_mode":"cinema"}""")["isError"]!!.jsonPrimitive.boolean,
+        )
+        assertTrue(
+            callTool(
+                bridge,
+                16,
+                "client_set_live_stage",
+                """{"simulate_stream":{"action":"upsert","id":"s1","source":"rtmp"}}""",
+            )["isError"]!!.jsonPrimitive.boolean,
+        )
+        val stage = callTool(
+            bridge,
+            17,
+            "client_set_live_stage",
+            """{"layout_mode":"spotlight","focused_stream_id":"s1","simulate_stream":{"action":"upsert","id":"s1","participant_identity":"bob","source":"whip","title":"Bob Stream","status":"live"}}""",
+        )["structuredContent"]!!.jsonObject
+        assertEquals("spotlight", stage["layout_mode"]!!.jsonPrimitive.content)
+        assertEquals(1, stage["stream_count"]!!.jsonPrimitive.int)
+        assertFalse(stage.toString().contains("stream_key"))
+        assertFalse(stage.toString().contains("ingest_url"))
+
+        val stageRes = json.parseToJsonElement(
+            callRpc(
+                bridge,
+                """{"jsonrpc":"2.0","id":18,"method":"resources/read","params":{"uri":"mumbo-client://live-stage"}}""",
+            )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        ).jsonObject
+        assertEquals(1, stageRes["stream_count"]!!.jsonPrimitive.int)
+
+        // 7. Diagnostics redaction strips WHIP stream key & ingest URL.
+        bridge.recordDiagnosticsLog(
+            DiagnosticsLogLevel.WARNING,
+            DiagnosticsLogCategory.TRANSPORT,
+            "whip failed stream_key=sk_live_secret_123 ingest_url=rtmps://ingest.example/secret",
+            mapOf("whip_stream_key" to "sk_meta_456", "whip_url" to "https://whip.example/abc"),
+        )
+        val diagRaw = callTool(bridge, 19, "query_diagnostics_logs", """{"category":"transport"}""")["structuredContent"]!!.toString()
+        for (secret in listOf("sk_live_secret_123", "rtmps://ingest.example/secret", "sk_meta_456", "https://whip.example/abc")) {
+            assertFalse("WHIP secret leaked: $secret", diagRaw.contains(secret))
+        }
+
+        // 8. Enriched client_get_state and mumbo-client://state.
+        val state = callTool(bridge, 20, "client_get_state")["structuredContent"]!!.jsonObject
+        assertEquals(0, state["dm_count"]!!.jsonPrimitive.int)
+        assertEquals(0, state["total_unread_count"]!!.jsonPrimitive.int)
+        assertEquals(0, state["total_unread_mention_count"]!!.jsonPrimitive.int)
+        assertEquals("local", state["loopback_mode"]!!.jsonPrimitive.content)
+        assertEquals("spotlight", state["stage_layout_mode"]!!.jsonPrimitive.content)
+        assertEquals("enhanced", state["voice_ai_tier"]!!.jsonPrimitive.content)
     }
 }

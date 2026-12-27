@@ -84,9 +84,11 @@ public struct PreferencesView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     private let logBuffer: MumboDiagnosticsLogBuffer
     private let externalSelectedTab: Binding<MumboPreferencesTab>?
+    private let externalUpdateService: AppUpdateService?
     private let onOpenAudioMixer: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.mumboUpdateService) private var environmentUpdateService
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -116,6 +118,7 @@ public struct PreferencesView: View {
         logBuffer: MumboDiagnosticsLogBuffer = .shared,
         initialTab: MumboPreferencesTab = .profile,
         selectedTab: Binding<MumboPreferencesTab>? = nil,
+        updateService: AppUpdateService? = nil,
         onOpenAudioMixer: (() -> Void)? = nil
     ) {
         self.store = store
@@ -123,6 +126,7 @@ public struct PreferencesView: View {
         self.rackManager = rackManager
         self.logBuffer = logBuffer
         self.externalSelectedTab = selectedTab
+        self.externalUpdateService = updateService
         self.onOpenAudioMixer = onOpenAudioMixer
         let resolvedInitial = selectedTab?.wrappedValue ?? initialTab
         self._internalSelectedTab = State(initialValue: resolvedInitial)
@@ -1457,6 +1461,20 @@ public struct PreferencesView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+            }
+
+            if let resolvedUpdateService = externalUpdateService ?? environmentUpdateService {
+                AboutUpdatesSettingsSection(
+                    store: store,
+                    preferences: preferences,
+                    updateService: resolvedUpdateService
+                )
+            } else {
+                FallbackAboutUpdatesSection(
+                    store: store,
+                    preferences: preferences,
+                    currentVersion: Self.appShortVersion
+                )
             }
 
             Section(l10n("License & Notices")) {
