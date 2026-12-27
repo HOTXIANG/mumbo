@@ -753,6 +753,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
     case camera
     case writeACL = "write_acl"
     case move
+    case manageMessages = "manage_messages"
     case createInvite = "create_invite"
 
     public var id: String { rawValue }
@@ -768,6 +769,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
         case .camera: return "Camera Video"
         case .writeACL: return "Manage ACL"
         case .move: return "Move Participants"
+        case .manageMessages: return "Manage Messages"
         case .createInvite: return "Create Invites"
         }
     }
@@ -783,6 +785,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
         case .camera: return "video.fill"
         case .writeACL: return "lock.shield.fill"
         case .move: return "arrow.right.arrow.left"
+        case .manageMessages: return "trash.fill"
         case .createInvite: return "person.badge.plus"
         }
     }
