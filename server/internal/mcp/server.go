@@ -39,6 +39,15 @@ type Dependencies struct {
 	OnMessageUpdated          func(msg message.Message)
 	OnMessageDeleted          func(msg message.Message)
 	OnMessageReactionsUpdated func(msg message.Message, emoji string, count int, actor, action string)
+	OnReadCursorUpdated       func(channelID, identity, lastReadID string)
+	OnDirectMessageCreated    func(msg message.Message)
+	OnDirectMessageUpdated    func(msg message.Message)
+	OnDirectMessageDeleted    func(msg message.Message)
+	OnDirectReactionsUpdated  func(msg message.Message, emoji string, count int, actor, action string)
+	SetChannelTyping          func(channelID, identity string, isTyping bool) (*time.Time, bool, error)
+	SetDirectTyping           func(senderIdentity, peerIdentity string, isTyping bool) (*time.Time, bool, error)
+	AuthMode                  string
+	AllowAnonymous            bool
 	WebhookDiag               func() any
 	StartedAt                 time.Time
 }

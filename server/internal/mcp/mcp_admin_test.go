@@ -189,13 +189,32 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var tl ToolsListResult
 	_ = json.Unmarshal(raw, &tl)
-	if len(tl.Tools) != 18 {
-		t.Fatalf("expected 18 core tools when admin & debug disabled, got %d", len(tl.Tools))
+	if len(tl.Tools) != 24 {
+		t.Fatalf("expected 24 core tools when admin & debug disabled, got %d", len(tl.Tools))
 	}
 
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bans","arguments":{}}}`)
 	if resp.Error == nil || resp.Error.Code != ErrCodeMethodNotFound {
 		t.Fatalf("expected method not found for gated admin tool, got %+v", resp)
+	}
+
+	for _, dmTool := range []string{
+		"list_direct_conversations",
+		"list_direct_messages",
+		"search_direct_messages",
+		"send_direct_message",
+		"update_direct_message",
+		"delete_direct_message",
+		"add_direct_reaction",
+		"remove_direct_reaction",
+		"get_direct_read_cursor",
+		"set_direct_read_cursor",
+		"set_direct_typing",
+	} {
+		resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"`+dmTool+`","arguments":{}}}`)
+		if resp.Error == nil || resp.Error.Code != ErrCodeMethodNotFound {
+			t.Fatalf("expected method not found for gated DM tool %s, got %+v", dmTool, resp)
+		}
 	}
 
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":3,"method":"resources/list"}`)
