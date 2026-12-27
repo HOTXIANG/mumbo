@@ -32,6 +32,9 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private readonly Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
     private readonly Func<string, OriginalDownloadState>? _originalStateProvider;
     private readonly global::Windows.Foundation.Rect? _originBounds;
+    private readonly bool _originFillsBounds;
+    private readonly Func<string, QuickLookFrameEntry?>? _originFrameResolver;
+    private readonly string? _initialAttachmentId;
     private readonly Action? _onCleanup;
     private readonly Dictionary<string, BitmapImage> _loadedImages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
@@ -61,7 +64,9 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         Func<string, CancellationToken, Task<string?>>? loadLiveVideoFileAsync = null,
         Func<bool>? shouldMuteLivePhotoByDefault = null,
         Func<RetentionPolicyInfo?>? retentionPolicyProvider = null,
-        Func<string, OriginalDownloadState>? originalStateProvider = null)
+        Func<string, OriginalDownloadState>? originalStateProvider = null,
+        bool originFillsBounds = false,
+        Func<string, QuickLookFrameEntry?>? originFrameResolver = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         ArgumentNullException.ThrowIfNull(metadataProvider);
@@ -69,6 +74,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
         _attachmentIds = attachmentIds.ToArray();
         _currentIndex = PhotoStackMath.ClampIndex(initialIndex, _attachmentIds.Count);
+        _initialAttachmentId = CurrentAttachmentId;
         _metadataProvider = metadataProvider;
         _loadDataAsync = loadDataAsync;
         _preloadedBytesProvider = preloadedBytesProvider;
@@ -80,6 +86,8 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _originalStateProvider = originalStateProvider;
         _onCleanup = onCleanup;
         _originBounds = originBounds;
+        _originFillsBounds = originFillsBounds;
+        _originFrameResolver = originFrameResolver;
 
         InitializeComponent();
         // Keep pure black lightbox canvas untouched for image color accuracy; apply specular rim + G2 clip to chrome frame only.
@@ -295,7 +303,53 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private (double Scale, double OffsetX, double OffsetY) ComputeOriginTransform()
     {
-        if (_originBounds is not { Width: > 0, Height: > 0 } origin || XamlRoot is null)
+        if (XamlRoot is null)
+        {
+            return (0.92, 0.0, 12.0);
+        }
+
+        string? currentId = CurrentAttachmentId;
+        QuickLookSourceRect originRect = QuickLookSourceRect.Empty;
+        bool fillsBounds = _originFillsBounds;
+
+        if (_originFrameResolver is not null && !string.IsNullOrEmpty(currentId))
+        {
+            QuickLookFrameEntry? resolved = _originFrameResolver(currentId);
+            if (resolved.HasValue)
+            {
+                if (!resolved.Value.Rect.IsValid)
+                {
+                    return (0.92, 0.0, 12.0);
+                }
+
+                originRect = resolved.Value.Rect;
+                fillsBounds = resolved.Value.FillsBounds;
+            }
+            else if (string.Equals(currentId, _initialAttachmentId, StringComparison.Ordinal)
+                && _originBounds is { Width: > 0, Height: > 0 } initialOrigin)
+            {
+                originRect = new QuickLookSourceRect(
+                    initialOrigin.X,
+                    initialOrigin.Y,
+                    initialOrigin.Width,
+                    initialOrigin.Height);
+            }
+            else
+            {
+                return (0.92, 0.0, 12.0);
+            }
+        }
+        else if (_originBounds is { Width: > 0, Height: > 0 } fallbackOrigin
+            && (string.Equals(currentId, _initialAttachmentId, StringComparison.Ordinal) || _attachmentIds.Count <= 1))
+        {
+            originRect = new QuickLookSourceRect(
+                fallbackOrigin.X,
+                fallbackOrigin.Y,
+                fallbackOrigin.Width,
+                fallbackOrigin.Height);
+        }
+
+        if (!originRect.IsValid)
         {
             return (0.92, 0.0, 12.0);
         }
@@ -316,15 +370,33 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
         double targetX = (viewW - targetW) * 0.5;
         double targetY = (viewH - targetH) * 0.5;
+
+        double pixelW = 0.0;
+        double pixelH = 0.0;
+        if (!fillsBounds && !string.IsNullOrEmpty(currentId))
+        {
+            (int Width, int Height)? dims = _dimensionsProvider?.Invoke(currentId);
+            if (dims is { Width: > 0, Height: > 0 })
+            {
+                pixelW = dims.Value.Width;
+                pixelH = dims.Value.Height;
+            }
+            else if (_metadataProvider(currentId) is { Width: > 0, Height: > 0 } meta)
+            {
+                pixelW = meta.Width;
+                pixelH = meta.Height;
+            }
+        }
+
         return PhotoStackMath.ComputeOriginZoomTransform(
-            origin.X,
-            origin.Y,
-            origin.Width,
-            origin.Height,
+            originRect,
+            fillsBounds,
             targetX,
             targetY,
             targetW,
-            targetH);
+            targetH,
+            pixelW,
+            pixelH);
     }
 
     private async void StepImage(int delta)
