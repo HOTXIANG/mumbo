@@ -3161,6 +3161,147 @@ export function reduceSidebarSearchState(
 }
 
 /**
+ * Sidebar display and interaction classification derived from channel ACL permissions,
+ * password flag, and sub-channel presence.
+ * Mirrors Apple `MumboChannelPresentationKind` (docs/ui-reference/channel-tree-categories/README.md).
+ */
+export type ChannelPresentationKind =
+  | "channel"
+  | "passwordChannel"
+  | "categoryFolder"
+  | "restrictedChannel";
+
+export type ChannelRowTrigger = "click" | "dblclick" | "enter" | "space";
+export type ChannelRowAction = "select" | "join" | "toggle_collapse" | "none";
+
+export type ChannelPresentationInput = Pick<Channel, "my_permissions"> & {
+  has_password?: boolean;
+};
+
+export interface ChannelRowPresentation {
+  kind: ChannelPresentationKind;
+  isEnterable: boolean;
+  isCategoryFolder: boolean;
+  showsJoinAction: boolean;
+  usesCardSurfaceWhenUnselected: boolean;
+  showsTrailingPasswordBadge: boolean;
+  showsTrailingRestrictedBadge: boolean;
+  leadingIcon: "hash" | "folder" | "folder-fill" | "lock-slash";
+  leadingIconLabel: string;
+  restingOpacity: number;
+}
+
+/**
+ * Returns whether the caller may enter the channel based on evaluated ACL permissions.
+ * Missing `my_permissions` defaults to enterable to prevent false lockouts.
+ */
+export function isChannelEnterable(channel: Pick<Channel, "my_permissions">): boolean {
+  return channel.my_permissions?.enter !== false;
+}
+
+/**
+ * Derives the 4-state sidebar presentation role for a channel tree node.
+ * Precedence: restricted (`my_permissions.enter === false`) overrides `has_password === true`.
+ */
+export function classifyChannelPresentationKind(
+  channel: ChannelPresentationInput,
+  hasSubChannels: boolean,
+): ChannelPresentationKind {
+  if (!isChannelEnterable(channel)) {
+    return hasSubChannels ? "categoryFolder" : "restrictedChannel";
+  }
+  if (channel.has_password === true) {
+    return "passwordChannel";
+  }
+  return "channel";
+}
+
+/**
+ * Resolves visual tokens and menu visibility flags for a channel row.
+ */
+export function getChannelRowPresentation(
+  kind: ChannelPresentationKind,
+  isExpanded = true,
+): ChannelRowPresentation {
+  switch (kind) {
+    case "channel":
+      return {
+        kind,
+        isEnterable: true,
+        isCategoryFolder: false,
+        showsJoinAction: true,
+        usesCardSurfaceWhenUnselected: true,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "hash",
+        leadingIconLabel: "Channel",
+        restingOpacity: 1.0,
+      };
+    case "passwordChannel":
+      return {
+        kind,
+        isEnterable: true,
+        isCategoryFolder: false,
+        showsJoinAction: true,
+        usesCardSurfaceWhenUnselected: true,
+        showsTrailingPasswordBadge: true,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "hash",
+        leadingIconLabel: "Password-protected channel",
+        restingOpacity: 1.0,
+      };
+    case "categoryFolder":
+      return {
+        kind,
+        isEnterable: false,
+        isCategoryFolder: true,
+        showsJoinAction: false,
+        usesCardSurfaceWhenUnselected: false,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: isExpanded ? "folder" : "folder-fill",
+        leadingIconLabel: "Category folder",
+        restingOpacity: 1.0,
+      };
+    case "restrictedChannel":
+      return {
+        kind,
+        isEnterable: false,
+        isCategoryFolder: false,
+        showsJoinAction: false,
+        usesCardSurfaceWhenUnselected: false,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "lock-slash",
+        leadingIconLabel: "Restricted channel",
+        restingOpacity: 0.78,
+      };
+  }
+}
+
+/**
+ * Resolves pointer/keyboard row interaction semantics with non-enterable join gating.
+ * Double-clicking or pressing Enter on non-enterable nodes never triggers join.
+ */
+export function resolveChannelRowAction(
+  kind: ChannelPresentationKind,
+  trigger: ChannelRowTrigger,
+): ChannelRowAction {
+  switch (kind) {
+    case "categoryFolder":
+      if (trigger === "dblclick") return "none";
+      return "toggle_collapse";
+    case "restrictedChannel":
+      if (trigger === "dblclick") return "none";
+      return "select";
+    case "channel":
+    case "passwordChannel":
+      if (trigger === "dblclick" || trigger === "enter") return "join";
+      return "select";
+  }
+}
+
+/**
  * Checks whether a channel carries the ACL `move` permission (defaulting strictly to `false`).
  */
 export function hasChannelMovePermission(channel: Pick<Channel, "my_permissions"> | undefined): boolean {
@@ -4548,6 +4689,7 @@ export interface ChannelRowComparable {
   e2eeEnabled: boolean;
   e2eeMode?: string;
   audioProfile?: Channel["audio_profile"];
+  presentationKind?: ChannelPresentationKind;
   depth: number;
   hasChildren: boolean;
   isExpanded: boolean;
@@ -4574,6 +4716,7 @@ export function areChannelRowPropsEqual(
     prev.e2eeEnabled === next.e2eeEnabled &&
     prev.e2eeMode === next.e2eeMode &&
     prev.audioProfile === next.audioProfile &&
+    (prev.presentationKind ?? "channel") === (next.presentationKind ?? "channel") &&
     prev.depth === next.depth &&
     prev.hasChildren === next.hasChildren &&
     prev.isExpanded === next.isExpanded &&
