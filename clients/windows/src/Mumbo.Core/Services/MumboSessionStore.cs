@@ -11340,6 +11340,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken) =>
         RefreshDirectReadCursorAsync(peerIdentity, expectedSwitchGeneration: null, cancellationToken);
 
+    /// <summary>
+    /// Marks a channel as read up to the newest message that the server knows. Local notices such as
+    /// "Joined #channel." and messages that are still being sent have no server sequence number.
+    /// </summary>
+    public void MarkChannelRead(string channelId)
+    {
+        ChatMessage? latest = GetChatMessages(channelId).LastOrDefault(m => !m.IsSystem && m.Seq is > 0);
+        if (latest is not null)
+        {
+            MarkChannelMessageRead(channelId, latest.Id, latest.Seq);
+        }
+    }
+
     /// <summary>Schedules a debounced (350ms) monotonic channel read-cursor PUT.</summary>
     public void MarkChannelMessageRead(string channelId, string messageId, long? messageSeq = null)
     {

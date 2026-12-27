@@ -158,6 +158,66 @@ public sealed class ReadReceiptsAndMonitorTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MarkChannelRead_AfterJoin_MarksPersistedHistoryRead(bool hasEarlierCursor)
+    {
+        using var http = new HttpClient(new StubHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/healthz") return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            if (path == "/api/v1/server") return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.1", "1", LiveKitUrl, "root", 1));
+            if (path == "/api/v1/channels") return JsonResp(HttpStatusCode.OK, new ChannelsResponse([new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-26T00:00:00Z")]));
+            if (path == "/api/v1/presence") return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            if (path == "/api/v1/channels/root/token") return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(LiveKitUrl, JoinJwtA, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            if (path == "/api/v1/channels/root/messages" && req.Headers.Authorization is not null)
+            {
+                return JsonResp(HttpStatusCode.OK, new MessageListResponse(
+                    [.. new[] { 3, 2, 1 }.Select(i => new MessageDto(
+                        Id: $"m-{i}", Seq: i, ClientMsgId: $"c-{i}", Scope: "channel", SenderIdentity: "bob", Body: $"message {i}",
+                        Format: "plain", CreatedAt: $"2026-12-26T00:0{i}:00Z", ChannelId: "root", SenderDisplayName: "Bob"))],
+                    HasMore: false,
+                    ReadCursor: hasEarlierCursor
+                        ? new ReadCursor("alice", "root", "m-1", 2, "2026-12-26T00:01:00Z", LastReadSeq: 1)
+                        : new ReadCursor("alice", "root", "", 3, "")));
+            }
+
+            if (path == "/api/v1/channels/root/read-cursor" && req.Method == HttpMethod.Put)
+            {
+                // Like the server: only a message it stored can be marked as read.
+                string body = await req.Content!.ReadAsStringAsync(ct);
+                return body.Contains("\"m-3\"", StringComparison.Ordinal)
+                    ? JsonResp(HttpStatusCode.OK, new ReadCursor("alice", "root", "m-3", 0, "2026-12-26T00:04:00Z", LastReadSeq: 3))
+                    : new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        using var store = new MumboSessionStore(
+            new MockVoiceTransport(),
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromMinutes(10));
+        store.ReadCursorDebounceDelay = TimeSpan.Zero;
+        await store.ConnectAsync(new ServerBookmark("srv-1", "Test", "http://127.0.0.1:8080", "alice", "Alice"));
+        await store.JoinChannelAsync("root");
+        await WaitUntil(() => store.GetChannelUnreadCount("root") > 0);
+        Assert.True(store.GetChatMessages("root")[^1].IsSystem, "The local join notice is the newest entry.");
+
+        store.MarkChannelRead("root");
+        await WaitUntil(() => store.GetChannelUnreadCount("root") == 0);
+        Assert.Equal(0, store.GetChannelUnreadCount("root"));
+
+        static async Task WaitUntil(Func<bool> condition)
+        {
+            for (int i = 0; i < 100 && !condition(); i++)
+            {
+                await Task.Delay(20);
+            }
+        }
+    }
+
     [Fact]
     public void CreateChannelRequestAndJoinTokenResponse_MatchOpenApiWithoutReadCursorFields()
     {
