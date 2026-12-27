@@ -615,6 +615,165 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 			t.Fatalf("ListDirectConversations after read failed: %+v err=%v", convsAfterRead, err)
 		}
 	})
+
+	t.Run("messages_edit_delete", func(t *testing.T) {
+		runMessageEditDeleteContract(t, s.messages, s.advanceClock)
+	})
+}
+
+func runMessageEditDeleteContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+	chMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "aaaaaaa1-1111-4111-8111-111111111111",
+		Scope:             message.ScopeChannel,
+		ChannelID:         "edit-room",
+		SenderIdentity:    "alice",
+		Body:              "original body",
+		AttachmentIDs:     []string{"att_shared_1"},
+		MentionIdentities: []string{"bob"},
+		MentionAll:        true,
+	})
+	if err != nil {
+		t.Fatalf("Create chMsg failed: %v", err)
+	}
+	treeMsgs, _, err := msgStore.CreateTreeBroadcast(message.TreeBroadcastInput{
+		ClientMsgID:      "aaaaaaa2-2222-4222-8222-222222222222",
+		RootChannelID:    "edit-room",
+		TargetChannelIDs: []string{"edit-room", "edit-child"},
+		SenderIdentity:   "alice",
+		Body:             "tree body",
+		AttachmentIDs:    []string{"att_shared_1"},
+	})
+	if err != nil || len(treeMsgs) != 2 {
+		t.Fatalf("CreateTreeBroadcast failed: len=%d err=%v", len(treeMsgs), err)
+	}
+	dmMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "aaaaaaa3-3333-4333-8333-333333333333",
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "alice",
+		RecipientIdentity: "bob",
+		Body:              "dm before edit",
+	})
+	if err != nil {
+		t.Fatalf("Create dmMsg failed: %v", err)
+	}
+
+	// Get returns exact message; missing returns ErrNotFound.
+	got, err := msgStore.Get(chMsg.ID)
+	if err != nil || got.Body != "original body" || got.EditedAt != nil || got.DeletedAt != nil {
+		t.Fatalf("Get chMsg unexpected: %+v err=%v", got, err)
+	}
+	if _, err := msgStore.Get("msg-does-not-exist"); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing message, got %v", err)
+	}
+
+	// Wrong channel / wrong conversation returns ErrNotFound.
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "wrong-room", Body: "x",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong channel Update, got %v", err)
+	}
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "charlie",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong DM pair Delete, got %v", err)
+	}
+
+	// Edit preserves seq/attachments and sets edited_at; clearing mentions works.
+	advanceClock(time.Second)
+	clearMentions := []string{}
+	clearAll := false
+	edited, err := msgStore.Update(message.UpdateInput{
+		ID:                chMsg.ID,
+		Scope:             message.ScopeChannel,
+		ChannelID:         "edit-room",
+		Body:              "edited body",
+		MentionIdentities: &clearMentions,
+		MentionAll:        &clearAll,
+	})
+	if err != nil {
+		t.Fatalf("Update chMsg failed: %v", err)
+	}
+	if edited.Body != "edited body" || edited.Seq != chMsg.Seq || edited.EditedAt == nil || edited.MentionAll || len(edited.MentionIdentities) != 0 || len(edited.AttachmentIDs) != 1 {
+		t.Fatalf("unexpected edited chMsg: %+v", edited)
+	}
+
+	// DM mention_all=true rejected on Update.
+	trueVal := true
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob", Body: "bad dm", MentionAll: &trueVal,
+	}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for DM Update mention_all=true, got %v", err)
+	}
+
+	// Valid DM Update updates body and conversation preview.
+	dmEdited, err := msgStore.Update(message.UpdateInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob", Body: "dm after edit",
+	})
+	if err != nil || dmEdited.Body != "dm after edit" || dmEdited.EditedAt == nil {
+		t.Fatalf("Update dmMsg failed: %+v err=%v", dmEdited, err)
+	}
+
+	// Read cursor before deletion stays valid after deletion.
+	if _, err := msgStore.SetReadCursor("bob", "edit-room", chMsg.ID); err != nil {
+		t.Fatalf("SetReadCursor before delete failed: %v", err)
+	}
+
+	// Delete chMsg: leaves tombstone, clears body/mentions/attachments, keeps shared attachment ref alive via treeMsgs.
+	delRes, err := msgStore.Delete(message.DeleteInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+	})
+	if err != nil || delRes.AlreadyDeleted || delRes.Message.DeletedAt == nil || delRes.Message.Body != "" ||
+		len(delRes.Message.AttachmentIDs) != 0 || len(delRes.ClearedAttachmentIDs) != 1 || delRes.ClearedAttachmentIDs[0] != "att_shared_1" {
+		t.Fatalf("Delete chMsg unexpected: %+v err=%v", delRes, err)
+	}
+	if ref, err := msgStore.HasAttachmentReference("att_shared_1"); err != nil || !ref {
+		t.Fatalf("expected shared attachment still referenced by tree copies, ref=%v err=%v", ref, err)
+	}
+
+	// Repeat delete is idempotent.
+	delRes2, err := msgStore.Delete(message.DeleteInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+	})
+	if err != nil || !delRes2.AlreadyDeleted || len(delRes2.ClearedAttachmentIDs) != 0 || !delRes2.Message.DeletedAt.Equal(*delRes.Message.DeletedAt) {
+		t.Fatalf("repeat Delete chMsg unexpected: %+v err=%v", delRes2, err)
+	}
+
+	// Editing a deleted message returns ErrMessageDeleted.
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room", Body: "resurrect",
+	}); !errors.Is(err, message.ErrMessageDeleted) {
+		t.Fatalf("expected ErrMessageDeleted, got %v", err)
+	}
+
+	// Deleting both tree copies releases the shared attachment reference.
+	for _, tm := range treeMsgs {
+		if _, err := msgStore.Delete(message.DeleteInput{
+			ID: tm.ID, Scope: message.ScopeChannel, ChannelID: tm.ChannelID,
+		}); err != nil {
+			t.Fatalf("delete tree copy %s failed: %v", tm.ID, err)
+		}
+	}
+	if ref, err := msgStore.HasAttachmentReference("att_shared_1"); err != nil || ref {
+		t.Fatalf("expected shared attachment unreferenced after all deletes, ref=%v err=%v", ref, err)
+	}
+
+	// Read cursor and unread count remain consistent around tombstones.
+	rcAfter, err := msgStore.GetReadCursor("bob", "edit-room")
+	if err != nil || rcAfter.LastReadMessageID != chMsg.ID || rcAfter.LastReadSeq != chMsg.Seq || rcAfter.UnreadCount != 1 {
+		t.Fatalf("read cursor inconsistent after delete: %+v err=%v", rcAfter, err)
+	}
+
+	// Delete DM clears preview and preserves seq/id.
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "bob", IdentityB: "alice",
+	}); err != nil {
+		t.Fatalf("Delete dmMsg failed: %v", err)
+	}
+	dmReloaded, err := msgStore.Get(dmMsg.ID)
+	if err != nil || dmReloaded.Body != "" || dmReloaded.DeletedAt == nil || message.FormatDirectMessagePreview(dmReloaded) != "" {
+		t.Fatalf("reloaded deleted DM unexpected: %+v err=%v", dmReloaded, err)
+	}
 }
 
 func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
@@ -689,6 +848,11 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 	if res.Messages[0].ID != "msg-legacy-1" || res.Messages[0].Body != "legacy msg" || res.Messages[0].MentionAll || len(res.Messages[0].MentionIdentities) != 0 {
 		t.Fatalf("unexpected legacy message after v3 migration: %+v", res.Messages[0])
 	}
+}
+
+func TestStoreContracts_Memory(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(d time.Duration) { now = now.Add(d) })
 }
 
 func TestStoreContracts_JSON(t *testing.T) {

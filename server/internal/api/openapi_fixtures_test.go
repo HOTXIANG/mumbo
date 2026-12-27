@@ -309,6 +309,26 @@ func TestOpenAPIFixtures_SSEEventsRoundTrip(t *testing.T) {
 				}
 			},
 		},
+		{
+			file:     "sse_message_updated.json",
+			wantType: PublicEventMessageUpdated,
+			required: []string{"id", "timestamp", "type", "channel_id", "message"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Message == nil || ev.Message.ID != "msg-1001" || ev.Message.EditedAt == nil || ev.Message.DeletedAt != nil {
+					t.Fatalf("unexpected message_updated payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_message_deleted.json",
+			wantType: PublicEventMessageDeleted,
+			required: []string{"id", "timestamp", "type", "channel_id", "message"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Message == nil || ev.Message.ID != "msg-1001" || ev.Message.Body != "" || ev.Message.DeletedAt == nil {
+					t.Fatalf("unexpected message_deleted payload: %+v", ev)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

@@ -326,6 +326,8 @@ mod tests {
             mention_identities: mention_identities.into_iter().map(str::to_string).collect(),
             mention_all,
             created_at: "2026-12-26T00:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         }
     }
 

@@ -276,6 +276,8 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-25T00:00:01Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         };
         let encoded_with_att = serde_json::to_value(&msg_with_att).unwrap();
         assert_eq!(

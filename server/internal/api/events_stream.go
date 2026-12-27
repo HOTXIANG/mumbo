@@ -32,7 +32,11 @@ const (
 	PublicEventChannelDeleted       = "channel_deleted"
 	PublicEventPresenceUpdated      = "presence_updated"
 	PublicEventMessageCreated       = "message_created"
+	PublicEventMessageUpdated       = "message_updated"
+	PublicEventMessageDeleted       = "message_deleted"
 	PublicEventDirectMessageCreated = "direct_message_created"
+	PublicEventDirectMessageUpdated = "direct_message_updated"
+	PublicEventDirectMessageDeleted = "direct_message_deleted"
 	PublicEventLiveStreamStarted    = "live_stream_started"
 	PublicEventLiveStreamUpdated    = "live_stream_updated"
 	PublicEventLiveStreamEnded      = "live_stream_ended"
@@ -180,7 +184,11 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 		return PublicEvent{}
 	}
 	ev.Type = sanitizeSSEField(ev.Type)
-	if ev.Type == PublicEventDirectMessageCreated || ev.Type == PublicEventTypingUpdated || !isAllowedPublicEventType(ev.Type) {
+	if ev.Type == PublicEventDirectMessageCreated ||
+		ev.Type == PublicEventDirectMessageUpdated ||
+		ev.Type == PublicEventDirectMessageDeleted ||
+		ev.Type == PublicEventTypingUpdated ||
+		!isAllowedPublicEventType(ev.Type) {
 		return PublicEvent{}
 	}
 	// Fail closed: private direct messages, direct read cursors, and ephemeral typing updates must never enter the public SSE hub.
@@ -353,6 +361,133 @@ func (h *PublicEventHub) PublishMessageCreated(msg message.Message, roomName str
 		Identity:  msg.SenderIdentity,
 		Message:   &copied,
 	})
+}
+
+// PublishMessageUpdated broadcasts an edited public channel/tree message on GET /api/v1/events.
+// Direct messages are strictly refused and never emitted publicly.
+func (h *PublicEventHub) PublishMessageUpdated(msg message.Message, roomName string) {
+	if h == nil || msg.Scope == message.ScopeDirect || msg.RecipientIdentity != "" {
+		return
+	}
+	copied := cloneMessage(msg)
+	h.Publish(PublicEvent{
+		Type:      PublicEventMessageUpdated,
+		ChannelID: msg.ChannelID,
+		RoomName:  roomName,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	})
+}
+
+// PublishMessageDeleted scrubs deleted content (body, mentions, attachment_ids, edited_at)
+// from all buffered replay events matching msg.ID and atomically broadcasts message_deleted.
+// Direct messages are strictly refused and never emitted publicly.
+func (h *PublicEventHub) PublishMessageDeleted(msg message.Message, roomName string) {
+	if h == nil || msg.Scope == message.ScopeDirect || msg.RecipientIdentity != "" {
+		return
+	}
+	copied := cloneMessage(msg)
+	copied.Body = ""
+	copied.MentionIdentities = nil
+	copied.MentionAll = false
+	copied.AttachmentIDs = nil
+	copied.EditedAt = nil
+
+	ev := PublicEvent{
+		Type:      PublicEventMessageDeleted,
+		ChannelID: msg.ChannelID,
+		RoomName:  roomName,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for i := range h.items {
+		if h.items[i].Message != nil && h.items[i].Message.ID == msg.ID {
+			h.items[i].Message.Body = ""
+			h.items[i].Message.MentionIdentities = nil
+			h.items[i].Message.MentionAll = false
+			h.items[i].Message.AttachmentIDs = nil
+			h.items[i].Message.EditedAt = nil
+			if copied.DeletedAt != nil {
+				ts := copied.DeletedAt.UTC()
+				h.items[i].Message.DeletedAt = &ts
+			}
+		}
+	}
+
+	ev.ID = h.nextID
+	ev.Timestamp = h.now()
+	h.nextID++
+	ev = clonePublicEvent(ev)
+
+	if len(h.items) >= h.capacity {
+		copy(h.items, h.items[1:])
+		h.items[len(h.items)-1] = ev
+	} else {
+		h.items = append(h.items, ev)
+	}
+
+	for sub := range h.subs {
+		if !sub.matches(ev.Type) {
+			continue
+		}
+		select {
+		case sub.ch <- clonePublicEvent(ev):
+		default:
+			select {
+			case <-sub.ch:
+				sub.dropped.Add(1)
+			default:
+			}
+			select {
+			case sub.ch <- clonePublicEvent(ev):
+			default:
+				sub.dropped.Add(1)
+			}
+		}
+	}
+}
+
+// PublishDirectMessageUpdated delivers an ephemeral direct_message_updated event
+// exclusively to authenticated SSE subscribers of sender_identity and recipient_identity.
+func (h *PublicEventHub) PublishDirectMessageUpdated(msg message.Message) {
+	if h == nil || msg.Scope != message.ScopeDirect || msg.SenderIdentity == "" || msg.RecipientIdentity == "" {
+		return
+	}
+	copied := cloneMessage(msg)
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: h.now(),
+		Type:      PublicEventDirectMessageUpdated,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	}
+	h.deliverPrivateEvent(ev, msg.SenderIdentity, msg.RecipientIdentity)
+}
+
+// PublishDirectMessageDeleted delivers an ephemeral direct_message_deleted event
+// exclusively to authenticated SSE subscribers of sender_identity and recipient_identity.
+func (h *PublicEventHub) PublishDirectMessageDeleted(msg message.Message) {
+	if h == nil || msg.Scope != message.ScopeDirect || msg.SenderIdentity == "" || msg.RecipientIdentity == "" {
+		return
+	}
+	copied := cloneMessage(msg)
+	copied.Body = ""
+	copied.MentionIdentities = nil
+	copied.MentionAll = false
+	copied.AttachmentIDs = nil
+	copied.EditedAt = nil
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: h.now(),
+		Type:      PublicEventDirectMessageDeleted,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	}
+	h.deliverPrivateEvent(ev, msg.SenderIdentity, msg.RecipientIdentity)
 }
 
 // PublishChannelReadCursorUpdated broadcasts a public channel read cursor update
@@ -771,6 +906,8 @@ func isAllowedPublicEventType(evType string) bool {
 		PublicEventChannelDeleted,
 		PublicEventPresenceUpdated,
 		PublicEventMessageCreated,
+		PublicEventMessageUpdated,
+		PublicEventMessageDeleted,
 		PublicEventLiveStreamStarted,
 		PublicEventLiveStreamUpdated,
 		PublicEventLiveStreamEnded,
@@ -855,6 +992,14 @@ func clonePublicLiveStream(s presence.LiveStream) presence.LiveStream {
 func cloneMessage(m message.Message) message.Message {
 	m.AttachmentIDs = slices.Clone(m.AttachmentIDs)
 	m.MentionIdentities = slices.Clone(m.MentionIdentities)
+	if m.EditedAt != nil {
+		v := m.EditedAt.UTC()
+		m.EditedAt = &v
+	}
+	if m.DeletedAt != nil {
+		v := m.DeletedAt.UTC()
+		m.DeletedAt = &v
+	}
 	return m
 }
 

@@ -1169,6 +1169,143 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/messages/{messageId}:
+    patch:
+      tags: [messages]
+      operationId: updateChannelMessage
+      summary: Edit an existing channel or tree broadcast message
+      description: |
+        Requires a valid `Authorization: Bearer <join JWT>`. Strictly
+        author-only: `manage_messages` never permits editing another user's
+        message (returns HTTP `403`). Tree broadcasts are edited per channel
+        copy. Editing reuses body and mention validation, does not raise unread
+        counts or re-notify users, and emits `message_updated` on
+        `/api/v1/events`.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMessageRequest"
+      responses:
+        "200":
+          description: Message updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "400":
+          description: Invalid body, format, or mention payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not the message author or is blocked by access policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or message not found in the specified channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Message has already been deleted (`message_deleted`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Message body exceeds 4096 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message or `@all` rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [messages]
+      operationId: deleteChannelMessage
+      summary: Delete a channel or tree broadcast message as a tombstone
+      description: |
+        Requires a valid `Authorization: Bearer <join JWT>`. Allowed for the
+        message author or any participant holding `manage_messages` on that
+        channel (Moderator+ by default). Leaves a tombstone keeping `id` and
+        `seq`, clears `body`, mentions, and `attachment_ids`, cleans up
+        unreferenced attachments, scrubs the deleted body from buffered SSE
+        replay events, and emits `message_deleted`. Repeating a delete is
+        idempotent (`already_deleted: true`) and does not emit a second event.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Message deleted (or already tombstoned idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageDeleteResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is neither author nor authorized with `manage_messages`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or message not found in the specified channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels/{id}/messages/tree:
     post:
       tags: [messages]
@@ -1628,6 +1765,143 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "413":
           description: Message body exceeds 4096 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/direct-messages/{identity}/messages/{messageId}:
+    patch:
+      tags: [messages]
+      operationId: updateDirectMessage
+      summary: Edit an author's direct message
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>`. Strictly author-only;
+        `manage_messages` never applies to direct messages. Always sets
+        `Cache-Control: no-store`. Delivers an ephemeral
+        `direct_message_updated` event exclusively to the two participants and
+        never logs or buffers content.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMessageRequest"
+      responses:
+        "200":
+          description: Direct message updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "400":
+          description: "Invalid body, format, mention payload, or `mention_all: true`"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not the message author or attempted third-party access
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Message not found in the specified direct-message conversation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Direct message has already been deleted (`message_deleted`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Message body exceeds 4096 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [messages]
+      operationId: deleteDirectMessage
+      summary: Delete an author's direct message as a tombstone
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>`. Strictly author-only;
+        `manage_messages` never applies to direct messages. Always sets
+        `Cache-Control: no-store`. Leaves a tombstone keeping `id` and `seq`,
+        clears `body`, mentions, and `attachment_ids`, cleans up unreferenced
+        attachments, and delivers an ephemeral `direct_message_deleted` event
+        exclusively to the two participants. Repeating a delete is idempotent.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Direct message deleted (or already tombstoned idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageDeleteResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not the message author or attempted third-party access
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Message not found in the specified direct-message conversation
           content:
             application/json:
               schema:
@@ -2388,7 +2662,11 @@ paths:
                   - $ref: "#/components/schemas/ChannelDeletedEvent"
                   - $ref: "#/components/schemas/PresenceUpdatedEvent"
                   - $ref: "#/components/schemas/MessageCreatedEvent"
+                  - $ref: "#/components/schemas/MessageUpdatedEvent"
+                  - $ref: "#/components/schemas/MessageDeletedEvent"
                   - $ref: "#/components/schemas/DirectMessageCreatedEvent"
+                  - $ref: "#/components/schemas/DirectMessageUpdatedEvent"
+                  - $ref: "#/components/schemas/DirectMessageDeletedEvent"
                   - $ref: "#/components/schemas/ReadCursorUpdatedEvent"
                   - $ref: "#/components/schemas/TypingUpdatedEvent"
                   - $ref: "#/components/schemas/LiveStreamStartedEvent"
@@ -6683,6 +6961,7 @@ components:
         - camera
         - write_acl
         - move
+        - manage_messages
 
     ACLTargetType:
       type: string
@@ -6759,6 +7038,9 @@ components:
         write_acl:
           type: boolean
         move:
+          type: boolean
+          default: false
+        manage_messages:
           type: boolean
           default: false
 
@@ -9504,6 +9786,14 @@ components:
         created_at:
           type: string
           format: date-time
+        edited_at:
+          type: string
+          format: date-time
+          description: Present when the message was edited after creation (omitted if never edited or deleted).
+        deleted_at:
+          type: string
+          format: date-time
+          description: Present when the message has been deleted as a tombstone; `body`, mentions, and `attachment_ids` are cleared.
 
     AttachmentResponse:
       type: object
@@ -9618,6 +9908,38 @@ components:
           type: boolean
           default: false
           description: Optional structured `@all` mention flag. Forbidden on `POST /api/v1/direct-messages/{identity}` (returns HTTP `400 invalid_message`). Subject to dedicated per-identity `@all` rate limiting returning HTTP `429 rate_limited` on channel/tree posts without blocking normal messages.
+
+    UpdateMessageRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          maxLength: 4096
+          description: Updated message body (required unless the message still has attachments).
+        format:
+          $ref: "#/components/schemas/MessageFormat"
+        mention_identities:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 128
+          description: Optional replacement list of structured `@user` mention identities; omit to preserve existing mentions or pass `[]` to clear.
+        mention_all:
+          type: boolean
+          description: Optional replacement `@all` flag; omit to preserve existing value. Forbidden (`true`) on direct messages.
+
+    MessageDeleteResponse:
+      type: object
+      required: [message, deleted, already_deleted]
+      properties:
+        message:
+          $ref: "#/components/schemas/Message"
+        deleted:
+          type: boolean
+        already_deleted:
+          type: boolean
 
     MessageMutationResponse:
       type: object
@@ -10031,6 +10353,54 @@ components:
         message:
           $ref: "#/components/schemas/Message"
 
+    DirectMessageUpdatedEvent:
+      type: object
+      description: |
+        Ephemeral private SSE event delivered on `/api/v1/events` exclusively
+        to authenticated connections matching `sender_identity` or
+        `recipient_identity` when a direct message is edited. Always has `id: 0`,
+        never enters the ring buffer, and is never logged.
+      required: [id, timestamp, type, identity, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [direct_message_updated]
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
+
+    DirectMessageDeletedEvent:
+      type: object
+      description: |
+        Ephemeral private SSE event delivered on `/api/v1/events` exclusively
+        to authenticated connections matching `sender_identity` or
+        `recipient_identity` when a direct message is deleted as a tombstone.
+        Always has `id: 0`, never enters the ring buffer, and is never logged.
+      required: [id, timestamp, type, identity, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [direct_message_deleted]
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
+
     MessageCreatedEvent:
       type: object
       description: Public SSE event emitted on `/api/v1/events` for `channel` and `tree` messages only. Direct messages are never emitted.
@@ -10046,6 +10416,54 @@ components:
         type:
           type: string
           enum: [message_created]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
+
+    MessageUpdatedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` when a `channel` or `tree` message is edited. Direct messages are never emitted.
+      required: [id, timestamp, type, channel_id, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [message_updated]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
+
+    MessageDeletedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` when a `channel` or `tree` message is deleted as a tombstone. Prior buffered events for the same message ID are scrubbed of body, mentions, and attachment references. Direct messages are never emitted.
+      required: [id, timestamp, type, channel_id, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [message_deleted]
         channel_id:
           type: string
         room_name:
