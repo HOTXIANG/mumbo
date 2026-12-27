@@ -17,6 +17,8 @@ const (
 	RootChannelID = "root"
 	// DefaultRoomPrefix prefixes LiveKit room names derived from channel IDs.
 	DefaultRoomPrefix = "mumbo-"
+	// DefaultLiveRoomPrefix prefixes split LiveKit live-stream room names derived from channel IDs.
+	DefaultLiveRoomPrefix = "mumbo-live-"
 	// MaxNameLength is the maximum rune length of a channel name.
 	MaxNameLength = 64
 	// MaxDescriptionLength is the maximum rune length of a channel description.
@@ -93,6 +95,8 @@ type Channel struct {
 	AllowScreenShare bool         `json:"allow_screen_share"`
 	AllowVideo       bool         `json:"allow_video"`
 	Room             string       `json:"room_name"`
+	VoiceNodeID      string       `json:"voice_node_id,omitempty"`
+	StreamNodeID     string       `json:"stream_node_id,omitempty"`
 	E2EEEnabled      bool         `json:"e2ee_enabled"`
 	E2EEMode         E2EEMode     `json:"e2ee_mode"`
 	CreatedAt        time.Time    `json:"created_at"`
@@ -101,6 +105,46 @@ type Channel struct {
 // RoomName returns the deterministic LiveKit room name mapped to this channel.
 func (c Channel) RoomName() string {
 	return c.Room
+}
+
+// LiveRoomName returns the deterministic split LiveKit live-stream room name
+// for the given channel ID (`mumbo-live-<id>`).
+func LiveRoomName(channelID string) string {
+	id := strings.TrimSpace(channelID)
+	if id == "" {
+		return ""
+	}
+	return DefaultLiveRoomPrefix + id
+}
+
+// LiveRoomName returns the deterministic split LiveKit live-stream room name
+// mapped to this channel (`mumbo-live-<id>`).
+func (c Channel) LiveRoomName() string {
+	return LiveRoomName(c.ID)
+}
+
+// ParseChannelRoomName parses a Mumbo channel LiveKit room name (`mumbo-<id>`
+// or split `mumbo-live-<id>`). Private `mumbo-loopback-*` rooms return ok=false.
+func ParseChannelRoomName(roomName string) (channelID string, isLive bool, ok bool) {
+	rn := strings.TrimSpace(roomName)
+	if rn == "" || strings.HasPrefix(rn, "mumbo-loopback-") {
+		return "", false, false
+	}
+	if strings.HasPrefix(rn, DefaultLiveRoomPrefix) {
+		id := strings.TrimSpace(strings.TrimPrefix(rn, DefaultLiveRoomPrefix))
+		if id == "" {
+			return "", false, false
+		}
+		return id, true, true
+	}
+	if strings.HasPrefix(rn, DefaultRoomPrefix) {
+		id := strings.TrimSpace(strings.TrimPrefix(rn, DefaultRoomPrefix))
+		if id == "" {
+			return "", false, false
+		}
+		return id, false, true
+	}
+	return "", false, false
 }
 
 // CreateRequest describes parameters for creating a new channel.
@@ -115,6 +159,8 @@ type CreateRequest struct {
 	AudioProfile     string   `json:"audio_profile,omitempty"`
 	AllowScreenShare bool     `json:"allow_screen_share,omitempty"`
 	AllowVideo       bool     `json:"allow_video,omitempty"`
+	VoiceNodeID      string   `json:"voice_node_id,omitempty"`
+	StreamNodeID     string   `json:"stream_node_id,omitempty"`
 	E2EEEnabled      bool     `json:"e2ee_enabled"`
 	E2EEMode         E2EEMode `json:"e2ee_mode"`
 }
@@ -136,6 +182,8 @@ type UpdateRequest struct {
 	E2EEEnabled      *bool   `json:"e2ee_enabled,omitempty"`
 	AllowScreenShare *bool   `json:"allow_screen_share,omitempty"`
 	AllowVideo       *bool   `json:"allow_video,omitempty"`
+	VoiceNodeID      *string `json:"voice_node_id,omitempty"`
+	StreamNodeID     *string `json:"stream_node_id,omitempty"`
 }
 
 // EventType identifies a committed mutation emitted by Store.
@@ -325,19 +373,146 @@ func (s *Store) Get(id string) (Channel, error) {
 }
 
 // GetByRoomName returns a copy of the channel mapped to the given LiveKit room name.
+// It performs a two-pass lookup: exact primary voice room (`ch.Room`) matches
+// take precedence over split live-stream room (`mumbo-live-<id>`) matches so
+// legacy channels whose IDs begin with "live-" are never misattributed.
 func (s *Store) GetByRoomName(roomName string) (Channel, bool) {
+	ch, _, ok := s.ResolveRoom(roomName)
+	return ch, ok
+}
+
+// ResolveRoom resolves roomName to its owning Channel and reports whether it
+// matched the split live-stream room (`isLive=true`) rather than the channel's
+// primary voice room (`isLive=false`). Exact primary room matches always win
+// over live-room prefix matches.
+func (s *Store) ResolveRoom(roomName string) (Channel, bool, bool) {
 	roomName = strings.TrimSpace(roomName)
 	if roomName == "" {
-		return Channel{}, false
+		return Channel{}, false, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, ch := range s.channels {
 		if ch.Room == roomName {
-			return cloneChannel(ch), true
+			return cloneChannel(ch), false, true
 		}
 	}
-	return Channel{}, false
+	for _, ch := range s.channels {
+		if LiveRoomName(ch.ID) == roomName {
+			return cloneChannel(ch), true, true
+		}
+	}
+	return Channel{}, false, false
+}
+
+// CountByNodeID returns the number of channels explicitly bound to nodeID for
+// voice and for live stream routing.
+func (s *Store) CountByNodeID(nodeID string) (voiceCount int, streamCount int) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, ch := range s.channels {
+		if ch.VoiceNodeID == nodeID {
+			voiceCount++
+		}
+		if ch.StreamNodeID == nodeID {
+			streamCount++
+		}
+	}
+	return voiceCount, streamCount
+}
+
+// ListByNodeID returns sorted channel IDs explicitly bound to nodeID for voice
+// and for live stream routing.
+func (s *Store) ListByNodeID(nodeID string) (voiceIDs []string, streamIDs []string) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, ch := range s.channels {
+		if ch.VoiceNodeID == nodeID {
+			voiceIDs = append(voiceIDs, ch.ID)
+		}
+		if ch.StreamNodeID == nodeID {
+			streamIDs = append(streamIDs, ch.ID)
+		}
+	}
+	sort.Strings(voiceIDs)
+	sort.Strings(streamIDs)
+	return voiceIDs, streamIDs
+}
+
+// ReassignNode atomically rewrites every explicit voice_node_id or
+// stream_node_id matching fromNodeID to toNodeID (empty clears the binding back
+// to the default node). Returns the number of channels updated.
+func (s *Store) ReassignNode(fromNodeID, toNodeID string) (int, error) {
+	fromNodeID = strings.TrimSpace(fromNodeID)
+	toNodeID = strings.TrimSpace(toNodeID)
+	if fromNodeID == "" || fromNodeID == toNodeID {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	var (
+		prevSnapshot map[string]Channel
+		changed      []ChangeEvent
+	)
+	for id, ch := range s.channels {
+		updated := false
+		if ch.VoiceNodeID == fromNodeID {
+			if prevSnapshot == nil {
+				prevSnapshot = make(map[string]Channel)
+			}
+			prevSnapshot[id] = cloneChannel(ch)
+			ch.VoiceNodeID = toNodeID
+			updated = true
+		}
+		if ch.StreamNodeID == fromNodeID {
+			if prevSnapshot == nil {
+				prevSnapshot = make(map[string]Channel)
+			}
+			if _, ok := prevSnapshot[id]; !ok {
+				prevSnapshot[id] = cloneChannel(ch)
+			}
+			ch.StreamNodeID = toNodeID
+			updated = true
+		}
+		if updated {
+			s.channels[id] = ch
+			c := cloneChannel(ch)
+			changed = append(changed, ChangeEvent{
+				Type:      EventUpdated,
+				ChannelID: c.ID,
+				Channel:   &c,
+			})
+		}
+	}
+	if len(changed) == 0 {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			for id, prev := range prevSnapshot {
+				s.channels[id] = prev
+			}
+			s.mu.Unlock()
+			return 0, fmt.Errorf("persist channel node reassignment: %w", err)
+		}
+	}
+	listeners := s.snapshotListenersLocked()
+	s.mu.Unlock()
+
+	sort.Slice(changed, func(i, j int) bool {
+		return changed[i].ChannelID < changed[j].ChannelID
+	})
+	emitChangeEvents(listeners, changed...)
+	return len(changed), nil
 }
 
 // List returns all channels in deterministic DFS pre-order (siblings ordered by
@@ -528,6 +703,8 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		AllowScreenShare: req.AllowScreenShare,
 		AllowVideo:       req.AllowVideo,
 		Room:             DefaultRoomPrefix + id,
+		VoiceNodeID:      strings.TrimSpace(req.VoiceNodeID),
+		StreamNodeID:     strings.TrimSpace(req.StreamNodeID),
 		E2EEEnabled:      e2eeEnabled,
 		E2EEMode:         e2eeMode,
 		CreatedAt:        s.now(),
@@ -654,6 +831,22 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 		if req.AllowVideo != nil && *req.AllowVideo != prev.AllowVideo {
 			next.AllowVideo = *req.AllowVideo
 			changed = true
+		}
+
+		if req.VoiceNodeID != nil {
+			nodeID := strings.TrimSpace(*req.VoiceNodeID)
+			if nodeID != prev.VoiceNodeID {
+				next.VoiceNodeID = nodeID
+				changed = true
+			}
+		}
+
+		if req.StreamNodeID != nil {
+			nodeID := strings.TrimSpace(*req.StreamNodeID)
+			if nodeID != prev.StreamNodeID {
+				next.StreamNodeID = nodeID
+				changed = true
+			}
 		}
 
 		if req.Temporary != nil && *req.Temporary != prev.Temporary {
@@ -971,6 +1164,11 @@ func sortChannels(channels []Channel) {
 
 func newChannelID(name string, existing map[string]Channel) (string, error) {
 	slug := slugify(name)
+	// Prevent new voice room names (`mumbo-<id>`) from colliding with the split
+	// live-stream room prefix (`mumbo-live-<id>`).
+	if slug == "live" || strings.HasPrefix(slug, "live-") {
+		slug = "ch-" + slug
+	}
 	for range 16 {
 		buf := make([]byte, 4)
 		if _, err := rand.Read(buf); err != nil {
@@ -981,7 +1179,19 @@ func newChannelID(name string, existing map[string]Channel) (string, error) {
 		if slug != "" {
 			id = slug + "-" + suffix
 		}
-		if _, taken := existing[id]; !taken {
+		if _, taken := existing[id]; taken {
+			continue
+		}
+		primaryRoom := DefaultRoomPrefix + id
+		liveRoom := LiveRoomName(id)
+		collides := false
+		for _, ch := range existing {
+			if ch.Room == primaryRoom || ch.Room == liveRoom || LiveRoomName(ch.ID) == primaryRoom {
+				collides = true
+				break
+			}
+		}
+		if !collides {
 			return id, nil
 		}
 	}

@@ -61,13 +61,19 @@ import type {
   ChannelACLResponse,
   ChannelListResponse,
   ChannelRoleOverridesResponse,
+  CreateMediaNodeRequest,
   CreateRBACRoleRequest,
   CreateRegisteredUserRequest,
+  DeleteMediaNodeOptions,
+  DeleteMediaNodeResponse,
   DeleteRBACRoleResponse,
   DeleteRegisteredUserResponse,
   ErrorResponse,
   IngressSnapshot,
   MCPDiagnosticsResponse,
+  MediaNode,
+  MediaNodeListResponse,
+  MediaNodeProbeResponse,
   ParticipantStatsSnapshot,
   PutChannelACLRequest,
   PutChannelACLResponse,
@@ -82,6 +88,7 @@ import type {
   RegisteredUserListResponse,
   RegisteredUserMutationResponse,
   UpdateChannelRequest,
+  UpdateMediaNodeRequest,
   UpdateRBACRoleRequest,
   UpdateRegisteredUserRequest,
   WebhookDiagnosticsResponse,
@@ -140,6 +147,19 @@ export interface OpsAPIClient {
   deleteAllowlistEntry(identity: string, expectedVersion?: number): Promise<void>;
   listChannels(): Promise<ChannelListResponse>;
   updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel>;
+  listMediaNodes(): Promise<MediaNodeListResponse>;
+  getMediaNode(id: string): Promise<MediaNode>;
+  createMediaNode(req: CreateMediaNodeRequest): Promise<MediaNode>;
+  updateMediaNode(
+    id: string,
+    req: UpdateMediaNodeRequest,
+    opts?: { force?: boolean },
+  ): Promise<MediaNode>;
+  deleteMediaNode(
+    id: string,
+    opts?: DeleteMediaNodeOptions,
+  ): Promise<DeleteMediaNodeResponse>;
+  probeMediaNode(id: string): Promise<MediaNodeProbeResponse>;
   listRooms(): Promise<AdminRoomsResponse>;
   listRoomParticipants(roomName: string): Promise<AdminRoomParticipantsResponse>;
   kickParticipant(
@@ -499,6 +519,57 @@ export class HttpOpsAPIClient implements OpsAPIClient {
   updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel> {
     const id = encodeSegment(channelId, "channelId");
     return this.#request<Channel>("PATCH", `/api/v1/admin/channels/${id}`, { body: req });
+  }
+
+  listMediaNodes(): Promise<MediaNodeListResponse> {
+    return this.#request<MediaNodeListResponse>("GET", "/api/v1/admin/nodes");
+  }
+
+  getMediaNode(id: string): Promise<MediaNode> {
+    const nodeId = encodeSegment(id, "nodeId");
+    return this.#request<MediaNode>("GET", `/api/v1/admin/nodes/${nodeId}`);
+  }
+
+  createMediaNode(req: CreateMediaNodeRequest): Promise<MediaNode> {
+    return this.#request<MediaNode>("POST", "/api/v1/admin/nodes", { body: req });
+  }
+
+  updateMediaNode(
+    id: string,
+    req: UpdateMediaNodeRequest,
+    opts: { force?: boolean } = {},
+  ): Promise<MediaNode> {
+    const nodeId = encodeSegment(id, "nodeId");
+    const query = new URLSearchParams();
+    if (opts.force) {
+      query.set("force", "true");
+    }
+    return this.#request<MediaNode>("PATCH", `/api/v1/admin/nodes/${nodeId}`, {
+      body: req,
+      query,
+    });
+  }
+
+  deleteMediaNode(
+    id: string,
+    opts: DeleteMediaNodeOptions = {},
+  ): Promise<DeleteMediaNodeResponse> {
+    const nodeId = encodeSegment(id, "nodeId");
+    const query = new URLSearchParams();
+    if (opts.reassign_to?.trim()) {
+      query.set("reassign_to", opts.reassign_to.trim());
+    }
+    if (opts.force) {
+      query.set("force", "true");
+    }
+    return this.#request<DeleteMediaNodeResponse>("DELETE", `/api/v1/admin/nodes/${nodeId}`, {
+      query,
+    });
+  }
+
+  probeMediaNode(id: string): Promise<MediaNodeProbeResponse> {
+    const nodeId = encodeSegment(id, "nodeId");
+    return this.#request<MediaNodeProbeResponse>("POST", `/api/v1/admin/nodes/${nodeId}/probe`);
   }
 
   listRooms(): Promise<AdminRoomsResponse> {

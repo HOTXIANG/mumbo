@@ -75,6 +75,28 @@ data class DirectPickerPerson(
 )
 
 /**
+ * Hardware-keyboard key normalized for composer quick-edit precedence decisions.
+ */
+enum class ComposerQuickEditKey {
+    DIRECTION_UP,
+    DIRECTION_DOWN,
+    ESCAPE,
+    OTHER,
+}
+
+/**
+ * Deterministic action returned by [MentionsAndDmPolicy.resolveComposerQuickEditKeyAction].
+ */
+enum class ComposerQuickEditKeyAction {
+    PASS_THROUGH,
+    MENTION_POPOVER_UP,
+    MENTION_POPOVER_DOWN,
+    MENTION_POPOVER_DISMISS,
+    START_QUICK_EDIT,
+    CANCEL_EDIT_KEEP_FOCUS,
+}
+
+/**
  * Pure Kotlin `@user`/`@all` mention parsing, ranking, tokenization, DM authorization,
  * preview formatting, and inbox sorting policy aligned with:
  * - `docs/ui-reference/mentions-and-direct-messages/README.md` (`#570`, `#572`)
@@ -103,6 +125,7 @@ object MentionsAndDmPolicy {
         eventId: Long = 0L,
     ): Boolean {
         if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED) return false
+        if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED) return false
         if (eventType == PublicEvent.TYPE_TYPING_UPDATED) return false
         if (eventType == PublicEvent.TYPE_READ_CURSOR_UPDATED && readCursorScope == "direct") {
             return false
@@ -690,6 +713,92 @@ object MentionsAndDmPolicy {
             cp in 0x3400..0x4DBF ||
             cp in 0x3040..0x30FF ||
             cp in 0xAC00..0xD7AF
+
+    /**
+     * Author-only edit eligibility shared by both context-menu `Edit` and Up-Arrow quick edit.
+     */
+    fun canEditMessage(
+        message: ChannelChatMessage,
+        localIdentity: String?,
+    ): Boolean {
+        val cleanLocal = localIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (message.isSystem) return false
+        if (message.deliveryState != MessageDeliveryState.SENT) return false
+        if (message.senderId.trim() != cleanLocal) return false
+        if (!message.deletedAt.isNullOrBlank()) return false
+        if (message.body.trim().isEmpty()) return false
+        if (message.id.isBlank()) return false
+        return true
+    }
+
+    /**
+     * Scans [messages] newest-to-oldest and returns the latest own editable message
+     * (works identically for channels and 1:1 direct messages).
+     */
+    fun resolveLatestEditableMessage(
+        messages: List<ChannelChatMessage>,
+        localIdentity: String?,
+    ): ChannelChatMessage? {
+        val cleanLocal = localIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        for (index in messages.lastIndex downTo 0) {
+            val candidate = messages[index]
+            if (canEditMessage(candidate, cleanLocal)) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns `true` only when trimmed [draft] differs from trimmed [originalBody].
+     * Submitting unchanged text exits edit mode without issuing a `PATCH` request.
+     */
+    fun shouldSubmitMessageEdit(
+        draft: String,
+        originalBody: String,
+    ): Boolean = draft.trim() != originalBody.trim()
+
+    /**
+     * Enforces strict hardware-keyboard priority inside the Compose composer:
+     * `IME composition > @mention autocomplete popover > Up-Arrow quick edit > normal caret movement`.
+     * Pressing `Escape` dismisses `@mention` popover first, otherwise cancels active edit mode
+     * while preserving composer focus.
+     */
+    fun resolveComposerQuickEditKeyAction(
+        key: ComposerQuickEditKey,
+        isImeComposing: Boolean,
+        isMentionPopoverOpen: Boolean,
+        hasModifierKeys: Boolean,
+        draftIsEmpty: Boolean,
+        hasPendingAttachments: Boolean,
+        isEditing: Boolean,
+        isReplying: Boolean,
+        canEditLastMessage: Boolean,
+    ): ComposerQuickEditKeyAction {
+        if (isImeComposing) return ComposerQuickEditKeyAction.PASS_THROUGH
+        if (isMentionPopoverOpen) {
+            return when (key) {
+                ComposerQuickEditKey.DIRECTION_UP -> ComposerQuickEditKeyAction.MENTION_POPOVER_UP
+                ComposerQuickEditKey.DIRECTION_DOWN -> ComposerQuickEditKeyAction.MENTION_POPOVER_DOWN
+                ComposerQuickEditKey.ESCAPE -> ComposerQuickEditKeyAction.MENTION_POPOVER_DISMISS
+                ComposerQuickEditKey.OTHER -> ComposerQuickEditKeyAction.PASS_THROUGH
+            }
+        }
+        if (key == ComposerQuickEditKey.ESCAPE && isEditing) {
+            return ComposerQuickEditKeyAction.CANCEL_EDIT_KEEP_FOCUS
+        }
+        if (key == ComposerQuickEditKey.DIRECTION_UP &&
+            !hasModifierKeys &&
+            draftIsEmpty &&
+            !hasPendingAttachments &&
+            !isEditing &&
+            !isReplying &&
+            canEditLastMessage
+        ) {
+            return ComposerQuickEditKeyAction.START_QUICK_EDIT
+        }
+        return ComposerQuickEditKeyAction.PASS_THROUGH
+    }
 
     private fun isPunctuationOrSymbol(cp: Int): Boolean {
         val type = Character.getType(cp)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/mcp"
 	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/nodes"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
@@ -78,6 +80,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var (
 		store             *channel.Store
+		nodePersistence   nodes.Persistence
 		messageStore      message.MessageStore
 		retentionStore    retention.Store
 		policyStore       policy.Store
@@ -130,6 +133,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		if err != nil {
 			return err
 		}
+		nodePersistence = bundle.MediaNodePersistence()
 		messageStore = bundle.MessageStore()
 		retentionStore = bundle.RetentionStore(retention.StoreOptions{
 			MaxTTL: cfg.RetentionMaxTTL,
@@ -158,6 +162,21 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		} else {
 			store = channel.NewStore()
 			logger.Info("channel persistence disabled; using in-memory store")
+		}
+
+		nodesPath := strings.TrimSpace(cfg.NodesPath)
+		if nodesPath == "" && cfg.DataPath != "" {
+			nodesPath = filepath.Join(filepath.Dir(cfg.DataPath), "media_nodes.json")
+		}
+		if nodesPath != "" {
+			jsonNodes, err := nodes.NewJSONFilePersistence(nodesPath)
+			if err != nil {
+				return err
+			}
+			nodePersistence = jsonNodes
+			logger.Info("media node persistence enabled", "nodes_path", nodesPath)
+		} else {
+			logger.Info("media node persistence disabled; using in-memory registry")
 		}
 
 		messagePath := strings.TrimSpace(cfg.MessagePath)
@@ -395,8 +414,75 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 	webhookDiag := api.NewWebhookDiagnostics()
 
+	nodeRegistry, err := nodes.NewRegistry(nodePersistence, nodes.RegistryOptions{
+		TokenTTL:       cfg.TokenTTL,
+		RPCTimeout:     cfg.LiveKitRPCTimeout,
+		RPCMaxAttempts: cfg.LiveKitRPCMaxAttempts,
+		RPCRetryBase:   cfg.LiveKitRPCRetryBaseDelay,
+		RPCRetryMax:    cfg.LiveKitRPCRetryMaxDelay,
+	})
+	if err != nil {
+		return err
+	}
+	if err := nodeRegistry.EnsureDefaultNode(nodes.DefaultNodeConfig{
+		WSURL:         cfg.LiveKitURL,
+		PublicWHIPURL: cfg.IngressPublicWHIPURL,
+		APIKey:        cfg.LiveKitAPIKey,
+		APISecret:     cfg.LiveKitAPISecret,
+	}); err != nil {
+		return err
+	}
+	logger.Info("media node registry initialized", "node_count", len(nodeRegistry.List()))
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	listChannelLive := func(channelID string) any {
+		ch, err := store.Get(channelID)
+		if err != nil {
+			return nil
+		}
+		seen := make(map[string]presence.LiveStream)
+		for _, room := range []string{ch.RoomName(), ch.LiveRoomName()} {
+			if livekit.IsLoopbackRoom(room) {
+				continue
+			}
+			for _, st := range tracker.ListLiveStreams(room) {
+				if st.ChannelID == "" {
+					st.ChannelID = ch.ID
+				}
+				seen[st.RoomName+"\x00"+st.StreamID] = st
+			}
+		}
+		streams := make([]presence.LiveStream, 0, len(seen))
+		for _, st := range seen {
+			streams = append(streams, st)
+		}
+		return map[string]any{
+			"channel_id":             ch.ID,
+			"room_name":              ch.RoomName(),
+			"e2ee_enabled":           ch.E2EEEnabled,
+			"whip_available":         false,
+			"max_concurrent_streams": cfg.EffectiveLiveMaxConcurrentStreams(),
+			"active_count":           len(streams),
+			"streams":                streams,
+		}
+	}
+	listAllLive := func() any {
+		out := make([]presence.LiveStream, 0)
+		for _, st := range tracker.ListLiveStreams("") {
+			if livekit.IsLoopbackRoom(st.RoomName) {
+				continue
+			}
+			if st.ChannelID == "" {
+				if ch, ok := store.GetByRoomName(st.RoomName); ok {
+					st.ChannelID = ch.ID
+				}
+			}
+			out = append(out, st)
+		}
+		return out
+	}
 
 	if mcpStdio {
 		healthChecker := observability.NewChecker(observability.CheckerOptions{
@@ -404,16 +490,110 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			RedisAddr:        cfg.RedisAddr,
 			PersistenceProbe: persistenceProbe,
 		})
+		stdioTyping := newStdioTypingTracker(6 * time.Second)
+		stdioRetentionCoord := retention.NewCoordinator(retention.CoordinatorOptions{
+			Messages:               messageStore,
+			Attachments:            attachmentStore,
+			MessageRetentionTTL:    effectiveMsgRetentionTTL,
+			AttachmentRetentionTTL: effectiveAttRetentionTTL,
+			MaxTTL:                 cfg.RetentionMaxTTL,
+			Logger:                 logger,
+		})
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
+			Nodes:           nodeRegistry,
 			Policy:          policyStore,
 			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
 			Messages:        messageStore,
-			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
-			StartedAt:       startedAt,
+			RBAC:            rbacStore,
+			Users:           userStore,
+			Profiles:        profileStore,
+			Avatars:         avatarStorage,
+			Attachments:     attachmentStore,
+			Retention:       retentionStore,
+			RetentionCoord:  stdioRetentionCoord,
+			ListChannelLive: listChannelLive,
+			ListAllLive:     listAllLive,
+			Auth:            authSvc,
+			OnMessageCreated: func(msg message.Message) {
+				if ch, err := store.Get(msg.ChannelID); err == nil {
+					publicEvents.PublishMessageCreated(msg, ch.RoomName())
+				}
+			},
+			OnMessageUpdated: func(msg message.Message) {
+				if ch, err := store.Get(msg.ChannelID); err == nil {
+					publicEvents.PublishMessageUpdated(msg, ch.RoomName())
+				}
+			},
+			OnMessageDeleted: func(msg message.Message) {
+				if ch, err := store.Get(msg.ChannelID); err == nil {
+					publicEvents.PublishMessageDeleted(msg, ch.RoomName())
+				}
+			},
+			OnMessageReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				if ch, err := store.Get(msg.ChannelID); err == nil {
+					publicEvents.PublishChannelMessageReactionsUpdated(msg, ch.RoomName(), emoji, count, actor, action)
+				}
+			},
+			OnReadCursorUpdated: func(channelID, identity, lastReadID string) {
+				ch, err := store.Get(channelID)
+				if err != nil {
+					return
+				}
+				cur, err := messageStore.GetReadCursor(identity, channelID)
+				if err != nil {
+					return
+				}
+				if cur.LastReadMessageID == "" {
+					cur.LastReadMessageID = lastReadID
+				}
+				publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+			},
+			OnDirectMessageCreated: func(msg message.Message) {
+				publicEvents.PublishDirectMessageCreated(msg)
+			},
+			OnDirectMessageUpdated: func(msg message.Message) {
+				publicEvents.PublishDirectMessageUpdated(msg)
+			},
+			OnDirectMessageDeleted: func(msg message.Message) {
+				publicEvents.PublishDirectMessageDeleted(msg)
+			},
+			OnDirectReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				publicEvents.PublishDirectMessageReactionsUpdated(msg, emoji, count, actor, action)
+			},
+			SetChannelTyping: func(channelID, identity string, isTyping bool) (*time.Time, bool, error) {
+				ch, err := store.Get(channelID)
+				if err != nil {
+					return nil, false, err
+				}
+				exp, changed := stdioTyping.setChannel(ch.ID, identity, isTyping)
+				if changed {
+					publicEvents.PublishChannelTypingUpdated(ch.ID, ch.RoomName(), identity, isTyping, exp, api.ReaderProfile{})
+				}
+				return exp, changed, nil
+			},
+			SetDirectTyping: func(senderIdentity, peerIdentity string, isTyping bool) (*time.Time, bool, error) {
+				sender := strings.TrimSpace(senderIdentity)
+				peer := strings.TrimSpace(peerIdentity)
+				if sender == "" || peer == "" {
+					return nil, false, message.ErrInvalidInput
+				}
+				if sender == peer {
+					return nil, false, errors.New("cannot send typing indicator to yourself")
+				}
+				exp, changed := stdioTyping.setDirect(sender, peer, isTyping)
+				if changed {
+					publicEvents.PublishDirectTypingUpdated(sender, peer, isTyping, exp, api.ReaderProfile{})
+				}
+				return exp, changed, nil
+			},
+			AuthMode:       string(cfg.EffectiveAuthMode()),
+			AllowAnonymous: authSvc == nil || (!authSvc.RequiresSessionForToken() && !authSvc.HasInstancePassphrase()),
+			WebhookDiag:    func() any { return webhookDiag.Snapshot() },
+			StartedAt:      startedAt,
 		})
 		logger.Info("mumbo-server MCP stdio mode started", "version", cfg.ServerVersion)
 		return mcpServer.ServeStdio(ctx, os.Stdin, os.Stdout)
@@ -510,14 +690,15 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	whipReaper := api.NewWHIPReaper(api.WHIPReaperOptions{
-		LiveSessions: liveSessions,
-		Presence:     tracker,
-		Ingress:      roomManager,
-		Channels:     store,
-		PublicEvents: publicEvents,
-		EventLog:     eventLog,
-		IdleTTL:      cfg.LiveWHIPIdleTTL,
-		Logger:       logger,
+		LiveSessions:   liveSessions,
+		Presence:       tracker,
+		Ingress:        roomManager,
+		IngressForNode: nodeRegistry.IngressForNode,
+		Channels:       store,
+		PublicEvents:   publicEvents,
+		EventLog:       eventLog,
+		IdleTTL:        cfg.LiveWHIPIdleTTL,
+		Logger:         logger,
 	})
 	if cfg.LiveWHIPIdleTTL > 0 {
 		whipCtx, cancelWHIP := context.WithCancel(ctx)
@@ -604,12 +785,25 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Egress:          roomManager,
 			Ingress:         roomManager,
 			Agents:          roomManager,
+			Nodes:           nodeRegistry,
 			Policy:          policyStore,
 			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
 			Messages:        messageStore,
+			RBAC:            rbacStore,
+			Users:           userStore,
+			Profiles:        profileStore,
+			Avatars:         avatarStorage,
+			Attachments:     attachmentStore,
+			Retention:       retentionStore,
+			RetentionCoord:  retentionCoord,
+			ListChannelLive: listChannelLive,
+			ListAllLive:     listAllLive,
+			Auth:            authSvc,
+			AuthMode:        string(cfg.EffectiveAuthMode()),
+			AllowAnonymous:  authSvc == nil || (!authSvc.RequiresSessionForToken() && !authSvc.HasInstancePassphrase()),
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
 			StartedAt:       startedAt,
 		})
@@ -626,6 +820,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
+		api.WithNodeRegistry(nodeRegistry),
 		api.WithPresenceTracker(tracker),
 		api.WithPresenceReconciler(reconciler),
 		api.WithEventLog(eventLog),
@@ -787,4 +982,69 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 		}
 	}
 	return errors.Join(shutdownErrs...)
+}
+
+type stdioTypingTracker struct {
+	mu       sync.Mutex
+	ttl      time.Duration
+	channels map[string]map[string]time.Time
+	direct   map[string]map[string]time.Time
+}
+
+func newStdioTypingTracker(ttl time.Duration) *stdioTypingTracker {
+	return &stdioTypingTracker{
+		ttl:      ttl,
+		channels: make(map[string]map[string]time.Time),
+		direct:   make(map[string]map[string]time.Time),
+	}
+}
+
+func (t *stdioTypingTracker) set(buckets map[string]map[string]time.Time, bucketKey, identity string, isTyping bool) (*time.Time, bool) {
+	now := time.Now().UTC()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	bucket := buckets[bucketKey]
+	for id, exp := range bucket {
+		if !exp.After(now) {
+			delete(bucket, id)
+		}
+	}
+	if len(bucket) == 0 && bucket != nil {
+		delete(buckets, bucketKey)
+		bucket = nil
+	}
+	if !isTyping {
+		if bucket == nil {
+			return nil, false
+		}
+		exp, exists := bucket[identity]
+		if !exists {
+			return nil, false
+		}
+		delete(bucket, identity)
+		if len(bucket) == 0 {
+			delete(buckets, bucketKey)
+		}
+		return nil, exp.After(now)
+	}
+	if bucket == nil {
+		bucket = make(map[string]time.Time)
+		buckets[bucketKey] = bucket
+	}
+	exp := now.Add(t.ttl)
+	bucket[identity] = exp
+	return &exp, true
+}
+
+func (t *stdioTypingTracker) setChannel(channelID, identity string, isTyping bool) (*time.Time, bool) {
+	return t.set(t.channels, strings.TrimSpace(channelID), strings.TrimSpace(identity), isTyping)
+}
+
+func (t *stdioTypingTracker) setDirect(sender, peer string, isTyping bool) (*time.Time, bool) {
+	a, b := strings.TrimSpace(sender), strings.TrimSpace(peer)
+	key := a + "\x00" + b
+	if a > b {
+		key = b + "\x00" + a
+	}
+	return t.set(t.direct, key, a, isTyping)
 }

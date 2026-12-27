@@ -70,6 +70,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.network.UpdateChannel
+import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ServerListContentType
@@ -101,6 +103,19 @@ fun ServerListScreen(
     onSelectAudioDevice: (String) -> Unit = {},
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
+    onOpenUpdateSheet: () -> Unit = {},
+    onDismissUpdateSheet: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallUpdate: (Boolean) -> Unit = {},
+    onSkipUpdateVersion: () -> Unit = {},
+    onClearSkippedUpdateVersion: () -> Unit = {},
+    onUpdateChannelChange: (UpdateChannel) -> Unit = {},
+    onAutoCheckUpdatesChange: (Boolean) -> Unit = {},
+    onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
+    onResetCustomUpdateManifestUrl: () -> Unit = {},
+    onOpenUnknownSourcesSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -242,7 +257,30 @@ fun ServerListScreen(
             localInputMonitorFlow = localInputMonitorFlow,
             isMuted = state.isMuted,
             onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
+            onOpenUpdates = {
+                showAudioSettings = false
+                onOpenUpdateSheet()
+            },
             onDismiss = { showAudioSettings = false },
+        )
+    }
+
+    if (state.updateState.isSheetVisible) {
+        UpdateSheet(
+            state = state.updateState,
+            isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
+            onDismiss = onDismissUpdateSheet,
+            onCheckForUpdates = onCheckForUpdates,
+            onDownloadUpdate = onDownloadUpdate,
+            onCancelDownload = onCancelUpdateDownload,
+            onInstallUpdate = onInstallUpdate,
+            onSkipVersion = onSkipUpdateVersion,
+            onClearSkippedVersion = onClearSkippedUpdateVersion,
+            onChannelChange = onUpdateChannelChange,
+            onAutoCheckChange = onAutoCheckUpdatesChange,
+            onApplyCustomManifestUrl = onApplyCustomUpdateManifestUrl,
+            onResetCustomManifestUrl = onResetCustomUpdateManifestUrl,
+            onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
         )
     }
 }

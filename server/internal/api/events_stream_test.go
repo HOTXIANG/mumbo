@@ -153,11 +153,12 @@ func TestEventsSSE_MultiSubscriberChannelAndPresenceMutationsAndHeartbeat(t *tes
 		t.Fatalf("NewMinter: %v", err)
 	}
 
-	handler := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	handler := withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, append(ownerOpts,
 		WithPresenceTracker(tracker),
 		WithPublicEventHub(hub),
 		WithSSEHeartbeat(50*time.Millisecond),
-	)
+	)...), ownerAuth)
 
 	// Invalid Last-Event-ID rejected before upgrade.
 	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
@@ -834,14 +835,15 @@ func startSSEReaderWithAuth(ctx context.Context, t *testing.T, url, lastEventID,
 
 func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	cfg := config.Config{
-		ListenAddr:       ":0",
-		LiveKitURL:       "ws://localhost:7880",
-		LiveKitAPIKey:    testAPIKey,
-		LiveKitAPISecret: testAPISecret,
-		ServerName:       "Mumbo SSE Read Receipt Test",
-		ServerVersion:    "0.1.0",
-		ProtocolVersion:  "1",
-		TokenTTL:         time.Hour,
+		GuestDirectMessages: true,
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       testAPIKey,
+		LiveKitAPISecret:    testAPISecret,
+		ServerName:          "Mumbo SSE Read Receipt Test",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
 	}
 	store := channel.NewStore()
 	ch, err := store.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Chat"})
@@ -924,7 +926,7 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	waitForSSEComment(t, bobComments, ": connected")
 	waitForSSEComment(t, charlieComments, ": connected")
 
-	// 1. Public channel read cursor update -> broadcast to ALL subscribers with numeric id and no unread_count.
+	// 1. Public channel read cursor update -> broadcast to subscribers with channel access with numeric id and no unread_count.
 	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/channels/"+ch.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+chMsg.ID+`"}`))
 	putReq.Header.Set("Authorization", aliceAuth)
 	resp, err := http.DefaultClient.Do(putReq)
@@ -933,7 +935,7 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	chFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+	chFrame := waitForSSEFrame(t, charlieFrames, func(f parsedSSEFrame) bool {
 		return f.event == PublicEventReadCursorUpdated && strings.Contains(f.data, `"scope":"channel"`)
 	}, "channel read_cursor_updated")
 	if chFrame.id == "" || strings.Contains(chFrame.data, `"unread_count"`) {
@@ -1164,6 +1166,7 @@ func TestEventsSSE_PrivateDirectMessageCreatedAndFailClosed(t *testing.T) {
 	}
 
 	cfg := config.Config{
+		GuestDirectMessages:    true,
 		ListenAddr:             ":0",
 		LiveKitURL:             "ws://localhost:7880",
 		LiveKitAPIKey:          testAPIKey,
@@ -1358,14 +1361,15 @@ func TestEventsSSE_PrivateDirectMessageCreatedAndFailClosed(t *testing.T) {
 
 func TestEventsSSE_EphemeralTypingUpdatedChannelAndPrivateDM(t *testing.T) {
 	cfg := config.Config{
-		ListenAddr:       ":0",
-		LiveKitURL:       "ws://localhost:7880",
-		LiveKitAPIKey:    testAPIKey,
-		LiveKitAPISecret: testAPISecret,
-		ServerName:       "Mumbo SSE Typing Test",
-		ServerVersion:    "0.1.0",
-		ProtocolVersion:  "1",
-		TokenTTL:         time.Hour,
+		GuestDirectMessages: true,
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       testAPIKey,
+		LiveKitAPISecret:    testAPISecret,
+		ServerName:          "Mumbo SSE Typing Test",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
 	}
 	store := channel.NewStore()
 	ch, err := store.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Lobby"})
@@ -1482,7 +1486,7 @@ func TestEventsSSE_EphemeralTypingUpdatedChannelAndPrivateDM(t *testing.T) {
 	waitForSSEComment(t, charlieComments, ": connected")
 	waitForSSEComment(t, otherComments, ": connected")
 
-	// 2. Channel typing indicator -> delivered to all typing_updated subscribers with NO id: line and JSON id == 0.
+	// 2. Channel typing indicator -> delivered to typing_updated subscribers with channel access with NO id: line and JSON id == 0.
 	chTypingReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{}`))
 	chTypingReq.Header.Set("Authorization", aliceAuth)
 	chTypingResp, err := http.DefaultClient.Do(chTypingReq)
@@ -1491,7 +1495,7 @@ func TestEventsSSE_EphemeralTypingUpdatedChannelAndPrivateDM(t *testing.T) {
 	}
 	_ = chTypingResp.Body.Close()
 
-	chFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+	chFrame := waitForSSEFrame(t, charlieFrames, func(f parsedSSEFrame) bool {
 		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"channel"`)
 	}, "channel typing_updated start")
 	if chFrame.id != "" {
@@ -1525,7 +1529,7 @@ func TestEventsSSE_EphemeralTypingUpdatedChannelAndPrivateDM(t *testing.T) {
 	if code := sendChMsg(); code != http.StatusCreated {
 		t.Fatalf("send channel message status=%d want 201", code)
 	}
-	chStopFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+	chStopFrame := waitForSSEFrame(t, charlieFrames, func(f parsedSSEFrame) bool {
 		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"channel"`) && strings.Contains(f.data, `"is_typing":false`)
 	}, "channel typing_updated auto-clear")
 	if chStopFrame.id != "" {

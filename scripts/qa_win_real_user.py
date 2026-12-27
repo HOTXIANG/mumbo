@@ -116,9 +116,12 @@ def rest_json(
     url: str,
     body: dict[str, Any] | None = None,
     timeout: float = 10.0,
+    bearer_token: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -500,7 +503,27 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("LIVEKIT_API_SECRET", "secret"),
         help="LiveKit API secret",
     )
+    p.add_argument(
+        "--admin-url",
+        default="http://127.0.0.1:8090",
+        help="Admin API base URL (MUMBO_ADMIN_LISTEN_ADDR)",
+    )
+    p.add_argument(
+        "--admin-token",
+        default=os.environ.get("MUMBO_ADMIN_BOOTSTRAP_TOKEN"),
+        help="Admin bearer token used to delete leftover probe channels",
+    )
     p.add_argument("--timeout", type=int, default=120, help="Overall probe timeout in seconds")
+    p.add_argument(
+        "--perf-output",
+        default="",
+        help="Optional path to save Windows Private Working Set & CPU sample JSON while clients are joined (reuses scripts/perf_budget.py).",
+    )
+    p.add_argument(
+        "--perf-process-name",
+        default="dotnet",
+        help="Process name to sample when --perf-output is set (default: dotnet for WinRealUserProbe).",
+    )
     return p.parse_args()
 
 
@@ -595,6 +618,22 @@ def main() -> int:
                     str(ready_info["room"]),
                     str(ready_info["client_a"]),
                 )
+                if args.perf_output:
+                    try:
+                        import perf_budget
+
+                        perf_sample = perf_budget.sample_process_tree(
+                            platform="windows-x64",
+                            win_host=args.win_host,
+                            process_name=args.perf_process_name,
+                            duration_seconds=3.0,
+                            interval_seconds=1.0,
+                        )
+                        with open(args.perf_output, "w", encoding="utf-8") as pf:
+                            json.dump(perf_sample, pf, indent=2)
+                            pf.write("\n")
+                    except Exception as exc:
+                        print(f"WARN: optional perf sampling failed: {exc}", file=sys.stderr)
                 if proc.stdin is not None:
                     try:
                         proc.stdin.write("CONTINUE\n")
@@ -685,7 +724,11 @@ def main() -> int:
                     name = str(ch.get("name", ""))
                     cid = str(ch.get("id", ""))
                     if name.startswith(cleanup_channel_prefix) and cid:
-                        rest_json("DELETE", f"{args.server_url.rstrip('/')}/api/v1/channels/{cid}")
+                        rest_json(
+                            "DELETE",
+                            f"{args.admin_url.rstrip('/')}/api/v1/admin/channels/{cid}",
+                            bearer_token=args.admin_token,
+                        )
         except Exception:
             pass
 

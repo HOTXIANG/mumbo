@@ -89,4 +89,70 @@ final class LiveKitAudioProfileMapperTests: XCTestCase {
         )
         XCTAssertFalse(musicWithAGCOverride.effectivePostVADAGC)
     }
+
+    func testNonDuckingModeMapsToSoftwareWhileAllowingPlatformMapsToAutomatic() {
+        var nonDuckingVoice = AudioProcessingConfig.preset(.voice)
+        nonDuckingVoice.preferNonDuckingVoiceMode = true
+        nonDuckingVoice.highpassFilter = true
+
+        let swProcessing = LiveKitAudioProfileMapper.makeAudioProcessingOptions(from: nonDuckingVoice)
+        XCTAssertEqual(swProcessing.echoCancellationMode, .software)
+        XCTAssertEqual(swProcessing.noiseSuppressionMode, .software)
+        XCTAssertEqual(swProcessing.autoGainControlMode, .software)
+        XCTAssertEqual(swProcessing.highpassFilterMode, .software)
+        XCTAssertFalse(swProcessing.autoGainControl)
+
+        let swCapture = LiveKitAudioProfileMapper.makeCaptureOptions(from: nonDuckingVoice)
+        XCTAssertEqual(swCapture.echoCancellationMode, .software)
+        XCTAssertEqual(swCapture.noiseSuppressionMode, .software)
+        XCTAssertEqual(swCapture.autoGainControlMode, .software)
+        XCTAssertEqual(swCapture.highpassFilterMode, .software)
+        XCTAssertFalse(swCapture.autoGainControl)
+
+        let swHybrid = LiveKitAudioProfileMapper.makeHybridVPIOCaptureOptions(from: nonDuckingVoice)
+        XCTAssertEqual(swHybrid.echoCancellationMode, .software)
+        XCTAssertEqual(swHybrid.noiseSuppressionMode, .software)
+        XCTAssertEqual(swHybrid.autoGainControlMode, .software)
+        XCTAssertEqual(swHybrid.highpassFilterMode, .software)
+        XCTAssertFalse(swHybrid.autoGainControl)
+
+        let swRoom = LiveKitAudioProfileMapper.makeRoomOptions(from: nonDuckingVoice)
+        XCTAssertEqual(swRoom.defaultAudioCaptureOptions.echoCancellationMode, .software)
+        XCTAssertEqual(swRoom.defaultAudioCaptureOptions.noiseSuppressionMode, .software)
+        XCTAssertFalse(swRoom.defaultAudioCaptureOptions.autoGainControl)
+
+        // Hi-Res / music_hifi keeps AEC/NS/AGC disabled even in non-ducking mode.
+        var musicNonDucking = AudioProcessingConfig.preset(.musicHiFi)
+        musicNonDucking.preferNonDuckingVoiceMode = true
+        let musicCapture = LiveKitAudioProfileMapper.makeCaptureOptions(from: musicNonDucking)
+        XCTAssertFalse(musicCapture.echoCancellation)
+        XCTAssertFalse(musicCapture.noiseSuppression)
+        XCTAssertFalse(musicCapture.autoGainControl)
+        XCTAssertEqual(musicCapture.echoCancellationMode, .software)
+
+        // Explicit opt-in to Apple system VPIO emits .automatic modes.
+        var vpioVoice = nonDuckingVoice
+        vpioVoice.preferNonDuckingVoiceMode = false
+
+        let autoProcessing = LiveKitAudioProfileMapper.makeAudioProcessingOptions(from: vpioVoice)
+        XCTAssertEqual(autoProcessing.echoCancellationMode, .automatic)
+        XCTAssertEqual(autoProcessing.noiseSuppressionMode, .automatic)
+        XCTAssertEqual(autoProcessing.autoGainControlMode, .automatic)
+        XCTAssertEqual(autoProcessing.highpassFilterMode, .automatic)
+        XCTAssertFalse(autoProcessing.autoGainControl)
+
+        let autoCapture = LiveKitAudioProfileMapper.makeCaptureOptions(from: vpioVoice)
+        XCTAssertEqual(autoCapture.echoCancellationMode, .automatic)
+        XCTAssertEqual(autoCapture.noiseSuppressionMode, .automatic)
+        XCTAssertEqual(autoCapture.autoGainControlMode, .automatic)
+        XCTAssertEqual(autoCapture.highpassFilterMode, .automatic)
+        XCTAssertFalse(autoCapture.autoGainControl)
+
+        let autoHybrid = LiveKitAudioProfileMapper.makeHybridVPIOCaptureOptions(from: vpioVoice)
+        XCTAssertEqual(autoHybrid.echoCancellationMode, .automatic)
+        XCTAssertEqual(autoHybrid.noiseSuppressionMode, .automatic)
+        XCTAssertEqual(autoHybrid.autoGainControlMode, .automatic)
+        XCTAssertEqual(autoHybrid.highpassFilterMode, .automatic)
+        XCTAssertFalse(autoHybrid.autoGainControl)
+    }
 }

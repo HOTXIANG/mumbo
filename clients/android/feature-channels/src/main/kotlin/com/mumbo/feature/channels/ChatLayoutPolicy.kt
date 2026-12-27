@@ -152,6 +152,13 @@ class ChatHistoryWindowState(pinnedHiddenCount: Int? = null) {
         pinnedHiddenCount = ChatHistoryWindowPolicy.hiddenCountAfterShowEarlier(hiddenCount(totalMessages))
     }
 
+    /** Shows enough history for the message at [messageIndex], such as one being edited. */
+    fun reveal(messageIndex: Int, totalMessages: Int) {
+        while (messageIndex >= 0 && hiddenCount(totalMessages) > messageIndex) {
+            showEarlier(totalMessages)
+        }
+    }
+
     fun fold() {
         pinnedHiddenCount = null
     }

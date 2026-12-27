@@ -55,112 +55,439 @@
     </UserControl.Resources>
 
     <Grid Background="{ThemeResource MixerRootBgBrush}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SplitSidebarColumn" Width="0" />
+            <ColumnDefinition x:Name="SplitDividerColumn" Width="0" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
 
-        <!-- Standalone Page Header: Back button, Title, Monitor Status, Buffer Size, Preset, Undo/Reset -->
-        <Border Grid.Row="0"
-                Background="{ThemeResource MixerHeaderBgBrush}"
-                BorderBrush="{ThemeResource MixerDividerBrush}"
-                BorderThickness="0,0,0,1"
-                Padding="16,10">
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+        <!-- Standalone Split-View Track Sidebar (visible when ShowsBackButton="False") -->
+        <Border x:Name="SplitSidebarBorder"
+                Grid.Column="0"
+                Visibility="Collapsed"
+                Background="{ThemeResource MixerHeaderBgBrush}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
 
-                <StackPanel Grid.Column="0"
-                            Orientation="Horizontal"
-                            Spacing="12"
-                            VerticalAlignment="Center">
-                    <Button x:Name="BackButton"
-                            Padding="10,5"
-                            CornerRadius="8"
-                            Background="{ThemeResource MixerPillBgBrush}"
-                            BorderBrush="{ThemeResource MixerCardBorderBrush}"
-                            BorderThickness="1"
-                            AutomationProperties.Name="Back to Channels"
-                            Click="BackButton_Click">
-                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                            <FontIcon Glyph="&#xE76B;" FontSize="11" VerticalAlignment="Center" />
-                            <TextBlock x:Name="BackButtonLabel"
-                                       Text="Channels"
-                                       FontSize="12"
-                                       FontWeight="Medium"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                <Grid Grid.Row="0">
+                    <ScrollViewer VerticalScrollBarVisibility="Hidden"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Padding="10,8">
+                        <StackPanel Spacing="10">
+                            <StackPanel x:Name="SplitFixedTracksPanel" Spacing="4" />
 
-                    <StackPanel Spacing="2" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <FontIcon Glyph="&#xE9E9;"
-                                      FontSize="15"
-                                      Foreground="{ThemeResource MixerAccentBrush}"
-                                      VerticalAlignment="Center" />
-                            <TextBlock Text="Audio Mixer"
-                                       FontSize="15"
-                                       FontWeight="SemiBold"
-                                       Foreground="{ThemeResource MixerPrimaryTextBrush}"
-                                       VerticalAlignment="Center" />
-                            <StackPanel x:Name="LocalMonitorStatusPill"
-                                        Orientation="Horizontal"
-                                        Spacing="6"
-                                        Margin="6,0,0,0"
-                                        VerticalAlignment="Center">
-                                <Ellipse x:Name="LocalMonitorStatusDot"
-                                         Width="7"
-                                         Height="7"
-                                         Fill="#FF8E8E93"
-                                         VerticalAlignment="Center" />
-                                <TextBlock x:Name="LocalMonitorStatusText"
-                                           Text="Idle"
-                                           FontSize="11"
-                                           Foreground="{ThemeResource MixerMutedTextBrush}"
-                                           VerticalAlignment="Center" />
+                            <StackPanel x:Name="SplitRemoteSection" Spacing="4" Visibility="Collapsed">
+                                <TextBlock Text="REMOTE"
+                                           FontSize="10"
+                                           FontWeight="SemiBold"
+                                           CharacterSpacing="60"
+                                           Margin="8,6,0,2"
+                                           Foreground="{ThemeResource MixerMutedTextBrush}" />
+                                <StackPanel x:Name="SplitRemoteTracksPanel" Spacing="4" />
                             </StackPanel>
                         </StackPanel>
-                        <TextBlock x:Name="SubtitleText"
-                                   Text="4 fixed buses · 0 remote tracks · 48 kHz"
-                                   FontSize="11"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
-                    </StackPanel>
-                </StackPanel>
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="20" MaxOpacity="0.80" />
+                </Grid>
 
-                <StackPanel Grid.Column="1"
-                            Orientation="Horizontal"
-                            Spacing="10"
-                            VerticalAlignment="Center">
-                    <!-- Buffer Size Selector Placeholder -->
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Text="Buffer"
-                                   FontSize="12"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <ComboBox x:Name="BufferSizeComboBox"
-                                  MinWidth="96"
+                <!-- Pinned Buffer Footer -->
+                <Border Grid.Row="1"
+                        BorderBrush="{ThemeResource MixerDividerBrush}"
+                        BorderThickness="0,1,0,0"
+                        Padding="12,9">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="Buffer"
+                                       FontSize="11"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock x:Name="SplitBufferFooterText"
+                                       Grid.Column="1"
+                                       Text="256f · 48 kHz"
+                                       FontSize="10"
+                                       FontFamily="Cascadia Mono, Consolas"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+                        <ComboBox x:Name="SplitBufferComboBox"
+                                  HorizontalAlignment="Stretch"
+                                  FontSize="11"
+                                  Padding="8,3"
                                   ToolTipService.ToolTip="Audio processing buffer size (frames)"
-                                  SelectionChanged="BufferSizeComboBox_SelectionChanged">
+                                  SelectionChanged="SplitBufferComboBox_SelectionChanged">
                             <ComboBoxItem Content="128 f" Tag="128" />
                             <ComboBoxItem Content="256 f" Tag="256" />
                             <ComboBoxItem Content="512 f" Tag="512" />
                         </ComboBox>
                     </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
 
-                    <!-- Preset Selector Shell -->
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <!-- Vertical Split Divider -->
+        <Border x:Name="SplitSidebarDivider"
+                Grid.Column="1"
+                Visibility="Collapsed"
+                Background="{ThemeResource MixerDividerBrush}" />
+
+        <!-- Right Detail Pane (also hosts legacy layout when ShowsBackButton="True") -->
+        <Grid Grid.Column="2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Legacy Page Header (visible when ShowsBackButton="True"; no top-right Add Plugin button) -->
+            <Border x:Name="LegacyHeaderBorder"
+                    Grid.Row="0"
+                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    BorderBrush="{ThemeResource MixerDividerBrush}"
+                    BorderThickness="0,0,0,1"
+                    Padding="16,10">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0"
+                                Orientation="Horizontal"
+                                Spacing="12"
+                                VerticalAlignment="Center">
+                        <Button x:Name="BackButton"
+                                Padding="10,5"
+                                CornerRadius="8"
+                                Background="{ThemeResource MixerPillBgBrush}"
+                                BorderBrush="{ThemeResource MixerCardBorderBrush}"
+                                BorderThickness="1"
+                                AutomationProperties.Name="Back to Channels"
+                                Click="BackButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE76B;" FontSize="11" VerticalAlignment="Center" />
+                                <TextBlock x:Name="BackButtonLabel"
+                                           Text="Channels"
+                                           FontSize="12"
+                                           FontWeight="Medium"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE9E9;"
+                                          FontSize="15"
+                                          Foreground="{ThemeResource MixerAccentBrush}"
+                                          VerticalAlignment="Center" />
+                                <TextBlock Text="Audio Mixer"
+                                           FontSize="15"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource MixerPrimaryTextBrush}"
+                                           VerticalAlignment="Center" />
+                                <StackPanel x:Name="LocalMonitorStatusPill"
+                                            Orientation="Horizontal"
+                                            Spacing="6"
+                                            Margin="6,0,0,0"
+                                            VerticalAlignment="Center">
+                                    <Ellipse x:Name="LocalMonitorStatusDot"
+                                             Width="7"
+                                             Height="7"
+                                             Fill="#FF8E8E93"
+                                             VerticalAlignment="Center" />
+                                    <TextBlock x:Name="LocalMonitorStatusText"
+                                               Text="Idle"
+                                               FontSize="11"
+                                               Foreground="{ThemeResource MixerMutedTextBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                            </StackPanel>
+                            <TextBlock x:Name="SubtitleText"
+                                       Text="4 fixed buses · 0 remote tracks · 48 kHz"
+                                       FontSize="11"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="10"
+                                VerticalAlignment="Center">
+                        <!-- Buffer Size Selector -->
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBlock Text="Buffer"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}"
+                                       VerticalAlignment="Center" />
+                            <ComboBox x:Name="BufferSizeComboBox"
+                                      MinWidth="96"
+                                      ToolTipService.ToolTip="Audio processing buffer size (frames)"
+                                      SelectionChanged="BufferSizeComboBox_SelectionChanged">
+                                <ComboBoxItem Content="128 f" Tag="128" />
+                                <ComboBoxItem Content="256 f" Tag="256" />
+                                <ComboBoxItem Content="512 f" Tag="512" />
+                            </ComboBox>
+                        </StackPanel>
+
+                        <!-- Preset Selector -->
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBlock Text="Preset"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}"
+                                       VerticalAlignment="Center" />
+                            <ComboBox x:Name="PresetComboBox"
+                                      MinWidth="156"
+                                      ToolTipService.ToolTip="Select mixer chain preset"
+                                      SelectionChanged="PresetComboBox_SelectionChanged">
+                                <ComboBoxItem Content="Default Flat" Tag="Default Flat" />
+                                <ComboBoxItem Content="Voice Clarity" Tag="Voice Clarity" />
+                                <ComboBoxItem Content="Broadcast Warm" Tag="Broadcast Warm" />
+                                <ComboBoxItem Content="Low Latency Monitor" Tag="Low Latency Monitor" />
+                            </ComboBox>
+                        </StackPanel>
+
+                        <!-- DSP Rack Editor Trigger -->
+                        <Button x:Name="EditRackButton"
+                                Padding="10,6"
+                                CornerRadius="8"
+                                ToolTipService.ToolTip="Open Preferences on the Audio Rack tab to edit DSP plugins"
+                                Click="EditRackButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE9E9;" FontSize="13" VerticalAlignment="Center" />
+                                <TextBlock x:Name="EditRackLabel"
+                                           Text="Edit Rack&#x2026;"
+                                           FontSize="12"
+                                           FontWeight="Medium"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <!-- Undo / Reset Button -->
+                        <Button x:Name="UndoResetButton"
+                                Padding="10,6"
+                                CornerRadius="8"
+                                ToolTipService.ToolTip="Undo last mixer change or reset all tracks to 100%"
+                                Click="UndoResetButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE7A7;" FontSize="13" VerticalAlignment="Center" />
+                                <TextBlock x:Name="UndoResetLabel"
+                                           Text="Reset"
+                                           FontSize="12"
+                                           FontWeight="Medium"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Standalone Split-View Detail Header (12px leading padding clearing sidebar divider; NO top-right Add Plugin button) -->
+            <Border x:Name="SplitDetailHeaderBorder"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    BorderBrush="{ThemeResource MixerDividerBrush}"
+                    BorderThickness="0,0,0,1"
+                    Padding="12,10,16,10">
+                <StackPanel Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center">
+                    <TextBlock x:Name="SplitDetailTrackTitleText"
+                               Text="Input"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource MixerPrimaryTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               MaxLines="1"
+                               VerticalAlignment="Center" />
+                    <Ellipse x:Name="SplitMonitorStatusDot"
+                             Width="7"
+                             Height="7"
+                             Fill="#FF8E8E93"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="SplitMonitorStatusText"
+                               Text="Idle"
+                               FontSize="11"
+                               Foreground="{ThemeResource MixerMutedTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               MaxLines="1"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- Non-blocking mic permission / device warning banner (#377) -->
+            <Border x:Name="MicPermissionWarningBanner"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    Margin="16,12,16,0"
+                    CornerRadius="12"
+                    Padding="12,10"
+                    Background="#24FF9500"
+                    BorderBrush="#47FF9500"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon Glyph="&#xE7BA;"
+                              FontSize="14"
+                              Foreground="#FFFF9500"
+                              VerticalAlignment="Top"
+                              Margin="0,2,0,0" />
+                    <TextBlock x:Name="MicPermissionWarningText"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource MixerPrimaryTextBrush}" />
+                </StackPanel>
+            </Border>
+
+            <!-- Row 2: Legacy Full Strip List OR Split-View Detail Pane -->
+            <Grid Grid.Row="2">
+                <!-- Legacy Full Strip List -->
+                <Grid x:Name="LegacyScrollHost">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Padding="16">
+                        <StackPanel Spacing="16">
+                            <!-- Fixed Track Strips Section -->
+                            <StackPanel Spacing="8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="FIXED BUSES"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               CharacterSpacing="60"
+                                               Foreground="{ThemeResource MixerMutedTextBrush}" />
+                                    <TextBlock Grid.Column="1"
+                                               Text="IN · MON · M1 · M2"
+                                               FontSize="11"
+                                               FontFamily="Cascadia Mono, Consolas"
+                                               Foreground="{ThemeResource MixerMutedTextBrush}" />
+                                </Grid>
+
+                                <StackPanel x:Name="FixedTracksPanel" Spacing="8" />
+                            </StackPanel>
+
+                            <!-- Dynamic Remote User Track Strips Section -->
+                            <StackPanel Spacing="8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="REMOTE USER TRACKS"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               CharacterSpacing="60"
+                                               Foreground="{ThemeResource MixerMutedTextBrush}" />
+                                    <TextBlock x:Name="RemoteCountText"
+                                               Grid.Column="1"
+                                               Text="0 connected"
+                                               FontSize="11"
+                                               Foreground="{ThemeResource MixerMutedTextBrush}" />
+                                </Grid>
+
+                                <Border x:Name="EmptyRemoteTracksCard"
+                                        Background="{ThemeResource MixerCardBgBrush}"
+                                        BorderBrush="{ThemeResource MixerCardBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="12"
+                                        Padding="16,14">
+                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <FontIcon Glyph="&#xE716;"
+                                                  FontSize="16"
+                                                  Foreground="{ThemeResource MixerMutedTextBrush}"
+                                                  VerticalAlignment="Center" />
+                                        <TextBlock Text="No remote participants in the active voice channel. Remote user strips appear here automatically."
+                                                   FontSize="12"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource MixerMutedTextBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Border>
+
+                                <StackPanel x:Name="RemoteTracksPanel" Spacing="8" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="24" MaxOpacity="0.80" />
+                </Grid>
+
+                <!-- Split-View Selected Track Detail Content -->
+                <Grid x:Name="SplitDetailScrollHost" Visibility="Collapsed">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Padding="16">
+                        <StackPanel x:Name="SplitDetailContentPanel" Spacing="14" />
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="24" MaxOpacity="0.80" />
+                </Grid>
+            </Grid>
+
+            <!-- Row 3: Legacy Status Footer OR Split-View Bottom Preset Bar -->
+            <Border x:Name="LegacyFooterBorder"
+                    Grid.Row="3"
+                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    BorderBrush="{ThemeResource MixerDividerBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="16,8">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="StatusFooterText"
+                               Grid.Column="0"
+                               Text="Ready · Click a send pill on Input or Remote strips to adjust routing."
+                               FontSize="11"
+                               Foreground="{ThemeResource MixerMutedTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="BufferFooterText"
+                               Grid.Column="1"
+                               Text="48 kHz · 256 f"
+                               FontSize="11"
+                               FontFamily="Cascadia Mono, Consolas"
+                               Foreground="{ThemeResource MixerMutedTextBrush}"
+                               VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Standalone Split-View Pinned Bottom Preset Bar -->
+            <Border x:Name="SplitPresetBarBorder"
+                    Grid.Row="3"
+                    Visibility="Collapsed"
+                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    BorderBrush="{ThemeResource MixerDividerBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="16,9">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <TextBlock Text="Preset"
                                    FontSize="12"
                                    Foreground="{ThemeResource MixerMutedTextBrush}"
                                    VerticalAlignment="Center" />
-                        <ComboBox x:Name="PresetComboBox"
+                        <ComboBox x:Name="SplitPresetComboBox"
                                   MinWidth="156"
                                   ToolTipService.ToolTip="Select mixer chain preset"
-                                  SelectionChanged="PresetComboBox_SelectionChanged">
+                                  SelectionChanged="SplitPresetComboBox_SelectionChanged">
                             <ComboBoxItem Content="Default Flat" Tag="Default Flat" />
                             <ComboBoxItem Content="Voice Clarity" Tag="Voice Clarity" />
                             <ComboBoxItem Content="Broadcast Warm" Tag="Broadcast Warm" />
@@ -168,15 +495,23 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <!-- DSP Rack Editor Trigger -->
-                    <Button x:Name="EditRackButton"
-                            Padding="10,6"
+                    <TextBlock x:Name="SplitStatusFooterText"
+                               Grid.Column="1"
+                               Text="Ready"
+                               FontSize="11"
+                               Foreground="{ThemeResource MixerMutedTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+
+                    <Button x:Name="SplitEditRackButton"
+                            Grid.Column="2"
+                            Padding="10,5"
                             CornerRadius="8"
                             ToolTipService.ToolTip="Open Preferences on the Audio Rack tab to edit DSP plugins"
                             Click="EditRackButton_Click">
                         <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE9E9;" FontSize="13" VerticalAlignment="Center" />
-                            <TextBlock x:Name="EditRackLabel"
+                            <FontIcon Glyph="&#xE9E9;" FontSize="12" VerticalAlignment="Center" />
+                            <TextBlock x:Name="SplitEditRackLabel"
                                        Text="Edit Rack&#x2026;"
                                        FontSize="12"
                                        FontWeight="Medium"
@@ -184,149 +519,23 @@
                         </StackPanel>
                     </Button>
 
-                    <!-- Undo / Reset Button -->
-                    <Button x:Name="UndoResetButton"
-                            Padding="10,6"
+                    <Button x:Name="SplitUndoResetButton"
+                            Grid.Column="3"
+                            Padding="10,5"
                             CornerRadius="8"
                             ToolTipService.ToolTip="Undo last mixer change or reset all tracks to 100%"
                             Click="UndoResetButton_Click">
                         <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE7A7;" FontSize="13" VerticalAlignment="Center" />
-                            <TextBlock x:Name="UndoResetLabel"
+                            <FontIcon Glyph="&#xE7A7;" FontSize="12" VerticalAlignment="Center" />
+                            <TextBlock x:Name="SplitUndoResetLabel"
                                        Text="Reset"
                                        FontSize="12"
                                        FontWeight="Medium"
                                        VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
-
-        <!-- Non-blocking mic permission / device warning banner (#377) -->
-        <Border x:Name="MicPermissionWarningBanner"
-                Grid.Row="1"
-                Visibility="Collapsed"
-                Margin="16,12,16,0"
-                CornerRadius="12"
-                Padding="12,10"
-                Background="#24FF9500"
-                BorderBrush="#47FF9500"
-                BorderThickness="1">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <FontIcon Glyph="&#xE7BA;"
-                          FontSize="14"
-                          Foreground="#FFFF9500"
-                          VerticalAlignment="Top"
-                          Margin="0,2,0,0" />
-                <TextBlock x:Name="MicPermissionWarningText"
-                           FontSize="12"
-                           TextWrapping="Wrap"
-                           Foreground="{ThemeResource MixerPrimaryTextBrush}" />
-            </StackPanel>
-        </Border>
-
-        <!-- Main Scrollable Mixer Strip Area -->
-        <Grid Grid.Row="2">
-            <ScrollViewer VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled"
-                          Padding="16">
-            <StackPanel Spacing="16">
-                <!-- Fixed Track Strips Section -->
-                <StackPanel Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0"
-                                   Text="FIXED BUSES"
-                                   FontSize="11"
-                                   FontWeight="SemiBold"
-                                   CharacterSpacing="60"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
-                        <TextBlock Grid.Column="1"
-                                   Text="IN · MON · M1 · M2"
-                                   FontSize="11"
-                                   FontFamily="Cascadia Mono, Consolas"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
-                    </Grid>
-
-                    <StackPanel x:Name="FixedTracksPanel" Spacing="8" />
-                </StackPanel>
-
-                <!-- Dynamic Remote User Track Strips Section -->
-                <StackPanel Spacing="8">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0"
-                                   Text="REMOTE USER TRACKS"
-                                   FontSize="11"
-                                   FontWeight="SemiBold"
-                                   CharacterSpacing="60"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
-                        <TextBlock x:Name="RemoteCountText"
-                                   Grid.Column="1"
-                                   Text="0 connected"
-                                   FontSize="11"
-                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
-                    </Grid>
-
-                    <Border x:Name="EmptyRemoteTracksCard"
-                            Background="{ThemeResource MixerCardBgBrush}"
-                            BorderBrush="{ThemeResource MixerCardBorderBrush}"
-                            BorderThickness="1"
-                            CornerRadius="12"
-                            Padding="16,14">
-                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                            <FontIcon Glyph="&#xE716;"
-                                      FontSize="16"
-                                      Foreground="{ThemeResource MixerMutedTextBrush}"
-                                      VerticalAlignment="Center" />
-                            <TextBlock Text="No remote participants in the active voice channel. Remote user strips appear here automatically."
-                                       FontSize="12"
-                                       TextWrapping="Wrap"
-                                       Foreground="{ThemeResource MixerMutedTextBrush}"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Border>
-
-                    <StackPanel x:Name="RemoteTracksPanel" Spacing="8" />
-                </StackPanel>
-            </StackPanel>
-            </ScrollViewer>
-            <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="24" MaxOpacity="0.80" />
+                </Grid>
+            </Border>
         </Grid>
-
-        <!-- Bottom Status & Routing Summary Footer -->
-        <Border Grid.Row="3"
-                Background="{ThemeResource MixerHeaderBgBrush}"
-                BorderBrush="{ThemeResource MixerDividerBrush}"
-                BorderThickness="0,1,0,0"
-                Padding="16,8">
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock x:Name="StatusFooterText"
-                           Grid.Column="0"
-                           Text="Ready · Click a send pill on Input or Remote strips to adjust routing."
-                           FontSize="11"
-                           Foreground="{ThemeResource MixerMutedTextBrush}"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
-                <TextBlock x:Name="BufferFooterText"
-                           Grid.Column="1"
-                           Text="48 kHz · 256 f"
-                           FontSize="11"
-                           FontFamily="Cascadia Mono, Consolas"
-                           Foreground="{ThemeResource MixerMutedTextBrush}"
-                           VerticalAlignment="Center" />
-            </Grid>
-        </Border>
     </Grid>
 </UserControl>

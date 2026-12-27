@@ -77,6 +77,13 @@ public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
         return false
     }
 
+    public var isStreamNotSplit: Bool {
+        if case let .httpError(statusCode, code, _) = self {
+            return statusCode == 409 && code == "stream_not_split"
+        }
+        return false
+    }
+
     public var isAttachmentExpired: Bool {
         if case let .httpError(statusCode, _, _) = self {
             return statusCode == 410
@@ -294,25 +301,42 @@ public struct MumboAPIClient: Sendable {
         }
     }
 
-    public func createChannel(_ request: CreateChannelRequest) async throws -> MumboChannel {
-        try await send(method: "POST", path: "api/v1/channels", body: request)
+    /// Channel management requires a login session access token (not a join token).
+    public func createChannel(
+        _ request: CreateChannelRequest,
+        bearerToken: String? = nil
+    ) async throws -> MumboChannel {
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels",
+            bodyData: try encoder.encode(request),
+            bearerToken: bearerToken
+        )
+        return try decode(MumboChannel.self, from: data)
     }
 
     public func updateChannel(
         id: String,
-        request: UpdateChannelRequest
+        request: UpdateChannelRequest,
+        bearerToken: String? = nil
     ) async throws -> MumboChannel {
         let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        return try await send(
+        let data = try await perform(
             method: "PATCH",
             path: "api/v1/channels/\(encodedID)",
-            body: request
+            bodyData: try encoder.encode(request),
+            bearerToken: bearerToken
         )
+        return try decode(MumboChannel.self, from: data)
     }
 
-    public func deleteChannel(id: String) async throws {
+    public func deleteChannel(id: String, bearerToken: String? = nil) async throws {
         let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        _ = try await perform(method: "DELETE", path: "api/v1/channels/\(encodedID)")
+        _ = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedID)",
+            bearerToken: bearerToken
+        )
     }
 
     // MARK: - Hybrid auth & session lifecycle
@@ -476,6 +500,30 @@ public struct MumboAPIClient: Sendable {
         return try decode(ChannelLiveStateResponse.self, from: data)
     }
 
+    /// Mints a scoped LiveKit join token for a split channel live-stream room via
+    /// `POST /api/v1/channels/{id}/live/token` (`409 stream_not_split` when unsplit).
+    /// Strictly bypasses URL caches so minted JWTs are never persisted on disk.
+    public func requestLiveJoinToken(
+        channelID: String,
+        role: LiveStreamTokenRole = .viewer,
+        bearerToken: String
+    ) async throws -> LiveStreamTokenResponse {
+        let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let encodedID = Self.encodePathSegment(trimmed)
+        let bodyData = try encoder.encode(LiveStreamTokenRequest(role: role))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedID)/live/token",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(LiveStreamTokenResponse.self, from: data)
+    }
+
     /// Creates a self-service WHIP ingest endpoint for a channel via `POST /api/v1/channels/{id}/live/whip`.
     /// Returns a one-time `stream_key` strictly in memory with `reloadIgnoringLocalCacheData`.
     public func createWhipIngress(
@@ -616,6 +664,150 @@ public struct MumboAPIClient: Sendable {
             headers: ["Cache-Control": "no-store"]
         )
         return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    // MARK: - Message edit, delete & emoji reactions (#693 / #694 / #695)
+
+    public func editChannelMessage(
+        channelID: String,
+        messageID: String,
+        request: UpdateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)",
+            bodyData: bodyData,
+            bearerToken: bearerToken
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func deleteChannelMessage(
+        channelID: String,
+        messageID: String,
+        bearerToken: String
+    ) async throws -> MessageDeleteResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageDeleteResponse.self, from: data)
+    }
+
+    public func editDirectMessage(
+        peerIdentity: String,
+        messageID: String,
+        request: UpdateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func deleteDirectMessage(
+        peerIdentity: String,
+        messageID: String,
+        bearerToken: String
+    ) async throws -> MessageDeleteResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageDeleteResponse.self, from: data)
+    }
+
+    public func addChannelReaction(
+        channelID: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func removeChannelReaction(
+        channelID: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func addDirectReaction(
+        peerIdentity: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func removeDirectReaction(
+        peerIdentity: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageReactionResponse.self, from: data)
     }
 
     public func getReadCursor(
@@ -981,6 +1173,140 @@ public struct MumboAPIClient: Sendable {
             ifMatch: ifMatchVersion.map(Self.strongETag(forVersion:)),
             csrfToken: csrfToken
         )
+    }
+
+    // MARK: - Admin Media Nodes API (dist-1 / #771)
+
+    /// Lists registered distributed media nodes (redacted; never exposes `api_secret` or raw `api_key`).
+    public func adminListMediaNodes(
+        bearerToken: String? = nil
+    ) async throws -> [AdminMediaNode] {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/admin/nodes",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        let response = try decode(MediaNodeListResponse.self, from: data)
+        return response.items
+    }
+
+    /// Fetches a single redacted distributed media node via `GET /api/v1/admin/nodes/{id}`.
+    public func adminGetMediaNode(
+        id: String,
+        bearerToken: String? = nil
+    ) async throws -> AdminMediaNode {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("node id must not be empty")
+        }
+        let encodedID = Self.encodePathSegment(trimmed)
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/admin/nodes/\(encodedID)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(AdminMediaNode.self, from: data)
+    }
+
+    /// Registers a new distributed media node via `POST /api/v1/admin/nodes`.
+    /// `api_secret` is strictly write-only and never logged or cached.
+    public func adminCreateMediaNode(
+        request: CreateMediaNodeRequest,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminMediaNode {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/nodes",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminMediaNode.self, from: data)
+    }
+
+    /// Partially updates a media node via `PATCH /api/v1/admin/nodes/{id}`.
+    public func adminUpdateMediaNode(
+        id: String,
+        request: UpdateMediaNodeRequest,
+        force: Bool = false,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminMediaNode {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("node id must not be empty")
+        }
+        let encodedID = Self.encodePathSegment(trimmed)
+        let query = force ? "?force=true" : ""
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/admin/nodes/\(encodedID)\(query)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminMediaNode.self, from: data)
+    }
+
+    /// Deletes a non-default media node via `DELETE /api/v1/admin/nodes/{id}`.
+    public func adminDeleteMediaNode(
+        id: String,
+        reassignTo: String? = nil,
+        force: Bool = false,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> DeleteMediaNodeResponse {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("node id must not be empty")
+        }
+        let encodedID = Self.encodePathSegment(trimmed)
+        var params: [String] = []
+        if let reassign = reassignTo?.trimmingCharacters(in: .whitespacesAndNewlines), !reassign.isEmpty {
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let encoded = reassign.addingPercentEncoding(withAllowedCharacters: allowed) ?? reassign
+            params.append("reassign_to=\(encoded)")
+        }
+        if force {
+            params.append("force=true")
+        }
+        let query = params.isEmpty ? "" : "?\(params.joined(separator: "&"))"
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/admin/nodes/\(encodedID)\(query)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(DeleteMediaNodeResponse.self, from: data)
+    }
+
+    /// Probes a distributed media node via `POST /api/v1/admin/nodes/{id}/probe`.
+    public func adminProbeMediaNode(
+        id: String,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> MediaNodeProbeResponse {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("node id must not be empty")
+        }
+        let encodedID = Self.encodePathSegment(trimmed)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/nodes/\(encodedID)/probe",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(MediaNodeProbeResponse.self, from: data)
     }
 
     public func adminListRoles(

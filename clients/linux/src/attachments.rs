@@ -540,6 +540,10 @@ pub struct MessageDto {
     #[serde(default, skip_serializing_if = "is_false")]
     pub mention_all: bool,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
 }
 
 impl MessageDto {
@@ -573,6 +577,9 @@ impl MessageDto {
             mention_identities: self.mention_identities.clone(),
             mention_all: scope != mumbo_core::MessageScope::Direct && self.mention_all,
             created_at: self.created_at.clone(),
+            edited_at: self.edited_at.clone(),
+            deleted_at: self.deleted_at.clone(),
+            reactions: Vec::new(),
         }
     }
 
@@ -605,6 +612,8 @@ impl MessageDto {
             mention_identities: msg.mention_identities.clone(),
             mention_all: scope != MessageScope::Direct && msg.mention_all,
             created_at: msg.created_at.clone(),
+            edited_at: msg.edited_at.clone(),
+            deleted_at: msg.deleted_at.clone(),
         }
     }
 }

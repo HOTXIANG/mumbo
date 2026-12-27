@@ -5,12 +5,19 @@ import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
 import com.mumbo.feature.channels.ui.GalleryOpenPayload
+import com.mumbo.feature.channels.ui.GalleryThumbnailBoundsRegistry
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.LivePhotoAudioPolicy
 import com.mumbo.feature.channels.ui.OriginalActionDecision
 import com.mumbo.feature.channels.ui.OriginalBadgeKind
 import com.mumbo.feature.channels.ui.PasteClassification
+import com.mumbo.feature.channels.ui.ThumbnailBoundsRect
+import com.mumbo.feature.channels.ui.ThumbnailSourceBoundsEntry
+import com.mumbo.feature.channels.ui.clipBoundsToViewport
+import com.mumbo.feature.channels.ui.computeFittedBounds
+import com.mumbo.feature.channels.ui.computeGalleryTransitionGeometry
+import com.mumbo.feature.channels.ui.roundAndSnapUserVolume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -662,6 +669,155 @@ class IMessageChatPresentationTest {
         assertTrue(contrastRatio(darkSelfLum, darkBlack) >= 4.5)
         assertTrue(contrastRatio(darkSelfLum, darkSurface) >= 4.5)
         assertTrue(contrastRatio(darkSelfLum, darkElevated) >= 4.5)
+    }
+
+    @Test
+    fun thumbnailBoundsRegistryIsOwnerScopedAcrossChannelSwitch() {
+        val registry = GalleryThumbnailBoundsRegistry()
+        val oldRect = ThumbnailBoundsRect(left = 10f, top = 20f, right = 110f, bottom = 120f)
+        val newRect = ThumbnailBoundsRect(left = 200f, top = 300f, right = 400f, bottom = 450f)
+
+        registry.registerPrimary("att_shared", ownerKey = "old-owner", fillsBounds = false) { oldRect }
+        // Target channel mounts and registers before old channel disposes.
+        registry.registerPrimary("att_shared", ownerKey = "new-owner", fillsBounds = true) { newRect }
+        assertEquals(ThumbnailSourceBoundsEntry(newRect, fillsBounds = true), registry.resolveEntry("att_shared"))
+
+        // Old owner unregisters; newly mounted target-channel entry must remain intact.
+        registry.unregisterOwner("old-owner")
+        assertEquals(ThumbnailSourceBoundsEntry(newRect, fillsBounds = true), registry.resolveEntry("att_shared"))
+
+        // Unregistering the remaining owner clears it cleanly.
+        registry.unregisterOwner("new-owner")
+        assertNull(registry.resolveEntry("att_shared"))
+    }
+
+    @Test
+    fun thumbnailBoundsRegistryRespectsPrimaryPrecedenceAndViewportClipping() {
+        val registry = GalleryThumbnailBoundsRegistry()
+        val viewport = ThumbnailBoundsRect(left = 0f, top = 100f, right = 500f, bottom = 700f)
+        registry.setViewportProvider { viewport }
+
+        val fallbackRect = ThumbnailBoundsRect(left = 50f, top = 200f, right = 250f, bottom = 400f)
+        val offscreenPrimaryRect = ThumbnailBoundsRect(left = 50f, top = 0f, right = 250f, bottom = 80f)
+        val partialPrimaryRect = ThumbnailBoundsRect(left = 50f, top = 50f, right = 250f, bottom = 220f)
+
+        registry.registerFallback("att_1", ownerKey = "stack-1", fillsBounds = true) { fallbackRect }
+        // Only fallback registered -> resolves clipped fallback with fillsBounds = true.
+        assertEquals(
+            ThumbnailSourceBoundsEntry(fallbackRect, fillsBounds = true),
+            registry.resolveEntry("att_1"),
+        )
+
+        // Alive primary clipped completely outside viewport -> returns null (does NOT jump to fallback).
+        registry.registerPrimary("att_1", ownerKey = "single-1", fillsBounds = false) { offscreenPrimaryRect }
+        assertNull(registry.resolveEntry("att_1"))
+
+        // Primary partially inside viewport -> returns intersected bounds with fillsBounds = false.
+        registry.registerPrimary("att_1", ownerKey = "single-1", fillsBounds = false) { partialPrimaryRect }
+        assertEquals(
+            ThumbnailSourceBoundsEntry(
+                ThumbnailBoundsRect(left = 50f, top = 100f, right = 250f, bottom = 220f),
+                fillsBounds = false,
+            ),
+            registry.resolveEntry("att_1"),
+        )
+    }
+
+    @Test
+    fun clipBoundsToViewportHandlesPartialOffscreenSliverAndInvalidRects() {
+        val viewport = ThumbnailBoundsRect(left = 0f, top = 100f, right = 400f, bottom = 800f)
+        val inside = ThumbnailBoundsRect(left = 20f, top = 200f, right = 220f, bottom = 400f)
+        val partial = ThumbnailBoundsRect(left = -40f, top = 50f, right = 180f, bottom = 250f)
+        val sliver = ThumbnailBoundsRect(left = 20f, top = 799.5f, right = 120f, bottom = 900f)
+        val outside = ThumbnailBoundsRect(left = 20f, top = 850f, right = 120f, bottom = 950f)
+        val nanRect = ThumbnailBoundsRect(left = Float.NaN, top = 0f, right = 100f, bottom = 100f)
+
+        assertEquals(inside, clipBoundsToViewport(inside, viewport))
+        assertEquals(
+            ThumbnailBoundsRect(left = 0f, top = 100f, right = 180f, bottom = 250f),
+            clipBoundsToViewport(partial, viewport),
+        )
+        assertNull(clipBoundsToViewport(sliver, viewport))
+        assertNull(clipBoundsToViewport(outside, viewport))
+        assertNull(clipBoundsToViewport(nanRect, viewport))
+        assertEquals(inside, clipBoundsToViewport(inside, null))
+    }
+
+    @Test
+    fun galleryTransitionGeometryDistinguishesAspectFillVsAspectFitAndSplitOffset() {
+        val tileRect = ThumbnailBoundsRect(left = 360f, top = 200f, right = 480f, bottom = 320f) // 120x120
+        val stageW = 360f
+        val stageH = 270f // 4:3
+        val stageCenterX = 500f // non-zero split-view offset
+        val stageCenterY = 400f
+
+        val fillGeo = computeGalleryTransitionGeometry(
+            progress = 0f,
+            originEntry = ThumbnailSourceBoundsEntry(tileRect, fillsBounds = true),
+            sourceWidth = 1600f,
+            sourceHeight = 1200f,
+            stageImageWidthPx = stageW,
+            stageImageHeightPx = stageH,
+            stageCenterX = stageCenterX,
+            stageCenterY = stageCenterY,
+            reducedMotion = false,
+        )
+        // Aspect-fill uses max(120/360, 120/270) = 120/270 ≈ 0.4444.
+        assertEquals(120f / 270f, fillGeo.scaleX, 0.001f)
+        assertEquals(120f / 270f, fillGeo.scaleY, 0.001f)
+        assertEquals(tileRect.centerX - stageCenterX, fillGeo.translationX, 0.001f)
+        assertEquals(tileRect.centerY - stageCenterY, fillGeo.translationY, 0.001f)
+
+        val fitGeo = computeGalleryTransitionGeometry(
+            progress = 0f,
+            originEntry = ThumbnailSourceBoundsEntry(tileRect, fillsBounds = false),
+            sourceWidth = 1600f,
+            sourceHeight = 1200f,
+            stageImageWidthPx = stageW,
+            stageImageHeightPx = stageH,
+            stageCenterX = stageCenterX,
+            stageCenterY = stageCenterY,
+            reducedMotion = false,
+        )
+        // Fitted 4:3 inside 120x120 is 120x90 -> min(120/360, 90/270) = 1/3 ≈ 0.3333.
+        val fitted = computeFittedBounds(1600f, 1200f, tileRect)
+        assertEquals(120f, fitted.width, 0.001f)
+        assertEquals(90f, fitted.height, 0.001f)
+        assertEquals(1f / 3f, fitGeo.scaleX, 0.001f)
+        assertEquals(1f / 3f, fitGeo.scaleY, 0.001f)
+        assertTrue(fillGeo.scaleX > fitGeo.scaleX)
+
+        // Reduced motion or null origin yields identity scale and zero translation.
+        val reduced = computeGalleryTransitionGeometry(
+            progress = 0.4f,
+            originEntry = ThumbnailSourceBoundsEntry(tileRect, fillsBounds = true),
+            sourceWidth = 1600f,
+            sourceHeight = 1200f,
+            stageImageWidthPx = stageW,
+            stageImageHeightPx = stageH,
+            stageCenterX = stageCenterX,
+            stageCenterY = stageCenterY,
+            reducedMotion = true,
+        )
+        assertEquals(1f, reduced.scaleX, 0.0001f)
+        assertEquals(0f, reduced.translationX, 0.0001f)
+        assertEquals(0.4f, reduced.alpha, 0.0001f)
+    }
+
+    @Test
+    fun roundAndSnapUserVolumeRoundsToHundredthsBeforeSnappingDefault() {
+        assertEquals(0f, roundAndSnapUserVolume(-0.4f), 0.0001f)
+        assertEquals(3f, roundAndSnapUserVolume(3.6f), 0.0001f)
+        assertEquals(1f, roundAndSnapUserVolume(Float.NaN), 0.0001f)
+        assertEquals(1f, roundAndSnapUserVolume(Float.POSITIVE_INFINITY), 0.0001f)
+        assertEquals(3f, roundAndSnapUserVolume(Float.MAX_VALUE), 0.0001f)
+        assertEquals(0.54f, roundAndSnapUserVolume(0.543f), 0.0001f)
+        assertEquals(0.55f, roundAndSnapUserVolume(0.546f), 0.0001f)
+        // Rounding to 0.01 happens BEFORE snapVolume(±0.025):
+        assertEquals(0.97f, roundAndSnapUserVolume(0.974f), 0.0001f)
+        assertEquals(1.00f, roundAndSnapUserVolume(0.975f), 0.0001f)
+        assertEquals(1.00f, roundAndSnapUserVolume(1.024f), 0.0001f)
+        assertEquals(1.03f, roundAndSnapUserVolume(1.026f), 0.0001f)
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {

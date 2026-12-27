@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mumbo.core.network.AdminMoveRequest
+import com.mumbo.core.network.AppUpdateException
+import com.mumbo.core.network.AppUpdateManifestValidator
+import com.mumbo.core.network.AppUpdateService
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentUploadLimits
@@ -19,6 +22,9 @@ import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.LiveStreamTokenRequest
+import com.mumbo.core.network.LiveStreamTokenRole
+import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.MessageDto
 import com.mumbo.core.network.MoveChannelParticipantRequest
 import com.mumbo.core.network.MumboApiClient
@@ -32,14 +38,25 @@ import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.network.TypingUpdatedPayload
+import com.mumbo.core.network.UpdateChannel
+import com.mumbo.core.network.UpdateChannelRequest
+import com.mumbo.core.network.UpdateCheckResult
+import com.mumbo.core.network.UpdateMessageRequest
 import com.mumbo.core.network.UserProfile
 import com.mumbo.core.network.isValidAttachmentId
+import com.mumbo.core.network.redactSensitiveMediaText
+import com.mumbo.feature.channels.ui.UpdateInstallPhase
+import com.mumbo.feature.channels.ui.UpdateSheetPolicy
+import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchProgress
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.ScreenSharePreset
+import com.mumbo.core.voice.SplitStreamRoomState
+import com.mumbo.core.voice.SplitStreamRoutingDecision
+import com.mumbo.core.voice.SplitStreamStatus
 import com.mumbo.core.voice.StreamAudioOverride
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
@@ -87,6 +104,11 @@ class ChannelSessionViewModel(
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val typingClockMs: () -> Long = { System.currentTimeMillis() },
+    private val appUpdateService: AppUpdateService? = null,
+    currentVersionName: String = "0.1.0",
+    currentVersionCode: Long = 1L,
+    private val preferredAbi: String = "arm64-v8a",
+    private val updatesCacheDir: File? = null,
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -110,7 +132,15 @@ class ChannelSessionViewModel(
         val joinToken: String?,
     )
 
-    private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
+    private val _uiState = MutableStateFlow(
+        ChannelSessionUiState(
+            bookmarks = initialBookmarks,
+            updateState = UpdateUiState(
+                currentVersion = currentVersionName,
+                currentVersionCode = currentVersionCode,
+            ),
+        ),
+    )
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     /** High-frequency local microphone monitor telemetry isolated from [uiState]. */
@@ -157,8 +187,15 @@ class ChannelSessionViewModel(
     private var lastSeenMicPublishError: String? = null
     private var lastNormalizedTransportSnapshot: VoiceSessionSnapshot? = null
     private var whipRequestGen: Long = 0L
+    private var activeVoiceNodeUrl: String? = null
+    private var activeLiveTokenRole: LiveStreamTokenRole? = null
+    private var splitStreamGen: Long = 0L
+    private var splitStreamJob: Job? = null
+    private val pendingSplitVideoTrackSids: MutableSet<String> = linkedSetOf()
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -219,6 +256,27 @@ class ChannelSessionViewModel(
                     } else {
                         current.switchStatus
                     }
+                    val transportSplit = normalizedSnapshot.splitStreamState
+                    val matchesCurrentLiveRoom = transportSplit.liveRoomName == null ||
+                        current.activeLiveRoomName == null ||
+                        transportSplit.liveRoomName == current.activeLiveRoomName
+                    val nextSplitError = when {
+                        disconnectedFromActive -> null
+                        transportSplit.status == SplitStreamStatus.CONNECTED && matchesCurrentLiveRoom -> null
+                        transportSplit.status == SplitStreamStatus.FAILED && matchesCurrentLiveRoom -> {
+                            val rawMsg = transportSplit.errorMessage?.trim().orEmpty()
+                            redactToken(rawMsg.ifEmpty { "Live-Stream node disconnected." })
+                        }
+                        else -> current.splitStreamError
+                    }
+                    val nextSplitState = when {
+                        disconnectedFromActive -> SplitStreamRoomState.DISCONNECTED
+                        !matchesCurrentLiveRoom && current.splitStreamError != null -> current.splitStreamState
+                        current.splitStreamError == null ||
+                            transportSplit.status == SplitStreamStatus.CONNECTED ||
+                            transportSplit.status == SplitStreamStatus.FAILED -> transportSplit
+                        else -> current.splitStreamState
+                    }
                     current.copy(
                         connectionState = normalizedSnapshot.connectionState,
                         mediaQoS = normalizedSnapshot.mediaQoS,
@@ -233,6 +291,14 @@ class ChannelSessionViewModel(
                         liveVideoTracks = normalizedSnapshot.liveVideoTracks,
                         videoQoSByTrackSid = normalizedSnapshot.videoQoSByTrackSid,
                         screenSharePreset = normalizedSnapshot.screenSharePreset,
+                        splitStreamState = nextSplitState,
+                        splitStreamError = nextSplitError,
+                        activeVoiceNodeId = if (disconnectedFromActive) null else current.activeVoiceNodeId,
+                        activeVoiceNodeRegion = if (disconnectedFromActive) null else current.activeVoiceNodeRegion,
+                        activeStreamNodeId = if (disconnectedFromActive) null else current.activeStreamNodeId,
+                        activeStreamNodeRegion = if (disconnectedFromActive) null else current.activeStreamNodeRegion,
+                        activeLiveRoomName = if (disconnectedFromActive) null else current.activeLiveRoomName,
+                        isStreamRoomSplit = if (disconnectedFromActive) false else current.isStreamRoomSplit,
                         activeChannelId = nextActiveChannelId,
                         switchStatus = nextSwitchStatus,
                         pendingAttachments = if (disconnectedFromActive) {
@@ -278,6 +344,11 @@ class ChannelSessionViewModel(
                 }
                 if (disconnectedFromActive) {
                     whipRequestGen += 1L
+                    activeVoiceNodeUrl = null
+                    clearSplitStreamSessionState()
+                    viewModelScope.launch {
+                        runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                    }
                     unsubscribeStreams(previousSubscribed)
                     cancelAllAttachmentUploads()
                     clearDirectReadState()
@@ -334,6 +405,7 @@ class ChannelSessionViewModel(
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
         adminBearerToken = null
+        activeVoiceNodeUrl = null
         _localInputMonitor.value = LocalInputMonitorState()
         _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
@@ -356,6 +428,8 @@ class ChannelSessionViewModel(
                     canModerateParticipants = false,
                     isMovingParticipant = false,
                     pendingMovePasswordPrompt = null,
+                    mediaNodes = emptyList(),
+                    isLoadingMediaNodes = false,
                     pendingAttachments = emptyList(),
                     attachmentMetadataById = emptyMap(),
                     unreadCountsByChannel = emptyMap(),
@@ -563,14 +637,18 @@ class ChannelSessionViewModel(
         stopEventSync()
         releasePtt()
         adminBearerToken = null
+        activeVoiceNodeUrl = null
         voiceTransport.setLocalInputMonitorEnabled(false)
         _localInputMonitor.value = LocalInputMonitorState()
         _speakingState.value = SpeakingState()
-        clearLiveStageState(clearCatalog = true)
+        clearLiveStageState(clearCatalog = true, teardownSplit = false)
+        clearSplitStreamSessionState()
         clearAllReadReceiptState()
+        clearAllTypingState(emitStop = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
             voiceTransport.disconnect()
             apiClient = null
             _uiState.update {
@@ -585,6 +663,8 @@ class ChannelSessionViewModel(
                     canModerateParticipants = false,
                     isMovingParticipant = false,
                     pendingMovePasswordPrompt = null,
+                    mediaNodes = emptyList(),
+                    isLoadingMediaNodes = false,
                     mediaQoS = null,
                     chatMessagesByChannel = emptyMap(),
                     pendingAttachments = emptyList(),
@@ -704,7 +784,45 @@ class ChannelSessionViewModel(
     fun setModeratorCredentials(adminBearerToken: String?) {
         val clean = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() }
         this.adminBearerToken = clean
-        _uiState.update { it.copy(canModerateParticipants = clean != null) }
+        _uiState.update {
+            it.copy(
+                canModerateParticipants = clean != null,
+                mediaNodes = if (clean == null) emptyList() else it.mediaNodes,
+                isLoadingMediaNodes = if (clean == null) false else it.isLoadingMediaNodes,
+            )
+        }
+        if (clean != null) {
+            refreshMediaNodes()
+        }
+    }
+
+    fun refreshMediaNodes() {
+        val client = apiClient ?: return
+        val adminToken = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val scopeGen = sessionScopeGeneration
+        _uiState.update { it.copy(isLoadingMediaNodes = true) }
+        viewModelScope.launch {
+            try {
+                val nodes = client.listMediaNodes(adminBearerToken = adminToken)
+                if (sessionScopeGeneration != scopeGen) return@launch
+                _uiState.update {
+                    it.copy(
+                        mediaNodes = nodes,
+                        isLoadingMediaNodes = false,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (sessionScopeGeneration != scopeGen) return@launch
+                _uiState.update { it.copy(isLoadingMediaNodes = false) }
+                if (err is UnsupportedOperationException) return@launch
+                showFeedback(
+                    FeedbackType.Error,
+                    "Failed to load media nodes: ${redactToken(err.message ?: "Request failed", adminToken)}",
+                )
+            }
+        }
     }
 
     fun dismissMovePasswordPrompt() {
@@ -1095,18 +1213,39 @@ class ChannelSessionViewModel(
                     timing = mergedTiming,
                 )
 
+                val previousSplitState = _uiState.value
+                val previousStreamSplit = previousSplitState.isStreamRoomSplit
+                val previousStreamNodeId = previousSplitState.activeStreamNodeId
+                val previousLiveRoomName = previousSplitState.activeLiveRoomName
+                val previousSplitConnected = previousSplitState.splitStreamState.isConnected ||
+                    voiceTransport.state.value.splitStreamState.isConnected
+                val previousVoiceUrl = activeVoiceNodeUrl ?: voiceTransport.activeVoiceServerUrl
+                val routingDecision = SplitStreamRoutingDecision.evaluate(
+                    activeVoiceUrl = previousVoiceUrl,
+                    nextVoiceUrl = joinToken.url,
+                    previousStreamSplit = previousStreamSplit,
+                    previousStreamNodeId = previousStreamNodeId,
+                    previousLiveRoomName = previousLiveRoomName,
+                    previousStreamConnected = previousSplitConnected,
+                    nextStreamSplit = joinToken.isStreamSplit,
+                    nextStreamNodeId = joinToken.streamNodeId,
+                    nextLiveRoomName = joinToken.effectiveLiveRoomName,
+                )
+
                 // Clear prior room's uploads, attachment cache, watched video, and any ephemeral WHIP secret as the new room commits.
-                clearLiveStageState(clearCatalog = false)
+                clearLiveStageState(clearCatalog = false, teardownSplit = false)
                 clearDirectReadState()
                 cancelAllAttachmentUploads()
                 clearSensitiveAttachmentState()
                 activeJoinToken = joinToken.token
+                activeVoiceNodeUrl = joinToken.url
 
                 if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
                     voiceTransport.setMuted(true)
                     if (gen != channelSwitchGen) return@launch
                 }
 
+                val targetLiveRoom = joinToken.effectiveLiveRoomName
                 _uiState.update { current ->
                     if (gen != channelSwitchGen) return@update current
                     val nextMsgs = appendSystemMessage(
@@ -1117,6 +1256,12 @@ class ChannelSessionViewModel(
                     current.copy(
                         activeChannelId = channel.id,
                         selectedChannelId = channel.id,
+                        activeVoiceNodeId = joinToken.voiceNodeId,
+                        activeVoiceNodeRegion = joinToken.voiceNodeRegion,
+                        activeStreamNodeId = joinToken.streamNodeId,
+                        activeStreamNodeRegion = joinToken.streamNodeRegion,
+                        activeLiveRoomName = targetLiveRoom,
+                        isStreamRoomSplit = joinToken.isStreamSplit,
                         activeDirectPeer = null,
                         activeDirectPeerDisplayName = null,
                         directConversations = emptyList(),
@@ -1144,6 +1289,21 @@ class ChannelSessionViewModel(
                             timing = mergedTiming,
                         ),
                     )
+                }
+                if (joinToken.isStreamSplit) {
+                    if (routingDecision.shouldDisconnectSecondaryStreamRoom) {
+                        runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                    }
+                    if (routingDecision.shouldConnectSecondaryStreamRoom) {
+                        scheduleSplitStreamRoomConnect(
+                            channelId = channel.id,
+                            voiceToken = joinToken.token,
+                            role = LiveStreamTokenRole.VIEWER,
+                            expectedSwitchGeneration = gen,
+                        )
+                    }
+                } else if (previousStreamSplit || voiceTransport.isStreamSplitActive) {
+                    teardownSplitStreamRoom()
                 }
                 // Restart SSE with rotated join token via Authorization: Bearer header only.
                 startEventSync(client)
@@ -1194,16 +1354,19 @@ class ChannelSessionViewModel(
         speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
         releasePtt()
-        clearLiveStageState(clearCatalog = false)
+        clearLiveStageState(clearCatalog = false, teardownSplit = false)
+        clearSplitStreamSessionState()
         clearDirectReadState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         // Restart SSE immediately without stale Bearer token so DM receipts cease.
+        activeVoiceNodeUrl = null
         apiClient?.let { startEventSync(it) }
         viewModelScope.launch {
             if (_uiState.value.isScreenSharing) {
                 runCatching { voiceTransport.stopScreenShare() }
             }
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
             voiceTransport.disconnect()
             _uiState.update { current ->
                 val nextMsgs = if (prevChannel != null) {
@@ -1246,6 +1409,8 @@ class ChannelSessionViewModel(
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        voiceNodeId: String? = null,
+        streamNodeId: String? = null,
     ) {
         val client = apiClient ?: return
         val cleanName = name.trim()
@@ -1253,6 +1418,8 @@ class ChannelSessionViewModel(
             showFeedback(FeedbackType.Error, "Channel name must not be empty.")
             return
         }
+        val cleanVoiceNode = voiceNodeId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanStreamNode = streamNodeId?.trim()?.takeIf { it.isNotEmpty() }
         viewModelScope.launch {
             runCatching {
                 client.createChannel(
@@ -1262,13 +1429,15 @@ class ChannelSessionViewModel(
                         description = description.trim(),
                         position = position.coerceAtLeast(0),
                         maxUsers = maxUsers.coerceAtLeast(0),
+                        voiceNodeId = cleanVoiceNode,
+                        streamNodeId = cleanStreamNode,
                     ),
                 )
             }.onSuccess { created ->
                 refreshChannels()
                 showFeedback(FeedbackType.Success, "Created channel ${created.name}.")
             }.onFailure { err ->
-                showFeedback(FeedbackType.Error, err.message ?: "Failed to create channel")
+                showFeedback(FeedbackType.Error, redactToken(err.message ?: "Failed to create channel"))
             }
         }
     }
@@ -1285,6 +1454,7 @@ class ChannelSessionViewModel(
                     cancelActiveSwitch(resetStatus = true)
                 }
                 if (isDeletingActive) {
+                    activeVoiceNodeUrl = null
                     releasePtt()
                     clearLiveStageState(clearCatalog = false)
                     cancelAllAttachmentUploads()
@@ -2370,6 +2540,273 @@ class ChannelSessionViewModel(
         }
     }
 
+    fun editChannelMessage(
+        channelId: String,
+        messageId: String,
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+        mentionAll: Boolean = false,
+        onResult: ((success: Boolean, isDeletedConflict: Boolean) -> Unit)? = null,
+    ) {
+        val cleanChannelId = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val body = rawBody.trim()
+        if (cleanChannelId.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
+        val state = _uiState.value
+        val localIdentity = state.activeBookmark?.identity?.trim()
+        val previous = state.chatMessagesByChannel[cleanChannelId]
+            ?.firstOrNull { it.id == cleanMessageId }
+            ?: return
+        if (!MentionsAndDmPolicy.canEditMessage(previous, localIdentity)) return
+        if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(body, previous.body)) {
+            onResult?.invoke(true, false)
+            return
+        }
+        val (validatedMentions, validatedMentionAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = false,
+        )
+        val optimistic = previous.copy(
+            body = body,
+            mentionIdentities = validatedMentions,
+            mentionAll = validatedMentionAll,
+        )
+        _uiState.update { current ->
+            val updated = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
+                if (msg.id == cleanMessageId) optimistic else msg
+            }
+            current.copy(
+                chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to updated),
+            )
+        }
+
+        val client = apiClient
+        val scope = captureScope()
+        val token = scope?.joinToken?.takeIf { it.isNotBlank() }
+        if (client == null || token == null || scope == null) {
+            onResult?.invoke(true, false)
+            return
+        }
+
+        viewModelScope.launch {
+            val request = UpdateMessageRequest(
+                body = body,
+                mentionIdentities = validatedMentions,
+                mentionAll = validatedMentionAll,
+            )
+            runCatching {
+                client.updateChannelMessage(
+                    channelId = cleanChannelId,
+                    messageId = cleanMessageId,
+                    request = request,
+                    joinToken = token,
+                )
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onSuccess
+                val confirmed = messageDtoToUi(
+                    dto = response.message,
+                    defaultChannelId = cleanChannelId,
+                    localIdentity = scope.identity,
+                ).copy(
+                    isLocal = previous.isLocal || response.message.senderIdentity == scope.identity,
+                    deliveryState = MessageDeliveryState.SENT,
+                    deliveryError = null,
+                )
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[cleanChannelId].orEmpty()
+                    val updated = if (existing.any { it.id == confirmed.id }) {
+                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                    } else {
+                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to updated),
+                    )
+                }
+                onResult?.invoke(true, false)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[cleanChannelId].orEmpty()
+                    val restored = existing.map { msg ->
+                        if (msg.id == cleanMessageId) previous else msg
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to restored),
+                    )
+                }
+                val isDeletedConflict = err is MumboApiException.HttpError && err.isMessageDeleted
+                val isChinese = ReadReceiptPolicy.isChineseLocale()
+                if (isDeletedConflict) {
+                    loadChannelHistory(cleanChannelId)
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "消息已删除，无法编辑。" else "Message was deleted and cannot be edited.",
+                    )
+                } else {
+                    val safeErr = redactToken(
+                        err.message ?: if (isChinese) "编辑消息失败。" else "Failed to edit message.",
+                        token,
+                    )
+                    showFeedback(FeedbackType.Error, safeErr)
+                }
+                onResult?.invoke(false, isDeletedConflict)
+            }
+        }
+    }
+
+    fun editDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+        onResult: ((success: Boolean, isDeletedConflict: Boolean) -> Unit)? = null,
+    ) {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val body = rawBody.trim()
+        if (cleanPeer.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
+        val state = _uiState.value
+        val localIdentity = state.activeBookmark?.identity?.trim()
+        val previous = state.directMessagesByPeer[cleanPeer]
+            ?.firstOrNull { it.id == cleanMessageId }
+            ?: return
+        if (!MentionsAndDmPolicy.canEditMessage(previous, localIdentity)) return
+        if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(body, previous.body)) {
+            onResult?.invoke(true, false)
+            return
+        }
+        val (safeMentions, _) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = true,
+        )
+        val optimistic = previous.copy(
+            body = body,
+            mentionIdentities = safeMentions,
+            mentionAll = false,
+        )
+        val previousConversation = state.directConversations.firstOrNull { it.peerIdentity == cleanPeer }
+        val optimisticPreview = MentionsAndDmPolicy.formatDirectMessagePreview(body, previous.attachmentIds.size)
+        _uiState.update { current ->
+            val updatedThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
+                if (msg.id == cleanMessageId) optimistic else msg
+            }
+            val updatedConversations = current.directConversations.map { conv ->
+                if (conv.peerIdentity == cleanPeer && conv.lastMessageId == cleanMessageId) {
+                    conv.copy(lastMessagePreview = optimisticPreview)
+                } else {
+                    conv
+                }
+            }
+            current.copy(
+                directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to updatedThread),
+                directConversations = updatedConversations,
+            )
+        }
+
+        val client = apiClient
+        val scope = captureScope()
+        val token = scope?.joinToken?.takeIf { it.isNotBlank() }
+        if (client == null || token == null || scope == null) {
+            onResult?.invoke(true, false)
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val response = client.updateDirectMessage(
+                    peerIdentity = cleanPeer,
+                    messageId = cleanMessageId,
+                    request = UpdateMessageRequest(
+                        body = body,
+                        mentionIdentities = safeMentions,
+                        mentionAll = null,
+                    ),
+                    bearerToken = token,
+                )
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                val confirmed = messageDtoToUi(
+                    dto = response.message,
+                    defaultChannelId = cleanPeer,
+                    localIdentity = scope.identity,
+                    forceDirect = true,
+                ).copy(
+                    isLocal = previous.isLocal || response.message.senderIdentity == scope.identity,
+                    deliveryState = MessageDeliveryState.SENT,
+                    deliveryError = null,
+                    mentionAll = false,
+                )
+                val confirmedPreview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                    confirmed.body,
+                    confirmed.attachmentIds.size,
+                )
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[cleanPeer].orEmpty()
+                    val updatedThread = if (existing.any { it.id == confirmed.id }) {
+                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                    } else {
+                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                    }
+                    val updatedConversations = current.directConversations.map { conv ->
+                        if (conv.peerIdentity == cleanPeer && conv.lastMessageId == confirmed.id) {
+                            conv.copy(lastMessagePreview = confirmedPreview)
+                        } else {
+                            conv
+                        }
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to updatedThread),
+                        directConversations = updatedConversations,
+                    )
+                }
+                onResult?.invoke(true, false)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                _uiState.update { current ->
+                    val restoredThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
+                        if (msg.id == cleanMessageId) previous else msg
+                    }
+                    val restoredConversations = if (previousConversation != null) {
+                        current.directConversations.map { conv ->
+                            if (conv.peerIdentity == cleanPeer && conv.lastMessageId == cleanMessageId) {
+                                conv.copy(lastMessagePreview = previousConversation.lastMessagePreview)
+                            } else {
+                                conv
+                            }
+                        }
+                    } else {
+                        current.directConversations
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to restoredThread),
+                        directConversations = restoredConversations,
+                    )
+                }
+                val isDeletedConflict = err is MumboApiException.HttpError && err.isMessageDeleted
+                val isChinese = ReadReceiptPolicy.isChineseLocale()
+                if (isDeletedConflict) {
+                    loadDirectMessages(cleanPeer)
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "消息已删除，无法编辑。" else "Message was deleted and cannot be edited.",
+                    )
+                } else {
+                    // Generic non-leaky error string: never log or surface DM bodies/peers/tokens.
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "无法编辑私信。" else "Direct message could not be edited.",
+                    )
+                }
+                onResult?.invoke(false, isDeletedConflict)
+            }
+        }
+    }
+
     fun sendChatMessage(
         rawBody: String,
         mentionIdentities: List<String> = emptyList(),
@@ -2585,29 +3022,49 @@ class ChannelSessionViewModel(
     /**
      * Step 3 of Android 14+ MediaProjection flow: invokes [VoiceTransport.startScreenShare]
      * strictly after [VoiceForegroundService.screenShareGuard] recorded authorization and FGS startup.
+     * On split channels, upgrades the Node B Live-Stream room token to `broadcaster` first
+     * (falling back cleanly to the primary Voice room on `409 stream_not_split`).
      */
     fun startScreenShareWithGrant(permissionResultData: Intent) {
         val preset = _uiState.value.screenSharePreset
+        val expectedSwitchGen = channelSwitchGen
+        val expectedChannelId = _uiState.value.activeChannelId
         viewModelScope.launch {
-            runCatching {
-                voiceTransport.startScreenShare(
+            try {
+                if (_uiState.value.isStreamRoomSplit && activeLiveTokenRole != LiveStreamTokenRole.BROADCASTER) {
+                    val upgraded = ensureSplitStreamBroadcasterConnection(
+                        expectedSwitchGeneration = expectedSwitchGen,
+                        expectedChannelId = expectedChannelId,
+                    )
+                    if (expectedSwitchGen != channelSwitchGen || _uiState.value.activeChannelId != expectedChannelId) {
+                        VoiceForegroundService.screenShareGuard.reset()
+                        return@launch
+                    }
+                    if (!upgraded) {
+                        // Server reported 409 stream_not_split; fall back to unsplit primary room.
+                        teardownSplitStreamRoom()
+                    }
+                }
+                val started = voiceTransport.startScreenShare(
                     permissionResultData = permissionResultData,
                     preset = preset,
                 )
-            }.onSuccess { started ->
                 if (!started) {
                     VoiceForegroundService.screenShareGuard.reset()
                     showFeedback(FeedbackType.Error, "Join a voice channel before sharing your screen.")
                 } else {
                     _uiState.value.activeChannelId?.let { refreshChannelLive(it) }
                 }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
+            } catch (cancel: CancellationException) {
                 VoiceForegroundService.screenShareGuard.reset()
-                showFeedback(
-                    FeedbackType.Error,
-                    redactToken(err.message ?: "Unable to start screen share."),
-                )
+                throw cancel
+            } catch (err: Throwable) {
+                VoiceForegroundService.screenShareGuard.reset()
+                val sanitized = redactToken(err.message ?: "Unable to start screen share.")
+                if (_uiState.value.isStreamRoomSplit && _uiState.value.splitStreamState.status == SplitStreamStatus.FAILED) {
+                    _uiState.update { it.copy(splitStreamError = sanitized) }
+                }
+                showFeedback(FeedbackType.Error, sanitized)
             }
         }
     }
@@ -2636,6 +3093,10 @@ class ChannelSessionViewModel(
                 val config = ChannelLiveConfig(
                     channelId = response.channelId,
                     roomName = response.roomName,
+                    voiceNodeId = response.voiceNodeId,
+                    streamNodeId = response.streamNodeId,
+                    streamNodeRegion = response.streamNodeRegion,
+                    streamSplit = response.streamSplit,
                     e2eeEnabled = response.e2eeEnabled,
                     whipAvailable = response.whipAvailable,
                     maxConcurrentStreams = response.maxConcurrentStreams,
@@ -2698,6 +3159,9 @@ class ChannelSessionViewModel(
         }
         nextSubscribed.add(streamId)
 
+        val splitNeedsReconnect = state.isStreamRoomSplit &&
+            state.splitStreamState.status != SplitStreamStatus.CONNECTED
+
         _uiState.update {
             it.copy(
                 watchedStreamId = streamId,
@@ -2705,14 +3169,28 @@ class ChannelSessionViewModel(
             )
         }
         evictedStreamId?.let { evictedId ->
-            resolveTrackSid(evictedId)?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
+            resolveTrackSid(evictedId)?.let { sid ->
+                pendingSplitVideoTrackSids.remove(sid)
+                voiceTransport.setVideoTrackSubscribed(sid, false)
+            }
         }
-        resolveTrackSid(stream)?.let { voiceTransport.setVideoTrackSubscribed(it, true) }
+        val targetTrackSid = resolveTrackSid(stream)
+        if (splitNeedsReconnect) {
+            // Defer subscription until Node B connects so secondary SIDs never leak into primary Voice.
+            targetTrackSid?.let { pendingSplitVideoTrackSids.add(it) }
+            if (state.splitStreamState.status != SplitStreamStatus.CONNECTING) {
+                retrySplitStreamConnection()
+            }
+        } else {
+            targetTrackSid?.let { voiceTransport.setVideoTrackSubscribed(it, true) }
+        }
     }
 
     fun stopWatchingStream(streamId: String? = _uiState.value.watchedStreamId) {
         val targetId = streamId ?: return
         val trackSid = resolveTrackSid(targetId)
+        trackSid?.let { pendingSplitVideoTrackSids.remove(it) }
+        var shouldReleaseIdleSplitRoom = false
         _uiState.update { current ->
             val nextSubscribed = current.subscribedStreamIds - targetId
             val nextWatched = if (current.watchedStreamId == targetId) {
@@ -2720,12 +3198,41 @@ class ChannelSessionViewModel(
             } else {
                 current.watchedStreamId
             }
+            shouldReleaseIdleSplitRoom = current.isStreamRoomSplit &&
+                nextSubscribed.isEmpty() &&
+                !current.isScreenSharing &&
+                (current.splitStreamState.isConnected || current.splitStreamState.status == SplitStreamStatus.CONNECTING)
             current.copy(
                 watchedStreamId = nextWatched,
                 subscribedStreamIds = nextSubscribed,
             )
         }
         trackSid?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
+        if (shouldReleaseIdleSplitRoom) {
+            pendingSplitVideoTrackSids.clear()
+            splitStreamJob?.cancel()
+            splitStreamJob = null
+            splitStreamGen += 1L
+            activeLiveTokenRole = null
+            viewModelScope.launch {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+            }
+        }
+    }
+
+    /** Retries connecting the secondary Live-Stream room on Node B without disturbing primary Voice. */
+    fun retrySplitStreamConnection() {
+        val state = _uiState.value
+        if (!state.isStreamRoomSplit) return
+        val channelId = state.activeChannelId ?: return
+        val voiceToken = activeJoinToken?.takeIf { it.isNotBlank() } ?: return
+        _uiState.update { it.copy(splitStreamError = null) }
+        scheduleSplitStreamRoomConnect(
+            channelId = channelId,
+            voiceToken = voiceToken,
+            role = activeLiveTokenRole ?: LiveStreamTokenRole.VIEWER,
+            expectedSwitchGeneration = channelSwitchGen,
+        )
     }
 
     fun setStreamAudio(streamId: String, volume: Float, muted: Boolean) {
@@ -2961,6 +3468,7 @@ class ChannelSessionViewModel(
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
+        activeVoiceNodeUrl = null
         voiceTransport.setLocalInputMonitorEnabled(false)
         _localInputMonitor.value = LocalInputMonitorState()
         _speakingState.value = SpeakingState()
@@ -3133,8 +3641,15 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(ephemeralWhipSession = null) }
     }
 
-    private fun clearLiveStageState(clearCatalog: Boolean) {
+    private fun clearLiveStageState(clearCatalog: Boolean, teardownSplit: Boolean = true) {
         whipRequestGen += 1L
+        pendingSplitVideoTrackSids.clear()
+        if (teardownSplit) {
+            clearSplitStreamSessionState()
+            viewModelScope.launch {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+            }
+        }
         val subscribedSnapshot = _uiState.value.subscribedStreamIds
         _uiState.value.ephemeralWhipSession?.wipe()
         unsubscribeStreams(subscribedSnapshot)
@@ -3150,6 +3665,225 @@ class ChannelSessionViewModel(
                 ephemeralWhipSession = null,
                 liveStreamsByChannel = if (clearCatalog) emptyMap() else current.liveStreamsByChannel,
                 liveConfigByChannel = if (clearCatalog) emptyMap() else current.liveConfigByChannel,
+            )
+        }
+    }
+
+    private fun scheduleSplitStreamRoomConnect(
+        channelId: String,
+        voiceToken: String,
+        role: LiveStreamTokenRole,
+        expectedSwitchGeneration: Long,
+    ) {
+        splitStreamJob?.cancel()
+        splitStreamGen += 1L
+        val expectedSplitGen = splitStreamGen
+        _uiState.update { current ->
+            current.copy(
+                splitStreamError = null,
+                splitStreamState = SplitStreamRoomState(
+                    status = SplitStreamStatus.CONNECTING,
+                    streamNodeId = current.activeStreamNodeId,
+                    streamNodeRegion = current.activeStreamNodeRegion,
+                    liveRoomName = current.activeLiveRoomName,
+                ),
+            )
+        }
+        splitStreamJob = viewModelScope.launch {
+            connectSplitStreamRoomNow(
+                channelId = channelId,
+                voiceToken = voiceToken,
+                role = role,
+                expectedSwitchGeneration = expectedSwitchGeneration,
+                expectedSplitGeneration = expectedSplitGen,
+            )
+        }
+    }
+
+    private suspend fun connectSplitStreamRoomNow(
+        channelId: String,
+        voiceToken: String,
+        role: LiveStreamTokenRole,
+        expectedSwitchGeneration: Long,
+        expectedSplitGeneration: Long,
+    ) {
+        val client = apiClient ?: return
+        try {
+            val liveToken = client.requestLiveStreamToken(
+                channelId = channelId,
+                bearerToken = voiceToken,
+                request = LiveStreamTokenRequest(role = role),
+            )
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
+                return
+            }
+            _uiState.update { current ->
+                current.copy(
+                    activeStreamNodeId = liveToken.streamNodeId,
+                    activeStreamNodeRegion = liveToken.streamNodeRegion,
+                    activeLiveRoomName = liveToken.roomName,
+                )
+            }
+            voiceTransport.connectSplitStreamRoom(liveToken)
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                return
+            }
+            activeLiveTokenRole = liveToken.role
+            _uiState.update { current ->
+                current.copy(
+                    splitStreamError = null,
+                    splitStreamState = voiceTransport.state.value.splitStreamState,
+                )
+            }
+            flushPendingSplitVideoSubscriptions()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isStreamNotSplit) {
+                if (expectedSwitchGeneration == channelSwitchGen && expectedSplitGeneration == splitStreamGen) {
+                    teardownSplitStreamRoom()
+                }
+                return
+            }
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
+                return
+            }
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
+            val safeError = redactToken(err.detailMessage.ifBlank { err.message ?: "Live-Stream node unavailable." }, voiceToken)
+            _uiState.update { current ->
+                current.copy(
+                    splitStreamError = safeError,
+                    splitStreamState = SplitStreamRoomState(
+                        status = SplitStreamStatus.FAILED,
+                        streamNodeId = current.activeStreamNodeId,
+                        streamNodeRegion = current.activeStreamNodeRegion,
+                        liveRoomName = current.activeLiveRoomName,
+                        errorMessage = safeError,
+                    ),
+                )
+            }
+        } catch (err: Throwable) {
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
+                return
+            }
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
+            // Volatile failure isolation: keep primary Voice connected on Node A.
+            val safeError = redactToken(err.message ?: "Live-Stream node unavailable.", voiceToken)
+            _uiState.update { current ->
+                current.copy(
+                    splitStreamError = safeError,
+                    splitStreamState = SplitStreamRoomState(
+                        status = SplitStreamStatus.FAILED,
+                        streamNodeId = current.activeStreamNodeId,
+                        streamNodeRegion = current.activeStreamNodeRegion,
+                        liveRoomName = current.activeLiveRoomName,
+                        errorMessage = safeError,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun flushPendingSplitVideoSubscriptions() {
+        val state = _uiState.value
+        val toSubscribe = linkedSetOf<String>()
+        toSubscribe.addAll(pendingSplitVideoTrackSids)
+        pendingSplitVideoTrackSids.clear()
+        for (streamId in state.subscribedStreamIds) {
+            resolveTrackSid(streamId)?.let { toSubscribe.add(it) }
+        }
+        toSubscribe.forEach { sid ->
+            voiceTransport.setVideoTrackSubscribed(sid, true)
+        }
+    }
+
+    private suspend fun ensureSplitStreamBroadcasterConnection(
+        expectedSwitchGeneration: Long,
+        expectedChannelId: String?,
+    ): Boolean {
+        val client = apiClient ?: throw IllegalStateException("Not connected to a server.")
+        val channelId = expectedChannelId ?: throw IllegalStateException("Join a voice channel before sharing your screen.")
+        val voiceToken = activeJoinToken?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Join a voice channel before sharing your screen.")
+        splitStreamJob?.cancel()
+        splitStreamJob = null
+        splitStreamGen += 1L
+        val expectedSplitGen = splitStreamGen
+        return try {
+            val liveToken = client.requestLiveStreamToken(
+                channelId = channelId,
+                bearerToken = voiceToken,
+                request = LiveStreamTokenRequest(role = LiveStreamTokenRole.BROADCASTER),
+            )
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGen, channelId)) {
+                throw CancellationException("Channel changed during broadcaster token upgrade")
+            }
+            _uiState.update { current ->
+                current.copy(
+                    activeStreamNodeId = liveToken.streamNodeId,
+                    activeStreamNodeRegion = liveToken.streamNodeRegion,
+                    activeLiveRoomName = liveToken.roomName,
+                )
+            }
+            voiceTransport.connectSplitStreamRoom(liveToken)
+            if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGen, channelId) ||
+                !voiceTransport.state.value.splitStreamState.isConnected
+            ) {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                throw CancellationException("Channel changed during split stream reconnect")
+            }
+            activeLiveTokenRole = LiveStreamTokenRole.BROADCASTER
+            _uiState.update { current ->
+                current.copy(
+                    splitStreamError = null,
+                    splitStreamState = voiceTransport.state.value.splitStreamState,
+                )
+            }
+            flushPendingSplitVideoSubscriptions()
+            true
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isStreamNotSplit) {
+                false
+            } else {
+                throw err
+            }
+        }
+    }
+
+    private fun isSplitConnectStillValid(
+        expectedSwitchGeneration: Long,
+        expectedSplitGeneration: Long,
+        channelId: String,
+    ): Boolean {
+        val state = _uiState.value
+        return expectedSwitchGeneration == channelSwitchGen &&
+            expectedSplitGeneration == splitStreamGen &&
+            state.activeChannelId == channelId &&
+            state.connectionState is VoiceConnectionState.Connected
+    }
+
+    private suspend fun teardownSplitStreamRoom() {
+        clearSplitStreamSessionState()
+        runCatching { voiceTransport.disconnectSplitStreamRoom() }
+    }
+
+    private fun clearSplitStreamSessionState() {
+        pendingSplitVideoTrackSids.clear()
+        splitStreamJob?.cancel()
+        splitStreamJob = null
+        splitStreamGen += 1L
+        activeLiveTokenRole = null
+        _uiState.update { current ->
+            current.copy(
+                activeVoiceNodeId = null,
+                activeVoiceNodeRegion = null,
+                activeStreamNodeId = null,
+                activeStreamNodeRegion = null,
+                activeLiveRoomName = null,
+                isStreamRoomSplit = false,
+                splitStreamState = SplitStreamRoomState.DISCONNECTED,
+                splitStreamError = null,
             )
         }
     }
@@ -3229,6 +3963,7 @@ class ChannelSessionViewModel(
         if (!currentToken.isNullOrEmpty()) {
             cleaned = cleaned.replace(currentToken, "<redacted>")
         }
+        cleaned = redactSensitiveMediaText(cleaned, explicitToken)
         return ChannelSwitchStatus.sanitizeErrorMessage(cleaned, explicitToken)
     }
 
@@ -3258,6 +3993,9 @@ class ChannelSessionViewModel(
             } catch (_: Throwable) {
                 if (!isScopeValid(scope)) return@launch
                 _uiState.value.currentChatChannelId?.let { loadChannelHistory(it) }
+                _uiState.value.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    loadDirectMessages(it)
+                }
                 startPollingFallback(client)
             }
         }
@@ -3277,6 +4015,10 @@ class ChannelSessionViewModel(
                 val chatChannel = _uiState.value.currentChatChannelId
                 if (chatChannel != null && isScopeValid(scope)) {
                     loadChannelHistory(chatChannel)
+                }
+                val activePeer = _uiState.value.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
+                if (activePeer != null && isScopeValid(scope)) {
+                    loadDirectMessages(activePeer)
                 }
             }
         }
@@ -3429,6 +4171,66 @@ class ChannelSessionViewModel(
                         "${converted.senderName} mentioned you"
                     }
                     showFeedback(FeedbackType.Info, mentionLabel)
+                }
+            }
+
+            PublicEvent.TYPE_MESSAGE_UPDATED -> {
+                val dto = event.message ?: return
+                if (dto.scope == "direct" || !dto.recipientIdentity.isNullOrBlank()) return
+                val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
+                    ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[targetChannelId].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    if (!alreadyPresent) return@update current
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
+                    )
+                }
+            }
+
+            PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED -> {
+                val dto = event.message ?: return
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                // Fail closed: silently drop unauthorized third-party events without logging.
+                val peerIdentity = MentionsAndDmPolicy.resolveDirectPeerIdentity(dto, localIdentity) ?: return
+                val converted = messageDtoToUi(
+                    dto = dto,
+                    defaultChannelId = peerIdentity,
+                    localIdentity = localIdentity,
+                    forceDirect = true,
+                )
+                val preview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                    body = converted.body,
+                    attachmentCount = converted.attachmentIds.size,
+                )
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[peerIdentity].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    if (!alreadyPresent) return@update current
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val updatedConversations = current.directConversations.map { conv ->
+                        if (conv.peerIdentity == peerIdentity && conv.lastMessageId == converted.id) {
+                            conv.copy(lastMessagePreview = preview)
+                        } else {
+                            conv
+                        }
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (peerIdentity to merged),
+                        directConversations = updatedConversations,
+                    )
                 }
             }
 
@@ -4180,6 +4982,8 @@ class ChannelSessionViewModel(
             clientMsgId = dto.clientMsgId,
             mentionIdentities = dto.mentionIdentities,
             mentionAll = if (isDirect) false else dto.mentionAll,
+            editedAt = dto.editedAt,
+            deletedAt = dto.deletedAt,
         )
     }
 
@@ -4301,6 +5105,11 @@ class ChannelSessionViewModel(
             apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
                 MumboApiClient(baseUrl = bookmark.baseUrl)
             },
+            appUpdateService: AppUpdateService? = null,
+            currentVersionName: String = "0.1.0",
+            currentVersionCode: Long = 1L,
+            preferredAbi: String = "arm64-v8a",
+            updatesCacheDir: File? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -4310,8 +5119,353 @@ class ChannelSessionViewModel(
                 return ChannelSessionViewModel(
                     voiceTransport = voiceTransport,
                     apiClientFactory = apiClientFactory,
+                    appUpdateService = appUpdateService,
+                    currentVersionName = currentVersionName,
+                    currentVersionCode = currentVersionCode,
+                    preferredAbi = preferredAbi,
+                    updatesCacheDir = updatesCacheDir,
                 ) as T
             }
         }
+    }
+
+    // ---- In-App APK Updater Actions (ADR 0007, docs/ui-reference/in-app-updates/README.md) ----
+
+    fun openUpdateSheet() {
+        _uiState.update { current ->
+            current.copy(updateState = current.updateState.copy(isSheetVisible = true))
+        }
+    }
+
+    fun dismissUpdateSheet() {
+        _uiState.update { current ->
+            current.copy(updateState = current.updateState.copy(isSheetVisible = false))
+        }
+    }
+
+    fun setCanRequestPackageInstalls(allowed: Boolean) {
+        _uiState.update { current ->
+            if (current.updateState.canRequestPackageInstalls == allowed) {
+                current
+            } else {
+                current.copy(
+                    updateState = current.updateState.copy(canRequestPackageInstalls = allowed),
+                )
+            }
+        }
+    }
+
+    fun setUpdateChannel(channel: UpdateChannel) {
+        _uiState.update { current ->
+            if (current.updateState.channel == channel) {
+                current
+            } else {
+                current.copy(
+                    updateState = current.updateState.copy(
+                        channel = channel,
+                        errorMessage = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun setAutoCheckUpdatesEnabled(enabled: Boolean) {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(autoCheckEnabled = enabled),
+            )
+        }
+    }
+
+    fun applyCustomUpdateManifestUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val validationError = UpdateSheetPolicy.validateCustomManifestUrl(trimmed)
+        if (validationError != null) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(customManifestUrlError = validationError),
+                )
+            }
+            return
+        }
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    customManifestUrl = trimmed,
+                    customManifestUrlError = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun resetCustomUpdateManifestUrl() {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    customManifestUrl = "",
+                    customManifestUrlError = null,
+                ),
+            )
+        }
+    }
+
+    fun skipAvailableUpdate() {
+        _uiState.update { current ->
+            val u = current.updateState
+            val version = u.manifest?.version ?: return@update current
+            if (u.isMandatory) return@update current
+            current.copy(
+                updateState = u.copy(
+                    skippedVersion = version,
+                    phase = UpdateInstallPhase.IDLE,
+                    manifest = null,
+                    artifact = null,
+                    isMandatory = false,
+                    isSheetVisible = false,
+                ),
+            )
+        }
+    }
+
+    fun clearSkippedUpdateVersion() {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(skippedVersion = null),
+            )
+        }
+    }
+
+    fun reportUpdateInstallError(message: String) {
+        val redacted = UpdateSheetPolicy.redactErrorMessage(message)
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.FAILED,
+                    errorMessage = redacted,
+                    isSheetVisible = true,
+                ),
+            )
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val service = appUpdateService ?: return
+        val snapshot = _uiState.value.updateState
+        if (snapshot.isBusy) return
+
+        val customUrl = snapshot.customManifestUrl.trim().ifEmpty { null }
+        val validationError = customUrl?.let { UpdateSheetPolicy.validateCustomManifestUrl(it) }
+        if (validationError != null) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(
+                        customManifestUrlError = validationError,
+                        phase = UpdateInstallPhase.FAILED,
+                        errorMessage = validationError,
+                    ),
+                )
+            }
+            return
+        }
+
+        updateCheckJob?.cancel()
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.CHECKING,
+                    errorMessage = null,
+                    customManifestUrlError = null,
+                    isSheetVisible = if (manual) true else current.updateState.isSheetVisible,
+                ),
+            )
+        }
+
+        updateCheckJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val result = service.checkForUpdate(
+                    currentVersion = snapshot.currentVersion,
+                    channel = snapshot.channel,
+                    customManifestUrl = customUrl,
+                    preferredAbi = preferredAbi,
+                )
+                val isVoiceActive = _uiState.value.connectionState is VoiceConnectionState.Connected
+                _uiState.update { current ->
+                    val u = current.updateState
+                    val next = when (result) {
+                        is UpdateCheckResult.UpToDate -> u.copy(
+                            phase = UpdateInstallPhase.UP_TO_DATE,
+                            lastCheckedAtMs = result.checkedAtMs,
+                            manifest = null,
+                            artifact = null,
+                            isMandatory = false,
+                            errorMessage = null,
+                        )
+                        is UpdateCheckResult.NoCompatibleArtifact -> u.copy(
+                            phase = UpdateInstallPhase.UP_TO_DATE,
+                            lastCheckedAtMs = result.checkedAtMs,
+                            manifest = result.manifest,
+                            artifact = null,
+                            isMandatory = false,
+                            errorMessage = null,
+                        )
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            val shouldPrompt = manual || UpdateSheetPolicy.shouldPromptUpdate(
+                                manifestVersion = result.manifest.version,
+                                currentVersion = result.currentVersion,
+                                skippedVersion = u.skippedVersion,
+                                isMandatory = result.isMandatory,
+                            )
+                            if (!shouldPrompt) {
+                                u.copy(
+                                    phase = UpdateInstallPhase.UP_TO_DATE,
+                                    lastCheckedAtMs = result.checkedAtMs,
+                                    errorMessage = null,
+                                )
+                            } else {
+                                u.copy(
+                                    phase = UpdateInstallPhase.UPDATE_AVAILABLE,
+                                    lastCheckedAtMs = result.checkedAtMs,
+                                    manifest = result.manifest,
+                                    artifact = result.artifact,
+                                    isMandatory = result.isMandatory,
+                                    downloadProgress = 0f,
+                                    bytesReceived = 0L,
+                                    totalBytes = result.artifact.sizeBytes ?: 0L,
+                                    verifiedApkPath = null,
+                                    deferredForActiveCall = isVoiceActive,
+                                    errorMessage = null,
+                                    isSheetVisible = true,
+                                )
+                            }
+                        }
+                    }
+                    current.copy(updateState = next)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                val redacted = UpdateSheetPolicy.redactErrorMessage(
+                    err.message ?: "Unable to check for updates.",
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.FAILED,
+                            lastCheckedAtMs = typingClockMs(),
+                            errorMessage = redacted,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val service = appUpdateService ?: return
+        val cacheDir = updatesCacheDir ?: return
+        val snapshot = _uiState.value.updateState
+        val artifact = snapshot.artifact ?: return
+        if (snapshot.phase == UpdateInstallPhase.DOWNLOADING || snapshot.phase == UpdateInstallPhase.VERIFYING) {
+            return
+        }
+
+        updateDownloadJob?.cancel()
+        val total = artifact.sizeBytes ?: 0L
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.DOWNLOADING,
+                    downloadProgress = 0f,
+                    bytesReceived = 0L,
+                    totalBytes = total,
+                    verifiedApkPath = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+
+        updateDownloadJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val verifiedFile = service.downloadArtifact(
+                    artifact = artifact,
+                    targetDir = cacheDir,
+                    onProgress = { received, expectedTotal ->
+                        val ratio = if (expectedTotal > 0L) {
+                            (received.toFloat() / expectedTotal.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        _uiState.update { current ->
+                            current.copy(
+                                updateState = current.updateState.copy(
+                                    phase = UpdateInstallPhase.DOWNLOADING,
+                                    bytesReceived = received,
+                                    totalBytes = expectedTotal,
+                                    downloadProgress = ratio,
+                                ),
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update { current ->
+                            current.copy(
+                                updateState = current.updateState.copy(
+                                    phase = UpdateInstallPhase.VERIFYING,
+                                    downloadProgress = 1f,
+                                ),
+                            )
+                        }
+                    },
+                )
+                val isVoiceActive = _uiState.value.connectionState is VoiceConnectionState.Connected
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.READY_TO_INSTALL,
+                            downloadProgress = 1f,
+                            bytesReceived = total,
+                            totalBytes = total,
+                            verifiedApkPath = verifiedFile.absolutePath,
+                            deferredForActiveCall = isVoiceActive,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.UPDATE_AVAILABLE,
+                            downloadProgress = 0f,
+                            bytesReceived = 0L,
+                            verifiedApkPath = null,
+                        ),
+                    )
+                }
+            } catch (err: Throwable) {
+                val redacted = when (err) {
+                    is AppUpdateException -> UpdateSheetPolicy.redactErrorMessage(err.message ?: "Download failed.")
+                    else -> UpdateSheetPolicy.redactErrorMessage(err.message ?: "Download failed.")
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.FAILED,
+                            downloadProgress = 0f,
+                            bytesReceived = 0L,
+                            verifiedApkPath = null,
+                            errorMessage = redacted,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
     }
 }

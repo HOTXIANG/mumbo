@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.ui.graphics.Color
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
@@ -23,6 +24,8 @@ import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.voice.FakeVoiceTransport
+import com.mumbo.feature.channels.ui.DirectMessageTokens
+import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -45,6 +48,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.pow
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MentionsAndDirectMessagesTest {
@@ -632,6 +636,45 @@ class MentionsAndDirectMessagesTest {
         )
         advanceUntilIdle()
         assertEquals(1, vm.uiState.value.unreadCountForDirectPeer("maya"))
+    }
+
+    @Test
+    fun `DirectMessageTokens unread badge matches accessible Apple red palette and keeps back button unchanged`() {
+        val lightRed = Color(0xFFD70015)
+        val darkRed = Color(0xFFC62828)
+
+        assertEquals(lightRed, DirectMessageTokens.UnreadBadgeFill)
+        assertEquals(lightRed, DirectMessageTokens.unreadBadgeFill(isDark = false))
+        assertEquals(darkRed, DirectMessageTokens.unreadBadgeFill(isDark = true))
+        assertEquals(NeoMumbleTokens.LightPalette.unreadBadgeBackground, DirectMessageTokens.unreadBadgeFill(isDark = false))
+        assertEquals(NeoMumbleTokens.DarkPalette.unreadBadgeBackground, DirectMessageTokens.unreadBadgeFill(isDark = true))
+
+        val lightContrast = contrastRatio(DirectMessageTokens.UnreadBadgeContent, DirectMessageTokens.unreadBadgeFill(isDark = false))
+        val darkContrast = contrastRatio(DirectMessageTokens.UnreadBadgeContent, DirectMessageTokens.unreadBadgeFill(isDark = true))
+        assertTrue("Light DM unread badge contrast must be >= 4.5:1, was $lightContrast", lightContrast >= 4.5)
+        assertTrue("Dark DM unread badge contrast must be >= 4.5:1, was $darkContrast", darkContrast >= 4.5)
+
+        // Back-to-channel button colors must remain blue, not red.
+        assertEquals(Color(0xFF1D4ED8), DirectMessageTokens.backButtonTextColor(isDark = false))
+        assertEquals(Color(0xFF93C5FD), DirectMessageTokens.backButtonTextColor(isDark = true))
+    }
+
+    private fun srgbChannelToLinear(channel: Float): Double {
+        val c = channel.toDouble().coerceIn(0.0, 1.0)
+        return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+    }
+
+    private fun relativeLuminance(color: Color): Double =
+        0.2126 * srgbChannelToLinear(color.red) +
+            0.7152 * srgbChannelToLinear(color.green) +
+            0.0722 * srgbChannelToLinear(color.blue)
+
+    private fun contrastRatio(foreground: Color, background: Color): Double {
+        val l1 = relativeLuminance(foreground)
+        val l2 = relativeLuminance(background)
+        val lighter = maxOf(l1, l2)
+        val darker = minOf(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
     }
 
     private class FakeMentionDmApiClient : MumboControlPlaneClient {

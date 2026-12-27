@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,13 @@ import (
 )
 
 const snapshotSchemaVersion = 1
+
+// defaultPermissionAdditions lists permissions added after the first release, in
+// order. A snapshot records how many it has seen, so that existing servers
+// receive each new system-role default once and later admin changes persist.
+var defaultPermissionAdditions = []acl.Permission{
+	acl.PermCreateInvite,
+}
 
 // CreateRoleInput creates a new custom server-level role.
 type CreateRoleInput struct {
@@ -80,6 +88,8 @@ type persistedSnapshot struct {
 	SchemaVersion    int                    `json:"schema_version"`
 	Roles            []Role                 `json:"roles"`
 	ChannelOverrides []ChannelRoleOverrides `json:"channel_overrides"`
+	// PermissionDefaults counts the applied defaultPermissionAdditions.
+	PermissionDefaults int `json:"permission_defaults"`
 }
 
 // LocalStore is a thread-safe pure-Go Store supporting in-memory mode and
@@ -533,6 +543,8 @@ func (s *LocalStore) loadFromDisk() error {
 		}
 	}
 
+	applyDefaultPermissionAdditions(loadedRoles, snap.PermissionDefaults, s.now())
+
 	loadedOverrides := make(map[string]ChannelRoleOverrides, len(snap.ChannelOverrides))
 	for _, cfg := range snap.ChannelOverrides {
 		chID := strings.TrimSpace(cfg.ChannelID)
@@ -566,6 +578,24 @@ func (s *LocalStore) loadFromDisk() error {
 	return nil
 }
 
+func applyDefaultPermissionAdditions(roles map[string]Role, applied int, now time.Time) {
+	if applied < 0 || applied >= len(defaultPermissionAdditions) {
+		return
+	}
+	for _, def := range DefaultSystemRoles(now) {
+		role, ok := roles[def.ID]
+		if !ok {
+			continue
+		}
+		for _, p := range defaultPermissionAdditions[applied:] {
+			if slices.Contains(def.Allow, p) && !slices.Contains(role.Allow, p) && !slices.Contains(role.Deny, p) {
+				role.Allow = append(role.Allow, p)
+			}
+		}
+		roles[def.ID] = role
+	}
+}
+
 func (s *LocalStore) persistLocked(roles map[string]Role, overrides map[string]ChannelRoleOverrides) error {
 	if s.path == "" {
 		return nil
@@ -591,9 +621,10 @@ func (s *LocalStore) persistLocked(roles map[string]Role, overrides map[string]C
 	})
 
 	snap := persistedSnapshot{
-		SchemaVersion:    snapshotSchemaVersion,
-		Roles:            roleList,
-		ChannelOverrides: overrideList,
+		SchemaVersion:      snapshotSchemaVersion,
+		Roles:              roleList,
+		ChannelOverrides:   overrideList,
+		PermissionDefaults: len(defaultPermissionAdditions),
 	}
 	payload, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {

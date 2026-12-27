@@ -206,6 +206,7 @@ type Config struct {
 	LiveKitTokenRevocationEnabled   bool
 	LiveKitTokenRevocationTTL       time.Duration
 	DataPath                        string
+	NodesPath                       string
 	DBDriver                        string
 	DBDSN                           string
 	PolicyPath                      string
@@ -220,6 +221,7 @@ type Config struct {
 	AuthAccessTokenTTL              time.Duration
 	AuthRefreshTokenTTL             time.Duration
 	AuthAllowLocalAccounts          bool
+	GuestDirectMessages             bool
 	AuthRateLimitPerMin             int
 	ProfilePath                     string
 	AvatarDir                       string
@@ -526,6 +528,7 @@ func LoadFromEnv() (Config, error) {
 		LiveKitTokenRevocationEnabled:   DefaultLiveKitTokenRevocationEnabled,
 		LiveKitTokenRevocationTTL:       DefaultLiveKitTokenRevocationTTL,
 		DataPath:                        dataPath,
+		NodesPath:                       getStr("MUMBO_NODES_PATH", ""),
 		DBDriver:                        dbDriver,
 		DBDSN:                           dbDSN,
 		PolicyPath:                      policyPath,
@@ -1052,6 +1055,16 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AuthAllowLocalAccounts = allowed
 		sources["MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS"] = "env"
+	}
+
+	sources["MUMBO_GUEST_DIRECT_MESSAGES"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_GUEST_DIRECT_MESSAGES")); raw != "" {
+		allowed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_GUEST_DIRECT_MESSAGES %q: %w", raw, err)
+		}
+		cfg.GuestDirectMessages = allowed
+		sources["MUMBO_GUEST_DIRECT_MESSAGES"] = "env"
 	}
 
 	sources["MUMBO_AUTH_RATE_LIMIT_PER_MIN"] = "default"

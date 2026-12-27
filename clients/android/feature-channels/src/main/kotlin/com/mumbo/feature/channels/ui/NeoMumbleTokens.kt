@@ -190,8 +190,6 @@ object NeoMumbleTokens {
     val IMessageScrollToBottomSize: Dp = 36.dp
     val IMessageScrollToBottomGap: Dp = 12.dp
 
-    /** White digits on this red reach `5.38:1` in both themes. */
-    val ScrollToBottomBadgeRed: Color = Color(0xFFD70015)
     const val IMessageStackMaxLayers: Int = 4
     val IMessageStackCornerRadius: Dp = 18.dp
     val IMessageStackCardMaxWidth: Dp = 248.dp
@@ -670,9 +668,16 @@ object DirectMessageTokens {
     val BackButtonHorizontalPadding: Dp = 11.dp
     val EmptyStateAvatarSize: Dp = 56.dp
 
-    /** `#FFFFFF` on `#1D4ED8` = 6.70:1 WCAG AA contrast. */
-    val UnreadBadgeFill: Color = Color(0xFF1D4ED8)
+    /** `#FFFFFF` on `#D70015` = 5.38:1 WCAG AA contrast (Light). */
+    val UnreadBadgeFill: Color = Color(0xFFD70015)
     val UnreadBadgeContent: Color = Color.White
+
+    /**
+     * Accessible Apple red DM unread badge fill matching `NeoMumblePalette.unreadBadgeBackground`:
+     * `#C62828` (Dark, 5.62:1 vs `#FFFFFF`) / `#D70015` (Light, 5.38:1 vs `#FFFFFF`).
+     */
+    fun unreadBadgeFill(isDark: Boolean): Color =
+        if (isDark) Color(0xFFC62828) else Color(0xFFD70015)
 
     /** Back-to-channel capsule: 5.48:1 (Light) / 6.95:1 (Dark). */
     fun backButtonTextColor(isDark: Boolean): Color =

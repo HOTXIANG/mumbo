@@ -200,6 +200,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
     public let camera: Bool
     public let writeACL: Bool
     public let move: Bool
+    public let manageMessages: Bool
+    public let createInvite: Bool
 
     enum CodingKeys: String, CodingKey {
         case traverse
@@ -211,6 +213,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         case camera
         case writeACL = "write_acl"
         case move
+        case manageMessages = "manage_messages"
+        case createInvite = "create_invite"
     }
 
     public init(
@@ -222,7 +226,9 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         screenShareAudio: Bool = false,
         camera: Bool = false,
         writeACL: Bool = false,
-        move: Bool = false
+        move: Bool = false,
+        manageMessages: Bool = false,
+        createInvite: Bool = false
     ) {
         self.traverse = traverse
         self.enter = enter
@@ -233,6 +239,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = camera
         self.writeACL = writeACL
         self.move = move
+        self.manageMessages = manageMessages
+        self.createInvite = createInvite
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +254,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = try container.decode(Bool.self, forKey: .camera)
         self.writeACL = try container.decode(Bool.self, forKey: .writeACL)
         self.move = try container.decodeIfPresent(Bool.self, forKey: .move) ?? false
+        self.manageMessages = try container.decodeIfPresent(Bool.self, forKey: .manageMessages) ?? false
+        self.createInvite = try container.decodeIfPresent(Bool.self, forKey: .createInvite) ?? false
     }
 }
 
@@ -268,6 +278,22 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let myPermissions: EffectivePermissions?
     public let unreadCount: Int?
     public let lastReadMessageID: String?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
+
+    public var normalizedVoiceNodeID: String? {
+        guard let trimmed = voiceNodeID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public var normalizedStreamNodeID: String? {
+        guard let trimmed = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     public var isTemporary: Bool {
         temporary ?? false
@@ -285,6 +311,23 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
             return .passwordProtected
         }
         return .open
+    }
+
+    /// Whether the caller is allowed to enter this channel based on evaluated ACL permissions.
+    public var isEnterable: Bool {
+        lockState != .restricted
+    }
+
+    /// Pure sidebar display classification derived from ACL `lockState` and whether the node has children.
+    public func presentationKind(hasChildren: Bool) -> MumboChannelPresentationKind {
+        switch lockState {
+        case .restricted:
+            return hasChildren ? .categoryFolder : .restrictedChannel
+        case .passwordProtected:
+            return .passwordChannel
+        case .open:
+            return .channel
+        }
     }
 
     public var effectiveAudioProfile: ChannelAudioProfile {
@@ -333,6 +376,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case myPermissions = "my_permissions"
         case unreadCount = "unread_count"
         case lastReadMessageID = "last_read_message_id"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public init(
@@ -353,7 +398,9 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         createdAt: String,
         myPermissions: EffectivePermissions? = nil,
         unreadCount: Int? = nil,
-        lastReadMessageID: String? = nil
+        lastReadMessageID: String? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -373,6 +420,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.myPermissions = myPermissions
         self.unreadCount = unreadCount
         self.lastReadMessageID = lastReadMessageID
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
     }
 }
 
@@ -395,6 +444,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let audioProfile: ChannelAudioProfile?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -407,6 +458,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case audioProfile = "audio_profile"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public init(
@@ -419,7 +472,9 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         password: String? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         e2eeEnabled: Bool? = nil,
-        e2eeMode: E2EEMode? = nil
+        e2eeMode: E2EEMode? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.parentID = parentID
         self.name = name
@@ -431,6 +486,10 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         self.audioProfile = audioProfile
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+        let trimmedVoice = voiceNodeID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.voiceNodeID = (trimmedVoice?.isEmpty == false) ? trimmedVoice : nil
+        let trimmedStream = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.streamNodeID = (trimmedStream?.isEmpty == false) ? trimmedStream : nil
     }
 }
 
@@ -447,6 +506,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
     public let allowScreenShare: Bool?
     public let allowVideo: Bool?
     public let e2eeEnabled: Bool?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -461,6 +522,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         case allowScreenShare = "allow_screen_share"
         case allowVideo = "allow_video"
         case e2eeEnabled = "e2ee_enabled"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public var isEmpty: Bool {
@@ -476,6 +539,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             && allowScreenShare == nil
             && allowVideo == nil
             && e2eeEnabled == nil
+            && voiceNodeID == nil
+            && streamNodeID == nil
     }
 
     public init(
@@ -490,7 +555,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         audioProfile: ChannelAudioProfile? = nil,
         allowScreenShare: Bool? = nil,
         allowVideo: Bool? = nil,
-        e2eeEnabled: Bool? = nil
+        e2eeEnabled: Bool? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.parentID = parentID
         self.name = name
@@ -504,10 +571,14 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         self.allowScreenShare = allowScreenShare
         self.allowVideo = allowVideo
         self.e2eeEnabled = e2eeEnabled
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
     }
 
     /// Builds a diff-only `UpdateChannelRequest` containing strictly modified fields.
     /// Protects `rootChannelID` from rename/reparent and rejects self/descendant reparenting.
+    /// Pass `voiceNodeID` / `streamNodeID` as `.some("")` (or `.some(nil)`) to reset a binding to default;
+    /// leave them outer-`nil` to omit node bindings from the diff.
     public static func diff(
         original: MumboChannel,
         allChannels: [MumboChannel],
@@ -518,7 +589,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         maxUsers: Int,
         parentID: String?,
         temporary: Bool,
-        passwordAction: MumboChannelPasswordAction
+        passwordAction: MumboChannelPasswordAction,
+        voiceNodeID: String?? = nil,
+        streamNodeID: String?? = nil
     ) throws -> UpdateChannelRequest {
         let isRoot = (original.id == rootChannelID)
 
@@ -589,6 +662,20 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             }
         }
 
+        let nextVoiceNodeID: String? = {
+            guard let voiceNodeID else { return nil }
+            let desired = (voiceNodeID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let current = original.normalizedVoiceNodeID ?? ""
+            return desired != current ? desired : nil
+        }()
+
+        let nextStreamNodeID: String? = {
+            guard let streamNodeID else { return nil }
+            let desired = (streamNodeID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let current = original.normalizedStreamNodeID ?? ""
+            return desired != current ? desired : nil
+        }()
+
         return UpdateChannelRequest(
             parentID: nextParentID,
             name: nextName,
@@ -597,7 +684,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             maxUsers: nextMaxUsers,
             temporary: nextTemporary,
             password: nextPassword,
-            clearPassword: nextClearPassword
+            clearPassword: nextClearPassword,
+            voiceNodeID: nextVoiceNodeID,
+            streamNodeID: nextStreamNodeID
         )
     }
 }
@@ -985,6 +1074,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let audioPreset: AudioProfilePreset?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
+    public let voiceNodeID: String?
+    public let voiceNodeRegion: String?
+    public let streamNodeID: String?
+    public let streamNodeRegion: String?
+    public let streamSplit: Bool?
+    public let liveRoomName: String?
     public let expiresAt: String
     public let serverTime: String?
 
@@ -1000,6 +1095,19 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         isE2EEEnabled ? (e2eeMode ?? .sframeSharedKey) : .none
     }
 
+    public var isStreamSplit: Bool {
+        streamSplit ?? false
+    }
+
+    public var effectiveLiveRoomName: String? {
+        guard isStreamSplit,
+              let trimmed = liveRoomName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     enum CodingKeys: String, CodingKey {
         case url
         case token
@@ -1011,6 +1119,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case audioPreset = "audio_preset"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
+        case voiceNodeID = "voice_node_id"
+        case voiceNodeRegion = "voice_node_region"
+        case streamNodeID = "stream_node_id"
+        case streamNodeRegion = "stream_node_region"
+        case streamSplit = "stream_split"
+        case liveRoomName = "live_room_name"
         case expiresAt = "expires_at"
         case serverTime = "server_time"
     }
@@ -1026,6 +1140,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         audioPreset: AudioProfilePreset? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
+        voiceNodeID: String? = nil,
+        voiceNodeRegion: String? = nil,
+        streamNodeID: String? = nil,
+        streamNodeRegion: String? = nil,
+        streamSplit: Bool? = nil,
+        liveRoomName: String? = nil,
         expiresAt: String,
         serverTime: String? = nil
     ) {
@@ -1039,6 +1159,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.audioPreset = audioPreset
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+        self.voiceNodeID = voiceNodeID
+        self.voiceNodeRegion = voiceNodeRegion
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.streamSplit = streamSplit
+        self.liveRoomName = liveRoomName
         self.expiresAt = expiresAt
         self.serverTime = serverTime
     }
@@ -1284,6 +1410,111 @@ public enum MumboMessageFormat: String, Codable, Equatable, Sendable {
     case markdown
 }
 
+/// Aggregated emoji reaction summary attached to message responses.
+public struct MumboReactionSummary: Codable, Equatable, Hashable, Sendable {
+    public let emoji: String
+    public let count: Int
+    public let reactedByMe: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case emoji
+        case count
+        case reactedByMe = "reacted_by_me"
+    }
+
+    public init(emoji: String, count: Int, reactedByMe: Bool = false) {
+        self.emoji = emoji
+        self.count = max(0, count)
+        self.reactedByMe = reactedByMe
+    }
+}
+
+/// Pure helpers for quick reactions, optimistic toggling, and fail-closed DM reaction SSE filtering.
+public enum MumboReactionPolicy {
+    public static let quickEmojis: [String] = ["👍", "❤️", "😂", "🎉", "😮", "😢"]
+
+    /// Applies an optimistic toggle for `emoji`, returning the updated reactions list
+    /// and whether the toggle represents an addition (`true`) or removal (`false`).
+    public static func applyOptimisticToggle(
+        to reactions: [MumboReactionSummary],
+        emoji: String
+    ) -> (next: [MumboReactionSummary], isAdding: Bool) {
+        var next = reactions
+        if let idx = next.firstIndex(where: { $0.emoji == emoji }) {
+            let current = next[idx]
+            if current.reactedByMe {
+                let updatedCount = current.count - 1
+                if updatedCount <= 0 {
+                    next.remove(at: idx)
+                } else {
+                    next[idx] = MumboReactionSummary(emoji: emoji, count: updatedCount, reactedByMe: false)
+                }
+                return (next, false)
+            } else {
+                next[idx] = MumboReactionSummary(emoji: emoji, count: current.count + 1, reactedByMe: true)
+                return (next, true)
+            }
+        } else {
+            next.append(MumboReactionSummary(emoji: emoji, count: 1, reactedByMe: true))
+            return (next, true)
+        }
+    }
+
+    /// Merges an incoming `message_reactions_updated` SSE event into an existing summary array.
+    /// Preserves the viewer's `reactedByMe` flag when `actor != localIdentity`.
+    public static func applyingServerEvent(
+        to reactions: [MumboReactionSummary],
+        emoji: String,
+        count: Int,
+        actor: String,
+        action: String,
+        localIdentity: String?
+    ) -> [MumboReactionSummary] {
+        var next = reactions
+        let normalizedLocal = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isSelfActor = !normalizedLocal.isEmpty && actor.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedLocal
+
+        if count <= 0 {
+            next.removeAll { $0.emoji == emoji }
+            return next
+        }
+
+        if let idx = next.firstIndex(where: { $0.emoji == emoji }) {
+            let reactedByMe = isSelfActor ? (action == "added") : next[idx].reactedByMe
+            next[idx] = MumboReactionSummary(emoji: emoji, count: count, reactedByMe: reactedByMe)
+        } else {
+            let reactedByMe = isSelfActor && (action == "added")
+            next.append(MumboReactionSummary(emoji: emoji, count: count, reactedByMe: reactedByMe))
+        }
+        return next
+    }
+
+    /// Fail-closed check for `scope == "direct"` SSE `message_reactions_updated` events.
+    /// On the server, `payload.peerIdentity` is computed relative to `payload.actor`, so
+    /// the viewer's conversation peer is `peerIdentity` when `actor == localIdentity` and
+    /// `actor` otherwise.
+    public static func resolveAuthorizedDirectPeer(
+        for payload: MumboMessageReactionsUpdatedPayload,
+        localIdentity: String?
+    ) -> String? {
+        guard payload.scope == "direct",
+              let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return nil
+        }
+        let actor = payload.actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let peerField = payload.peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !actor.isEmpty, !peerField.isEmpty else { return nil }
+        if actor == local {
+            return peerField
+        }
+        if peerField == local {
+            return actor
+        }
+        return nil
+    }
+}
+
 public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let seq: UInt64
@@ -1301,6 +1532,9 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let mentionIdentities: [String]?
     public let mentionAll: Bool?
     public let createdAt: String
+    public let editedAt: String?
+    public let deletedAt: String?
+    public let reactions: [MumboReactionSummary]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1319,6 +1553,9 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         case mentionIdentities = "mention_identities"
         case mentionAll = "mention_all"
         case createdAt = "created_at"
+        case editedAt = "edited_at"
+        case deletedAt = "deleted_at"
+        case reactions
     }
 
     public init(
@@ -1337,7 +1574,10 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         attachmentIDs: [String]? = nil,
         mentionIdentities: [String]? = nil,
         mentionAll: Bool? = nil,
-        createdAt: String
+        createdAt: String,
+        editedAt: String? = nil,
+        deletedAt: String? = nil,
+        reactions: [MumboReactionSummary]? = nil
     ) {
         self.id = id
         self.seq = seq
@@ -1355,6 +1595,146 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         self.mentionIdentities = mentionIdentities
         self.mentionAll = mentionAll
         self.createdAt = createdAt
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.reactions = reactions
+    }
+}
+
+/// Request payload for `PATCH` edit routes on channel and direct messages.
+public struct UpdateMessageRequest: Codable, Equatable, Sendable {
+    public let body: String
+    public let format: MumboMessageFormat?
+    public let mentionIdentities: [String]?
+    public let mentionAll: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case body
+        case format
+        case mentionIdentities = "mention_identities"
+        case mentionAll = "mention_all"
+    }
+
+    public init(
+        body: String,
+        format: MumboMessageFormat? = nil,
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
+    ) {
+        self.body = body
+        self.format = format
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
+    }
+}
+
+/// Response payload from `DELETE` message tombstone routes.
+public struct MessageDeleteResponse: Codable, Equatable, Sendable {
+    public let message: MumboMessage
+    public let deleted: Bool
+    public let alreadyDeleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case message
+        case deleted
+        case alreadyDeleted = "already_deleted"
+    }
+
+    public init(message: MumboMessage, deleted: Bool, alreadyDeleted: Bool) {
+        self.message = message
+        self.deleted = deleted
+        self.alreadyDeleted = alreadyDeleted
+    }
+}
+
+/// Response payload from `PUT` / `DELETE` message reaction endpoints.
+public struct MessageReactionResponse: Codable, Equatable, Sendable {
+    public let messageID: String
+    public let scope: MumboMessageScope
+    public let channelID: String?
+    public let emoji: String
+    public let count: Int
+    public let action: String
+    public let changed: Bool
+    public let reactions: [MumboReactionSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case scope
+        case channelID = "channel_id"
+        case emoji
+        case count
+        case action
+        case changed
+        case reactions
+    }
+
+    public init(
+        messageID: String,
+        scope: MumboMessageScope,
+        channelID: String? = nil,
+        emoji: String,
+        count: Int,
+        action: String,
+        changed: Bool,
+        reactions: [MumboReactionSummary]
+    ) {
+        self.messageID = messageID
+        self.scope = scope
+        self.channelID = channelID
+        self.emoji = emoji
+        self.count = count
+        self.action = action
+        self.changed = changed
+        self.reactions = reactions
+    }
+}
+
+/// Real-time SSE payload for `message_reactions_updated` events.
+/// Intentionally omits `reacted_by_me`, which differs per viewer.
+public struct MumboMessageReactionsUpdatedPayload: Codable, Equatable, Sendable {
+    public let messageID: String
+    public let scope: String
+    public let channelID: String?
+    public let peerIdentity: String?
+    public let emoji: String
+    public let count: Int
+    public let actor: String
+    public let action: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case scope
+        case channelID = "channel_id"
+        case peerIdentity = "peer_identity"
+        case emoji
+        case count
+        case actor
+        case action
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        messageID: String,
+        scope: String,
+        channelID: String? = nil,
+        peerIdentity: String? = nil,
+        emoji: String,
+        count: Int,
+        actor: String,
+        action: String,
+        updatedAt: String
+    ) {
+        self.messageID = messageID
+        self.scope = scope
+        self.channelID = channelID
+        self.peerIdentity = peerIdentity
+        self.emoji = emoji
+        self.count = count
+        self.actor = actor
+        self.action = action
+        self.updatedAt = updatedAt
     }
 }
 
@@ -2914,6 +3294,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let liveStream: LiveStream?
     public let readCursor: MumboReadCursorEventPayload?
     public let typing: TypingUpdatedPayload?
+    public let reaction: MumboMessageReactionsUpdatedPayload?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -2931,6 +3312,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case liveStream = "live_stream"
         case readCursor = "read_cursor"
         case typing
+        case reaction
         case reason
         case dropped
     }
@@ -2949,6 +3331,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         liveStream: LiveStream? = nil,
         readCursor: MumboReadCursorEventPayload? = nil,
         typing: TypingUpdatedPayload? = nil,
+        reaction: MumboMessageReactionsUpdatedPayload? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -2965,6 +3348,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.liveStream = liveStream
         self.readCursor = readCursor
         self.typing = typing
+        self.reaction = reaction
         self.reason = reason
         self.dropped = dropped
     }
@@ -3048,6 +3432,7 @@ public struct MumboSSEEventParser: Sendable {
             liveStream: decoded.liveStream,
             readCursor: decoded.readCursor,
             typing: decoded.typing,
+            reaction: decoded.reaction,
             reason: decoded.reason,
             dropped: decoded.dropped
         )
@@ -3262,6 +3647,18 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     public let mentionAll: Bool
     public let systemEventKey: String?
     public let sentAt: Date
+    public let replyToID: String?
+    public let editedAt: Date?
+    public let deletedAt: Date?
+    public let reactions: [MumboReactionSummary]
+
+    public var isEdited: Bool {
+        editedAt != nil && deletedAt == nil
+    }
+
+    public var isDeleted: Bool {
+        deletedAt != nil
+    }
 
     /// Canonical deduplication key reserved for merging live Text Streams with
     /// persistent history (#216).
@@ -3301,6 +3698,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         case mentionAll = "mention_all"
         case systemEventKey
         case sentAt
+        case replyToID = "reply_to_id"
+        case editedAt = "edited_at"
+        case deletedAt = "deleted_at"
+        case reactions
     }
 
     public init(
@@ -3322,7 +3723,11 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         mentionIdentities: [String] = [],
         mentionAll: Bool = false,
         systemEventKey: String? = nil,
-        sentAt: Date = Date()
+        sentAt: Date = Date(),
+        replyToID: String? = nil,
+        editedAt: Date? = nil,
+        deletedAt: Date? = nil,
+        reactions: [MumboReactionSummary] = []
     ) {
         self.id = id
         let resolvedClientMsgID = (clientMsgID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
@@ -3346,6 +3751,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         self.mentionAll = (kind == .directMessage) ? false : mentionAll
         self.systemEventKey = systemEventKey
         self.sentAt = sentAt
+        self.replyToID = (replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.reactions = reactions
     }
 
     public init(from decoder: Decoder) throws {
@@ -3369,6 +3778,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         let mentionAll = try container.decodeIfPresent(Bool.self, forKey: .mentionAll) ?? false
         let systemEventKey = try container.decodeIfPresent(String.self, forKey: .systemEventKey)
         let sentAt = try container.decode(Date.self, forKey: .sentAt)
+        let replyToID = try container.decodeIfPresent(String.self, forKey: .replyToID)
+        let editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
+        let deletedAt = try container.decodeIfPresent(Date.self, forKey: .deletedAt)
+        let reactions = try container.decodeIfPresent([MumboReactionSummary].self, forKey: .reactions) ?? []
         self.init(
             id: id,
             clientMsgID: clientMsgID,
@@ -3388,7 +3801,11 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             mentionIdentities: mentionIdentities,
             mentionAll: mentionAll,
             systemEventKey: systemEventKey,
-            sentAt: sentAt
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
         )
     }
 
@@ -3412,12 +3829,108 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             mentionIdentities: mentionIdentities,
             mentionAll: mentionAll,
             systemEventKey: systemEventKey,
-            sentAt: sentAt
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
+        )
+    }
+
+    public func applyingEdit(
+        body: String,
+        format: MumboMessageFormat? = nil,
+        editedAt: Date = Date(),
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
+    ) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format ?? self.format,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities ?? self.mentionIdentities,
+            mentionAll: kind == .directMessage ? false : (mentionAll ?? self.mentionAll),
+            systemEventKey: systemEventKey,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
+        )
+    }
+
+    public func applyingDeletion(deletedAt: Date = Date()) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: "",
+            format: .plain,
+            deliveryState: .sent,
+            failureReason: nil,
+            kind: kind,
+            attachmentIDs: [],
+            mentionIdentities: [],
+            mentionAll: false,
+            systemEventKey: nil,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: []
+        )
+    }
+
+    public func withReactions(_ reactions: [MumboReactionSummary]) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            systemEventKey: systemEventKey,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
         )
     }
 
     public func reconciled(with serverMessage: MumboMessage) -> MumboChatMessage {
         let parsedDate = Self.parseISO8601Date(serverMessage.createdAt) ?? sentAt
+        let parsedEditedAt = serverMessage.editedAt.flatMap(Self.parseISO8601Date) ?? editedAt
+        let parsedDeletedAt = serverMessage.deletedAt.flatMap(Self.parseISO8601Date) ?? deletedAt
         let resolvedName: String = {
             if let name = serverMessage.senderDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
                !name.isEmpty {
@@ -3426,6 +3939,7 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             return senderName
         }()
         let resolvedKind = Self.kind(for: serverMessage.scope)
+        let isTombstone = (parsedDeletedAt != nil)
         return MumboChatMessage(
             id: id,
             clientMsgID: serverMessage.clientMsgID,
@@ -3436,16 +3950,20 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             recipientID: serverMessage.recipientIdentity ?? recipientID,
             recipientName: recipientName,
             channelID: serverMessage.channelID ?? channelID,
-            body: serverMessage.body,
-            format: serverMessage.format,
+            body: isTombstone ? "" : serverMessage.body,
+            format: isTombstone ? .plain : serverMessage.format,
             deliveryState: .sent,
             failureReason: nil,
             kind: resolvedKind,
-            attachmentIDs: serverMessage.attachmentIDs ?? attachmentIDs,
-            mentionIdentities: serverMessage.mentionIdentities ?? mentionIdentities,
-            mentionAll: resolvedKind == .directMessage ? false : (serverMessage.mentionAll ?? mentionAll),
+            attachmentIDs: isTombstone ? [] : (serverMessage.attachmentIDs ?? attachmentIDs),
+            mentionIdentities: isTombstone ? [] : (serverMessage.mentionIdentities ?? mentionIdentities),
+            mentionAll: (isTombstone || resolvedKind == .directMessage) ? false : (serverMessage.mentionAll ?? mentionAll),
             systemEventKey: nil,
-            sentAt: parsedDate
+            sentAt: parsedDate,
+            replyToID: serverMessage.replyToID ?? replyToID,
+            editedAt: parsedEditedAt,
+            deletedAt: parsedDeletedAt,
+            reactions: isTombstone ? [] : (serverMessage.reactions ?? reactions)
         )
     }
 
@@ -3467,7 +3985,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             $0.isEmpty ? nil : $0
         } ?? defaultChannelID
         let parsedDate = parseISO8601Date(message.createdAt) ?? Date()
+        let parsedEditedAt = message.editedAt.flatMap(parseISO8601Date)
+        let parsedDeletedAt = message.deletedAt.flatMap(parseISO8601Date)
         let resolvedKind = kind(for: message.scope)
+        let isTombstone = (parsedDeletedAt != nil)
         return MumboChatMessage(
             id: parsedUUID,
             clientMsgID: normalizedClientID.isEmpty ? parsedUUID.uuidString.lowercased() : normalizedClientID,
@@ -3478,16 +3999,20 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             recipientID: message.recipientIdentity,
             recipientName: recipientName ?? message.recipientIdentity,
             channelID: resolvedChannelID,
-            body: message.body,
-            format: message.format,
+            body: isTombstone ? "" : message.body,
+            format: isTombstone ? .plain : message.format,
             deliveryState: .sent,
             failureReason: nil,
             kind: resolvedKind,
-            attachmentIDs: message.attachmentIDs ?? [],
-            mentionIdentities: message.mentionIdentities ?? [],
-            mentionAll: resolvedKind == .directMessage ? false : (message.mentionAll ?? false),
+            attachmentIDs: isTombstone ? [] : (message.attachmentIDs ?? []),
+            mentionIdentities: isTombstone ? [] : (message.mentionIdentities ?? []),
+            mentionAll: (isTombstone || resolvedKind == .directMessage) ? false : (message.mentionAll ?? false),
             systemEventKey: nil,
-            sentAt: parsedDate
+            sentAt: parsedDate,
+            replyToID: message.replyToID,
+            editedAt: parsedEditedAt,
+            deletedAt: parsedDeletedAt,
+            reactions: isTombstone ? [] : (message.reactions ?? [])
         )
     }
 
@@ -3935,6 +4460,16 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
         self.children = children
     }
 
+    /// Pure sidebar display classification derived from `channel.lockState` and child presence.
+    public var presentationKind: MumboChannelPresentationKind {
+        channel.presentationKind(hasChildren: !children.isEmpty)
+    }
+
+    /// Whether the caller can enter this node directly.
+    public var isEnterable: Bool {
+        channel.isEnterable
+    }
+
     /// Builds a deterministic hierarchical tree sorted by `(position, lower(name), id)`.
     /// Channels whose `parentID` is nil or missing from `channels` become top-level roots.
     /// Cyclic parent graphs (including self-parenting) are not dropped: after building normal
@@ -4139,6 +4674,52 @@ public enum MumboChannelLockState: String, Equatable, Sendable {
         case .passwordProtected:
             return "Password required"
         case .restricted:
+            return "Restricted channel"
+        }
+    }
+}
+
+/// Pure sidebar display and interaction classification derived from ACL state and tree structure.
+/// No separate server-side category/folder entity is required.
+public enum MumboChannelPresentationKind: String, Equatable, Sendable {
+    /// Enterable channel without a password (`lockState == .open`).
+    case channel
+    /// Enterable channel requiring a password (`lockState == .passwordProtected`).
+    case passwordChannel
+    /// Non-enterable parent node (`lockState == .restricted` && has children), styled as a category/folder.
+    case categoryFolder
+    /// Non-enterable leaf node (`lockState == .restricted` && no children), styled as restricted.
+    case restrictedChannel
+
+    /// Whether the caller is permitted to join this node.
+    public var isEnterable: Bool {
+        switch self {
+        case .channel, .passwordChannel:
+            return true
+        case .categoryFolder, .restrictedChannel:
+            return false
+        }
+    }
+
+    /// Whether this node represents a structural folder/category grouping.
+    public var isCategoryFolder: Bool {
+        self == .categoryFolder
+    }
+
+    /// Whether the context menu should expose `Join Channel` / `Rejoin Channel`.
+    public var showsJoinAction: Bool {
+        isEnterable
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .channel:
+            return "Channel"
+        case .passwordChannel:
+            return "Password-protected channel"
+        case .categoryFolder:
+            return "Category folder"
+        case .restrictedChannel:
             return "Restricted channel"
         }
     }
@@ -7136,4 +7717,438 @@ public final class MumboAvatarCache: @unchecked Sendable {
             totalSize -= entry.size
         }
     }
+}
+
+// MARK: - Distributed Media Nodes & Split Live-Stream Tokens (dist-1 / #771)
+
+/// Redacts query strings and fragments from URLs before logging or surfacing errors.
+public func mumboRedactedURLString(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if var components = URLComponents(string: trimmed) {
+        components.query = nil
+        components.fragment = nil
+        components.user = nil
+        components.password = nil
+        if let sanitized = components.string {
+            return sanitized
+        }
+    }
+    let noFragment = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+    return noFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? noFragment
+}
+
+public enum MediaNodeCapability: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case voice
+    case stream
+}
+
+public enum MediaNodeHealthStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case unknown
+    case healthy
+    case degraded
+    case unhealthy
+}
+
+/// Compact redacted summary of a distributed media node for channel node pickers.
+public struct MediaNodeSummary: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let healthStatus: MediaNodeHealthStatus
+    public let healthLatencyMs: Int
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        capabilities: [MediaNodeCapability] = [.voice, .stream],
+        enabled: Bool = true,
+        isDefault: Bool = false,
+        healthStatus: MediaNodeHealthStatus = .unknown,
+        healthLatencyMs: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.isDefault = isDefault
+        self.healthStatus = healthStatus
+        self.healthLatencyMs = healthLatencyMs
+    }
+
+    public func supports(_ capability: MediaNodeCapability) -> Bool {
+        capabilities.contains(capability)
+    }
+
+    public var displayLabel: String {
+        let trimmedRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedRegion.isEmpty {
+            return "\(name) (\(trimmedRegion))"
+        }
+        return name
+    }
+}
+
+/// Redacted media node record returned by `/api/v1/admin/nodes*`.
+/// Strictly omits `api_secret` and raw `api_key`.
+public struct AdminMediaNode: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let wsURL: String
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let hasAPIKey: Bool
+    public let apiKeyHint: String?
+    public let hasAPISecret: Bool
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let priority: Int
+    public let maxRooms: Int
+    public let healthStatus: MediaNodeHealthStatus
+    public let healthLatencyMs: Int
+    public let lastProbeAt: String?
+    public let voiceChannelCount: Int?
+    public let streamChannelCount: Int?
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case hasAPIKey = "has_api_key"
+        case apiKeyHint = "api_key_hint"
+        case hasAPISecret = "has_api_secret"
+        case capabilities
+        case enabled
+        case isDefault = "is_default"
+        case priority
+        case maxRooms = "max_rooms"
+        case healthStatus = "health_status"
+        case healthLatencyMs = "health_latency_ms"
+        case lastProbeAt = "last_probe_at"
+        case voiceChannelCount = "voice_channel_count"
+        case streamChannelCount = "stream_channel_count"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        wsURL: String,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        hasAPIKey: Bool = true,
+        apiKeyHint: String? = nil,
+        hasAPISecret: Bool = true,
+        capabilities: [MediaNodeCapability] = [.voice, .stream],
+        enabled: Bool = true,
+        isDefault: Bool = false,
+        priority: Int = 0,
+        maxRooms: Int = 0,
+        healthStatus: MediaNodeHealthStatus = .unknown,
+        healthLatencyMs: Int = 0,
+        lastProbeAt: String? = nil,
+        voiceChannelCount: Int? = nil,
+        streamChannelCount: Int? = nil,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.hasAPIKey = hasAPIKey
+        self.apiKeyHint = apiKeyHint
+        self.hasAPISecret = hasAPISecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.isDefault = isDefault
+        self.priority = priority
+        self.maxRooms = maxRooms
+        self.healthStatus = healthStatus
+        self.healthLatencyMs = healthLatencyMs
+        self.lastProbeAt = lastProbeAt
+        self.voiceChannelCount = voiceChannelCount
+        self.streamChannelCount = streamChannelCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var summary: MediaNodeSummary {
+        MediaNodeSummary(
+            id: id,
+            name: name,
+            region: region,
+            capabilities: capabilities,
+            enabled: enabled,
+            isDefault: isDefault,
+            healthStatus: healthStatus,
+            healthLatencyMs: healthLatencyMs
+        )
+    }
+
+    public func supports(_ capability: MediaNodeCapability) -> Bool {
+        capabilities.contains(capability)
+    }
+}
+
+public struct MediaNodeListResponse: Codable, Equatable, Sendable {
+    public let items: [AdminMediaNode]
+
+    public init(items: [AdminMediaNode]) {
+        self.items = items
+    }
+}
+
+/// Write-only payload for `POST /api/v1/admin/nodes`. Redacts `api_key` and `api_secret` in descriptions.
+public struct CreateMediaNodeRequest: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let wsURL: String
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let apiKey: String
+    public let apiSecret: String
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool?
+    public let priority: Int?
+    public let maxRooms: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case apiKey = "api_key"
+        case apiSecret = "api_secret"
+        case capabilities
+        case enabled
+        case priority
+        case maxRooms = "max_rooms"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        wsURL: String,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        apiKey: String,
+        apiSecret: String,
+        capabilities: [MediaNodeCapability],
+        enabled: Bool? = nil,
+        priority: Int? = nil,
+        maxRooms: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.apiKey = apiKey
+        self.apiSecret = apiSecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.priority = priority
+        self.maxRooms = maxRooms
+    }
+
+    public var description: String {
+        "CreateMediaNodeRequest(id: \(id), name: \(name), wsURL: \(mumboRedactedURLString(wsURL)), apiKey: [REDACTED], apiSecret: [REDACTED], capabilities: \(capabilities.map(\.rawValue)))"
+    }
+
+    public var debugDescription: String { description }
+}
+
+/// Write-only partial update payload for `PATCH /api/v1/admin/nodes/{id}`. Redacts secrets in descriptions.
+public struct UpdateMediaNodeRequest: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let name: String?
+    public let region: String?
+    public let wsURL: String?
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let apiKey: String?
+    public let apiSecret: String?
+    public let capabilities: [MediaNodeCapability]?
+    public let enabled: Bool?
+    public let priority: Int?
+    public let maxRooms: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case apiKey = "api_key"
+        case apiSecret = "api_secret"
+        case capabilities
+        case enabled
+        case priority
+        case maxRooms = "max_rooms"
+    }
+
+    public init(
+        name: String? = nil,
+        region: String? = nil,
+        wsURL: String? = nil,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        apiKey: String? = nil,
+        apiSecret: String? = nil,
+        capabilities: [MediaNodeCapability]? = nil,
+        enabled: Bool? = nil,
+        priority: Int? = nil,
+        maxRooms: Int? = nil
+    ) {
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.apiKey = apiKey
+        self.apiSecret = apiSecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.priority = priority
+        self.maxRooms = maxRooms
+    }
+
+    public var description: String {
+        let keyStatus = apiKey == nil ? "unchanged" : "[REDACTED]"
+        let secretStatus = apiSecret == nil ? "unchanged" : "[REDACTED]"
+        return "UpdateMediaNodeRequest(name: \(name ?? "nil"), apiKey: \(keyStatus), apiSecret: \(secretStatus))"
+    }
+
+    public var debugDescription: String { description }
+}
+
+public struct MediaNodeProbeResponse: Codable, Equatable, Sendable {
+    public let nodeID: String
+    public let status: MediaNodeHealthStatus
+    public let latencyMs: Int
+    public let roomCount: Int
+    public let errorMessage: String?
+    public let probedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case nodeID = "node_id"
+        case status
+        case latencyMs = "latency_ms"
+        case roomCount = "room_count"
+        case errorMessage = "error_message"
+        case probedAt = "probed_at"
+    }
+}
+
+public struct DeleteMediaNodeResponse: Codable, Equatable, Sendable {
+    public let deleted: Bool
+    public let nodeID: String
+    public let reassignedChannels: Int
+    public let reassignedTo: String?
+
+    enum CodingKeys: String, CodingKey {
+        case deleted
+        case nodeID = "node_id"
+        case reassignedChannels = "reassigned_channels"
+        case reassignedTo = "reassigned_to"
+    }
+}
+
+public enum LiveStreamTokenRole: String, Codable, Equatable, Hashable, Sendable {
+    case viewer
+    case broadcaster
+}
+
+public struct LiveStreamTokenRequest: Codable, Equatable, Sendable {
+    public let role: LiveStreamTokenRole?
+
+    public init(role: LiveStreamTokenRole? = .viewer) {
+        self.role = role
+    }
+}
+
+/// Response from `POST /api/v1/channels/{id}/live/token`. Redacts raw JWT in descriptions.
+public struct LiveStreamTokenResponse: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let url: String
+    public let token: String
+    public let channelID: String
+    public let roomName: String
+    public let streamNodeID: String
+    public let streamNodeRegion: String?
+    public let role: LiveStreamTokenRole
+    public let identity: String
+    public let displayName: String
+    public let expiresAt: String
+    public let tokenTTLSeconds: Int
+    public let serverTime: String
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case token
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case streamNodeID = "stream_node_id"
+        case streamNodeRegion = "stream_node_region"
+        case role
+        case identity
+        case displayName = "display_name"
+        case expiresAt = "expires_at"
+        case tokenTTLSeconds = "token_ttl_seconds"
+        case serverTime = "server_time"
+    }
+
+    public init(
+        url: String,
+        token: String,
+        channelID: String,
+        roomName: String,
+        streamNodeID: String,
+        streamNodeRegion: String? = nil,
+        role: LiveStreamTokenRole,
+        identity: String,
+        displayName: String,
+        expiresAt: String,
+        tokenTTLSeconds: Int = 3600,
+        serverTime: String = ""
+    ) {
+        self.url = url
+        self.token = token
+        self.channelID = channelID
+        self.roomName = roomName
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.role = role
+        self.identity = identity
+        self.displayName = displayName
+        self.expiresAt = expiresAt
+        self.tokenTTLSeconds = tokenTTLSeconds
+        self.serverTime = serverTime
+    }
+
+    public var description: String {
+        "LiveStreamTokenResponse(channelID: \(channelID), roomName: \(roomName), streamNodeID: \(streamNodeID), region: \(streamNodeRegion ?? ""), role: \(role.rawValue), url: \(mumboRedactedURLString(url)), token: [REDACTED])"
+    }
+
+    public var debugDescription: String { description }
 }

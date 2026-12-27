@@ -30,7 +30,8 @@ func (p *ChannelPersistence) Load() ([]channel.Channel, error) {
 		SELECT
 			id, parent_id, name, description, position, max_users,
 			temporary, password_hash, audio_profile, allow_screen_share,
-			allow_video, room_name, e2ee_enabled, e2ee_mode, created_at
+			allow_video, room_name, voice_node_id, stream_node_id,
+			e2ee_enabled, e2ee_mode, created_at
 		FROM channels
 		ORDER BY position ASC, id ASC
 	`))
@@ -44,6 +45,8 @@ func (p *ChannelPersistence) Load() ([]channel.Channel, error) {
 		var (
 			ch           channel.Channel
 			parentID     sql.NullString
+			voiceNodeID  sql.NullString
+			streamNodeID sql.NullString
 			passwordHash string
 			audioProfile string
 			e2eeMode     string
@@ -62,6 +65,8 @@ func (p *ChannelPersistence) Load() ([]channel.Channel, error) {
 			&ch.AllowScreenShare,
 			&ch.AllowVideo,
 			&ch.Room,
+			&voiceNodeID,
+			&streamNodeID,
 			&ch.E2EEEnabled,
 			&e2eeMode,
 			&createdAtRaw,
@@ -71,6 +76,12 @@ func (p *ChannelPersistence) Load() ([]channel.Channel, error) {
 		if parentID.Valid {
 			pid := parentID.String
 			ch.ParentID = &pid
+		}
+		if voiceNodeID.Valid {
+			ch.VoiceNodeID = strings.TrimSpace(voiceNodeID.String)
+		}
+		if streamNodeID.Valid {
+			ch.StreamNodeID = strings.TrimSpace(streamNodeID.String)
 		}
 		ch.SetPasswordHash(passwordHash)
 		ch.AudioProfile = channel.AudioProfile(audioProfile)
@@ -106,8 +117,9 @@ func (p *ChannelPersistence) Save(channels []channel.Channel) error {
 		INSERT INTO channels (
 			id, parent_id, name, description, position, max_users,
 			temporary, password_hash, audio_profile, allow_screen_share,
-			allow_video, room_name, e2ee_enabled, e2ee_mode, created_at
-		) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			allow_video, room_name, voice_node_id, stream_node_id,
+			e2ee_enabled, e2ee_mode, created_at
+		) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			parent_id = NULL,
 			name = excluded.name,
@@ -120,6 +132,8 @@ func (p *ChannelPersistence) Save(channels []channel.Channel) error {
 			allow_screen_share = excluded.allow_screen_share,
 			allow_video = excluded.allow_video,
 			room_name = excluded.room_name,
+			voice_node_id = excluded.voice_node_id,
+			stream_node_id = excluded.stream_node_id,
 			e2ee_enabled = excluded.e2ee_enabled,
 			e2ee_mode = excluded.e2ee_mode,
 			created_at = excluded.created_at
@@ -131,6 +145,13 @@ func (p *ChannelPersistence) Save(channels []channel.Channel) error {
 			return errors.New("channel id must not be empty")
 		}
 		keep[id] = struct{}{}
+		var voiceNodeID, streamNodeID sql.NullString
+		if v := strings.TrimSpace(ch.VoiceNodeID); v != "" {
+			voiceNodeID = sql.NullString{String: v, Valid: true}
+		}
+		if v := strings.TrimSpace(ch.StreamNodeID); v != "" {
+			streamNodeID = sql.NullString{String: v, Valid: true}
+		}
 		if _, err := tx.ExecContext(ctx, upsertSQL,
 			id,
 			ch.Name,
@@ -143,6 +164,8 @@ func (p *ChannelPersistence) Save(channels []channel.Channel) error {
 			ch.AllowScreenShare,
 			ch.AllowVideo,
 			ch.Room,
+			voiceNodeID,
+			streamNodeID,
 			ch.E2EEEnabled,
 			string(ch.E2EEMode),
 			formatTime(ch.CreatedAt),

@@ -3,8 +3,6 @@ package com.mumbo.feature.channels
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import com.mumbo.feature.channels.ui.GalleryOrigin
-import com.mumbo.feature.channels.ui.GalleryZoomPolicy
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import com.mumbo.feature.channels.ui.WelcomeSection
 import com.mumbo.feature.channels.ui.resolveInspectorPopupPosition
@@ -104,6 +102,18 @@ class ChatLayoutPolicyTest {
     }
 
     @Test
+    fun historyWindowRevealsAnOldMessageForEditing() {
+        val window = ChatHistoryWindowState()
+        window.reveal(messageIndex = 100, totalMessages = 180)
+        assertEquals("already near enough after one page", 80, window.hiddenCount(180))
+        window.reveal(messageIndex = 5, totalMessages = 180)
+        assertEquals(0, window.hiddenCount(180))
+        window.fold()
+        window.reveal(messageIndex = 170, totalMessages = 180)
+        assertEquals("visible messages keep the window", 130, window.hiddenCount(180))
+    }
+
+    @Test
     fun historyWindowNeverHidesTheNewestMessagesAfterAShrink() {
         val window = ChatHistoryWindowState(pinnedHiddenCount = 70)
         assertEquals(0, window.hiddenCount(10))
@@ -171,41 +181,6 @@ class ChatLayoutPolicyTest {
         ImageSizeMemory.shared.put("session", ImagePixelSize(10, 10))
         SharedBitmapCacheRegistry.clearAll()
         assertNull(ImageSizeMemory.shared.get("session"))
-    }
-
-    // Gallery zoom
-
-    private val stage = Rect(0f, 100f, 1000f, 1700f)
-
-    @Test
-    fun fittedImageStartsExactlyOnItsThumbnail() {
-        val origin = GalleryOrigin(Rect(100f, 300f, 300f, 400f), fillsBounds = false)
-        val start = GalleryZoomPolicy.resolve(origin, stage, 800f, 400f, progress = 0f)!!
-        assertEquals(0.25f, start.scale, 0.0001f)
-        assertEquals(origin.bounds.center, stage.center + start.translation)
-        assertNull(start.clip)
-
-        val end = GalleryZoomPolicy.resolve(origin, stage, 800f, 400f, progress = 1f)!!
-        assertEquals(1f, end.scale, 0f)
-        assertEquals(0f, end.translation.getDistance(), 0f)
-    }
-
-    @Test
-    fun croppedImageCoversAndClipsToItsCard() {
-        val origin = GalleryOrigin(Rect(100f, 300f, 300f, 500f), fillsBounds = true)
-        val start = GalleryZoomPolicy.resolve(origin, stage, 800f, 400f, progress = 0f)!!
-        assertEquals("covers the taller side", 0.5f, start.scale, 0.0001f)
-        assertEquals(Rect(100f, 200f, 300f, 400f), start.clip)
-        assertNull(GalleryZoomPolicy.resolve(origin, stage, 800f, 400f, progress = 1f)!!.clip)
-    }
-
-    @Test
-    fun galleryFadesWithoutAUsableThumbnailOrImageSize() {
-        val origin = GalleryOrigin(Rect(0f, 0f, 100f, 100f), fillsBounds = false)
-        assertNull(GalleryZoomPolicy.resolve(null, stage, 800f, 400f, 0f))
-        assertNull(GalleryZoomPolicy.resolve(origin, null, 800f, 400f, 0f))
-        assertNull(GalleryZoomPolicy.resolve(origin, stage, 0f, 400f, 0f))
-        assertNull(GalleryZoomPolicy.resolve(origin.copy(bounds = Rect.Zero), stage, 800f, 400f, 0f))
     }
 
     // Profile popup and welcome hub

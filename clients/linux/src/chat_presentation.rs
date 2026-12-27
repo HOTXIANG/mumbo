@@ -16,7 +16,9 @@ pub use mumbo_core::{
     tokenize_message_mentions, ActiveMentionQuery, DirectConversation, MentionCandidate,
     MentionToken,
 };
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Outer corner radius (px) for standalone bubbles and non-grouped edges.
 pub const OUTER_CORNER_RADIUS: i32 = 18;
@@ -1581,7 +1583,7 @@ pub fn extract_submitted_mentions(
     (identities, mention_all)
 }
 
-/// Keyboard precedence actions for the composer while `@` autocomplete is active.
+/// Keyboard precedence actions for the composer (IME > `@mention` > quick edit / cancel edit > caret).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerKeyAction {
     PassThrough,
@@ -1590,6 +1592,106 @@ pub enum ComposerKeyAction {
     AcceptCandidate,
     InsertNewline,
     DismissPopover,
+    EditLastMessage,
+    CancelEdit,
+}
+
+/// Scans `messages` newest-to-oldest and returns the latest own, non-system,
+/// non-deleted server-persisted message with non-whitespace text body.
+/// Works identically for channels and 1:1 DMs.
+pub fn resolve_latest_editable_message<'a>(
+    messages: &'a [ChannelMessage],
+    local_identity: Option<&str>,
+) -> Option<&'a ChannelMessage> {
+    let local_id = local_identity.map(str::trim).filter(|s| !s.is_empty())?;
+    messages.iter().rev().find(|m| {
+        m.sender_identity.trim() == local_id
+            && !m.is_system
+            && m.server_id
+                .as_deref()
+                .is_some_and(|sid| !sid.trim().is_empty())
+            && m.deleted_at.is_none()
+            && !m.body.trim().is_empty()
+    })
+}
+
+/// Returns `true` when submitting `draft_text` while editing `target` would be
+/// a trimmed no-op (must exit edit mode without sending a `PATCH` request).
+pub fn is_no_op_edit(target: &ChannelMessage, draft_text: &str) -> bool {
+    target.body.trim() == draft_text.trim()
+}
+
+/// Arbitrates composer key events enforcing strict precedence:
+/// `IME (preedit) > @mention popover > quick edit / cancel edit > caret movement`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_composer_key_with_quick_edit(
+    key_name: &str,
+    has_modifiers: bool,
+    has_shift_or_alt: bool,
+    is_ime_preedit_active: bool,
+    is_mention_popover_open: bool,
+    candidate_count: usize,
+    is_composer_empty: bool,
+    has_pending_attachments: bool,
+    is_replying: bool,
+    is_editing: bool,
+    has_editable_message: bool,
+) -> ComposerKeyAction {
+    if is_ime_preedit_active {
+        return ComposerKeyAction::PassThrough;
+    }
+    if is_mention_popover_open && candidate_count > 0 {
+        return decide_composer_mention_key(key_name, has_shift_or_alt, true, candidate_count);
+    }
+    match key_name {
+        "Up" | "KP_Up"
+            if !has_modifiers
+                && !has_shift_or_alt
+                && is_composer_empty
+                && !has_pending_attachments
+                && !is_replying
+                && !is_editing
+                && has_editable_message =>
+        {
+            ComposerKeyAction::EditLastMessage
+        }
+        "Escape" if !has_modifiers && !has_shift_or_alt && is_editing => {
+            ComposerKeyAction::CancelEdit
+        }
+        _ => ComposerKeyAction::PassThrough,
+    }
+}
+
+/// Localized `(edited)` indicator caption matching Apple `message-actions` spec.
+pub fn edited_caption_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "(edited)",
+        ReaderLocale::ZhHans => "(已编辑)",
+    }
+}
+
+/// Localized Edit Banner title matching Apple `message-actions` spec.
+pub fn edit_banner_title_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Editing message",
+        ReaderLocale::ZhHans => "正在编辑消息",
+    }
+}
+
+/// Localized Edit Banner cancel button accessibility label.
+pub fn edit_banner_cancel_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Cancel edit",
+        ReaderLocale::ZhHans => "取消编辑",
+    }
+}
+
+/// Localized context menu item label for message editing.
+pub fn menu_edit_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Edit",
+        ReaderLocale::ZhHans => "编辑",
+    }
 }
 
 /// Arbitrates composer key events according to `docs/ui-reference/mentions-and-direct-messages/README.md` §4.
@@ -2090,6 +2192,281 @@ pub fn fitted_thumbnail_rect(
     (rx, ry, rw, rh)
 }
 
+/// Live thumbnail bounds returned alongside its fit mode (`Cover` vs `Contain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbnailBoundsEntry {
+    pub rect: (i32, i32, i32, i32),
+    /// `true` for aspect-fill (`ContentFit::Cover`) stack cards & grid tiles;
+    /// `false` for aspect-fit (`ContentFit::Contain`) single-image cards.
+    pub fills_bounds: bool,
+}
+
+/// Result of invoking a live thumbnail bounds resolver for a specific widget owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedBounds {
+    /// Widget is mounted, mapped, and intersects the visible scroll viewport.
+    Rect((i32, i32, i32, i32)),
+    /// Widget is still alive, but hidden/unmapped or scrolled outside the viewport.
+    OffScreen,
+    /// Widget has been dropped or detached from the tree.
+    Detached,
+}
+
+/// Pure resolver closure queried lazily during Quick Look open/close animations.
+pub type BoundsResolverFn = Rc<dyn Fn() -> ResolvedBounds>;
+
+/// Shared reference-counted registry of owner-scoped Quick Look thumbnail resolvers.
+pub type SharedQuickLookBoundsRegistry = Rc<RefCell<QuickLookBoundsRegistry>>;
+
+struct BoundsResolverEntry {
+    owner_id: u64,
+    fills_bounds: bool,
+    resolver: BoundsResolverFn,
+}
+
+/// Snapshot of cloned resolver handles for re-entrancy-safe lookup outside any `RefCell` borrow.
+pub struct BoundsResolverSnapshot {
+    pub primaries: Vec<(bool, BoundsResolverFn)>,
+    pub fallbacks: Vec<(bool, BoundsResolverFn)>,
+    pub cached: Option<ThumbnailBoundsEntry>,
+}
+
+/// Owner-scoped registry mapping attachment IDs to live thumbnail bounds resolvers.
+///
+/// Mirrors Apple's `MumboQuickLookFrameStore` (`#707` / PR `#712`): individual widget
+/// owners register and unregister themselves on teardown so channel switches never
+/// bulk-wipe newly mounted widgets belonging to the target channel.
+#[derive(Default)]
+pub struct QuickLookBoundsRegistry {
+    next_owner_id: u64,
+    primary: HashMap<String, Vec<BoundsResolverEntry>>,
+    fallback: HashMap<String, Vec<BoundsResolverEntry>>,
+    cached_bounds: HashMap<String, ThumbnailBoundsEntry>,
+}
+
+impl QuickLookBoundsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn new_shared() -> SharedQuickLookBoundsRegistry {
+        Rc::new(RefCell::new(Self::new()))
+    }
+
+    pub fn allocate_owner_id(&mut self) -> u64 {
+        self.next_owner_id = self.next_owner_id.wrapping_add(1).max(1);
+        self.next_owner_id
+    }
+
+    pub fn set_primary_resolver(
+        &mut self,
+        attachment_id: impl Into<String>,
+        owner_id: u64,
+        fills_bounds: bool,
+        resolver: BoundsResolverFn,
+    ) {
+        let key = attachment_id.into();
+        let entries = self.primary.entry(key).or_default();
+        entries.retain(|e| e.owner_id != owner_id);
+        entries.push(BoundsResolverEntry {
+            owner_id,
+            fills_bounds,
+            resolver,
+        });
+    }
+
+    pub fn set_fallback_resolver(
+        &mut self,
+        attachment_id: impl Into<String>,
+        owner_id: u64,
+        fills_bounds: bool,
+        resolver: BoundsResolverFn,
+    ) {
+        let key = attachment_id.into();
+        let entries = self.fallback.entry(key).or_default();
+        entries.retain(|e| e.owner_id != owner_id);
+        entries.push(BoundsResolverEntry {
+            owner_id,
+            fills_bounds,
+            resolver,
+        });
+    }
+
+    pub fn set_cached_bounds(
+        &mut self,
+        attachment_id: impl Into<String>,
+        rect: (i32, i32, i32, i32),
+        fills_bounds: bool,
+    ) {
+        let key = attachment_id.into();
+        if rect.2 > 0 && rect.3 > 0 {
+            self.cached_bounds
+                .insert(key, ThumbnailBoundsEntry { rect, fills_bounds });
+        } else {
+            self.cached_bounds.remove(&key);
+        }
+    }
+
+    /// Removes all primary and fallback resolvers owned by `owner_id`.
+    /// Cached bounds for an attachment are dropped only when the last primary owner
+    /// for that attachment is removed and `owner_id` was registered on it.
+    pub fn unregister_owner(&mut self, owner_id: u64) {
+        let mut empty_primary_keys = Vec::new();
+        for (key, entries) in &mut self.primary {
+            let before = entries.len();
+            entries.retain(|e| e.owner_id != owner_id);
+            if entries.is_empty() {
+                empty_primary_keys.push((key.clone(), entries.len() < before));
+            }
+        }
+        for (key, had_owner) in empty_primary_keys {
+            self.primary.remove(&key);
+            if had_owner {
+                self.cached_bounds.remove(&key);
+            }
+        }
+
+        self.fallback.retain(|_, entries| {
+            entries.retain(|e| e.owner_id != owner_id);
+            !entries.is_empty()
+        });
+    }
+
+    /// Clones resolver handles for `attachment_id` so callers can drop any `RefCell`
+    /// borrow before invoking closures that query GTK layout state.
+    pub fn snapshot_resolvers(&self, attachment_id: &str) -> BoundsResolverSnapshot {
+        let primaries = self
+            .primary
+            .get(attachment_id)
+            .map(|list| {
+                list.iter()
+                    .rev()
+                    .map(|e| (e.fills_bounds, Rc::clone(&e.resolver)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallbacks = self
+            .fallback
+            .get(attachment_id)
+            .map(|list| {
+                list.iter()
+                    .rev()
+                    .map(|e| (e.fills_bounds, Rc::clone(&e.resolver)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cached = self.cached_bounds.get(attachment_id).copied();
+        BoundsResolverSnapshot {
+            primaries,
+            fallbacks,
+            cached,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn owner_count_for(&self, attachment_id: &str) -> (usize, usize) {
+        (
+            self.primary.get(attachment_id).map_or(0, Vec::len),
+            self.fallback.get(attachment_id).map_or(0, Vec::len),
+        )
+    }
+}
+
+/// Resolves live thumbnail bounds without holding the registry's `RefCell` borrow
+/// across resolver invocations (re-entrancy safe for GTK signals).
+pub fn resolve_quick_look_bounds(
+    registry: &SharedQuickLookBoundsRegistry,
+    attachment_id: &str,
+) -> Option<ThumbnailBoundsEntry> {
+    let BoundsResolverSnapshot {
+        primaries,
+        fallbacks,
+        cached,
+    } = registry.borrow().snapshot_resolvers(attachment_id);
+    let mut saw_alive_primary = false;
+
+    for (fills_bounds, resolver) in primaries {
+        match resolver() {
+            ResolvedBounds::Detached => continue,
+            ResolvedBounds::OffScreen => {
+                saw_alive_primary = true;
+            }
+            ResolvedBounds::Rect(rect) if rect.2 > 0 && rect.3 > 0 => {
+                return Some(ThumbnailBoundsEntry { rect, fills_bounds });
+            }
+            ResolvedBounds::Rect(_) => {
+                saw_alive_primary = true;
+            }
+        }
+    }
+
+    for (fills_bounds, resolver) in fallbacks {
+        if let ResolvedBounds::Rect(rect) = resolver() {
+            if rect.2 > 0 && rect.3 > 0 {
+                return Some(ThumbnailBoundsEntry { rect, fills_bounds });
+            }
+        }
+    }
+
+    if saw_alive_primary {
+        return None;
+    }
+
+    cached.filter(|entry| entry.rect.2 > 0 && entry.rect.3 > 0)
+}
+
+/// Clips `rect` `(x, y, w, h)` to the visible `viewport` rectangle.
+/// Returns `None` if the intersection is empty or either rect has non-positive size.
+pub fn clip_rect_to_viewport(
+    rect: (i32, i32, i32, i32),
+    viewport: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (rx, ry, rw, rh) = rect;
+    let (vx, vy, vw, vh) = viewport;
+    if rw <= 0 || rh <= 0 || vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let left = rx.max(vx);
+    let top = ry.max(vy);
+    let right = rx.saturating_add(rw).min(vx.saturating_add(vw));
+    let bottom = ry.saturating_add(rh).min(vy.saturating_add(vh));
+    let w = right - left;
+    let h = bottom - top;
+    if w <= 0 || h <= 0 {
+        None
+    } else {
+        Some((left, top, w, h))
+    }
+}
+
+/// Computes the exact Quick Look transition source rect for a resolved thumbnail.
+/// Aspect-fill stack cards / grid tiles (`fills_bounds = true`) zoom to/from their
+/// full bounds; aspect-fit single images (`fills_bounds = false`) use the fitted rect.
+pub fn transition_source_rect(
+    entry: ThumbnailBoundsEntry,
+    img_w: Option<u32>,
+    img_h: Option<u32>,
+) -> (i32, i32, i32, i32) {
+    if entry.fills_bounds {
+        return entry.rect;
+    }
+    let (rx, ry, rw, rh) = fitted_thumbnail_rect(entry.rect, img_w, img_h);
+    (
+        rx.round() as i32,
+        ry.round() as i32,
+        rw.round().max(1.0) as i32,
+        rh.round().max(1.0) as i32,
+    )
+}
+
+/// Rounds a floating-point slider value to `0.01` increments before magnetic snapping.
+pub fn round_to_centi(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 1.0;
+    }
+    (raw * 100.0).round() / 100.0
+}
+
 /// Smooth wheel/trackpad scroll accumulator with debounce for Photo Stack flipping.
 pub const PHOTO_STACK_WHEEL_THRESHOLD: f64 = 0.8;
 pub const PHOTO_STACK_WHEEL_COOLDOWN_MS: u64 = 180;
@@ -2349,6 +2726,8 @@ pub struct TimelineRowStructuralKey {
     pub timestamp_label: String,
     pub show_header: bool,
     pub show_time_separator: bool,
+    pub edited_at: Option<String>,
+    pub deleted_at: Option<String>,
 }
 
 /// Leaf-patchable state of a rendered timeline message row.
@@ -2688,6 +3067,8 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         }
     }
 
@@ -2709,6 +3090,8 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         }
     }
 
@@ -3230,10 +3613,67 @@ mod tests {
         // WCAG AA verification for mention/DM benchmark colors.
         use crate::read_receipts::wcag_contrast_ratio_hex;
         assert!(wcag_contrast_ratio_hex("#FFFFFF", "#B45309").unwrap() >= 4.5);
-        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#1D4ED8").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#D70015").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#92400E", "#FEF3C7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#1D4ED8", "#DDEAF7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#93C5FD", "#1F354D").unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn dm_unread_badge_css_uses_accessible_apple_red_and_single_digit_circle() {
+        let views_src = include_str!("views.rs");
+        let start = views_src
+            .find(".mumbo-dm-unread-badge {")
+            .expect(".mumbo-dm-unread-badge CSS rule must exist in views.rs");
+        let rest = &views_src[start..];
+        let end = rest
+            .find('}')
+            .expect(".mumbo-dm-unread-badge CSS rule must be closed");
+        let rule = &rest[..=end];
+        assert!(
+            rule.contains("background-color: #d70015;"),
+            "expected accessible Apple red #d70015 in DM unread badge rule, got:\n{rule}"
+        );
+        assert!(
+            !rule.to_ascii_lowercase().contains("#1d4ed8"),
+            "DM unread badge rule must not contain #1d4ed8, got:\n{rule}"
+        );
+        assert!(rule.contains("color: #ffffff;"));
+        assert!(rule.contains("border-radius: 999px;"));
+        assert!(rule.contains("min-width: 18px;"));
+        assert!(rule.contains("min-height: 18px;"));
+        assert!(rule.contains("padding: 0 5px;"));
+        assert!(rule.contains("font-size: 10px;"));
+        assert!(rule.contains("font-weight: 700;"));
+        assert!(rule.contains("font-variant-numeric: tabular-nums;"));
+
+        let single_start = views_src
+            .find(".mumbo-dm-unread-badge-single {")
+            .expect(".mumbo-dm-unread-badge-single CSS rule must exist in views.rs");
+        let single_rest = &views_src[single_start..];
+        let single_end = single_rest
+            .find('}')
+            .expect(".mumbo-dm-unread-badge-single CSS rule must be closed");
+        let single_rule = &single_rest[..=single_end];
+        assert!(
+            single_rule.contains("padding: 0;"),
+            "expected padding: 0; in single-digit modifier rule, got:\n{single_rule}"
+        );
+        assert!(
+            single_start > start,
+            ".mumbo-dm-unread-badge-single must follow .mumbo-dm-unread-badge for CSS cascade"
+        );
+        assert!(
+            views_src
+                .matches("add_css_class(\"mumbo-dm-unread-badge-single\")")
+                .count()
+                >= 2,
+            "expected both dm_header_unread_badge and DM row badges to toggle single-digit modifier"
+        );
+        assert!(
+            views_src.contains("remove_css_class(\"mumbo-dm-unread-badge-single\")"),
+            "expected reused dm_header_unread_badge to remove single-digit modifier for >= 10"
+        );
     }
 
     #[test]
@@ -3587,6 +4027,8 @@ mod tests {
                 timestamp_label: "10:00".to_string(),
                 show_header: false,
                 show_time_separator: false,
+                edited_at: None,
+                deleted_at: None,
             },
             position: pos,
             shows_tail: pos.shows_tail(),
@@ -3768,5 +4210,311 @@ mod tests {
         assert!(msg_flags.needs_messages_patch());
         assert!(!msg_flags.needs_channel_tree_rebuild());
         assert!(!msg_flags.is_leaf_voice_only());
+    }
+
+    #[test]
+    fn quick_look_bounds_registry_owner_scoped_unregister_survives_channel_switch() {
+        let reg = QuickLookBoundsRegistry::new_shared();
+        let old_owner = reg.borrow_mut().allocate_owner_id();
+        let new_owner = reg.borrow_mut().allocate_owner_id();
+
+        reg.borrow_mut().set_primary_resolver(
+            "att-1",
+            old_owner,
+            false,
+            Rc::new(|| ResolvedBounds::Rect((10, 20, 100, 80))),
+        );
+        reg.borrow_mut()
+            .set_cached_bounds("att-1", (1, 2, 30, 40), false);
+
+        // New channel widget mounts before old channel widget is destroyed.
+        reg.borrow_mut().set_primary_resolver(
+            "att-1",
+            new_owner,
+            true,
+            Rc::new(|| ResolvedBounds::Rect((200, 120, 160, 160))),
+        );
+        assert_eq!(reg.borrow().owner_count_for("att-1"), (2, 0));
+
+        // Most recently registered owner wins.
+        assert_eq!(
+            resolve_quick_look_bounds(&reg, "att-1"),
+            Some(ThumbnailBoundsEntry {
+                rect: (200, 120, 160, 160),
+                fills_bounds: true,
+            })
+        );
+
+        // Old owner tears down; new owner MUST remain intact.
+        reg.borrow_mut().unregister_owner(old_owner);
+        assert_eq!(reg.borrow().owner_count_for("att-1"), (1, 0));
+        assert_eq!(
+            resolve_quick_look_bounds(&reg, "att-1"),
+            Some(ThumbnailBoundsEntry {
+                rect: (200, 120, 160, 160),
+                fills_bounds: true,
+            })
+        );
+
+        // Removing the last primary owner clears the attachment's cached bounds too.
+        reg.borrow_mut().unregister_owner(new_owner);
+        assert_eq!(reg.borrow().owner_count_for("att-1"), (0, 0));
+        assert_eq!(resolve_quick_look_bounds(&reg, "att-1"), None);
+    }
+
+    #[test]
+    fn quick_look_bounds_registry_distinguishes_offscreen_and_detached_with_fallback() {
+        let reg = QuickLookBoundsRegistry::new_shared();
+        let owner_primary = reg.borrow_mut().allocate_owner_id();
+        let owner_stack = reg.borrow_mut().allocate_owner_id();
+
+        reg.borrow_mut()
+            .set_cached_bounds("att-2", (5, 5, 50, 50), false);
+        reg.borrow_mut().set_primary_resolver(
+            "att-2",
+            owner_primary,
+            false,
+            Rc::new(|| ResolvedBounds::OffScreen),
+        );
+        // Live off-screen primary must suppress stale cached bounds.
+        assert_eq!(resolve_quick_look_bounds(&reg, "att-2"), None);
+
+        // Stack fallback still resolves if active.
+        reg.borrow_mut().set_fallback_resolver(
+            "att-2",
+            owner_stack,
+            true,
+            Rc::new(|| ResolvedBounds::Rect((40, 60, 180, 180))),
+        );
+        assert_eq!(
+            resolve_quick_look_bounds(&reg, "att-2"),
+            Some(ThumbnailBoundsEntry {
+                rect: (40, 60, 180, 180),
+                fills_bounds: true,
+            })
+        );
+
+        // Detached primary falls back to cached bounds once no fallback is active.
+        reg.borrow_mut().unregister_owner(owner_stack);
+        reg.borrow_mut().set_primary_resolver(
+            "att-2",
+            owner_primary,
+            false,
+            Rc::new(|| ResolvedBounds::Detached),
+        );
+        assert_eq!(
+            resolve_quick_look_bounds(&reg, "att-2"),
+            Some(ThumbnailBoundsEntry {
+                rect: (5, 5, 50, 50),
+                fills_bounds: false,
+            })
+        );
+    }
+
+    #[test]
+    fn clip_rect_and_transition_source_rect_handle_cover_vs_contain() {
+        // Partial clip against scrolled viewport top edge.
+        assert_eq!(
+            clip_rect_to_viewport((50, 40, 120, 100), (0, 80, 400, 300)),
+            Some((50, 80, 120, 60))
+        );
+        // Completely scrolled off-screen.
+        assert_eq!(
+            clip_rect_to_viewport((50, 0, 120, 60), (0, 80, 400, 300)),
+            None
+        );
+        // Non-positive dimensions.
+        assert_eq!(
+            clip_rect_to_viewport((10, 10, 0, 50), (0, 0, 400, 300)),
+            None
+        );
+
+        // Aspect-fill (`Cover`) keeps exact card/tile bounds.
+        assert_eq!(
+            transition_source_rect(
+                ThumbnailBoundsEntry {
+                    rect: (100, 50, 200, 200),
+                    fills_bounds: true,
+                },
+                Some(400),
+                Some(200),
+            ),
+            (100, 50, 200, 200)
+        );
+        // Aspect-fit (`Contain`) shrinks to fitted content rect centered in container.
+        assert_eq!(
+            transition_source_rect(
+                ThumbnailBoundsEntry {
+                    rect: (100, 50, 200, 200),
+                    fills_bounds: false,
+                },
+                Some(400),
+                Some(200),
+            ),
+            (100, 100, 200, 100)
+        );
+    }
+
+    #[test]
+    fn round_to_centi_rounds_before_snap_volume() {
+        assert!((round_to_centi(1.234) - 1.23).abs() < 1e-9);
+        assert!((round_to_centi(1.236) - 1.24).abs() < 1e-9);
+        assert!((round_to_centi(f64::NAN) - 1.0).abs() < 1e-9);
+        // Rounds to 1.02 before magnetic snap around 100% (±0.025).
+        let snapped = crate::state::snap_user_volume(round_to_centi(1.024));
+        assert!((snapped - 1.0).abs() < 1e-9);
+        let unsnapped = crate::state::snap_user_volume(round_to_centi(1.026));
+        assert!((unsnapped - 1.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolve_latest_editable_message_filters_channels_and_dms() {
+        let mut own_img_only = msg(1, "alice", "   ", "10:00", true);
+        own_img_only.server_id = Some("srv-1".to_string());
+        own_img_only.attachment_ids = vec!["att-1".to_string()];
+
+        let mut own_unsent = msg(2, "alice", "pending echo", "10:01", true);
+        own_unsent.server_id = None;
+
+        let mut own_valid = msg(3, "alice", "editable text", "10:02", true);
+        own_valid.server_id = Some("srv-3".to_string());
+
+        let mut own_deleted = msg(4, "alice", "gone", "10:03", true);
+        own_deleted.server_id = Some("srv-4".to_string());
+        own_deleted.deleted_at = Some("2026-12-27T10:03:30Z".to_string());
+
+        let mut other_msg = msg(5, "bob", "hi", "10:04", false);
+        other_msg.server_id = Some("srv-5".to_string());
+
+        let sys = sys_msg(6, "Alice joined");
+        let timeline = vec![
+            own_img_only,
+            own_unsent,
+            own_valid.clone(),
+            own_deleted,
+            other_msg,
+            sys,
+        ];
+        let found = resolve_latest_editable_message(&timeline, Some("alice"));
+        assert_eq!(found.map(|m| m.id), Some(3));
+        assert_eq!(resolve_latest_editable_message(&timeline, None), None);
+        assert_eq!(resolve_latest_editable_message(&timeline, Some("  ")), None);
+
+        let mut dm_own = own_valid;
+        dm_own.id = 7;
+        dm_own.is_direct = true;
+        dm_own.direct_peer = Some("bob".to_string());
+        dm_own.channel_id = String::new();
+        dm_own.server_id = Some("dm-7".to_string());
+        assert_eq!(
+            resolve_latest_editable_message(&[dm_own], Some("alice")).map(|m| m.id),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn is_no_op_edit_compares_trimmed_body() {
+        let mut target = msg(1, "alice", "hello world", "10:00", true);
+        target.server_id = Some("srv-1".to_string());
+        assert!(is_no_op_edit(&target, "hello world"));
+        assert!(is_no_op_edit(&target, "  hello world \n"));
+        assert!(!is_no_op_edit(&target, "hello mumbo"));
+    }
+
+    #[test]
+    fn decide_composer_key_with_quick_edit_precedence_matrix() {
+        // 1. IME preedit always wins over mention popover, quick edit, and Escape cancel.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, true, true, 3, true, false, false, true, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, true, false, 0, true, false, false, true, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        // 2. @mention popover beats quick edit and Escape cancel.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, false, true, 2, true, false, false, false, true
+            ),
+            ComposerKeyAction::MoveSelectionUp
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, true, 2, true, false, false, true, true
+            ),
+            ComposerKeyAction::DismissPopover
+        );
+        // 3. Up-Arrow triggers quick edit only when all guards hold.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::EditLastMessage
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "KP_Up", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::EditLastMessage
+        );
+        // Down arrow never triggers quick edit.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Down", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        // Modifiers, non-empty draft, attachments, replying, already editing, or no message -> PassThrough.
+        for (mods, shift_alt, empty, att, reply, edit, has_msg) in [
+            (true, false, true, false, false, false, true),
+            (false, true, true, false, false, false, true),
+            (false, false, false, false, false, false, true),
+            (false, false, true, true, false, false, true),
+            (false, false, true, false, true, false, true),
+            (false, false, true, false, false, true, true),
+            (false, false, true, false, false, false, false),
+        ] {
+            assert_eq!(
+                decide_composer_key_with_quick_edit(
+                    "Up", mods, shift_alt, false, false, 0, empty, att, reply, edit, has_msg
+                ),
+                ComposerKeyAction::PassThrough
+            );
+        }
+        // 4. Escape cancels active edit (without modifiers) and passes through when not editing.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, false, 0, false, false, false, true, true
+            ),
+            ComposerKeyAction::CancelEdit
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn timeline_structural_key_invalidates_on_edited_at_and_deleted_at() {
+        let base = render_key(1, "same body", BubblePosition::Single, "");
+        let mut edited = base.clone();
+        edited.structural.edited_at = Some("2026-12-27T10:05:00Z".to_string());
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&base), &[edited]),
+            TimelineDiffOp::Reset
+        );
+        let mut deleted = base.clone();
+        deleted.structural.deleted_at = Some("2026-12-27T10:06:00Z".to_string());
+        assert_eq!(
+            plan_timeline_diff(&[base], &[deleted]),
+            TimelineDiffOp::Reset
+        );
     }
 }

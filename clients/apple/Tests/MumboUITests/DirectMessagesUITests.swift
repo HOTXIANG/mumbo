@@ -3,6 +3,12 @@ import MumboCore
 import SwiftUI
 import XCTest
 
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 final class DirectMessagesUITests: XCTestCase {
     func testCandidateListFiltersQueryExcludesSelfAndFlagsIgnored() {
         let presence: [PresenceParticipant] = [
@@ -166,5 +172,99 @@ final class DirectMessagesUITests: XCTestCase {
             onSendMessage: { _ in true }
         )
         XCTAssertNotNil(view.body)
+    }
+
+    func testUnreadBadgeColorContrastPaddingCapAndBackButtonUnchanged() {
+        let fill = Self.sRGBComponents(of: MumboDirectMessageUIStyle.unreadBadgeFill)
+        let foreground = Self.sRGBComponents(of: MumboDirectMessageUIStyle.unreadBadgeForeground)
+
+        XCTAssertEqual(fill.r, 215.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(fill.g, 0.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(fill.b, 21.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(foreground.r, 1.0, accuracy: 0.001)
+        XCTAssertEqual(foreground.g, 1.0, accuracy: 0.001)
+        XCTAssertEqual(foreground.b, 1.0, accuracy: 0.001)
+
+        let contrast = Self.wcagContrastRatio(foreground, fill)
+        XCTAssertGreaterThanOrEqual(contrast, 4.5)
+        XCTAssertEqual(contrast, 5.38, accuracy: 0.02)
+
+        for singleDigit in 1...9 {
+            XCTAssertEqual(MumboDirectMessageUIStyle.badgeHorizontalPadding(for: singleDigit), 0)
+            XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: singleDigit), "\(singleDigit)")
+        }
+        XCTAssertEqual(MumboDirectMessageUIStyle.badgeHorizontalPadding(for: 10), 5)
+        XCTAssertEqual(MumboDirectMessageUIStyle.badgeHorizontalPadding(for: 99), 5)
+        XCTAssertEqual(MumboDirectMessageUIStyle.badgeHorizontalPadding(for: 100), 5)
+        XCTAssertEqual(MumboDirectMessageUIStyle.badgeHorizontalPadding(for: 101), 5)
+        XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: 10), "10")
+        XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: 99), "99")
+        XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: 100), "99+")
+        XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: 101), "99+")
+
+        // Ensure "Back to #<Channel>" interactive colors remain Blue-700 (Light) / Blue-300 (Dark).
+        let backLight = Self.sRGBComponents(of: MumboDirectMessageUIStyle.backButtonForeground(for: .light))
+        let backDark = Self.sRGBComponents(of: MumboDirectMessageUIStyle.backButtonForeground(for: .dark))
+        XCTAssertEqual(backLight.r, 29.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(backLight.g, 78.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(backLight.b, 216.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(backDark.r, 147.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(backDark.g, 197.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(backDark.b, 253.0 / 255.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testUnreadBadgeViewRendersPositiveCountsAndHidesNonPositive() {
+        for hiddenCount in [-1, 0] {
+            let renderer = ImageRenderer(content: MumboDirectMessageBadgeView(count: hiddenCount))
+            XCTAssertNil(renderer.cgImage, "Badge with count \(hiddenCount) should render nothing")
+        }
+
+        for visibleCount in [1, 9, 10, 99, 100] {
+            let renderer = ImageRenderer(content: MumboDirectMessageBadgeView(count: visibleCount))
+            renderer.scale = 1
+            let image = renderer.cgImage
+            XCTAssertNotNil(image, "Badge with count \(visibleCount) should render visibly")
+            if let image {
+                if visibleCount < 10 {
+                    XCTAssertEqual(image.width, 18)
+                    XCTAssertEqual(image.height, 18)
+                } else {
+                    XCTAssertGreaterThan(image.width, 18)
+                    XCTAssertEqual(image.height, 18)
+                }
+            }
+        }
+    }
+
+    private static func sRGBComponents(of color: Color) -> (r: Double, g: Double, b: Double) {
+        #if os(macOS)
+        let nsColor = NSColor(color).usingColorSpace(.sRGB)!
+        return (Double(nsColor.redComponent), Double(nsColor.greenComponent), Double(nsColor.blueComponent))
+        #else
+        let uiColor = UIColor(color)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (Double(r), Double(g), Double(b))
+        #endif
+    }
+
+    private static func relativeLuminance(_ c: (r: Double, g: Double, b: Double)) -> Double {
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    private static func wcagContrastRatio(
+        _ lhs: (r: Double, g: Double, b: Double),
+        _ rhs: (r: Double, g: Double, b: Double)
+    ) -> Double {
+        let l1 = relativeLuminance(lhs)
+        let l2 = relativeLuminance(rhs)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 }

@@ -3,13 +3,14 @@
 //! Shared across Rust desktop clients (Linux GTK4/libadwaita natively, Windows WinUI 3
 //! over C-ABI FFI) and the `mumbo-client-mcp` standalone debugging binary.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{build_channel_tree, Channel};
+use crate::{build_channel_tree, Channel, ChannelNode, ReactionSummary};
 
 /// Supported Model Context Protocol specification version.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -19,13 +20,24 @@ pub const JSONRPC_VERSION: &str = "2.0";
 const MAX_EVENT_LOG_CAPACITY: usize = 256;
 const MAX_DIAGNOSTICS_LOG_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 256;
+const MAX_DM_LIST_LIMIT: usize = 200;
 const DEFAULT_EVENT_LIMIT: usize = 50;
+const DEFAULT_VOICE_AI_DUCK_FACTOR: f64 = 0.35;
+const DEFAULT_LOOPBACK_GAIN: f64 = 1.0;
 const AUDIO_HEALTH_BUCKET_COUNT: usize = 32;
 const DEFAULT_WATCHDOG_STALL_THRESHOLD_MS: u64 = 5_000;
 const REDACTED_VALUE: &str = "<redacted>";
 const REDACTED_IP: &str = "<redacted-ip>";
 const MUMBO_RPC_PREFIX: &str = "mumbo.rpc.";
 const RESERVED_LK_RPC_PREFIX: &str = "lk.rpc";
+
+const VOICE_AI_TIERS: &[&str] = &["off", "standard", "enhanced", "ultra"];
+const VOICE_AI_BVC_LEVELS: &[&str] = &["off", "low", "medium", "high"];
+const VOICE_AI_AEC_MODES: &[&str] = &["software_aec3", "system", "off"];
+const LOOPBACK_MODES: &[&str] = &["off", "local", "server"];
+const STAGE_LAYOUT_MODES: &[&str] = &["hidden", "grid", "spotlight"];
+const LIVE_STAGE_SOURCES: &[&str] = &["screen_share", "whip"];
+const LIVE_STAGE_STATUSES: &[&str] = &["live", "pending", "ended"];
 
 // JSON-RPC 2.0 error codes.
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -391,6 +403,10 @@ fn is_sensitive_diagnostics_key(key: &str) -> bool {
             | "remote_ip"
             | "candidate_ip"
             | "turn_credential"
+            | "stream_key"
+            | "whip_stream_key"
+            | "ingest_url"
+            | "whip_ingest_url"
     )
 }
 
@@ -422,6 +438,14 @@ fn redact_bearer_and_kv(input: &str) -> String {
         "refresh-token",
         "turn_credential",
         "turn-credential",
+        "whip_stream_key",
+        "whip-stream-key",
+        "whip_ingest_url",
+        "whip-ingest-url",
+        "stream_key",
+        "stream-key",
+        "ingest_url",
+        "ingest-url",
         "audio_samples",
         "audio-samples",
         "raw_audio",
@@ -790,6 +814,7 @@ fn infer_log_category(event_type: &str) -> DiagnosticsLogCategory {
     if event_type.starts_with("audio_")
         || event_type == "transmit_mode_changed"
         || event_type.starts_with("loopback_")
+        || event_type.starts_with("voice_ai_")
         || event_type == "participant_audio_updated"
     {
         DiagnosticsLogCategory::Audio
@@ -803,6 +828,42 @@ fn infer_log_category(event_type: &str) -> DiagnosticsLogCategory {
     } else {
         DiagnosticsLogCategory::Session
     }
+}
+
+fn default_channel_scope() -> String {
+    "channel".to_string()
+}
+
+fn default_direct_scope() -> String {
+    "direct".to_string()
+}
+
+fn default_loopback_mode() -> String {
+    "off".to_string()
+}
+
+fn default_stage_layout_mode() -> String {
+    "hidden".to_string()
+}
+
+fn default_voice_ai_tier() -> String {
+    "off".to_string()
+}
+
+fn default_bvc_level() -> String {
+    "off".to_string()
+}
+
+fn default_aec_mode() -> String {
+    "software_aec3".to_string()
+}
+
+fn default_duck_factor() -> f64 {
+    DEFAULT_VOICE_AI_DUCK_FACTOR
+}
+
+fn default_loopback_gain() -> f64 {
+    DEFAULT_LOOPBACK_GAIN
 }
 
 /// Snapshot of client session state exposed through `client_get_state` and `mumbo-client://state`.
@@ -822,17 +883,170 @@ pub struct ClientDebugState {
     pub chat_count: usize,
     pub bookmark_count: usize,
     pub event_count: usize,
+    #[serde(default)]
+    pub dm_count: usize,
+    #[serde(default)]
+    pub total_unread_count: usize,
+    #[serde(default)]
+    pub total_unread_mention_count: usize,
+    #[serde(default = "default_loopback_mode")]
+    pub loopback_mode: String,
+    #[serde(default = "default_stage_layout_mode")]
+    pub stage_layout_mode: String,
+    #[serde(default = "default_voice_ai_tier")]
+    pub voice_ai_tier: String,
 }
 
 /// Cached chat message exposed through `client_send_chat`, `client_list_chat`, and `mumbo-client://chat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientChatMessage {
     pub id: u64,
+    #[serde(default = "default_channel_scope")]
+    pub scope: String,
     pub channel_id: String,
     pub sender: String,
     pub text: String,
     pub transport_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<u64>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<u64>,
     pub timestamp_ms: u64,
+}
+
+/// Cached 1:1 direct message exposed through `client_send_dm`, `client_list_dms`, and
+/// `mumbo-client://direct-messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDirectMessage {
+    pub id: String,
+    #[serde(default = "default_direct_scope")]
+    pub scope: String,
+    pub peer_identity: String,
+    pub sender: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<u64>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<u64>,
+    pub timestamp_ms: u64,
+}
+
+/// Local social preference entry exposed through `client_set_social_relation` and
+/// `mumbo-client://social`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialRelation {
+    pub identity: String,
+    #[serde(default)]
+    pub is_friend: bool,
+    #[serde(default)]
+    pub is_ignored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Voice AI configuration snapshot exposed through `client_get_voice_ai`,
+/// `client_set_voice_ai`, and `mumbo-client://voice-ai`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceAiSettings {
+    #[serde(default = "default_voice_ai_tier")]
+    pub tier: String,
+    #[serde(default = "default_bvc_level")]
+    pub bvc_level: String,
+    #[serde(default = "default_aec_mode")]
+    pub aec_mode: String,
+    #[serde(default)]
+    pub rnnoise_enabled: bool,
+    #[serde(default)]
+    pub priority_ducking_enabled: bool,
+    #[serde(default = "default_duck_factor")]
+    pub duck_factor: f64,
+    #[serde(default)]
+    pub tts_enabled: bool,
+    #[serde(default)]
+    pub runtime_active: bool,
+    pub fallback_reason: Option<String>,
+}
+
+impl Default for VoiceAiSettings {
+    fn default() -> Self {
+        Self {
+            tier: default_voice_ai_tier(),
+            bvc_level: default_bvc_level(),
+            aec_mode: default_aec_mode(),
+            rnnoise_enabled: false,
+            priority_ducking_enabled: false,
+            duck_factor: DEFAULT_VOICE_AI_DUCK_FACTOR,
+            tts_enabled: false,
+            runtime_active: false,
+            fallback_reason: None,
+        }
+    }
+}
+
+/// Loopback diagnostic status exposed through `client_set_loopback` and
+/// `mumbo-client://voice-ai`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopbackStatus {
+    #[serde(default = "default_loopback_mode")]
+    pub mode: String,
+    #[serde(default = "default_loopback_gain")]
+    pub gain: f64,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub output_muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+}
+
+impl Default for LoopbackStatus {
+    fn default() -> Self {
+        Self {
+            mode: default_loopback_mode(),
+            gain: DEFAULT_LOOPBACK_GAIN,
+            is_active: false,
+            output_muted: false,
+            latency_ms: None,
+        }
+    }
+}
+
+/// Sanitized Live Stage stream entry (strictly excludes WHIP stream keys and ingest URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStageStream {
+    pub id: String,
+    pub participant_identity: String,
+    pub source: String,
+    pub title: String,
+    pub status: String,
+}
+
+/// Live Stage snapshot exposed through `client_set_live_stage` and
+/// `mumbo-client://live-stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStageSnapshot {
+    pub layout_mode: String,
+    pub focused_stream_id: Option<String>,
+    pub streams: Vec<LiveStageStream>,
+    pub stream_count: usize,
 }
 
 /// Per-participant local audio override (local mute & volume 0.0..=2.0).
@@ -895,6 +1109,32 @@ pub trait ClientActionHandler: Send {
     fn on_participant_audio(&mut self, _participant_id: &str, _muted: bool, _volume: f64) {}
     fn on_select_audio_device(&mut self, _kind: &str, _device_id: &str) {}
     fn on_rpc(&mut self, _rpc: &SimulatedRpcEvent) {}
+    fn on_send_dm(&mut self, _msg: &ClientDirectMessage) {}
+    fn on_edit_message(&mut self, _scope: &str, _target_id: &str, _message_id: &str, _text: &str) {}
+    fn on_delete_message(&mut self, _scope: &str, _target_id: &str, _message_id: &str) {}
+    fn on_toggle_reaction(
+        &mut self,
+        _scope: &str,
+        _target_id: &str,
+        _message_id: &str,
+        _emoji: &str,
+        _action: &str,
+        _actor: &str,
+    ) {
+    }
+    fn on_typing(&mut self, _scope: &str, _target_id: &str, _identity: &str, _is_typing: bool) {}
+    fn on_mark_read(&mut self, _scope: &str, _target_id: &str, _last_read_message_id: &str) {}
+    fn on_social_relation(&mut self, _relation: &SocialRelation) {}
+    fn on_channel_preference(
+        &mut self,
+        _pinned_channel_ids: &[String],
+        _hidden_channel_ids: &[String],
+        _show_hidden_channels: bool,
+    ) {
+    }
+    fn on_voice_ai(&mut self, _voice_ai: &VoiceAiSettings) {}
+    fn on_loopback(&mut self, _loopback: &LoopbackStatus) {}
+    fn on_live_stage(&mut self, _stage: &LiveStageSnapshot) {}
 }
 
 /// Default no-op [`ClientActionHandler`] for headless CLI and offline tests.
@@ -917,7 +1157,31 @@ pub struct ClientMcpServer {
     channels: Vec<Channel>,
     participants: Vec<Participant>,
     chat_messages: Vec<ClientChatMessage>,
-    participant_audio: std::collections::BTreeMap<String, ParticipantAudioOverride>,
+    channel_reactions: BTreeMap<u64, BTreeMap<String, BTreeSet<String>>>,
+    channel_mentioned_me: BTreeMap<u64, bool>,
+    channel_unread_counts: BTreeMap<String, usize>,
+    channel_unread_mention_counts: BTreeMap<String, usize>,
+    channel_read_cursors: BTreeMap<String, String>,
+    channel_typers: BTreeMap<String, BTreeSet<String>>,
+    dm_messages_by_peer: BTreeMap<String, Vec<ClientDirectMessage>>,
+    dm_reactions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    dm_unread_counts: BTreeMap<String, usize>,
+    dm_read_cursors: BTreeMap<String, String>,
+    dm_typers: BTreeMap<String, BTreeSet<String>>,
+    pending_notification_destination: Option<String>,
+    social_relations: BTreeMap<String, SocialRelation>,
+    ignored_identities: BTreeSet<String>,
+    pinned_channel_ids: BTreeSet<String>,
+    hidden_channel_ids: BTreeSet<String>,
+    show_hidden_channels: bool,
+    voice_ai: VoiceAiSettings,
+    loopback_mode: String,
+    loopback_gain: f64,
+    loopback_latency_ms: Option<f64>,
+    stage_layout_mode: String,
+    focused_stream_id: Option<String>,
+    live_streams: BTreeMap<String, LiveStageStream>,
+    participant_audio: BTreeMap<String, ParticipantAudioOverride>,
     input_devices: Vec<AudioDeviceInfo>,
     output_devices: Vec<AudioDeviceInfo>,
     selected_input_device_id: Option<String>,
@@ -931,6 +1195,7 @@ pub struct ClientMcpServer {
     next_event_id: u64,
     next_diagnostics_log_id: u64,
     next_chat_id: u64,
+    next_dm_id: u64,
     handler: Box<dyn ClientActionHandler>,
 }
 
@@ -958,7 +1223,31 @@ impl ClientMcpServer {
             channels: Vec::new(),
             participants: Vec::new(),
             chat_messages: Vec::new(),
-            participant_audio: std::collections::BTreeMap::new(),
+            channel_reactions: BTreeMap::new(),
+            channel_mentioned_me: BTreeMap::new(),
+            channel_unread_counts: BTreeMap::new(),
+            channel_unread_mention_counts: BTreeMap::new(),
+            channel_read_cursors: BTreeMap::new(),
+            channel_typers: BTreeMap::new(),
+            dm_messages_by_peer: BTreeMap::new(),
+            dm_reactions: BTreeMap::new(),
+            dm_unread_counts: BTreeMap::new(),
+            dm_read_cursors: BTreeMap::new(),
+            dm_typers: BTreeMap::new(),
+            pending_notification_destination: None,
+            social_relations: BTreeMap::new(),
+            ignored_identities: BTreeSet::new(),
+            pinned_channel_ids: BTreeSet::new(),
+            hidden_channel_ids: BTreeSet::new(),
+            show_hidden_channels: false,
+            voice_ai: VoiceAiSettings::default(),
+            loopback_mode: default_loopback_mode(),
+            loopback_gain: DEFAULT_LOOPBACK_GAIN,
+            loopback_latency_ms: None,
+            stage_layout_mode: default_stage_layout_mode(),
+            focused_stream_id: None,
+            live_streams: BTreeMap::new(),
+            participant_audio: BTreeMap::new(),
             input_devices: vec![
                 AudioDeviceInfo {
                     id: "default-input".to_string(),
@@ -994,6 +1283,7 @@ impl ClientMcpServer {
             next_event_id: 1,
             next_diagnostics_log_id: 1,
             next_chat_id: 1,
+            next_dm_id: 1,
             handler,
         };
         s.record_event("mcp_initialized", "client MCP debug bridge created", None);
@@ -1077,6 +1367,175 @@ impl ClientMcpServer {
         }
     }
 
+    /// Returns `true` when `target_identity` is marked ignored in local social preferences.
+    pub fn is_sender_ignored(&self, target_identity: &str) -> bool {
+        self.ignored_identities.contains(target_identity.trim())
+    }
+
+    fn current_actor_identity(&self) -> &str {
+        self.identity
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+    }
+
+    fn is_self_sender(&self, sender: &str) -> bool {
+        match self.identity.as_deref().filter(|s| !s.is_empty()) {
+            Some(me) => sender == me,
+            None => sender == "local-user" || sender == "local",
+        }
+    }
+
+    fn total_dm_count(&self) -> usize {
+        self.dm_messages_by_peer.values().map(Vec::len).sum()
+    }
+
+    fn total_unread_count(&self) -> usize {
+        self.channel_unread_counts.values().sum::<usize>()
+            + self.dm_unread_counts.values().sum::<usize>()
+    }
+
+    fn total_unread_mention_count(&self) -> usize {
+        self.channel_unread_mention_counts.values().sum()
+    }
+
+    fn loopback_status(&self) -> LoopbackStatus {
+        LoopbackStatus {
+            mode: self.loopback_mode.clone(),
+            gain: self.loopback_gain,
+            is_active: self.loopback_mode != "off",
+            output_muted: self.is_deafened,
+            latency_ms: self.loopback_latency_ms,
+        }
+    }
+
+    fn live_stage_snapshot(&self) -> LiveStageSnapshot {
+        let streams: Vec<LiveStageStream> = self.live_streams.values().cloned().collect();
+        let stream_count = streams.len();
+        LiveStageSnapshot {
+            layout_mode: self.stage_layout_mode.clone(),
+            focused_stream_id: self.focused_stream_id.clone(),
+            streams,
+            stream_count,
+        }
+    }
+
+    fn compute_reactions(
+        &self,
+        raw: Option<&BTreeMap<String, BTreeSet<String>>>,
+    ) -> Vec<ReactionSummary> {
+        let Some(map) = raw else {
+            return Vec::new();
+        };
+        let me = self.current_actor_identity();
+        map.iter()
+            .filter(|(_, actors)| !actors.is_empty())
+            .map(|(emoji, actors)| ReactionSummary {
+                emoji: emoji.clone(),
+                count: actors.len(),
+                reacted_by_me: actors.contains(me),
+            })
+            .collect()
+    }
+
+    fn refresh_channel_message(&self, msg: &ClientChatMessage) -> ClientChatMessage {
+        let mut cloned = msg.clone();
+        cloned.reactions = self.compute_reactions(self.channel_reactions.get(&msg.id));
+        cloned
+    }
+
+    fn refresh_dm_message(&self, msg: &ClientDirectMessage) -> ClientDirectMessage {
+        let mut cloned = msg.clone();
+        cloned.reactions = self.compute_reactions(self.dm_reactions.get(&msg.id));
+        cloned
+    }
+
+    fn dm_conversations_json(&self) -> Vec<Value> {
+        let mut entries: Vec<(&String, &Vec<ClientDirectMessage>)> =
+            self.dm_messages_by_peer.iter().collect();
+        entries.sort_by(|(peer_a, msgs_a), (peer_b, msgs_b)| {
+            let ts_a = msgs_a.last().map(|m| m.timestamp_ms).unwrap_or(0);
+            let ts_b = msgs_b.last().map(|m| m.timestamp_ms).unwrap_or(0);
+            ts_b.cmp(&ts_a).then_with(|| peer_a.cmp(peer_b))
+        });
+        entries
+            .into_iter()
+            .map(|(peer, msgs)| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("peer_identity".to_string(), json!(peer));
+                obj.insert("message_count".to_string(), json!(msgs.len()));
+                obj.insert(
+                    "unread_count".to_string(),
+                    json!(self.dm_unread_counts.get(peer).copied().unwrap_or(0)),
+                );
+                if let Some(last) = msgs.last() {
+                    obj.insert("last_message_id".to_string(), json!(last.id));
+                    obj.insert("last_timestamp_ms".to_string(), json!(last.timestamp_ms));
+                }
+                if let Some(last_read) = self.dm_read_cursors.get(peer) {
+                    obj.insert("peer_last_read_id".to_string(), json!(last_read));
+                }
+                Value::Object(obj)
+            })
+            .collect()
+    }
+
+    fn channel_preferences_json(&self) -> Value {
+        json!({
+            "pinned_channel_ids": self.pinned_channel_ids.iter().collect::<Vec<_>>(),
+            "hidden_channel_ids": self.hidden_channel_ids.iter().collect::<Vec<_>>(),
+            "show_hidden_channels": self.show_hidden_channels,
+        })
+    }
+
+    fn unread_summary_json(&self) -> Value {
+        let mut channel_keys: BTreeSet<&String> = BTreeSet::new();
+        channel_keys.extend(self.channel_unread_counts.keys());
+        channel_keys.extend(self.channel_unread_mention_counts.keys());
+        let mut channel_unreads = serde_json::Map::new();
+        for cid in channel_keys {
+            let uc = self.channel_unread_counts.get(cid).copied().unwrap_or(0);
+            let mc = self
+                .channel_unread_mention_counts
+                .get(cid)
+                .copied()
+                .unwrap_or(0);
+            if uc > 0 || mc > 0 {
+                channel_unreads.insert(
+                    cid.clone(),
+                    json!({
+                        "unread_count": uc,
+                        "unread_mention_count": mc,
+                    }),
+                );
+            }
+        }
+        let mut dm_unreads = serde_json::Map::new();
+        for (peer, count) in &self.dm_unread_counts {
+            if *count > 0 {
+                dm_unreads.insert(peer.clone(), json!(count));
+            }
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "total_unread_count".to_string(),
+            json!(self.total_unread_count()),
+        );
+        obj.insert(
+            "total_unread_mention_count".to_string(),
+            json!(self.total_unread_mention_count()),
+        );
+        obj.insert(
+            "channel_unreads".to_string(),
+            Value::Object(channel_unreads),
+        );
+        obj.insert("dm_unreads".to_string(), Value::Object(dm_unreads));
+        if let Some(ref dest) = self.pending_notification_destination {
+            obj.insert("pending_notification_destination".to_string(), json!(dest));
+        }
+        Value::Object(obj)
+    }
+
     /// Returns a serializable snapshot of the current client debug state.
     pub fn state_snapshot(&self) -> ClientDebugState {
         ClientDebugState {
@@ -1094,6 +1553,12 @@ impl ClientMcpServer {
             chat_count: self.chat_messages.len(),
             bookmark_count: self.bookmarks.len(),
             event_count: self.events.len(),
+            dm_count: self.total_dm_count(),
+            total_unread_count: self.total_unread_count(),
+            total_unread_mention_count: self.total_unread_mention_count(),
+            loopback_mode: self.loopback_mode.clone(),
+            stage_layout_mode: self.stage_layout_mode.clone(),
+            voice_ai_tier: self.voice_ai.tier.clone(),
         }
     }
 
@@ -1312,7 +1777,7 @@ impl ClientMcpServer {
             }
 
             "client_get_channel_tree" => {
-                let tree = build_channel_tree(&self.channels);
+                let tree = channel_tree_to_mcp_json(&build_channel_tree(&self.channels));
                 Ok(json!({
                     "channel_count": self.channels.len(),
                     "tree": tree
@@ -1359,6 +1824,11 @@ impl ClientMcpServer {
                     return Ok(tool_error(
                         "channel_id, room_name, url, token, and identity must be non-empty",
                     ));
+                }
+                if let Some(ch) = self.channels.iter().find(|c| c.id == params.channel_id) {
+                    if !is_channel_enterable(ch) {
+                        return Ok(tool_error("channel is not enterable"));
+                    }
                 }
                 self.selected_channel_id = Some(params.channel_id.clone());
                 self.identity = Some(params.identity.clone());
@@ -1448,13 +1918,12 @@ impl ClientMcpServer {
                 let Some(raw_channels) = args.get("channels") else {
                     return Ok(tool_error("channels array is required"));
                 };
-                let parsed_channels: Vec<Channel> =
-                    match serde_json::from_value(raw_channels.clone()) {
-                        Ok(list) => list,
-                        Err(err) => {
-                            return Ok(tool_error(&format!("invalid channels payload: {err}")));
-                        }
-                    };
+                let parsed_channels = match parse_synced_channels(raw_channels) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        return Ok(tool_error(&format!("invalid channels payload: {err}")));
+                    }
+                };
                 let count = parsed_channels.len();
                 self.channels = parsed_channels;
                 self.record_event(
@@ -1465,7 +1934,7 @@ impl ClientMcpServer {
                 Ok(json!({
                     "synced": true,
                     "channel_count": count,
-                    "tree": build_channel_tree(&self.channels),
+                    "tree": channel_tree_to_mcp_json(&build_channel_tree(&self.channels)),
                 }))
             }
 
@@ -1699,23 +2168,68 @@ impl ClientMcpServer {
                         "transport_mode must be 'text_stream' or 'legacy'",
                     ));
                 }
-                let timestamp_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
+                let reply_to_id = match parse_optional_trimmed_string(args.get("reply_to_id")) {
+                    Ok(v) => v,
+                    Err(msg) => return Ok(tool_error(&msg)),
+                };
+                let attachment_ids = match parse_optional_string_list(args.get("attachment_ids")) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(tool_error("attachment_ids must be an array of strings")),
+                };
+                let mention_all = args
+                    .get("mention_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mention_identities =
+                    match parse_optional_string_list(args.get("mention_identities")) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Ok(tool_error(
+                                "mention_identities must be an array of strings",
+                            ));
+                        }
+                    };
+                let actor_id = self.current_actor_identity().to_string();
+                let mentioned_me =
+                    mention_all || mention_identities.iter().any(|m| m.trim() == actor_id);
+                let timestamp_ms = now_ms();
                 let msg = ClientChatMessage {
                     id: self.next_chat_id,
-                    channel_id,
-                    sender,
+                    scope: default_channel_scope(),
+                    channel_id: channel_id.clone(),
+                    sender: sender.clone(),
                     text: text.to_string(),
                     transport_mode: transport_mode.to_string(),
+                    reply_to_id,
+                    attachment_ids,
+                    reactions: Vec::new(),
+                    edited_at_ms: None,
+                    deleted: false,
+                    deleted_at_ms: None,
                     timestamp_ms,
                 };
                 self.next_chat_id += 1;
                 if self.chat_messages.len() >= MAX_CHAT_HISTORY {
-                    self.chat_messages.remove(0);
+                    let evicted = self.chat_messages.remove(0);
+                    self.channel_reactions.remove(&evicted.id);
+                    self.channel_mentioned_me.remove(&evicted.id);
                 }
+                self.channel_mentioned_me.insert(msg.id, mentioned_me);
                 self.chat_messages.push(msg.clone());
+                let is_active_channel =
+                    self.selected_channel_id.as_deref() == Some(channel_id.as_str());
+                if !self.is_self_sender(&sender) && !is_active_channel {
+                    *self
+                        .channel_unread_counts
+                        .entry(channel_id.clone())
+                        .or_insert(0) += 1;
+                    if mentioned_me {
+                        *self
+                            .channel_unread_mention_counts
+                            .entry(channel_id.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
                 self.handler.on_send_chat(&msg);
                 self.record_event(
                     "chat_sent",
@@ -1726,7 +2240,7 @@ impl ClientMcpServer {
                         "message_id": msg.id,
                     })),
                 );
-                Ok(serde_json::to_value(msg).unwrap_or(Value::Null))
+                Ok(serde_json::to_value(self.refresh_channel_message(&msg)).unwrap_or(Value::Null))
             }
 
             "client_list_chat" => {
@@ -1750,7 +2264,10 @@ impl ClientMcpServer {
                     None => self.chat_messages.iter().collect(),
                 };
                 let start = filtered.len().saturating_sub(limit);
-                let items = &filtered[start..];
+                let items: Vec<ClientChatMessage> = filtered[start..]
+                    .iter()
+                    .map(|m| self.refresh_channel_message(m))
+                    .collect();
                 Ok(json!({
                     "count": items.len(),
                     "messages": items,
@@ -1992,6 +2509,977 @@ impl ClientMcpServer {
                 }))
             }
 
+            "client_send_dm" => {
+                let peer_identity = args
+                    .get("peer_identity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if peer_identity.is_empty() || text.is_empty() {
+                    return Ok(tool_error("peer_identity and text are required"));
+                }
+                let sender = args
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.current_actor_identity().to_string());
+                let reply_to_id = match parse_optional_trimmed_string(args.get("reply_to_id")) {
+                    Ok(v) => v,
+                    Err(msg) => return Ok(tool_error(&msg)),
+                };
+                let attachment_ids = match parse_optional_string_list(args.get("attachment_ids")) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(tool_error("attachment_ids must be an array of strings")),
+                };
+                let msg = ClientDirectMessage {
+                    id: format!("dm-{}", self.next_dm_id),
+                    scope: default_direct_scope(),
+                    peer_identity: peer_identity.to_string(),
+                    sender: sender.clone(),
+                    text: text.to_string(),
+                    reply_to_id,
+                    attachment_ids,
+                    reactions: Vec::new(),
+                    edited_at_ms: None,
+                    deleted: false,
+                    deleted_at_ms: None,
+                    timestamp_ms: now_ms(),
+                };
+                self.next_dm_id += 1;
+                let list = self
+                    .dm_messages_by_peer
+                    .entry(peer_identity.to_string())
+                    .or_default();
+                if list.len() >= MAX_CHAT_HISTORY {
+                    let evicted = list.remove(0);
+                    self.dm_reactions.remove(&evicted.id);
+                }
+                list.push(msg.clone());
+                if !self.is_self_sender(&sender) {
+                    *self
+                        .dm_unread_counts
+                        .entry(peer_identity.to_string())
+                        .or_insert(0) += 1;
+                }
+                self.handler.on_send_dm(&msg);
+                // Security invariant: never store DM text body or peer identity in events/logs.
+                self.record_event(
+                    "dm_sent",
+                    "direct message sent",
+                    Some(json!({
+                        "message_id": msg.id,
+                        "scope": "direct",
+                    })),
+                );
+                let dm_count = self.total_dm_count();
+                Ok(json!({
+                    "message": self.refresh_dm_message(&msg),
+                    "dm_count": dm_count,
+                }))
+            }
+
+            "client_list_dms" => {
+                let peer_filter = args
+                    .get("peer_identity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_DM_LIST_LIMIT);
+                if let Some(peer) = peer_filter {
+                    let all = self
+                        .dm_messages_by_peer
+                        .get(peer)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let start = all.len().saturating_sub(limit);
+                    let messages: Vec<ClientDirectMessage> = all[start..]
+                        .iter()
+                        .map(|m| self.refresh_dm_message(m))
+                        .collect();
+                    let unread_count = self.dm_unread_counts.get(peer).copied().unwrap_or(0);
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("peer_identity".to_string(), json!(peer));
+                    obj.insert("count".to_string(), json!(messages.len()));
+                    obj.insert("messages".to_string(), json!(messages));
+                    obj.insert("unread_count".to_string(), json!(unread_count));
+                    if let Some(last_read) = self.dm_read_cursors.get(peer) {
+                        obj.insert("peer_last_read_id".to_string(), json!(last_read));
+                    }
+                    Ok(Value::Object(obj))
+                } else {
+                    let conversations = self.dm_conversations_json();
+                    Ok(json!({
+                        "count": conversations.len(),
+                        "conversations": conversations,
+                    }))
+                }
+            }
+
+            "client_edit_message" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let message_id = match parse_message_id(args.get("message_id")) {
+                    Some(id) => id,
+                    None => return Ok(tool_error("message_id is required")),
+                };
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    return Ok(tool_error("text is required"));
+                }
+                let edited_at = now_ms();
+                match scope {
+                    "channel" => {
+                        let channel_id = args
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if channel_id.is_empty() {
+                            return Ok(tool_error(
+                                "channel_id is required when scope is 'channel'",
+                            ));
+                        }
+                        let Some(idx) = self.chat_messages.iter().position(|m| {
+                            m.channel_id == channel_id && m.id.to_string() == message_id
+                        }) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        if self.chat_messages[idx].deleted {
+                            return Ok(tool_error("cannot edit a deleted message"));
+                        }
+                        self.chat_messages[idx].text = text.to_string();
+                        self.chat_messages[idx].edited_at_ms = Some(edited_at);
+                        let canonical_id = self.chat_messages[idx].id.to_string();
+                        let updated = self.refresh_channel_message(&self.chat_messages[idx]);
+                        self.handler
+                            .on_edit_message("channel", channel_id, &canonical_id, text);
+                        self.record_event(
+                            "message_edited",
+                            "message edited",
+                            Some(json!({
+                                "scope": "channel",
+                                "message_id": canonical_id,
+                                "channel_id": channel_id,
+                            })),
+                        );
+                        Ok(json!({ "message": updated }))
+                    }
+                    "direct" => {
+                        let peer_identity = args
+                            .get("peer_identity")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if peer_identity.is_empty() {
+                            return Ok(tool_error(
+                                "peer_identity is required when scope is 'direct'",
+                            ));
+                        }
+                        let Some(list) = self.dm_messages_by_peer.get_mut(peer_identity) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        let Some(idx) = list.iter().position(|m| m.id == message_id) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        if list[idx].deleted {
+                            return Ok(tool_error("cannot edit a deleted message"));
+                        }
+                        list[idx].text = text.to_string();
+                        list[idx].edited_at_ms = Some(edited_at);
+                        let snapshot = list[idx].clone();
+                        let updated = self.refresh_dm_message(&snapshot);
+                        self.handler
+                            .on_edit_message("direct", peer_identity, &snapshot.id, text);
+                        self.record_event(
+                            "message_edited",
+                            "message edited",
+                            Some(json!({
+                                "scope": "direct",
+                                "message_id": snapshot.id,
+                            })),
+                        );
+                        Ok(json!({ "message": updated }))
+                    }
+                    _ => return Ok(tool_error("scope must be 'channel' or 'direct'")),
+                }
+            }
+
+            "client_delete_message" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let message_id = match parse_message_id(args.get("message_id")) {
+                    Some(id) => id,
+                    None => return Ok(tool_error("message_id is required")),
+                };
+                let deleted_at = now_ms();
+                match scope {
+                    "channel" => {
+                        let channel_id = args
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if channel_id.is_empty() {
+                            return Ok(tool_error(
+                                "channel_id is required when scope is 'channel'",
+                            ));
+                        }
+                        let Some(idx) = self.chat_messages.iter().position(|m| {
+                            m.channel_id == channel_id && m.id.to_string() == message_id
+                        }) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        let msg_num_id = self.chat_messages[idx].id;
+                        if !self.chat_messages[idx].deleted {
+                            self.chat_messages[idx].deleted = true;
+                            self.chat_messages[idx].deleted_at_ms = Some(deleted_at);
+                            self.chat_messages[idx].text.clear();
+                            self.chat_messages[idx].attachment_ids.clear();
+                            self.chat_messages[idx].reactions.clear();
+                            self.channel_reactions.remove(&msg_num_id);
+                        }
+                        let canonical_id = msg_num_id.to_string();
+                        let updated = self.refresh_channel_message(&self.chat_messages[idx]);
+                        self.handler
+                            .on_delete_message("channel", channel_id, &canonical_id);
+                        self.record_event(
+                            "message_deleted",
+                            "message deleted",
+                            Some(json!({
+                                "scope": "channel",
+                                "message_id": canonical_id,
+                                "channel_id": channel_id,
+                            })),
+                        );
+                        Ok(json!({ "message": updated, "deleted": true }))
+                    }
+                    "direct" => {
+                        let peer_identity = args
+                            .get("peer_identity")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if peer_identity.is_empty() {
+                            return Ok(tool_error(
+                                "peer_identity is required when scope is 'direct'",
+                            ));
+                        }
+                        let Some(list) = self.dm_messages_by_peer.get_mut(peer_identity) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        let Some(idx) = list.iter().position(|m| m.id == message_id) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        let dm_id = list[idx].id.clone();
+                        if !list[idx].deleted {
+                            list[idx].deleted = true;
+                            list[idx].deleted_at_ms = Some(deleted_at);
+                            list[idx].text.clear();
+                            list[idx].attachment_ids.clear();
+                            list[idx].reactions.clear();
+                            self.dm_reactions.remove(&dm_id);
+                        }
+                        let snapshot = list[idx].clone();
+                        let updated = self.refresh_dm_message(&snapshot);
+                        self.handler
+                            .on_delete_message("direct", peer_identity, &dm_id);
+                        self.record_event(
+                            "message_deleted",
+                            "message deleted",
+                            Some(json!({
+                                "scope": "direct",
+                                "message_id": dm_id,
+                            })),
+                        );
+                        Ok(json!({ "message": updated, "deleted": true }))
+                    }
+                    _ => return Ok(tool_error("scope must be 'channel' or 'direct'")),
+                }
+            }
+
+            "client_toggle_reaction" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let message_id = match parse_message_id(args.get("message_id")) {
+                    Some(id) => id,
+                    None => return Ok(tool_error("message_id is required")),
+                };
+                let emoji = args
+                    .get("emoji")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if emoji.is_empty() || emoji.contains('/') || emoji.contains('\\') {
+                    return Ok(tool_error(
+                        "emoji must be non-empty and must not contain '/' or '\\'",
+                    ));
+                }
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if action != "add" && action != "remove" {
+                    return Ok(tool_error("action must be 'add' or 'remove'"));
+                }
+                let actor = args
+                    .get("actor")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.current_actor_identity().to_string());
+                match scope {
+                    "channel" => {
+                        let channel_id = args
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if channel_id.is_empty() {
+                            return Ok(tool_error(
+                                "channel_id is required when scope is 'channel'",
+                            ));
+                        }
+                        let Some(idx) = self.chat_messages.iter().position(|m| {
+                            m.channel_id == channel_id && m.id.to_string() == message_id
+                        }) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        if self.chat_messages[idx].deleted {
+                            return Ok(tool_error("cannot react to a deleted message"));
+                        }
+                        let msg_num_id = self.chat_messages[idx].id;
+                        let entry = self.channel_reactions.entry(msg_num_id).or_default();
+                        apply_reaction_mutation(entry, emoji, action, &actor);
+                        let reactions =
+                            self.compute_reactions(self.channel_reactions.get(&msg_num_id));
+                        self.chat_messages[idx].reactions = reactions.clone();
+                        let canonical_id = msg_num_id.to_string();
+                        self.handler.on_toggle_reaction(
+                            "channel",
+                            channel_id,
+                            &canonical_id,
+                            emoji,
+                            action,
+                            &actor,
+                        );
+                        Ok(json!({
+                            "message_id": canonical_id,
+                            "scope": "channel",
+                            "emoji": emoji,
+                            "action": action,
+                            "reactions": reactions,
+                        }))
+                    }
+                    "direct" => {
+                        let peer_identity = args
+                            .get("peer_identity")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if peer_identity.is_empty() {
+                            return Ok(tool_error(
+                                "peer_identity is required when scope is 'direct'",
+                            ));
+                        }
+                        let Some(list) = self.dm_messages_by_peer.get(peer_identity) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        let Some(idx) = list.iter().position(|m| m.id == message_id) else {
+                            return Ok(tool_error("message not found"));
+                        };
+                        if list[idx].deleted {
+                            return Ok(tool_error("cannot react to a deleted message"));
+                        }
+                        let dm_id = list[idx].id.clone();
+                        let entry = self.dm_reactions.entry(dm_id.clone()).or_default();
+                        apply_reaction_mutation(entry, emoji, action, &actor);
+                        let reactions = self.compute_reactions(self.dm_reactions.get(&dm_id));
+                        if let Some(list_mut) = self.dm_messages_by_peer.get_mut(peer_identity) {
+                            list_mut[idx].reactions = reactions.clone();
+                        }
+                        self.handler.on_toggle_reaction(
+                            "direct",
+                            peer_identity,
+                            &dm_id,
+                            emoji,
+                            action,
+                            &actor,
+                        );
+                        Ok(json!({
+                            "message_id": dm_id,
+                            "scope": "direct",
+                            "emoji": emoji,
+                            "action": action,
+                            "reactions": reactions,
+                        }))
+                    }
+                    _ => return Ok(tool_error("scope must be 'channel' or 'direct'")),
+                }
+            }
+
+            "client_set_typing" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_id = args
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let is_typing = args.get("is_typing").and_then(Value::as_bool);
+                if scope != "channel" && scope != "direct" {
+                    return Ok(tool_error("scope must be 'channel' or 'direct'"));
+                }
+                let Some(is_typing) = is_typing else {
+                    return Ok(tool_error("target_id and is_typing are required"));
+                };
+                if target_id.is_empty() {
+                    return Ok(tool_error("target_id and is_typing are required"));
+                }
+                let typer = args
+                    .get("identity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.current_actor_identity().to_string());
+                let map = if scope == "channel" {
+                    &mut self.channel_typers
+                } else {
+                    &mut self.dm_typers
+                };
+                if is_typing {
+                    map.entry(target_id.to_string())
+                        .or_default()
+                        .insert(typer.clone());
+                } else if let Some(set) = map.get_mut(target_id) {
+                    set.remove(&typer);
+                    if set.is_empty() {
+                        map.remove(target_id);
+                    }
+                }
+                let active_typers: Vec<String> = map
+                    .get(target_id)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                self.handler.on_typing(scope, target_id, &typer, is_typing);
+                Ok(json!({
+                    "scope": scope,
+                    "target_id": target_id,
+                    "identity": typer,
+                    "is_typing": is_typing,
+                    "active_typers": active_typers,
+                }))
+            }
+
+            "client_mark_read" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_id = args
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let last_read_id = match parse_message_id(args.get("last_read_message_id")) {
+                    Some(id) => id,
+                    None => {
+                        return Ok(tool_error(
+                            "target_id and last_read_message_id are required",
+                        ));
+                    }
+                };
+                if scope != "channel" && scope != "direct" {
+                    return Ok(tool_error("scope must be 'channel' or 'direct'"));
+                }
+                if target_id.is_empty() {
+                    return Ok(tool_error(
+                        "target_id and last_read_message_id are required",
+                    ));
+                }
+                let (result_cursor, unread_count, unread_mention_count) = match scope {
+                    "channel" => {
+                        let ids: Vec<String> = self
+                            .chat_messages
+                            .iter()
+                            .filter(|m| m.channel_id == target_id)
+                            .map(|m| m.id.to_string())
+                            .collect();
+                        let msgs: Vec<&ClientChatMessage> = self
+                            .chat_messages
+                            .iter()
+                            .filter(|m| m.channel_id == target_id)
+                            .collect();
+                        let existing = self.channel_read_cursors.get(target_id).map(String::as_str);
+                        let cursor = advance_read_cursor(existing, &last_read_id, &ids);
+                        self.channel_read_cursors
+                            .insert(target_id.to_string(), cursor.clone());
+                        let (uc, mc) = if let Some(idx) = ids.iter().position(|id| id == &cursor) {
+                            let mut u = 0usize;
+                            let mut m = 0usize;
+                            for msg in &msgs[idx + 1..] {
+                                if !self.is_self_sender(&msg.sender) {
+                                    u += 1;
+                                    if self
+                                        .channel_mentioned_me
+                                        .get(&msg.id)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        m += 1;
+                                    }
+                                }
+                            }
+                            (u, m)
+                        } else {
+                            (0, 0)
+                        };
+                        if uc == 0 {
+                            self.channel_unread_counts.remove(target_id);
+                            self.channel_unread_mention_counts.remove(target_id);
+                        } else {
+                            self.channel_unread_counts.insert(target_id.to_string(), uc);
+                            if mc == 0 {
+                                self.channel_unread_mention_counts.remove(target_id);
+                            } else {
+                                self.channel_unread_mention_counts
+                                    .insert(target_id.to_string(), mc);
+                            }
+                        }
+                        (cursor, uc, mc)
+                    }
+                    "direct" => {
+                        let msgs = self
+                            .dm_messages_by_peer
+                            .get(target_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+                        let existing = self.dm_read_cursors.get(target_id).map(String::as_str);
+                        let cursor = advance_read_cursor(existing, &last_read_id, &ids);
+                        self.dm_read_cursors
+                            .insert(target_id.to_string(), cursor.clone());
+                        let uc = if let Some(idx) = ids.iter().position(|id| id == &cursor) {
+                            msgs[idx + 1..]
+                                .iter()
+                                .filter(|msg| !self.is_self_sender(&msg.sender))
+                                .count()
+                        } else {
+                            0
+                        };
+                        if uc == 0 {
+                            self.dm_unread_counts.remove(target_id);
+                        } else {
+                            self.dm_unread_counts.insert(target_id.to_string(), uc);
+                        }
+                        (cursor, uc, 0)
+                    }
+                    _ => unreachable!(),
+                };
+                self.handler.on_mark_read(scope, target_id, &result_cursor);
+                Ok(json!({
+                    "scope": scope,
+                    "target_id": target_id,
+                    "last_read_message_id": result_cursor,
+                    "unread_count": unread_count,
+                    "unread_mention_count": unread_mention_count,
+                }))
+            }
+
+            "client_set_social_relation" => {
+                let target_identity = args
+                    .get("identity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if target_identity.is_empty() {
+                    return Ok(tool_error("identity is required"));
+                }
+                let current = self
+                    .social_relations
+                    .get(target_identity)
+                    .cloned()
+                    .unwrap_or(SocialRelation {
+                        identity: target_identity.to_string(),
+                        is_friend: false,
+                        is_ignored: false,
+                        alias: None,
+                        note: None,
+                    });
+                let is_friend = args
+                    .get("is_friend")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(current.is_friend);
+                let is_ignored = args
+                    .get("is_ignored")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(current.is_ignored);
+                let alias = if args.get("alias").is_some() {
+                    match parse_optional_trimmed_string(args.get("alias")) {
+                        Ok(v) => v,
+                        Err(_) => return Ok(tool_error("alias must be a string or null")),
+                    }
+                } else {
+                    current.alias
+                };
+                let note = if args.get("note").is_some() {
+                    match parse_optional_trimmed_string(args.get("note")) {
+                        Ok(v) => v,
+                        Err(_) => return Ok(tool_error("note must be a string or null")),
+                    }
+                } else {
+                    current.note
+                };
+                let updated = SocialRelation {
+                    identity: target_identity.to_string(),
+                    is_friend,
+                    is_ignored,
+                    alias,
+                    note,
+                };
+                if updated.is_ignored {
+                    self.ignored_identities.insert(target_identity.to_string());
+                } else {
+                    self.ignored_identities.remove(target_identity);
+                }
+                self.social_relations
+                    .insert(target_identity.to_string(), updated.clone());
+                self.handler.on_social_relation(&updated);
+                Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
+            }
+
+            "client_set_channel_preference" => {
+                let pinned_arg = args.get("pinned").and_then(Value::as_bool);
+                let hidden_arg = args.get("hidden").and_then(Value::as_bool);
+                let show_hidden_arg = args.get("show_hidden_channels").and_then(Value::as_bool);
+                let channel_id = args
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if (pinned_arg.is_some() || hidden_arg.is_some()) && channel_id.is_none() {
+                    return Ok(tool_error(
+                        "channel_id is required when setting pinned or hidden",
+                    ));
+                }
+                if let Some(cid) = channel_id {
+                    if !self.channels.iter().any(|c| c.id == cid) {
+                        return Ok(tool_error("unknown channel_id"));
+                    }
+                    if let Some(pinned) = pinned_arg {
+                        if pinned {
+                            self.pinned_channel_ids.insert(cid.to_string());
+                        } else {
+                            self.pinned_channel_ids.remove(cid);
+                        }
+                    }
+                    if let Some(hidden) = hidden_arg {
+                        if hidden {
+                            self.hidden_channel_ids.insert(cid.to_string());
+                        } else {
+                            self.hidden_channel_ids.remove(cid);
+                        }
+                    }
+                }
+                if let Some(show_hidden) = show_hidden_arg {
+                    self.show_hidden_channels = show_hidden;
+                }
+                let pinned_vec: Vec<String> = self.pinned_channel_ids.iter().cloned().collect();
+                let hidden_vec: Vec<String> = self.hidden_channel_ids.iter().cloned().collect();
+                self.handler.on_channel_preference(
+                    &pinned_vec,
+                    &hidden_vec,
+                    self.show_hidden_channels,
+                );
+                Ok(self.channel_preferences_json())
+            }
+
+            "client_get_voice_ai" => {
+                Ok(serde_json::to_value(&self.voice_ai).unwrap_or(Value::Null))
+            }
+
+            "client_set_voice_ai" => {
+                let new_tier = match args.get("tier") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_str().map(str::trim) {
+                        Some(t) if VOICE_AI_TIERS.contains(&t) => Some(t),
+                        _ => {
+                            return Ok(tool_error(
+                                "tier must be one of: off, standard, enhanced, ultra",
+                            ));
+                        }
+                    },
+                };
+                let new_bvc = match args.get("bvc_level") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_str().map(str::trim) {
+                        Some(b) if VOICE_AI_BVC_LEVELS.contains(&b) => Some(b),
+                        _ => {
+                            return Ok(tool_error(
+                                "bvc_level must be one of: off, low, medium, high",
+                            ));
+                        }
+                    },
+                };
+                let new_aec = match args.get("aec_mode") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_str().map(str::trim) {
+                        Some(a) if VOICE_AI_AEC_MODES.contains(&a) => Some(a),
+                        _ => {
+                            return Ok(tool_error(
+                                "aec_mode must be one of: software_aec3, system, off",
+                            ));
+                        }
+                    },
+                };
+                if let Some(t) = new_tier {
+                    self.voice_ai.tier = t.to_string();
+                }
+                if let Some(b) = new_bvc {
+                    self.voice_ai.bvc_level = b.to_string();
+                }
+                if let Some(a) = new_aec {
+                    self.voice_ai.aec_mode = a.to_string();
+                }
+                if let Some(r) = args.get("rnnoise_enabled").and_then(Value::as_bool) {
+                    self.voice_ai.rnnoise_enabled = r;
+                }
+                if let Some(p) = args
+                    .get("priority_ducking_enabled")
+                    .and_then(Value::as_bool)
+                {
+                    self.voice_ai.priority_ducking_enabled = p;
+                }
+                if let Some(d) = args
+                    .get("duck_factor")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    self.voice_ai.duck_factor = d.clamp(0.0, 1.0);
+                }
+                if let Some(t) = args.get("tts_enabled").and_then(Value::as_bool) {
+                    self.voice_ai.tts_enabled = t;
+                }
+                self.voice_ai.runtime_active =
+                    self.voice_ai.tier != "off" || self.voice_ai.rnnoise_enabled;
+                self.handler.on_voice_ai(&self.voice_ai);
+                self.record_event(
+                    "voice_ai_updated",
+                    "voice ai updated",
+                    Some(json!({
+                        "tier": self.voice_ai.tier,
+                        "bvc_level": self.voice_ai.bvc_level,
+                        "aec_mode": self.voice_ai.aec_mode,
+                        "rnnoise_enabled": self.voice_ai.rnnoise_enabled,
+                        "runtime_active": self.voice_ai.runtime_active,
+                    })),
+                );
+                Ok(serde_json::to_value(&self.voice_ai).unwrap_or(Value::Null))
+            }
+
+            "client_set_loopback" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !LOOPBACK_MODES.contains(&mode) {
+                    return Ok(tool_error("mode must be one of: off, local, server"));
+                }
+                let gain = args
+                    .get("gain")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 2.0))
+                    .unwrap_or(self.loopback_gain);
+                self.loopback_mode = mode.to_string();
+                self.loopback_gain = gain;
+                let status = self.loopback_status();
+                self.handler.on_loopback(&status);
+                self.record_event(
+                    "loopback_updated",
+                    mode,
+                    Some(json!({
+                        "mode": status.mode,
+                        "gain": status.gain,
+                        "is_active": status.is_active,
+                        "output_muted": status.output_muted,
+                    })),
+                );
+                Ok(serde_json::to_value(status).unwrap_or(Value::Null))
+            }
+
+            "client_set_live_stage" => {
+                let mut next_layout = self.stage_layout_mode.clone();
+                if let Some(raw_layout) = args.get("layout_mode") {
+                    let Some(layout_str) = raw_layout
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|l| STAGE_LAYOUT_MODES.contains(l))
+                    else {
+                        return Ok(tool_error(
+                            "layout_mode must be one of: hidden, grid, spotlight",
+                        ));
+                    };
+                    next_layout = layout_str.to_string();
+                }
+                let mut next_focused = self.focused_stream_id.clone();
+                if args.get("focused_stream_id").is_some() {
+                    next_focused =
+                        match parse_optional_trimmed_string(args.get("focused_stream_id")) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return Ok(tool_error(
+                                    "focused_stream_id must be a string or null",
+                                ));
+                            }
+                        };
+                }
+                enum StreamOp {
+                    None,
+                    Remove(String),
+                    Upsert(LiveStageStream),
+                }
+                let mut stream_op = StreamOp::None;
+                if let Some(raw_sim) = args.get("simulate_stream") {
+                    if !raw_sim.is_null() {
+                        let Some(sim) = raw_sim.as_object() else {
+                            return Ok(tool_error("simulate_stream must be an object"));
+                        };
+                        let action = sim
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let stream_id = sim
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if stream_id.is_empty() {
+                            return Ok(tool_error("simulate_stream.id is required"));
+                        }
+                        match action {
+                            "remove" => {
+                                stream_op = StreamOp::Remove(stream_id.to_string());
+                            }
+                            "upsert" => {
+                                let existing = self.live_streams.get(stream_id);
+                                let source = sim
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .or_else(|| existing.map(|e| e.source.as_str()))
+                                    .unwrap_or("screen_share");
+                                if !LIVE_STAGE_SOURCES.contains(&source) {
+                                    return Ok(tool_error(
+                                        "simulate_stream.source must be 'screen_share' or 'whip'",
+                                    ));
+                                }
+                                let status = sim
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .or_else(|| existing.map(|e| e.status.as_str()))
+                                    .unwrap_or("live");
+                                if !LIVE_STAGE_STATUSES.contains(&status) {
+                                    return Ok(tool_error(
+                                        "simulate_stream.status must be 'live', 'pending', or 'ended'",
+                                    ));
+                                }
+                                let participant_identity = sim
+                                    .get("participant_identity")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| existing.map(|e| e.participant_identity.as_str()))
+                                    .unwrap_or_else(|| self.current_actor_identity())
+                                    .to_string();
+                                let title = sim
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| existing.map(|e| e.title.as_str()))
+                                    .unwrap_or(stream_id)
+                                    .to_string();
+                                // Security invariant: never store or return WHIP stream keys or ingest URLs.
+                                stream_op = StreamOp::Upsert(LiveStageStream {
+                                    id: stream_id.to_string(),
+                                    participant_identity,
+                                    source: source.to_string(),
+                                    title,
+                                    status: status.to_string(),
+                                });
+                            }
+                            _ => {
+                                return Ok(tool_error(
+                                    "simulate_stream.action must be 'upsert' or 'remove'",
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.stage_layout_mode = next_layout;
+                self.focused_stream_id = next_focused;
+                match stream_op {
+                    StreamOp::None => {}
+                    StreamOp::Remove(id) => {
+                        self.live_streams.remove(&id);
+                        if self.focused_stream_id.as_deref() == Some(id.as_str()) {
+                            self.focused_stream_id = None;
+                        }
+                    }
+                    StreamOp::Upsert(stream) => {
+                        self.live_streams.insert(stream.id.clone(), stream);
+                    }
+                }
+                let snapshot = self.live_stage_snapshot();
+                self.handler.on_live_stage(&snapshot);
+                self.record_event(
+                    "live_stage_updated",
+                    &snapshot.layout_mode,
+                    Some(json!({
+                        "layout_mode": snapshot.layout_mode,
+                        "stream_count": snapshot.stream_count,
+                    })),
+                );
+                Ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
+            }
+
+            "client_get_unread_summary" => Ok(self.unread_summary_json()),
+
             _ => return Err((ERR_METHOD_NOT_FOUND, format!("unknown tool: {name}"))),
         };
 
@@ -2008,7 +3496,7 @@ impl ClientMcpServer {
             }
             "mumbo-client://channels" => json!({
                 "channels": self.channels,
-                "tree": build_channel_tree(&self.channels),
+                "tree": channel_tree_to_mcp_json(&build_channel_tree(&self.channels)),
             }),
             "mumbo-client://participants" => json!({
                 "count": self.participants.len(),
@@ -2023,10 +3511,17 @@ impl ClientMcpServer {
                 "connection_state": self.connection_state,
                 "qos": self.media_qos,
             }),
-            "mumbo-client://chat" => json!({
-                "count": self.chat_messages.len(),
-                "messages": self.chat_messages,
-            }),
+            "mumbo-client://chat" => {
+                let messages: Vec<ClientChatMessage> = self
+                    .chat_messages
+                    .iter()
+                    .map(|m| self.refresh_channel_message(m))
+                    .collect();
+                json!({
+                    "count": messages.len(),
+                    "messages": messages,
+                })
+            }
             "mumbo-client://audio" => json!({
                 "transmit_mode": self.transmit_mode,
                 "is_transmitting": self.is_transmitting,
@@ -2037,10 +3532,191 @@ impl ClientMcpServer {
                 "participant_audio": self.participant_audio,
             }),
             "mumbo-client://audio-health" => self.audio_health_payload(),
+            "mumbo-client://direct-messages" => {
+                let mut messages_by_peer = serde_json::Map::new();
+                for (peer, msgs) in &self.dm_messages_by_peer {
+                    let refreshed: Vec<ClientDirectMessage> =
+                        msgs.iter().map(|m| self.refresh_dm_message(m)).collect();
+                    messages_by_peer.insert(peer.clone(), json!(refreshed));
+                }
+                let mut active_dm_typers = serde_json::Map::new();
+                for (peer, typers) in &self.dm_typers {
+                    active_dm_typers.insert(
+                        peer.clone(),
+                        json!(typers.iter().cloned().collect::<Vec<_>>()),
+                    );
+                }
+                json!({
+                    "conversations": self.dm_conversations_json(),
+                    "messages_by_peer": Value::Object(messages_by_peer),
+                    "active_dm_typers": Value::Object(active_dm_typers),
+                    "total_dm_count": self.total_dm_count(),
+                })
+            }
+            "mumbo-client://social" => json!({
+                "relations": self.social_relations.values().collect::<Vec<_>>(),
+                "pinned_channel_ids": self.pinned_channel_ids.iter().collect::<Vec<_>>(),
+                "hidden_channel_ids": self.hidden_channel_ids.iter().collect::<Vec<_>>(),
+                "show_hidden_channels": self.show_hidden_channels,
+            }),
+            "mumbo-client://voice-ai" => json!({
+                "voice_ai": self.voice_ai,
+                "loopback": self.loopback_status(),
+            }),
+            "mumbo-client://live-stage" => {
+                serde_json::to_value(self.live_stage_snapshot()).unwrap_or(Value::Null)
+            }
             _ => return Err((ERR_INVALID_PARAMS, format!("unknown resource: {uri}"))),
         };
         serde_json::to_string_pretty(&value)
             .map_err(|err| (ERR_INTERNAL_ERROR, format!("serialize resource: {err}")))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_channel_enterable(channel: &Channel) -> bool {
+    channel.my_permissions.as_ref().is_none_or(|p| p.enter)
+}
+
+fn channel_presentation_kind(channel: &Channel, has_children: bool) -> &'static str {
+    if !is_channel_enterable(channel) {
+        if has_children {
+            "category_folder"
+        } else {
+            "restricted_channel"
+        }
+    } else if channel.has_password {
+        "password_channel"
+    } else {
+        "channel"
+    }
+}
+
+fn channel_tree_to_mcp_json(nodes: &[ChannelNode]) -> Value {
+    let items: Vec<Value> = nodes
+        .iter()
+        .map(|node| {
+            let enterable = is_channel_enterable(&node.channel);
+            let kind = channel_presentation_kind(&node.channel, !node.children.is_empty());
+            json!({
+                "channel": node.channel,
+                "presentation_kind": kind,
+                "is_enterable": enterable,
+                "children": channel_tree_to_mcp_json(&node.children),
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+fn parse_synced_channels(raw: &Value) -> Result<Vec<Channel>, serde_json::Error> {
+    let mut normalized = raw.clone();
+    if let Value::Array(ref mut items) = normalized {
+        for item in items.iter_mut() {
+            if let Value::Object(ref mut obj) = item {
+                if let Some(Value::Object(ref mut perms)) = obj.get_mut("my_permissions") {
+                    for key in ["traverse", "enter", "speak", "text_message"] {
+                        if perms.get(key).is_none_or(Value::is_null) {
+                            perms.insert(key.to_string(), Value::Bool(true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serde_json::from_value(normalized)
+}
+
+fn parse_message_id(raw: Option<&Value>) -> Option<String> {
+    match raw? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => n.as_u64().map(|v| v.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_optional_trimmed_string(raw: Option<&Value>) -> Result<Option<String>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err("expected string or null".to_string()),
+    }
+}
+
+fn parse_optional_string_list(raw: Option<&Value>) -> Result<Vec<String>, ()> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or(())?.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(()),
+    }
+}
+
+fn apply_reaction_mutation(
+    reactions: &mut BTreeMap<String, BTreeSet<String>>,
+    emoji: &str,
+    action: &str,
+    actor: &str,
+) {
+    match action {
+        "add" => {
+            reactions
+                .entry(emoji.to_string())
+                .or_default()
+                .insert(actor.to_string());
+        }
+        "remove" => {
+            if let Some(actors) = reactions.get_mut(emoji) {
+                actors.remove(actor);
+                if actors.is_empty() {
+                    reactions.remove(emoji);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn advance_read_cursor(existing: Option<&str>, candidate: &str, ordered_ids: &[String]) -> String {
+    let Some(existing) = existing else {
+        return candidate.to_string();
+    };
+    if existing == candidate {
+        return candidate.to_string();
+    }
+    let existing_idx = ordered_ids.iter().position(|id| id == existing);
+    let candidate_idx = ordered_ids.iter().position(|id| id == candidate);
+    match (existing_idx, candidate_idx) {
+        (Some(e), Some(c)) if c < e => existing.to_string(),
+        _ => candidate.to_string(),
     }
 }
 
@@ -2078,18 +3754,18 @@ fn error_response_json(id: Value, code: i32, message: &str) -> String {
 }
 
 fn tool_definitions() -> Value {
-    json!([
-        {
+    let mut tools = vec![
+        json!({
             "name": "client_get_state",
             "description": "Return a snapshot of platform, server URL, connection state, selected channel, identity, mute/deafen flags, and counts.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "client_get_channel_tree",
             "description": "Return the hierarchical channel tree built from the client's cached channels.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "client_select_channel",
             "description": "Select a channel in the client state by channel_id. Returns isError=true when channels are synced and do not contain channel_id; when zero channels are synced, any non-empty channel_id is accepted.",
             "inputSchema": {
@@ -2098,8 +3774,8 @@ fn tool_definitions() -> Value {
                 "required": ["channel_id"],
                 "properties": { "channel_id": { "type": "string", "minLength": 1 } }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_connect",
             "description": "Connect the client's voice transport using explicit join token parameters.",
             "inputSchema": {
@@ -2115,13 +3791,13 @@ fn tool_definitions() -> Value {
                     "display_name": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_disconnect",
             "description": "Disconnect the client's active voice transport session.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "client_set_audio_state",
             "description": "Update mute and/or deafen state (enforcing deafened=true implies muted=true).",
             "inputSchema": {
@@ -2132,8 +3808,8 @@ fn tool_definitions() -> Value {
                     "deafened": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_list_participants",
             "description": "List participants currently tracked by the client, optionally filtered by channel_id.",
             "inputSchema": {
@@ -2141,8 +3817,8 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "properties": { "channel_id": { "type": "string" } }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_list_events",
             "description": "Read recent client debug events.",
             "inputSchema": {
@@ -2152,8 +3828,8 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_sync_channels",
             "description": "Replace the client's cached channel list for offline UI and tree debugging.",
             "inputSchema": {
@@ -2173,6 +3849,22 @@ fn tool_definitions() -> Value {
                                 "description": { "type": "string" },
                                 "position": { "type": "integer" },
                                 "max_users": { "type": "integer" },
+                                "has_password": { "type": "boolean" },
+                                "my_permissions": {
+                                    "type": ["object", "null"],
+                                    "properties": {
+                                        "traverse": { "type": "boolean" },
+                                        "enter": { "type": "boolean" },
+                                        "speak": { "type": "boolean" },
+                                        "text_message": { "type": "boolean" },
+                                        "screen_share": { "type": "boolean" },
+                                        "screen_share_audio": { "type": "boolean" },
+                                        "camera": { "type": "boolean" },
+                                        "write_acl": { "type": "boolean" },
+                                        "manage_messages": { "type": "boolean" },
+                                        "create_invite": { "type": "boolean" }
+                                    }
+                                },
                                 "room_name": { "type": "string" },
                                 "created_at": { "type": "string" }
                             }
@@ -2180,8 +3872,8 @@ fn tool_definitions() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_simulate_participant",
             "description": "Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.",
             "inputSchema": {
@@ -2198,13 +3890,13 @@ fn tool_definitions() -> Value {
                     "talking_state": { "type": "string", "enum": ["passive", "talking"] }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_media_qos",
             "description": "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "client_set_transmit_mode",
             "description": "Set transmit mode ('vad' or 'ptt') and optional PTT transmitting state.",
             "inputSchema": {
@@ -2216,8 +3908,8 @@ fn tool_definitions() -> Value {
                     "transmitting": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_send_chat",
             "description": "Send a text chat message over mumbo.text.chat or legacy transport mode.",
             "inputSchema": {
@@ -2228,11 +3920,15 @@ fn tool_definitions() -> Value {
                     "channel_id": { "type": "string" },
                     "text": { "type": "string" },
                     "sender": { "type": "string" },
-                    "transport_mode": { "type": "string", "enum": ["text_stream", "legacy"] }
+                    "transport_mode": { "type": "string", "enum": ["text_stream", "legacy"] },
+                    "reply_to_id": { "type": ["string", "null"] },
+                    "attachment_ids": { "type": "array", "items": { "type": "string" } },
+                    "mention_all": { "type": "boolean" },
+                    "mention_identities": { "type": "array", "items": { "type": "string" } }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_list_chat",
             "description": "List cached chat messages optionally filtered by channel_id and limit.",
             "inputSchema": {
@@ -2243,8 +3939,8 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 256 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_set_participant_audio",
             "description": "Configure local mute and/or local volume (clamped 0.0..2.0) for a participant.",
             "inputSchema": {
@@ -2257,13 +3953,13 @@ fn tool_definitions() -> Value {
                     "local_volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_list_audio_devices",
             "description": "List available audio input/output devices and currently selected device IDs.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "client_select_audio_device",
             "description": "Select active input or output audio device by device_id.",
             "inputSchema": {
@@ -2275,8 +3971,8 @@ fn tool_definitions() -> Value {
                     "device_id": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_manage_bookmarks",
             "description": "List, add, or remove saved server bookmarks.",
             "inputSchema": {
@@ -2292,8 +3988,8 @@ fn tool_definitions() -> Value {
                     "display_name": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "client_simulate_rpc",
             "description": "Simulate a participant RPC call (requires mumbo.rpc.* prefix; rejects reserved lk.rpc* prefix).",
             "inputSchema": {
@@ -2307,13 +4003,13 @@ fn tool_definitions() -> Value {
                     "target_channel_id": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_audio_health",
             "description": "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "query_diagnostics_logs",
             "description": "Query the client's bounded, strictly redacted structured diagnostics log ring buffer. Supports filtering by minimum level, category, and limit (clamped 1..256, default 50). Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.",
             "inputSchema": {
@@ -2325,8 +4021,216 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
                 }
             }
-        }
-    ])
+        }),
+    ];
+    tools.extend(tool_definitions_v2());
+    Value::Array(tools)
+}
+
+fn tool_definitions_v2() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "client_send_dm",
+            "description": "Send a cached 1:1 direct message to peer_identity without logging message text or peer identity in events or diagnostics logs.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["peer_identity", "text"],
+                "properties": {
+                    "peer_identity": { "type": "string", "minLength": 1 },
+                    "text": { "type": "string", "minLength": 1 },
+                    "sender": { "type": "string" },
+                    "reply_to_id": { "type": ["string", "null"] },
+                    "attachment_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "name": "client_list_dms",
+            "description": "List direct message conversation summaries or cached messages for a specific peer_identity (limit clamped 1..200, default 50).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "peer_identity": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "client_edit_message",
+            "description": "Edit a non-deleted cached channel or direct message without logging message text in events.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "message_id", "text"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["channel", "direct"] },
+                    "message_id": { "type": ["string", "integer"] },
+                    "text": { "type": "string", "minLength": 1 },
+                    "channel_id": { "type": "string" },
+                    "peer_identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_delete_message",
+            "description": "Idempotently tombstone a cached channel or direct message, clearing text and attachments.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "message_id"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["channel", "direct"] },
+                    "message_id": { "type": ["string", "integer"] },
+                    "channel_id": { "type": "string" },
+                    "peer_identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_toggle_reaction",
+            "description": "Idempotently add or remove an emoji reaction on a non-deleted cached channel or direct message.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "message_id", "emoji", "action"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["channel", "direct"] },
+                    "message_id": { "type": ["string", "integer"] },
+                    "emoji": { "type": "string", "minLength": 1 },
+                    "action": { "type": "string", "enum": ["add", "remove"] },
+                    "actor": { "type": "string" },
+                    "channel_id": { "type": "string" },
+                    "peer_identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_set_typing",
+            "description": "Set or clear typing indicator state for a channel or direct message target.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "target_id", "is_typing"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["channel", "direct"] },
+                    "target_id": { "type": "string", "minLength": 1 },
+                    "is_typing": { "type": "boolean" },
+                    "identity": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_mark_read",
+            "description": "Monotonically advance the read cursor for a channel or direct conversation and update unread/mention counters.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope", "target_id", "last_read_message_id"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["channel", "direct"] },
+                    "target_id": { "type": "string", "minLength": 1 },
+                    "last_read_message_id": { "type": ["string", "integer"] }
+                }
+            }
+        }),
+        json!({
+            "name": "client_set_social_relation",
+            "description": "Upsert local friend, ignore, alias, and note social preferences for an identity.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["identity"],
+                "properties": {
+                    "identity": { "type": "string", "minLength": 1 },
+                    "is_friend": { "type": "boolean" },
+                    "is_ignored": { "type": "boolean" },
+                    "alias": { "type": ["string", "null"] },
+                    "note": { "type": ["string", "null"] }
+                }
+            }
+        }),
+        json!({
+            "name": "client_set_channel_preference",
+            "description": "Update local pinned/hidden channel preferences and show_hidden_channels flag.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "pinned": { "type": "boolean" },
+                    "hidden": { "type": "boolean" },
+                    "show_hidden_channels": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_get_voice_ai",
+            "description": "Return the current client Voice AI configuration snapshot.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        }),
+        json!({
+            "name": "client_set_voice_ai",
+            "description": "Update client Voice AI tier, BVC level, AEC mode, RNNoise, priority ducking (duck_factor clamped 0.0..1.0), and TTS settings.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "tier": { "type": "string", "enum": ["off", "standard", "enhanced", "ultra"] },
+                    "bvc_level": { "type": "string", "enum": ["off", "low", "medium", "high"] },
+                    "aec_mode": { "type": "string", "enum": ["software_aec3", "system", "off"] },
+                    "rnnoise_enabled": { "type": "boolean" },
+                    "priority_ducking_enabled": { "type": "boolean" },
+                    "duck_factor": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "tts_enabled": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "client_set_loopback",
+            "description": "Configure local or server loopback mode and gain (clamped 0.0..2.0).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": {
+                    "mode": { "type": "string", "enum": ["off", "local", "server"] },
+                    "gain": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "client_set_live_stage",
+            "description": "Update Live Stage layout mode, focused stream, and simulated streams. Never stores or returns WHIP stream keys or ingest URLs.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "layout_mode": { "type": "string", "enum": ["hidden", "grid", "spotlight"] },
+                    "focused_stream_id": { "type": ["string", "null"] },
+                    "simulate_stream": {
+                        "type": ["object", "null"],
+                        "additionalProperties": false,
+                        "required": ["action", "id"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["upsert", "remove"] },
+                            "id": { "type": "string", "minLength": 1 },
+                            "participant_identity": { "type": "string" },
+                            "source": { "type": "string", "enum": ["screen_share", "whip"] },
+                            "title": { "type": "string" },
+                            "status": { "type": "string", "enum": ["live", "pending", "ended"] }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "client_get_unread_summary",
+            "description": "Return aggregated unread and @mention counts across channels and direct messages.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        }),
+    ]
 }
 
 fn resource_definitions() -> Value {
@@ -2348,6 +4252,30 @@ fn resource_definitions() -> Value {
             "name": "Client Audio Health",
             "mimeType": "application/json",
             "description": "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples."
+        },
+        {
+            "uri": "mumbo-client://direct-messages",
+            "name": "Client Direct Messages",
+            "mimeType": "application/json",
+            "description": "Cached 1:1 direct message conversations, messages by peer, active DM typers, and total DM count."
+        },
+        {
+            "uri": "mumbo-client://social",
+            "name": "Client Social Preferences",
+            "mimeType": "application/json",
+            "description": "Local friend/ignore/alias/note relations and pinned/hidden channel preferences."
+        },
+        {
+            "uri": "mumbo-client://voice-ai",
+            "name": "Client Voice AI & Loopback",
+            "mimeType": "application/json",
+            "description": "Voice AI configuration snapshot and loopback diagnostic status."
+        },
+        {
+            "uri": "mumbo-client://live-stage",
+            "name": "Client Live Stage",
+            "mimeType": "application/json",
+            "description": "Sanitized Live Stage layout and stream metadata strictly excluding WHIP stream keys and ingest URLs."
         }
     ])
 }
@@ -2434,7 +4362,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 35);
 
         // Disconnected get_media_qos reports unavailable with null payload.
         let qos_empty = rpc(
@@ -2721,7 +4649,10 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/list" }),
         )
         .unwrap();
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 8);
+        assert_eq!(
+            res_list["result"]["resources"].as_array().unwrap().len(),
+            12
+        );
         for uri in [
             "mumbo-client://state",
             "mumbo-client://channels",
@@ -2731,6 +4662,10 @@ mod tests {
             "mumbo-client://chat",
             "mumbo-client://audio",
             "mumbo-client://audio-health",
+            "mumbo-client://direct-messages",
+            "mumbo-client://social",
+            "mumbo-client://voice-ai",
+            "mumbo-client://live-stage",
         ] {
             let rr = rpc(
                 &mut srv,
@@ -3258,5 +5193,843 @@ mod tests {
             .expect("null-parent node");
         assert_eq!(null_parent_node["channel"]["parent_id"], Value::Null);
         assert_eq!(null_parent_node["channel"]["created_at"], "");
+    }
+
+    #[derive(Default)]
+    struct V2HookCounts {
+        dm_sent: usize,
+        edits: usize,
+        deletes: usize,
+        reactions: usize,
+        typings: usize,
+        mark_reads: usize,
+        social_updates: usize,
+        channel_prefs: usize,
+        voice_ai_updates: usize,
+        loopback_updates: usize,
+        live_stage_updates: usize,
+    }
+
+    struct V2HookRecorder(std::sync::Arc<std::sync::Mutex<V2HookCounts>>);
+
+    impl ClientActionHandler for V2HookRecorder {
+        fn on_send_dm(&mut self, _msg: &ClientDirectMessage) {
+            self.0.lock().unwrap().dm_sent += 1;
+        }
+        fn on_edit_message(&mut self, _s: &str, _t: &str, _m: &str, _text: &str) {
+            self.0.lock().unwrap().edits += 1;
+        }
+        fn on_delete_message(&mut self, _s: &str, _t: &str, _m: &str) {
+            self.0.lock().unwrap().deletes += 1;
+        }
+        fn on_toggle_reaction(
+            &mut self,
+            _s: &str,
+            _t: &str,
+            _m: &str,
+            _e: &str,
+            _a: &str,
+            _actor: &str,
+        ) {
+            self.0.lock().unwrap().reactions += 1;
+        }
+        fn on_typing(&mut self, _s: &str, _t: &str, _id: &str, _is_typing: bool) {
+            self.0.lock().unwrap().typings += 1;
+        }
+        fn on_mark_read(&mut self, _s: &str, _t: &str, _last_read: &str) {
+            self.0.lock().unwrap().mark_reads += 1;
+        }
+        fn on_social_relation(&mut self, _rel: &SocialRelation) {
+            self.0.lock().unwrap().social_updates += 1;
+        }
+        fn on_channel_preference(&mut self, _p: &[String], _h: &[String], _show: bool) {
+            self.0.lock().unwrap().channel_prefs += 1;
+        }
+        fn on_voice_ai(&mut self, _va: &VoiceAiSettings) {
+            self.0.lock().unwrap().voice_ai_updates += 1;
+        }
+        fn on_loopback(&mut self, _lb: &LoopbackStatus) {
+            self.0.lock().unwrap().loopback_updates += 1;
+        }
+        fn on_live_stage(&mut self, _stage: &LiveStageSnapshot) {
+            self.0.lock().unwrap().live_stage_updates += 1;
+        }
+    }
+
+    struct PartialLegacyHandler;
+    impl ClientActionHandler for PartialLegacyHandler {
+        fn on_select_channel(&mut self, _channel_id: &str) {}
+    }
+
+    #[test]
+    fn canonical_v2_covers_all_14_tools_4_resources_and_backward_compat() {
+        // Ensure existing partial implementors still compile with default no-op v2 hooks.
+        let _legacy = ClientMcpServer::with_handler("desktop", Box::new(PartialLegacyHandler));
+
+        // Ensure legacy JSON deserializes cleanly into extended structs.
+        let legacy_state: ClientDebugState = serde_json::from_value(json!({
+            "platform": "desktop",
+            "server_url": null,
+            "connection_state": { "status": "disconnected" },
+            "selected_channel_id": null,
+            "identity": null,
+            "is_muted": false,
+            "is_deafened": false,
+            "transmit_mode": "vad",
+            "is_transmitting": false,
+            "channel_count": 0,
+            "participant_count": 0,
+            "chat_count": 0,
+            "bookmark_count": 0,
+            "event_count": 1
+        }))
+        .expect("backward-compatible ClientDebugState");
+        assert_eq!(legacy_state.dm_count, 0);
+        assert_eq!(legacy_state.loopback_mode, "off");
+        assert_eq!(legacy_state.stage_layout_mode, "hidden");
+        assert_eq!(legacy_state.voice_ai_tier, "off");
+
+        let legacy_chat: ClientChatMessage = serde_json::from_value(json!({
+            "id": 42,
+            "channel_id": "gen",
+            "sender": "alice",
+            "text": "hi",
+            "transport_mode": "text_stream",
+            "timestamp_ms": 1234
+        }))
+        .expect("backward-compatible ClientChatMessage");
+        assert_eq!(legacy_chat.scope, "channel");
+        assert!(legacy_chat.attachment_ids.is_empty());
+        assert!(legacy_chat.reactions.is_empty());
+        assert!(!legacy_chat.deleted);
+
+        let hooks = std::sync::Arc::new(std::sync::Mutex::new(V2HookCounts::default()));
+        let mut srv = ClientMcpServer::with_handler(
+            "desktop",
+            Box::new(V2HookRecorder(std::sync::Arc::clone(&hooks))),
+        );
+
+        // Verify exact counts and unique names/URIs.
+        let tools_resp = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .unwrap();
+        let tool_names: BTreeSet<String> = tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(tool_names.len(), 35);
+        for name in [
+            "client_send_dm",
+            "client_list_dms",
+            "client_edit_message",
+            "client_delete_message",
+            "client_toggle_reaction",
+            "client_set_typing",
+            "client_mark_read",
+            "client_set_social_relation",
+            "client_set_channel_preference",
+            "client_get_voice_ai",
+            "client_set_voice_ai",
+            "client_set_loopback",
+            "client_set_live_stage",
+            "client_get_unread_summary",
+        ] {
+            assert!(tool_names.contains(name), "missing tool: {name}");
+        }
+
+        let res_resp = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
+        )
+        .unwrap();
+        let res_uris: BTreeSet<String> = res_resp["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(res_uris.len(), 12);
+        for uri in [
+            "mumbo-client://direct-messages",
+            "mumbo-client://social",
+            "mumbo-client://voice-ai",
+            "mumbo-client://live-stage",
+        ] {
+            assert!(res_uris.contains(uri), "missing resource: {uri}");
+        }
+
+        // Initial Voice AI defaults.
+        let vai0 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "client_get_voice_ai", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let vai0_sc = &vai0["result"]["structuredContent"];
+        assert_eq!(vai0_sc["tier"], "off");
+        assert_eq!(vai0_sc["bvc_level"], "off");
+        assert_eq!(vai0_sc["aec_mode"], "software_aec3");
+        assert_eq!(vai0_sc["rnnoise_enabled"], false);
+        assert_eq!(vai0_sc["priority_ducking_enabled"], false);
+        assert_eq!(vai0_sc["duck_factor"], 0.35);
+        assert_eq!(vai0_sc["tts_enabled"], false);
+        assert_eq!(vai0_sc["runtime_active"], false);
+        assert!(vai0_sc["fallback_reason"].is_null());
+
+        // Set Voice AI with clamping and enum validation.
+        let bad_vai = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "client_set_voice_ai", "arguments": { "tier": "turbo" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_vai["result"]["isError"], true);
+
+        let vai1 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "client_set_voice_ai",
+                    "arguments": {
+                        "tier": "enhanced",
+                        "bvc_level": "high",
+                        "aec_mode": "system",
+                        "rnnoise_enabled": true,
+                        "priority_ducking_enabled": true,
+                        "duck_factor": 2.5,
+                        "tts_enabled": true
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let vai1_sc = &vai1["result"]["structuredContent"];
+        assert_eq!(vai1_sc["duck_factor"], 1.0);
+        assert_eq!(vai1_sc["runtime_active"], true);
+
+        // Deafened => muted & loopback output_muted.
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": true } }
+            }),
+        );
+        let lb = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "client_set_loopback", "arguments": { "mode": "local", "gain": 9.0 } }
+            }),
+        )
+        .unwrap();
+        let lb_sc = &lb["result"]["structuredContent"];
+        assert_eq!(lb_sc["mode"], "local");
+        assert_eq!(lb_sc["gain"], 2.0);
+        assert_eq!(lb_sc["is_active"], true);
+        assert_eq!(lb_sc["output_muted"], true);
+
+        // Social relation & ignore helper.
+        let rel = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {
+                    "name": "client_set_social_relation",
+                    "arguments": { "identity": "mallory", "is_ignored": true, "alias": "M", "note": "noisy" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(rel["result"]["structuredContent"]["is_ignored"], true);
+        assert!(srv.is_sender_ignored("mallory"));
+        let rel_clear = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {
+                    "name": "client_set_social_relation",
+                    "arguments": { "identity": "mallory", "alias": "", "note": null }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(rel_clear["result"]["structuredContent"]
+            .get("alias")
+            .is_none());
+        assert!(rel_clear["result"]["structuredContent"]
+            .get("note")
+            .is_none());
+
+        // Channel presentation_kind matrix & connect guard.
+        let sync = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "client_sync_channels",
+                    "arguments": {
+                        "channels": [
+                            { "id": "cat", "name": "Lobby Group", "room_name": "mumbo-cat", "has_password": true, "my_permissions": { "enter": false } },
+                            { "id": "sub", "parent_id": "cat", "name": "Secret", "room_name": "mumbo-sub", "has_password": true, "my_permissions": { "speak": false } },
+                            { "id": "staff", "name": "Staff Only", "room_name": "mumbo-staff", "my_permissions": { "enter": false } },
+                            { "id": "open", "name": "Open", "room_name": "mumbo-open" }
+                        ]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let tree_val = &sync["result"]["structuredContent"]["tree"];
+        assert!(!tree_val.to_string().contains("is_category"));
+        let find_node = |id: &str| {
+            tree_val
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["channel"]["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(find_node("cat")["presentation_kind"], "category_folder");
+        assert_eq!(find_node("cat")["is_enterable"], false);
+        assert_eq!(
+            find_node("cat")["children"][0]["presentation_kind"],
+            "password_channel"
+        );
+        assert_eq!(find_node("cat")["children"][0]["is_enterable"], true);
+        assert_eq!(
+            find_node("staff")["presentation_kind"],
+            "restricted_channel"
+        );
+        assert_eq!(find_node("staff")["is_enterable"], false);
+        assert_eq!(find_node("open")["presentation_kind"], "channel");
+        assert_eq!(find_node("open")["is_enterable"], true);
+
+        let blocked_conn = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "client_connect",
+                    "arguments": {
+                        "channel_id": "cat",
+                        "room_name": "mumbo-cat",
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "jwt-must-not-leak",
+                        "identity": "alice"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked_conn["result"]["isError"], true);
+        assert!(blocked_conn["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not enterable"));
+
+        let ok_conn = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "client_connect",
+                    "arguments": {
+                        "channel_id": "open",
+                        "room_name": "mumbo-open",
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "jwt-must-not-leak",
+                        "identity": "alice"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(ok_conn["result"].get("isError").is_none());
+
+        // Channel preferences.
+        let bad_pref = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "client_set_channel_preference", "arguments": { "pinned": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_pref["result"]["isError"], true);
+        let pref = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {
+                    "name": "client_set_channel_preference",
+                    "arguments": { "channel_id": "open", "pinned": true, "hidden": true, "show_hidden_channels": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            pref["result"]["structuredContent"]["pinned_channel_ids"],
+            json!(["open"])
+        );
+        assert_eq!(
+            pref["result"]["structuredContent"]["hidden_channel_ids"],
+            json!(["open"])
+        );
+        assert_eq!(
+            pref["result"]["structuredContent"]["show_hidden_channels"],
+            true
+        );
+
+        // Channel chat unread + mention tracking, reactions, edit, idempotent delete.
+        let c1 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": {
+                    "name": "client_send_chat",
+                    "arguments": {
+                        "channel_id": "sub",
+                        "sender": "bob",
+                        "text": "secret-chat-body-1",
+                        "mention_identities": ["alice"],
+                        "attachment_ids": ["att-1"]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let c1_id = c1["result"]["structuredContent"]["id"].as_u64().unwrap();
+        assert_eq!(c1["result"]["structuredContent"]["scope"], "channel");
+        assert_eq!(
+            c1["result"]["structuredContent"]["attachment_ids"],
+            json!(["att-1"])
+        );
+        assert_eq!(c1["result"]["structuredContent"]["reactions"], json!([]));
+        assert_eq!(c1["result"]["structuredContent"]["deleted"], false);
+
+        let _c2 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                "params": {
+                    "name": "client_send_chat",
+                    "arguments": { "channel_id": "sub", "sender": "bob", "text": "ping all", "mention_all": true }
+                }
+            }),
+        )
+        .unwrap();
+
+        // Reactions reject slashes and sort deterministically.
+        let bad_emoji = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                "params": {
+                    "name": "client_toggle_reaction",
+                    "arguments": { "scope": "channel", "channel_id": "sub", "message_id": c1_id, "emoji": "bad/emoji", "action": "add" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_emoji["result"]["isError"], true);
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+                "params": {
+                    "name": "client_toggle_reaction",
+                    "arguments": { "scope": "channel", "channel_id": "sub", "message_id": c1_id.to_string(), "emoji": "🔥", "action": "add" }
+                }
+            }),
+        );
+        let react_add = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+                "params": {
+                    "name": "client_toggle_reaction",
+                    "arguments": { "scope": "channel", "channel_id": "sub", "message_id": c1_id, "emoji": "👍", "action": "add" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            react_add["result"]["structuredContent"]["reactions"][0]["emoji"],
+            "👍"
+        );
+        assert_eq!(
+            react_add["result"]["structuredContent"]["reactions"][0]["reacted_by_me"],
+            true
+        );
+        assert_eq!(
+            react_add["result"]["structuredContent"]["reactions"][1]["emoji"],
+            "🔥"
+        );
+
+        // DM send, list, limit clamp, edit, delete, typing, mark_read.
+        let dm1 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {
+                    "name": "client_send_dm",
+                    "arguments": { "peer_identity": "secret-peer-bob", "sender": "secret-peer-bob", "text": "top-secret-dm-body", "reply_to_id": "dm-0", "attachment_ids": ["a1"] }
+                }
+            }),
+        )
+        .unwrap();
+        let dm1_id = dm1["result"]["structuredContent"]["message"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(dm1["result"]["structuredContent"]["dm_count"], 1);
+        assert_eq!(
+            dm1["result"]["structuredContent"]["message"]["scope"],
+            "direct"
+        );
+
+        let dm_list = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": { "name": "client_list_dms", "arguments": { "limit": 999 } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(dm_list["result"]["structuredContent"]["count"], 1);
+        assert_eq!(
+            dm_list["result"]["structuredContent"]["conversations"][0]["unread_count"],
+            1
+        );
+
+        let dm_edit = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {
+                    "name": "client_edit_message",
+                    "arguments": { "scope": "direct", "peer_identity": "secret-peer-bob", "message_id": dm1_id, "text": "edited-secret-dm" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            dm_edit["result"]["structuredContent"]["message"]["text"],
+            "edited-secret-dm"
+        );
+        assert!(dm_edit["result"]["structuredContent"]["message"]["edited_at_ms"].is_u64());
+
+        let dm_del1 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                "params": {
+                    "name": "client_delete_message",
+                    "arguments": { "scope": "direct", "peer_identity": "secret-peer-bob", "message_id": dm1_id }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(dm_del1["result"]["structuredContent"]["deleted"], true);
+        assert_eq!(
+            dm_del1["result"]["structuredContent"]["message"]["text"],
+            ""
+        );
+        assert_eq!(
+            dm_del1["result"]["structuredContent"]["message"]["attachment_ids"],
+            json!([])
+        );
+        let ts1 = dm_del1["result"]["structuredContent"]["message"]["deleted_at_ms"]
+            .as_u64()
+            .unwrap();
+        let dm_del2 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                "params": {
+                    "name": "client_delete_message",
+                    "arguments": { "scope": "direct", "peer_identity": "secret-peer-bob", "message_id": dm1_id }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            dm_del2["result"]["structuredContent"]["message"]["deleted_at_ms"]
+                .as_u64()
+                .unwrap(),
+            ts1
+        );
+        let edit_tombstone = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 25, "method": "tools/call",
+                "params": {
+                    "name": "client_edit_message",
+                    "arguments": { "scope": "direct", "peer_identity": "secret-peer-bob", "message_id": dm1_id, "text": "nope" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(edit_tombstone["result"]["isError"], true);
+        let react_tombstone = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 26, "method": "tools/call",
+                "params": {
+                    "name": "client_toggle_reaction",
+                    "arguments": { "scope": "direct", "peer_identity": "secret-peer-bob", "message_id": dm1_id, "emoji": "👍", "action": "add" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(react_tombstone["result"]["isError"], true);
+
+        // Typing indicators.
+        let ty_on = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 27, "method": "tools/call",
+                "params": { "name": "client_set_typing", "arguments": { "scope": "direct", "target_id": "secret-peer-bob", "is_typing": true, "identity": "secret-peer-bob" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ty_on["result"]["structuredContent"]["active_typers"],
+            json!(["secret-peer-bob"])
+        );
+
+        // Unread summary before & after monotonic mark_read.
+        let unread_before = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 28, "method": "tools/call",
+                "params": { "name": "client_get_unread_summary", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            unread_before["result"]["structuredContent"]["total_unread_count"],
+            3
+        );
+        assert_eq!(
+            unread_before["result"]["structuredContent"]["total_unread_mention_count"],
+            2
+        );
+        let mr1 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 29, "method": "tools/call",
+                "params": { "name": "client_mark_read", "arguments": { "scope": "channel", "target_id": "sub", "last_read_message_id": c1_id.to_string() } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(mr1["result"]["structuredContent"]["unread_count"], 1);
+        assert_eq!(
+            mr1["result"]["structuredContent"]["unread_mention_count"],
+            1
+        );
+        let mr_dm = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": { "name": "client_mark_read", "arguments": { "scope": "direct", "target_id": "secret-peer-bob", "last_read_message_id": dm1_id } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(mr_dm["result"]["structuredContent"]["unread_count"], 0);
+
+        // Monotonic guard: advancing to an earlier ID does not regress.
+        let mr_c2 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": { "name": "client_mark_read", "arguments": { "scope": "channel", "target_id": "sub", "last_read_message_id": (c1_id + 1).to_string() } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(mr_c2["result"]["structuredContent"]["unread_count"], 0);
+        let mr_regress = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                "params": { "name": "client_mark_read", "arguments": { "scope": "channel", "target_id": "sub", "last_read_message_id": c1_id.to_string() } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            mr_regress["result"]["structuredContent"]["last_read_message_id"],
+            (c1_id + 1).to_string()
+        );
+        assert_eq!(mr_regress["result"]["structuredContent"]["unread_count"], 0);
+
+        // Live stage upsert, focus clear on remove, and WHIP secret rejection/omission.
+        let bad_stage = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+                "params": { "name": "client_set_live_stage", "arguments": { "layout_mode": "theater" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_stage["result"]["isError"], true);
+        let stage = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+                "params": {
+                    "name": "client_set_live_stage",
+                    "arguments": {
+                        "layout_mode": "spotlight",
+                        "focused_stream_id": "s1",
+                        "simulate_stream": {
+                            "action": "upsert",
+                            "id": "s1",
+                            "participant_identity": "bob",
+                            "source": "whip",
+                            "title": "Demo",
+                            "status": "live",
+                            "stream_key": "whip-secret-key-999",
+                            "ingest_url": "https://ingest.example.com/whip/secret"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let stage_text = stage.to_string();
+        assert!(!stage_text.contains("whip-secret-key-999"));
+        assert!(!stage_text.contains("ingest.example.com"));
+        assert_eq!(stage["result"]["structuredContent"]["stream_count"], 1);
+
+        // Check client_get_state additive fields.
+        let state = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+                "params": { "name": "client_get_state", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let st = &state["result"]["structuredContent"];
+        assert_eq!(st["dm_count"], 1);
+        assert_eq!(st["total_unread_count"], 0);
+        assert_eq!(st["total_unread_mention_count"], 0);
+        assert_eq!(st["loopback_mode"], "local");
+        assert_eq!(st["stage_layout_mode"], "spotlight");
+        assert_eq!(st["voice_ai_tier"], "enhanced");
+
+        // Read all 4 new v2 resources.
+        for uri in [
+            "mumbo-client://direct-messages",
+            "mumbo-client://social",
+            "mumbo-client://voice-ai",
+            "mumbo-client://live-stage",
+        ] {
+            let rr = rpc(
+                &mut srv,
+                json!({ "jsonrpc": "2.0", "id": 36, "method": "resources/read", "params": { "uri": uri } }),
+            )
+            .unwrap();
+            assert!(rr.get("error").is_none());
+            let txt = rr["result"]["contents"][0]["text"].as_str().unwrap();
+            assert!(!txt.contains("whip-secret-key-999"));
+            assert!(!txt.contains("ingest.example.com"));
+            assert!(!txt.contains("jwt-must-not-leak"));
+        }
+
+        // Remove focused stream clears focused_stream_id.
+        let stage_rm = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 37, "method": "tools/call",
+                "params": { "name": "client_set_live_stage", "arguments": { "simulate_stream": { "action": "remove", "id": "s1" } } }
+            }),
+        )
+        .unwrap();
+        assert!(stage_rm["result"]["structuredContent"]["focused_stream_id"].is_null());
+        assert_eq!(stage_rm["result"]["structuredContent"]["stream_count"], 0);
+
+        // Zero-leak check across events and diagnostics_logs.
+        let events = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 38, "method": "tools/call",
+                "params": { "name": "client_list_events", "arguments": { "limit": 256 } }
+            }),
+        )
+        .unwrap();
+        let logs = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 39, "method": "tools/call",
+                "params": { "name": "query_diagnostics_logs", "arguments": { "limit": 256 } }
+            }),
+        )
+        .unwrap();
+        let combined = format!("{events}{logs}");
+        for forbidden in [
+            "jwt-must-not-leak",
+            "whip-secret-key-999",
+            "ingest.example.com",
+            "secret-chat-body-1",
+            "top-secret-dm-body",
+            "edited-secret-dm",
+            "secret-peer-bob",
+        ] {
+            assert!(
+                !combined.contains(forbidden),
+                "leaked sensitive string in events/diagnostics_logs: {forbidden}"
+            );
+        }
+
+        // Manual diagnostics log redaction of stream_key / ingest_url.
+        let _ = srv.record_diagnostics_log(
+            DiagnosticsLogLevel::Warning,
+            DiagnosticsLogCategory::Network,
+            "whip failed stream_key=sk_live_abc123 ingest_url=https://ingest.test/app/key",
+            BTreeMap::from([
+                ("whip_stream_key".to_string(), "sk_meta_xyz".to_string()),
+                (
+                    "ingest_url".to_string(),
+                    "https://ingest.test/meta".to_string(),
+                ),
+            ]),
+        );
+        let logs2 = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": { "name": "query_diagnostics_logs", "arguments": { "category": "network", "limit": 5 } }
+            }),
+        )
+        .unwrap();
+        let l2 = logs2.to_string();
+        for forbidden in ["sk_live_abc123", "ingest.test", "sk_meta_xyz"] {
+            assert!(!l2.contains(forbidden), "failed to redact: {forbidden}");
+        }
+
+        // Verify all 11 new ClientActionHandler hooks fired.
+        let c = hooks.lock().unwrap();
+        assert_eq!(c.dm_sent, 1);
+        assert_eq!(c.edits, 1);
+        assert_eq!(c.deletes, 2);
+        assert_eq!(c.reactions, 2);
+        assert_eq!(c.typings, 1);
+        assert_eq!(c.mark_reads, 4);
+        assert_eq!(c.social_updates, 2);
+        assert_eq!(c.channel_prefs, 1);
+        assert_eq!(c.voice_ai_updates, 1);
+        assert_eq!(c.loopback_updates, 1);
+        assert_eq!(c.live_stage_updates, 2);
     }
 }

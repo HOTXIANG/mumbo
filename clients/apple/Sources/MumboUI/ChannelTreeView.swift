@@ -35,6 +35,151 @@ public enum MumboTalkingAvatarStyle {
     public static let glowRadius: CGFloat = 5.0
 }
 
+/// Tap outcome emitted by `ChannelRowView` after applying presentation-kind interaction gating.
+public enum MumboChannelRowTapAction: Equatable, Sendable {
+    case select
+    case selectAndJoin
+    case toggleCollapse
+}
+
+/// Result of resolving a single pointer tap on a channel tree row.
+public struct MumboChannelRowTapDecision: Equatable, Sendable {
+    public let action: MumboChannelRowTapAction
+    public let nextLastTapUptime: TimeInterval
+
+    public init(action: MumboChannelRowTapAction, nextLastTapUptime: TimeInterval) {
+        self.action = action
+        self.nextLastTapUptime = nextLastTapUptime
+    }
+}
+
+/// Canonical visual and interaction tokens for sidebar channel rows across all 4 presentation kinds.
+public struct MumboChannelRowPresentation: Equatable, Sendable {
+    public let kind: MumboChannelPresentationKind
+    public let leadingSystemImage: String
+    public let leadingIconWeight: Font.Weight
+    public let leadingIconSizeDelta: CGFloat
+    public let titleFontSizeDelta: CGFloat
+    public let titleWeight: Font.Weight
+    public let usesSecondaryTitle: Bool
+    public let usesGlassRowWhenUnselected: Bool
+    public let showsTrailingRestrictedBadge: Bool
+    public let showsTrailingPasswordBadge: Bool
+    public let showsJoinMenuAction: Bool
+    public let restingRowOpacity: Double
+    public let topPadding: CGFloat
+
+    public static func resolve(
+        for kind: MumboChannelPresentationKind,
+        isCollapsed: Bool = false
+    ) -> MumboChannelRowPresentation {
+        switch kind {
+        case .channel:
+            return MumboChannelRowPresentation(
+                kind: .channel,
+                leadingSystemImage: "number",
+                leadingIconWeight: .semibold,
+                leadingIconSizeDelta: 0,
+                titleFontSizeDelta: 0,
+                titleWeight: .medium,
+                usesSecondaryTitle: false,
+                usesGlassRowWhenUnselected: true,
+                showsTrailingRestrictedBadge: false,
+                showsTrailingPasswordBadge: false,
+                showsJoinMenuAction: true,
+                restingRowOpacity: 1.0,
+                topPadding: 0
+            )
+        case .passwordChannel:
+            return MumboChannelRowPresentation(
+                kind: .passwordChannel,
+                leadingSystemImage: "number",
+                leadingIconWeight: .semibold,
+                leadingIconSizeDelta: 0,
+                titleFontSizeDelta: 0,
+                titleWeight: .medium,
+                usesSecondaryTitle: false,
+                usesGlassRowWhenUnselected: true,
+                showsTrailingRestrictedBadge: false,
+                showsTrailingPasswordBadge: true,
+                showsJoinMenuAction: true,
+                restingRowOpacity: 1.0,
+                topPadding: 0
+            )
+        case .categoryFolder:
+            return MumboChannelRowPresentation(
+                kind: .categoryFolder,
+                leadingSystemImage: isCollapsed ? "folder.fill" : "folder",
+                leadingIconWeight: .medium,
+                leadingIconSizeDelta: -0.5,
+                titleFontSizeDelta: -0.5,
+                titleWeight: .semibold,
+                usesSecondaryTitle: true,
+                usesGlassRowWhenUnselected: false,
+                showsTrailingRestrictedBadge: false,
+                showsTrailingPasswordBadge: false,
+                showsJoinMenuAction: false,
+                restingRowOpacity: 1.0,
+                topPadding: 2
+            )
+        case .restrictedChannel:
+            return MumboChannelRowPresentation(
+                kind: .restrictedChannel,
+                leadingSystemImage: "lock.slash",
+                leadingIconWeight: .medium,
+                leadingIconSizeDelta: -0.5,
+                titleFontSizeDelta: 0,
+                titleWeight: .regular,
+                usesSecondaryTitle: true,
+                usesGlassRowWhenUnselected: false,
+                showsTrailingRestrictedBadge: false,
+                showsTrailingPasswordBadge: false,
+                showsJoinMenuAction: false,
+                restingRowOpacity: 0.78,
+                topPadding: 0
+            )
+        }
+    }
+
+    public static func resolveTap(
+        kind: MumboChannelPresentationKind,
+        lastTapUptime: TimeInterval,
+        now: TimeInterval,
+        doubleClickInterval: TimeInterval
+    ) -> MumboChannelRowTapDecision {
+        switch kind {
+        case .categoryFolder:
+            return MumboChannelRowTapDecision(action: .toggleCollapse, nextLastTapUptime: 0)
+        case .restrictedChannel:
+            return MumboChannelRowTapDecision(action: .select, nextLastTapUptime: 0)
+        case .channel, .passwordChannel:
+            if lastTapUptime > 0 && (now - lastTapUptime) <= doubleClickInterval {
+                return MumboChannelRowTapDecision(action: .selectAndJoin, nextLastTapUptime: 0)
+            }
+            return MumboChannelRowTapDecision(action: .select, nextLastTapUptime: now)
+        }
+    }
+}
+
+private struct ChannelRowSurfaceModifier: ViewModifier {
+    let usesGlassRowWhenUnselected: Bool
+    let isHighlighted: Bool
+    let highlightColor: Color
+
+    func body(content: Content) -> some View {
+        if usesGlassRowWhenUnselected || isHighlighted {
+            content.modifier(
+                TintedGlassRowModifier(
+                    isHighlighted: isHighlighted,
+                    highlightColor: highlightColor
+                )
+            )
+        } else {
+            content
+        }
+    }
+}
+
 private struct ChannelTreeScrollOffsetPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -859,16 +1004,50 @@ private struct ChannelRowView: View {
         isMoveTarget || isDropTargeted
     }
 
+    private var presentation: MumboChannelRowPresentation {
+        MumboChannelRowPresentation.resolve(for: node.presentationKind, isCollapsed: isCollapsed)
+    }
+
+    private var isRowHighlighted: Bool {
+        isActive || isSelected || isHighlightedForDrop || isSwitchingTarget
+    }
+
+    private var leadingIconColor: Color {
+        if isActive { return .green }
+        if isSwitchingTarget { return Color.accentColor }
+        switch presentation.kind {
+        case .categoryFolder:
+            return .secondary.opacity(0.88)
+        case .restrictedChannel:
+            return .secondary.opacity(0.76)
+        case .channel, .passwordChannel:
+            return .secondary
+        }
+    }
+
+    private var titleColor: Color {
+        if isActive { return .green }
+        if isSwitchingTarget { return Color.accentColor }
+        return presentation.usesSecondaryTitle ? .secondary : .primary
+    }
+
+    private var rowOpacity: Double {
+        if isHidden {
+            return min(presentation.restingRowOpacity, 0.55)
+        }
+        return presentation.restingRowOpacity
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Spacer().frame(width: CGFloat(depth) * MumboChannelMetrics.indentUnit)
 
                 if !node.children.isEmpty {
                     Button(action: onToggleCollapse) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: MumboChannelMetrics.arrowSize, weight: .bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondary.opacity(presentation.kind.isCategoryFolder ? 0.85 : 1.0))
                             .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                             .frame(width: MumboChannelMetrics.arrowWidth, height: MumboChannelMetrics.contentHeight)
                     }
@@ -878,17 +1057,28 @@ private struct ChannelRowView: View {
                     Color.clear.frame(width: MumboChannelMetrics.arrowWidth, height: MumboChannelMetrics.contentHeight)
                 }
 
-                Image(systemName: "number")
-                    .font(.system(size: MumboChannelMetrics.channelIconSize, weight: .semibold))
-                    .foregroundStyle(isActive ? .green : (isSwitchingTarget ? Color.accentColor : .secondary))
+                Image(systemName: presentation.leadingSystemImage)
+                    .font(.system(
+                        size: MumboChannelMetrics.channelIconSize + presentation.leadingIconSizeDelta,
+                        weight: presentation.leadingIconWeight
+                    ))
+                    .foregroundStyle(leadingIconColor)
                     .frame(width: MumboChannelMetrics.channelIconWidth, height: MumboChannelMetrics.contentHeight)
+                    .accessibilityLabel(presentation.kind == .channel || presentation.kind == .passwordChannel ? "" : presentation.kind.accessibilityLabel)
+                    .accessibilityHidden(presentation.kind == .channel || presentation.kind == .passwordChannel)
+                    .help(presentation.kind == .restrictedChannel ? "Restricted: enter permission denied" : "")
 
                 Text(node.channel.name)
-                    .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
-                    .foregroundStyle(isActive ? .green : (isSwitchingTarget ? Color.accentColor : .primary))
+                    .font(.system(
+                        size: MumboChannelMetrics.fontSize + presentation.titleFontSizeDelta,
+                        weight: presentation.titleWeight
+                    ))
+                    .foregroundStyle(titleColor)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if isSwitchingTarget {
                     ChannelRowSwitchingIndicator(progress: switchProgress)
@@ -915,19 +1105,17 @@ private struct ChannelRowView: View {
                         .accessibilityLabel("Temporary channel")
                         .help("Temporary channel")
                 }
-                switch node.channel.lockState {
-                case .open:
-                    EmptyView()
-                case .passwordProtected:
+                if presentation.showsTrailingPasswordBadge {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.orange)
                         .accessibilityLabel("Password required")
                         .help("Password required to join")
-                case .restricted:
+                }
+                if presentation.showsTrailingRestrictedBadge {
                     Image(systemName: "lock.slash.fill")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.secondary)
                         .accessibilityLabel("Restricted channel")
                         .help("Restricted: enter permission denied")
                 }
@@ -965,9 +1153,11 @@ private struct ChannelRowView: View {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
+                        .lineLimit(1)
                         .padding(.horizontal, unreadCount < 10 ? 0 : 5)
                         .frame(minWidth: 18, minHeight: 18)
                         .background(Color.red, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                         .accessibilityLabel("\(unreadCount) unread messages")
                 }
 
@@ -975,27 +1165,33 @@ private struct ChannelRowView: View {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(participants.count >= node.channel.maxUsers ? .red : .secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 6)
                         .frame(minHeight: 20)
                         .background(Color.primary.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 } else if !participants.isEmpty {
                     Text("\(participants.count)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 6)
                         .frame(minHeight: 20)
                         .background(Color.primary.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .frame(minHeight: MumboChannelMetrics.contentHeight)
             .modifier(
-                TintedGlassRowModifier(
-                    isHighlighted: isActive || isSelected || isHighlightedForDrop || isSwitchingTarget,
+                ChannelRowSurfaceModifier(
+                    usesGlassRowWhenUnselected: presentation.usesGlassRowWhenUnselected,
+                    isHighlighted: isRowHighlighted,
                     highlightColor: (isHighlightedForDrop || isSwitchingTarget) ? .accentColor : (isActive ? .blue : .gray)
                 )
             )
+            .padding(.top, presentation.topPadding)
             .animation(
                 reduceMotion ? nil : .easeInOut(duration: ChannelSwitchVisualTokens.transitionFadeDuration),
                 value: isSwitchingTarget
@@ -1008,7 +1204,8 @@ private struct ChannelRowView: View {
                     )
             )
             .contentShape(Rectangle())
-            .opacity(isHidden ? 0.55 : 1.0)
+            .opacity(rowOpacity)
+            .help(presentation.kind == .categoryFolder ? "Category folder — click to \(isCollapsed ? "expand" : "collapse")" : "")
             .dropDestination(for: MumboDraggedParticipant.self) { items, _ in
                 guard let payload = items.first, payload.canDrop(onto: node.channel.id) else {
                     return false
@@ -1024,18 +1221,29 @@ private struct ChannelRowView: View {
                 #else
                 let interval: TimeInterval = 0.35
                 #endif
-                // Select immediately at 0ms so chat preview switches without waiting for double-click.
-                onSelect()
-                if lastTapUptime > 0 && (now - lastTapUptime) <= interval {
-                    lastTapUptime = 0
+                let decision = MumboChannelRowPresentation.resolveTap(
+                    kind: presentation.kind,
+                    lastTapUptime: lastTapUptime,
+                    now: now,
+                    doubleClickInterval: interval
+                )
+                lastTapUptime = decision.nextLastTapUptime
+                switch decision.action {
+                case .select:
+                    // Select immediately at 0ms so chat preview switches without waiting for double-click.
+                    onSelect()
+                case .selectAndJoin:
+                    onSelect()
                     onJoin()
-                } else {
-                    lastTapUptime = now
+                case .toggleCollapse:
+                    onToggleCollapse()
                 }
             }
             .contextMenu {
-                Button(action: onJoin) {
-                    Label(isActive ? "Rejoin Channel" : "Join Channel", systemImage: "phone.connection")
+                if presentation.showsJoinMenuAction {
+                    Button(action: onJoin) {
+                        Label(isActive ? "Rejoin Channel" : "Join Channel", systemImage: "phone.connection")
+                    }
                 }
                 if isActive, let onGoLive {
                     Button(action: onGoLive) {

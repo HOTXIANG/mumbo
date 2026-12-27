@@ -139,7 +139,7 @@
 
 | View / State | Light Mode | Dark Mode | Dimensions (pt) |
 | --- | :---: | :---: | :---: |
-| Collapsible sidebar **Direct Messages** inbox (expanded with online dots, relative timestamps, `"You: "` prefix, `"[Image]"` fallback, and blue unread badge; collapsed strip showing summed unread badge) alongside the `+` **New Direct Message** searchable picker popover (self excluded, ignored user pill) | ![DM Inbox Sidebar Light](screenshots/macos-dm-inbox-sidebar-light.png) | ![DM Inbox Sidebar Dark](screenshots/macos-dm-inbox-sidebar-dark.png) | `640 × 365` |
+| Collapsible sidebar **Direct Messages** inbox (expanded with online dots, relative timestamps, `"You: "` prefix, `"[Image]"` fallback, and unread badge — updated to accessible Apple red `#D70015` in `#833`; archived PNGs reflect pre-`#833` capture until next screenshot pass; collapsed strip showing summed unread badge) alongside the `+` **New Direct Message** searchable picker popover (self excluded, ignored user pill) | ![DM Inbox Sidebar Light](screenshots/macos-dm-inbox-sidebar-light.png) | ![DM Inbox Sidebar Dark](screenshots/macos-dm-inbox-sidebar-dark.png) | `640 × 365` |
 | Dedicated **1:1 Direct Message** thread view: peer header (`Maya Chen`, `@maya · Online`) with trailing `"← Back to #Studio-Lobby"` capsule, incoming/outgoing bubbles, dark translucent `@maya` mention pill on outgoing blue gradient, `#562` peer read receipt (`Read · 10:42`), privacy footer (`@all` disabled), and `#525` single `+` composer & inline Send button | ![DM Thread Light](screenshots/macos-dm-thread-light.png) | ![DM Thread Dark](screenshots/macos-dm-thread-dark.png) | `640 × 460` |
 
 > **Synthetic demo data (identical fixtures across Light & Dark, zero real credentials / zero PII):**
@@ -160,7 +160,7 @@
 | `headerAvatarSize` | **`30 pt`** | Dedicated 1:1 DM thread header avatar |
 | `headerHeight` | **`52 pt`** | Minimum height inside detail pane (leaves `#472` 3-button titlebar untouched) |
 | `onlineDotSize` / `borderWidth` | **`8 pt` / `1.5 pt`** | Green presence dot at bottom-trailing with platform surface ring |
-| `badgeMinWidth` / `height` | **`18 pt` / `18 pt`** | Unread capsule (`99+` cap), `10 pt` bold monospaced digit |
+| `badgeMinWidth` / `height` | **`18 pt` / `18 pt`** | Unread capsule (`99+` cap), `10 pt` bold monospaced digit; horizontal padding `0 pt` (`1`–`9`, circular) / `5 pt` (`10+` / `99+`, capsule) matching channel unread badges |
 | `pickerWidth` / `maxHeight` | **`280 pt` / `340 pt`** | Searchable `+` New Direct Message popover |
 | `pickerAvatarSize` / `rowHeight` | **`28 pt` / `44 pt`** | Consistent row target inside picker scroll view |
 | `backButtonHeight` / `horizontalPadding` | **`28 pt` / `11 pt`** | Trailing `"Back to #<Channel>"` capsule button |
@@ -170,7 +170,7 @@
 
 | Role | Light Mode | Dark Mode | Measured Contrast |
 | --- | :---: | :---: | :---: |
-| DM unread badge fill + text | `#FFFFFF` on `#1D4ED8` | `#FFFFFF` on `#1D4ED8` | **6.70:1** |
+| DM unread badge fill + text | `#FFFFFF` on `#D70015` | `#FFFFFF` on `#D70015` | **5.38:1** |
 | `"Back to #<Channel>"` capsule | `#1D4ED8` on `#DDEAF7` | `#93C5FD` on `#1F354D` | **5.48:1** (Light) / **6.95:1** (Dark) |
 | Outgoing blue bubble `@user` pill | `#FFFFFF` on `black @ 24%` | `#FFFFFF` on `black @ 24%` | **5.28:1–7.22:1** |
 | `MumboAvatarView` fallback white initials | `#FFFFFF` on `#1E62D0` | same | **5.66:1** |
