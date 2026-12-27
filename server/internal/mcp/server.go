@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
 	"github.com/mumbo-org/mumbo/server/internal/audit"
 	"github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
@@ -22,6 +23,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/presence"
 	"github.com/mumbo-org/mumbo/server/internal/profile"
 	"github.com/mumbo-org/mumbo/server/internal/rbac"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
 	"github.com/mumbo-org/mumbo/server/internal/users"
 )
 
@@ -44,6 +46,11 @@ type Dependencies struct {
 	SessionRevoker            users.SessionRevoker
 	Profiles                  profile.ProfileStore
 	Avatars                   profile.AvatarStorage
+	Attachments               attachments.Store
+	Retention                 retention.Store
+	RetentionCoord            *retention.Coordinator
+	ListChannelLive           func(channelID string) any
+	ListAllLive               func() any
 	Auth                      *auth.Service
 	OnMessageCreated          func(msg message.Message)
 	OnMessageUpdated          func(msg message.Message)
