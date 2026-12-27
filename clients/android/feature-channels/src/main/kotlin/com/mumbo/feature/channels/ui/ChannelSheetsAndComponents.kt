@@ -3804,6 +3804,7 @@ fun AudioSettingsSheet(
     onSelectAudioDevice: (String) -> Unit,
     onDismiss: () -> Unit,
     onOpenVoiceEnhancement: (() -> Unit)? = null,
+    onOpenUpdates: (() -> Unit)? = null,
     localInputMonitorLevel: Float = 0f,
     localInputMonitorDbfs: Float = -60f,
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
@@ -3895,6 +3896,29 @@ fun AudioSettingsSheet(
                     Row(Modifier.fillMaxWidth().clickable(onClick = onOpenVoiceEnhancement).padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Voice AI & BVC", style = MaterialTheme.typography.bodyLarge, color = palette.labelPrimary)
                         Text("Configure", style = MaterialTheme.typography.labelMedium, color = palette.accentBlue)
+                    }
+                }
+                if (onOpenUpdates != null) {
+                    val isChinese = ReadReceiptPolicy.isChineseLocale()
+                    HorizontalDivider(color = palette.glassBorder)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenUpdates)
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (isChinese) "更新与关于" else "Updates & About",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.labelPrimary,
+                        )
+                        Text(
+                            text = if (isChinese) "检查" else "Check",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.accentBlue,
+                        )
                     }
                 }
             }

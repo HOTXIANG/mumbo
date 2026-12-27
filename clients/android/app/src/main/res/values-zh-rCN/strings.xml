@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mumbo</string>
+    <string name="update_title">软件更新</string>
+    <string name="update_check_action">检查更新…</string>
+    <string name="update_unknown_sources_action">允许安装未知应用</string>
+    <string name="update_install_action">安装更新</string>
+    <string name="update_installer_unavailable">此设备上没有可用的系统包安装程序。</string>
+</resources>

@@ -1,6 +1,7 @@
 package com.mumbo.feature.channels
 
 import androidx.compose.runtime.Immutable
+import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
@@ -640,6 +641,8 @@ data class ChannelSessionUiState(
     val canModerateParticipants: Boolean = false,
     val isMovingParticipant: Boolean = false,
     val pendingMovePasswordPrompt: MovePasswordPromptState? = null,
+    // In-app APK updater state (`ADR 0007`, `docs/ui-reference/in-app-updates/README.md`).
+    val updateState: UpdateUiState = UpdateUiState(),
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {

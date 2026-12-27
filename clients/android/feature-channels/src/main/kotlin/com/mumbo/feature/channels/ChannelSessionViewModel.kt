@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mumbo.core.network.AdminMoveRequest
+import com.mumbo.core.network.AppUpdateException
+import com.mumbo.core.network.AppUpdateManifestValidator
+import com.mumbo.core.network.AppUpdateService
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentUploadLimits
@@ -32,7 +35,12 @@ import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.network.TypingUpdatedPayload
+import com.mumbo.core.network.UpdateChannel
+import com.mumbo.core.network.UpdateCheckResult
 import com.mumbo.core.network.isValidAttachmentId
+import com.mumbo.feature.channels.ui.UpdateInstallPhase
+import com.mumbo.feature.channels.ui.UpdateSheetPolicy
+import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
@@ -85,6 +93,11 @@ class ChannelSessionViewModel(
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val typingClockMs: () -> Long = { System.currentTimeMillis() },
+    private val appUpdateService: AppUpdateService? = null,
+    currentVersionName: String = "0.1.0",
+    currentVersionCode: Long = 1L,
+    private val preferredAbi: String = "arm64-v8a",
+    private val updatesCacheDir: File? = null,
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -108,7 +121,15 @@ class ChannelSessionViewModel(
         val joinToken: String?,
     )
 
-    private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
+    private val _uiState = MutableStateFlow(
+        ChannelSessionUiState(
+            bookmarks = initialBookmarks,
+            updateState = UpdateUiState(
+                currentVersion = currentVersionName,
+                currentVersionCode = currentVersionCode,
+            ),
+        ),
+    )
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     /** High-frequency local microphone monitor telemetry isolated from [uiState]. */
@@ -157,6 +178,8 @@ class ChannelSessionViewModel(
     private var whipRequestGen: Long = 0L
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -4265,6 +4288,11 @@ class ChannelSessionViewModel(
             apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
                 MumboApiClient(baseUrl = bookmark.baseUrl)
             },
+            appUpdateService: AppUpdateService? = null,
+            currentVersionName: String = "0.1.0",
+            currentVersionCode: Long = 1L,
+            preferredAbi: String = "arm64-v8a",
+            updatesCacheDir: File? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -4274,8 +4302,353 @@ class ChannelSessionViewModel(
                 return ChannelSessionViewModel(
                     voiceTransport = voiceTransport,
                     apiClientFactory = apiClientFactory,
+                    appUpdateService = appUpdateService,
+                    currentVersionName = currentVersionName,
+                    currentVersionCode = currentVersionCode,
+                    preferredAbi = preferredAbi,
+                    updatesCacheDir = updatesCacheDir,
                 ) as T
             }
         }
+    }
+
+    // ---- In-App APK Updater Actions (ADR 0007, docs/ui-reference/in-app-updates/README.md) ----
+
+    fun openUpdateSheet() {
+        _uiState.update { current ->
+            current.copy(updateState = current.updateState.copy(isSheetVisible = true))
+        }
+    }
+
+    fun dismissUpdateSheet() {
+        _uiState.update { current ->
+            current.copy(updateState = current.updateState.copy(isSheetVisible = false))
+        }
+    }
+
+    fun setCanRequestPackageInstalls(allowed: Boolean) {
+        _uiState.update { current ->
+            if (current.updateState.canRequestPackageInstalls == allowed) {
+                current
+            } else {
+                current.copy(
+                    updateState = current.updateState.copy(canRequestPackageInstalls = allowed),
+                )
+            }
+        }
+    }
+
+    fun setUpdateChannel(channel: UpdateChannel) {
+        _uiState.update { current ->
+            if (current.updateState.channel == channel) {
+                current
+            } else {
+                current.copy(
+                    updateState = current.updateState.copy(
+                        channel = channel,
+                        errorMessage = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun setAutoCheckUpdatesEnabled(enabled: Boolean) {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(autoCheckEnabled = enabled),
+            )
+        }
+    }
+
+    fun applyCustomUpdateManifestUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val validationError = UpdateSheetPolicy.validateCustomManifestUrl(trimmed)
+        if (validationError != null) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(customManifestUrlError = validationError),
+                )
+            }
+            return
+        }
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    customManifestUrl = trimmed,
+                    customManifestUrlError = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun resetCustomUpdateManifestUrl() {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    customManifestUrl = "",
+                    customManifestUrlError = null,
+                ),
+            )
+        }
+    }
+
+    fun skipAvailableUpdate() {
+        _uiState.update { current ->
+            val u = current.updateState
+            val version = u.manifest?.version ?: return@update current
+            if (u.isMandatory) return@update current
+            current.copy(
+                updateState = u.copy(
+                    skippedVersion = version,
+                    phase = UpdateInstallPhase.IDLE,
+                    manifest = null,
+                    artifact = null,
+                    isMandatory = false,
+                    isSheetVisible = false,
+                ),
+            )
+        }
+    }
+
+    fun clearSkippedUpdateVersion() {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(skippedVersion = null),
+            )
+        }
+    }
+
+    fun reportUpdateInstallError(message: String) {
+        val redacted = UpdateSheetPolicy.redactErrorMessage(message)
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.FAILED,
+                    errorMessage = redacted,
+                    isSheetVisible = true,
+                ),
+            )
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val service = appUpdateService ?: return
+        val snapshot = _uiState.value.updateState
+        if (snapshot.isBusy) return
+
+        val customUrl = snapshot.customManifestUrl.trim().ifEmpty { null }
+        val validationError = customUrl?.let { UpdateSheetPolicy.validateCustomManifestUrl(it) }
+        if (validationError != null) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(
+                        customManifestUrlError = validationError,
+                        phase = UpdateInstallPhase.FAILED,
+                        errorMessage = validationError,
+                    ),
+                )
+            }
+            return
+        }
+
+        updateCheckJob?.cancel()
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.CHECKING,
+                    errorMessage = null,
+                    customManifestUrlError = null,
+                    isSheetVisible = if (manual) true else current.updateState.isSheetVisible,
+                ),
+            )
+        }
+
+        updateCheckJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val result = service.checkForUpdate(
+                    currentVersion = snapshot.currentVersion,
+                    channel = snapshot.channel,
+                    customManifestUrl = customUrl,
+                    preferredAbi = preferredAbi,
+                )
+                val isVoiceActive = _uiState.value.connectionState is VoiceConnectionState.Connected
+                _uiState.update { current ->
+                    val u = current.updateState
+                    val next = when (result) {
+                        is UpdateCheckResult.UpToDate -> u.copy(
+                            phase = UpdateInstallPhase.UP_TO_DATE,
+                            lastCheckedAtMs = result.checkedAtMs,
+                            manifest = null,
+                            artifact = null,
+                            isMandatory = false,
+                            errorMessage = null,
+                        )
+                        is UpdateCheckResult.NoCompatibleArtifact -> u.copy(
+                            phase = UpdateInstallPhase.UP_TO_DATE,
+                            lastCheckedAtMs = result.checkedAtMs,
+                            manifest = result.manifest,
+                            artifact = null,
+                            isMandatory = false,
+                            errorMessage = null,
+                        )
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            val shouldPrompt = manual || UpdateSheetPolicy.shouldPromptUpdate(
+                                manifestVersion = result.manifest.version,
+                                currentVersion = result.currentVersion,
+                                skippedVersion = u.skippedVersion,
+                                isMandatory = result.isMandatory,
+                            )
+                            if (!shouldPrompt) {
+                                u.copy(
+                                    phase = UpdateInstallPhase.UP_TO_DATE,
+                                    lastCheckedAtMs = result.checkedAtMs,
+                                    errorMessage = null,
+                                )
+                            } else {
+                                u.copy(
+                                    phase = UpdateInstallPhase.UPDATE_AVAILABLE,
+                                    lastCheckedAtMs = result.checkedAtMs,
+                                    manifest = result.manifest,
+                                    artifact = result.artifact,
+                                    isMandatory = result.isMandatory,
+                                    downloadProgress = 0f,
+                                    bytesReceived = 0L,
+                                    totalBytes = result.artifact.sizeBytes ?: 0L,
+                                    verifiedApkPath = null,
+                                    deferredForActiveCall = isVoiceActive,
+                                    errorMessage = null,
+                                    isSheetVisible = true,
+                                )
+                            }
+                        }
+                    }
+                    current.copy(updateState = next)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                val redacted = UpdateSheetPolicy.redactErrorMessage(
+                    err.message ?: "Unable to check for updates.",
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.FAILED,
+                            lastCheckedAtMs = typingClockMs(),
+                            errorMessage = redacted,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val service = appUpdateService ?: return
+        val cacheDir = updatesCacheDir ?: return
+        val snapshot = _uiState.value.updateState
+        val artifact = snapshot.artifact ?: return
+        if (snapshot.phase == UpdateInstallPhase.DOWNLOADING || snapshot.phase == UpdateInstallPhase.VERIFYING) {
+            return
+        }
+
+        updateDownloadJob?.cancel()
+        val total = artifact.sizeBytes ?: 0L
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    phase = UpdateInstallPhase.DOWNLOADING,
+                    downloadProgress = 0f,
+                    bytesReceived = 0L,
+                    totalBytes = total,
+                    verifiedApkPath = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+
+        updateDownloadJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val verifiedFile = service.downloadArtifact(
+                    artifact = artifact,
+                    targetDir = cacheDir,
+                    onProgress = { received, expectedTotal ->
+                        val ratio = if (expectedTotal > 0L) {
+                            (received.toFloat() / expectedTotal.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        _uiState.update { current ->
+                            current.copy(
+                                updateState = current.updateState.copy(
+                                    phase = UpdateInstallPhase.DOWNLOADING,
+                                    bytesReceived = received,
+                                    totalBytes = expectedTotal,
+                                    downloadProgress = ratio,
+                                ),
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update { current ->
+                            current.copy(
+                                updateState = current.updateState.copy(
+                                    phase = UpdateInstallPhase.VERIFYING,
+                                    downloadProgress = 1f,
+                                ),
+                            )
+                        }
+                    },
+                )
+                val isVoiceActive = _uiState.value.connectionState is VoiceConnectionState.Connected
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.READY_TO_INSTALL,
+                            downloadProgress = 1f,
+                            bytesReceived = total,
+                            totalBytes = total,
+                            verifiedApkPath = verifiedFile.absolutePath,
+                            deferredForActiveCall = isVoiceActive,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.UPDATE_AVAILABLE,
+                            downloadProgress = 0f,
+                            bytesReceived = 0L,
+                            verifiedApkPath = null,
+                        ),
+                    )
+                }
+            } catch (err: Throwable) {
+                val redacted = when (err) {
+                    is AppUpdateException -> UpdateSheetPolicy.redactErrorMessage(err.message ?: "Download failed.")
+                    else -> UpdateSheetPolicy.redactErrorMessage(err.message ?: "Download failed.")
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            phase = UpdateInstallPhase.FAILED,
+                            downloadProgress = 0f,
+                            bytesReceived = 0L,
+                            verifiedApkPath = null,
+                            errorMessage = redacted,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
     }
 }
