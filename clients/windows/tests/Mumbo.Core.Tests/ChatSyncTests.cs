@@ -298,6 +298,77 @@ public sealed class ChatSyncTests
     }
 
     [Fact]
+    public async Task FirstChannelEntry_LoadsHistoryWhenJoinOverlapsSelectionRequest()
+    {
+        var selectionStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSelection = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int anonymousRequests = 0;
+        int joinedRequests = 0;
+
+        var handler = new StubHandler(async (req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/healthz") return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            if (path == "/api/v1/server") return JsonResp(HttpStatusCode.OK, DefaultServerInfo());
+            if (path == "/api/v1/channels") return JsonResp(HttpStatusCode.OK, new ChannelsResponse(DefaultChannels()));
+            if (path == "/api/v1/presence") return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            if (path == "/api/v1/channels/lounge/token")
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    LiveKitUrl, TestJwt, "lounge", "mumbo-lounge", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (path == "/api/v1/channels/lounge/messages")
+            {
+                // Like the server: no history without a join token.
+                if (req.Headers.Authorization is null)
+                {
+                    Interlocked.Increment(ref anonymousRequests);
+                    selectionStarted.TrySetResult(true);
+                    await releaseSelection.Task;
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                Interlocked.Increment(ref joinedRequests);
+                return JsonResp(HttpStatusCode.OK, new MessageListResponse(
+                    [.. Enumerable.Range(1, 50).Reverse().Select(i => MakeDto(
+                        $"msg_{i}", i, $"c-{i}", "lounge", "bob", "Bob", $"message {i}",
+                        DateTimeOffset.UnixEpoch.AddMinutes(i).ToString("O"),
+                        attachmentIds: i % 5 == 0 ? [Att1, Att2] : null))],
+                    HasMore: true,
+                    NextCursor: "older"));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        using var session = new MumboSessionStore(
+            new FakeVoiceTransport(),
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromMinutes(10));
+
+        await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
+        Task<bool> selection = session.LoadChannelHistoryAsync("lounge");
+        await selectionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await session.JoinChannelAsync("lounge");
+        Assert.Equal(0, joinedRequests);
+
+        releaseSelection.TrySetResult(true);
+        Assert.False(await selection);
+        for (int i = 0; i < 250 && session.GetChatMessages("lounge").Count(m => !m.IsSystem) < 50; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(
+            Enumerable.Range(1, 50).Select(i => $"msg_{i}"),
+            session.GetChatMessages("lounge").Where(m => !m.IsSystem).Select(m => m.Id));
+        Assert.Equal(1, anonymousRequests);
+        Assert.Equal(1, joinedRequests);
+    }
+
+    [Fact]
     public async Task LoadChannelHistoryAsync_DropsStaleResponseAfterDisconnectAndUsesBearerHeaderOnly()
     {
         var historyStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

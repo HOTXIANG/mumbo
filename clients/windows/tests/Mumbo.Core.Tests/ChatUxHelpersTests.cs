@@ -520,6 +520,15 @@ public sealed class ChatUxHelpersTests
         Assert.Equal(m.TrailingPadding, localL + borderThickness, precision: 6);
     }
 
+    [Theory]
+    [InlineData(0.0, 30.0)]
+    [InlineData(16.0, 30.0)]
+    [InlineData(24.0, 30.0)]
+    [InlineData(36.0, 42.0)]
+    [InlineData(double.NaN, 30.0)]
+    public void ConcentricSenderPillMath_HeightForText_GrowsOnlyWithLargeText(double textHeight, double expected) =>
+        Assert.Equal(expected, ConcentricSenderPillMath.HeightForText(textHeight, minHeight: 30.0), precision: 6);
+
     [Fact]
     public void ConcentricSenderPillMath_HandlesThickBorderAndBadInputs()
     {

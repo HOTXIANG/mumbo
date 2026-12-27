@@ -1730,6 +1730,14 @@ public static class ConcentricSenderPillMath
     }
 
     /// <summary>
+    /// Capsule height for a text line of <paramref name="textHeight"/>: at least <paramref name="minHeight"/>,
+    /// taller only when enlarged text needs the room. Depends on the text alone, so layout rounding of the
+    /// capsule cannot feed back into it.
+    /// </summary>
+    public static double HeightForText(double textHeight, double minHeight) =>
+        double.IsFinite(textHeight) ? Math.Max(minHeight, textHeight + (2.0 * DefaultUniformInset)) : minHeight;
+
+    /// <summary>
     /// Computes the WinUI <c>Border.Padding</c> tuple <c>(Left, Top, Right, Bottom)</c>
     /// so <c>BorderThickness + Padding</c> equals <paramref name="metrics"/>.<see cref="ConcentricSenderPillMetrics.UniformInset"/>
     /// on top, bottom, and the avatar-side edge (mirrored for local outgoing headers).
