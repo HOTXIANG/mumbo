@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Folder
@@ -157,6 +158,7 @@ import com.mumbo.core.network.Channel
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
@@ -545,6 +547,19 @@ fun ChannelTreeScreen(
     onToggleIgnoreUser: ((String) -> Unit)? = null,
     onComposerTypingChanged: ((text: String, isDirect: Boolean, targetId: String?, isFocused: Boolean) -> Unit)? = null,
     onComposerTypingStopped: (() -> Unit)? = null,
+    onOpenUpdateSheet: () -> Unit = {},
+    onDismissUpdateSheet: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallUpdate: (Boolean) -> Unit = {},
+    onSkipUpdateVersion: () -> Unit = {},
+    onClearSkippedUpdateVersion: () -> Unit = {},
+    onUpdateChannelChange: (UpdateChannel) -> Unit = {},
+    onAutoCheckUpdatesChange: (Boolean) -> Unit = {},
+    onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
+    onResetCustomUpdateManifestUrl: () -> Unit = {},
+    onOpenUnknownSourcesSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -704,6 +719,7 @@ fun ChannelTreeScreen(
                 onOpenAudioSettings = { showAudioSettings = true },
                 onOpenNotifications = { showNotificationSettings = true },
                 onOpenStats = { showStatsSheet = true },
+                onOpenUpdates = onOpenUpdateSheet,
                 onOpenGoLive = onOpenGoLive,
             )
 
@@ -1195,7 +1211,30 @@ fun ChannelTreeScreen(
             localInputMonitorFlow = localInputMonitorFlow,
             isMuted = state.isMuted,
             onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
+            onOpenUpdates = {
+                showAudioSettings = false
+                onOpenUpdateSheet()
+            },
             onDismiss = { showAudioSettings = false },
+        )
+    }
+
+    if (state.updateState.isSheetVisible) {
+        UpdateSheet(
+            state = state.updateState,
+            isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
+            onDismiss = onDismissUpdateSheet,
+            onCheckForUpdates = onCheckForUpdates,
+            onDownloadUpdate = onDownloadUpdate,
+            onCancelDownload = onCancelUpdateDownload,
+            onInstallUpdate = onInstallUpdate,
+            onSkipVersion = onSkipUpdateVersion,
+            onClearSkippedVersion = onClearSkippedUpdateVersion,
+            onChannelChange = onUpdateChannelChange,
+            onAutoCheckChange = onAutoCheckUpdatesChange,
+            onApplyCustomManifestUrl = onApplyCustomUpdateManifestUrl,
+            onResetCustomManifestUrl = onResetCustomUpdateManifestUrl,
+            onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
         )
     }
 
@@ -1388,6 +1427,7 @@ private fun NeoChannelTopBar(
     onOpenAudioSettings: () -> Unit,
     onOpenNotifications: () -> Unit = {},
     onOpenStats: () -> Unit,
+    onOpenUpdates: () -> Unit = {},
     onOpenGoLive: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -1587,6 +1627,21 @@ private fun NeoChannelTopBar(
                     onClick = {
                         onMoreMenuChange(false)
                         onOpenStats()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (ReadReceiptPolicy.isChineseLocale()) "检查更新…" else "Check for Updates…",
+                            color = palette.labelPrimary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Download, contentDescription = null, tint = palette.accentBlue)
+                    },
+                    onClick = {
+                        onMoreMenuChange(false)
+                        onOpenUpdates()
                     },
                 )
                 if (isInChannel && allowScreenShare) {

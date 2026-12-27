@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mumbo.android.ui.MumboTheme
+import com.mumbo.android.update.ApkInstallLaunchResult
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.Channel
 import com.mumbo.core.voice.VoiceConnectionState
@@ -31,16 +32,27 @@ import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.PasteClassification
 import com.mumbo.feature.channels.ui.ServerListScreen
+import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ChannelSessionViewModel by viewModels {
         val app = application as MumboApplication
-        ChannelSessionViewModel.factory(voiceTransport = app.voiceTransport)
+        val (versionName, versionCode) = readInstalledAppVersion()
+        val preferredAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+        ChannelSessionViewModel.factory(
+            voiceTransport = app.voiceTransport,
+            appUpdateService = app.appUpdateService,
+            currentVersionName = versionName,
+            currentVersionCode = versionCode,
+            preferredAbi = preferredAbi,
+            updatesCacheDir = app.apkInstallHelper.updatesCacheDir,
+        )
     }
 
     private var pendingJoinChannel: Channel? = null
@@ -163,6 +175,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val appOnCreate = application as MumboApplication
+        viewModel.setCanRequestPackageInstalls(appOnCreate.apkInstallHelper.canRequestPackageInstalls())
+        lifecycleScope.launch(Dispatchers.IO) {
+            appOnCreate.apkInstallHelper.cleanupStaleApks(
+                keepFileName = viewModel.uiState.value.updateState.verifiedApkPath
+                    ?.let { File(it).name },
+            )
+        }
+
         val listener = object : VoiceNotificationActionListener {
             override fun onToggleMute() = viewModel.toggleMute()
             override fun onToggleDeafen() = viewModel.toggleDeafen()
@@ -224,6 +245,19 @@ class MainActivity : ComponentActivity() {
                         onSelectAudioDevice = viewModel::selectAudioDevice,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                         localInputMonitorFlow = viewModel.localInputMonitor,
+                        onOpenUpdateSheet = viewModel::openUpdateSheet,
+                        onDismissUpdateSheet = viewModel::dismissUpdateSheet,
+                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                        onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                        onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                        onInstallUpdate = ::launchVerifiedApkInstall,
+                        onSkipUpdateVersion = viewModel::skipAvailableUpdate,
+                        onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
+                        onUpdateChannelChange = viewModel::setUpdateChannel,
+                        onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
+                        onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
+                        onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
+                        onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
                     )
                 } else {
                     ChannelTreeScreen(
@@ -366,10 +400,29 @@ class MainActivity : ComponentActivity() {
                         },
                         onSubmitMovePassword = viewModel::submitMovePassword,
                         onDismissMovePasswordPrompt = viewModel::dismissMovePasswordPrompt,
+                        onOpenUpdateSheet = viewModel::openUpdateSheet,
+                        onDismissUpdateSheet = viewModel::dismissUpdateSheet,
+                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                        onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                        onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                        onInstallUpdate = ::launchVerifiedApkInstall,
+                        onSkipUpdateVersion = viewModel::skipAvailableUpdate,
+                        onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
+                        onUpdateChannelChange = viewModel::setUpdateChannel,
+                        onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
+                        onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
+                        onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
+                        onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
                     )
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val app = application as MumboApplication
+        viewModel.setCanRequestPackageInstalls(app.apkInstallHelper.canRequestPackageInstalls())
     }
 
     override fun onPause() {
@@ -428,6 +481,58 @@ class MainActivity : ComponentActivity() {
             )
         } else {
             VoiceForegroundService.screenShareGuard.reset()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readInstalledAppVersion(): Pair<String, Long> = runCatching {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        val versionName = info.versionName?.takeIf { it.isNotBlank() } ?: "0.1.0"
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+        versionName to versionCode
+    }.getOrDefault("0.1.0" to 1L)
+
+    private fun openUnknownAppSourcesSettings() {
+        val app = application as MumboApplication
+        if (!app.apkInstallHelper.openUnknownAppSourcesSettings(this)) {
+            viewModel.reportUpdateInstallError(
+                "Unable to open unknown app sources settings on this device.",
+            )
+        }
+    }
+
+    private fun launchVerifiedApkInstall(userConfirmedInterruptingCall: Boolean) {
+        val app = application as MumboApplication
+        val uiState = viewModel.uiState.value
+        val updateState = uiState.updateState
+        val isVoiceActive = uiState.connectionState is VoiceConnectionState.Connected
+
+        if (!UpdateSheetPolicy.canInstallNow(
+                state = updateState,
+                isVoiceActive = isVoiceActive,
+                userConfirmedInterruptingCall = userConfirmedInterruptingCall,
+            )
+        ) {
+            if (!updateState.canRequestPackageInstalls) {
+                openUnknownAppSourcesSettings()
+            }
+            return
+        }
+
+        val apkPath = updateState.verifiedApkPath ?: return
+        when (val result = app.apkInstallHelper.launchInstall(this, File(apkPath))) {
+            ApkInstallLaunchResult.Launched -> Unit
+            ApkInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                viewModel.setCanRequestPackageInstalls(false)
+                openUnknownAppSourcesSettings()
+            }
+            is ApkInstallLaunchResult.Failed -> {
+                viewModel.reportUpdateInstallError(result.message)
+            }
         }
     }
 
