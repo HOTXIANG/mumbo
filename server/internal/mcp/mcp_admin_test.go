@@ -189,8 +189,8 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var tl ToolsListResult
 	_ = json.Unmarshal(raw, &tl)
-	if len(tl.Tools) != 26 {
-		t.Fatalf("expected 26 core tools when admin & debug disabled, got %d", len(tl.Tools))
+	if len(tl.Tools) != 28 {
+		t.Fatalf("expected 28 core tools when admin & debug disabled, got %d", len(tl.Tools))
 	}
 
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bans","arguments":{}}}`)
@@ -246,6 +246,21 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 		}
 	}
 
+	for _, opsAdminTool := range []string{
+		"list_live_sessions",
+		"get_participant_stats",
+		"get_attachment_stats",
+		"delete_attachment",
+		"get_retention_policy",
+		"update_retention_policy",
+		"run_retention_sweep",
+	} {
+		resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"`+opsAdminTool+`","arguments":{}}}`)
+		if resp.Error == nil || resp.Error.Code != ErrCodeMethodNotFound {
+			t.Fatalf("expected method not found for gated ops admin tool %s, got %+v", opsAdminTool, resp)
+		}
+	}
+
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":3,"method":"resources/list"}`)
 	raw, _ = json.Marshal(resp.Result)
 	var rl ResourcesListResult
@@ -254,7 +269,7 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 		t.Fatalf("expected 5 resources when admin disabled, got %d", len(rl.Resources))
 	}
 	for _, r := range rl.Resources {
-		if r.URI == "mumbo://server/rbac" || r.URI == "mumbo://server/users" || r.URI == "mumbo://server/invites" {
+		if r.URI == "mumbo://server/rbac" || r.URI == "mumbo://server/users" || r.URI == "mumbo://server/invites" || r.URI == "mumbo://server/retention" {
 			t.Fatalf("expected admin-gated resource %s to be omitted when admin disabled", r.URI)
 		}
 	}

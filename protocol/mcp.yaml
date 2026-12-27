@@ -1336,6 +1336,119 @@ server:
           expected_version:
             type: integer
             minimum: 0
+    - name: refresh_join_token
+      description: Refresh a signed LiveKit room join JWT for an active channel session, enforcing ban, allowlist, previous_token, ACL, capacity, and channel-password checks. Never logs passwords or minted JWTs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          metadata:
+            type: string
+            maxLength: 2048
+          password:
+            type: string
+            maxLength: 128
+          previous_token:
+            type: string
+            maxLength: 4096
+          attributes:
+            type: object
+            additionalProperties:
+              type: string
+    - name: get_channel_live
+      description: Return sanitized active live streams metadata for a channel. Strictly omits WHIP stream keys, private ingest URLs, and URL credentials.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: list_live_sessions
+      admin_only: true
+      description: List all active live/WHIP sessions across channels with optional channel_id or room_name filter. Strictly omits WHIP stream keys and private ingest URLs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          channel_id:
+            type: string
+          room_name:
+            type: string
+    - name: get_participant_stats
+      admin_only: true
+      description: Fetch live RTC track and permission stats for a single participant in a LiveKit room. Omits IP addresses and tokens.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [room_name, identity]
+        properties:
+          room_name:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+    - name: get_attachment_stats
+      admin_only: true
+      description: Return aggregate, privacy-safe attachment storage statistics. Never exposes S3 credentials, object keys, filesystem paths, or DM identities.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: delete_attachment
+      admin_only: true
+      description: Delete an attachment by ID for moderation takedown with privacy-safe audit logging (omits DM participant identities and message references).
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id]
+        properties:
+          id:
+            type: string
+            minLength: 1
+          reason:
+            type: string
+            maxLength: 256
+    - name: get_retention_policy
+      admin_only: true
+      description: Return the effective message and attachment retention TTLs, bounds, cleanup intervals, and last sweep summary.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: update_retention_policy
+      admin_only: true
+      description: Update persisted message and/or attachment retention TTLs (within configured bounds) and propagate changes to active stores and sweep coordinator.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          message_retention_seconds:
+            type: integer
+            minimum: 3600
+          attachment_retention_seconds:
+            type: integer
+            minimum: 3600
+    - name: run_retention_sweep
+      admin_only: true
+      description: Trigger an immediate retention sweep across expired messages and orphan/expired attachments, recording aggregate audit counts only.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
@@ -1418,6 +1531,11 @@ server:
       mime_type: application/json
       admin_only: true
       description: Public invite metadata without plaintext invite codes or hashes.
+    - uri: mumbo://server/retention
+      name: Retention & Attachments
+      mime_type: application/json
+      admin_only: true
+      description: Effective retention policy, last sweep summary, and redacted attachment storage statistics.
 
   prompts:
     - name: debug_channel_join

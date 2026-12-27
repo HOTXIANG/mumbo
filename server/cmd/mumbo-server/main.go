@@ -437,6 +437,53 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	listChannelLive := func(channelID string) any {
+		ch, err := store.Get(channelID)
+		if err != nil {
+			return nil
+		}
+		seen := make(map[string]presence.LiveStream)
+		for _, room := range []string{ch.RoomName(), ch.LiveRoomName()} {
+			if livekit.IsLoopbackRoom(room) {
+				continue
+			}
+			for _, st := range tracker.ListLiveStreams(room) {
+				if st.ChannelID == "" {
+					st.ChannelID = ch.ID
+				}
+				seen[st.RoomName+"\x00"+st.StreamID] = st
+			}
+		}
+		streams := make([]presence.LiveStream, 0, len(seen))
+		for _, st := range seen {
+			streams = append(streams, st)
+		}
+		return map[string]any{
+			"channel_id":             ch.ID,
+			"room_name":              ch.RoomName(),
+			"e2ee_enabled":           ch.E2EEEnabled,
+			"whip_available":         false,
+			"max_concurrent_streams": cfg.EffectiveLiveMaxConcurrentStreams(),
+			"active_count":           len(streams),
+			"streams":                streams,
+		}
+	}
+	listAllLive := func() any {
+		out := make([]presence.LiveStream, 0)
+		for _, st := range tracker.ListLiveStreams("") {
+			if livekit.IsLoopbackRoom(st.RoomName) {
+				continue
+			}
+			if st.ChannelID == "" {
+				if ch, ok := store.GetByRoomName(st.RoomName); ok {
+					st.ChannelID = ch.ID
+				}
+			}
+			out = append(out, st)
+		}
+		return out
+	}
+
 	if mcpStdio {
 		healthChecker := observability.NewChecker(observability.CheckerOptions{
 			DataPath:         cfg.DataPath,
@@ -444,6 +491,14 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			PersistenceProbe: persistenceProbe,
 		})
 		stdioTyping := newStdioTypingTracker(6 * time.Second)
+		stdioRetentionCoord := retention.NewCoordinator(retention.CoordinatorOptions{
+			Messages:               messageStore,
+			Attachments:            attachmentStore,
+			MessageRetentionTTL:    effectiveMsgRetentionTTL,
+			AttachmentRetentionTTL: effectiveAttRetentionTTL,
+			MaxTTL:                 cfg.RetentionMaxTTL,
+			Logger:                 logger,
+		})
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
 			Nodes:           nodeRegistry,
@@ -457,6 +512,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Users:           userStore,
 			Profiles:        profileStore,
 			Avatars:         avatarStorage,
+			Attachments:     attachmentStore,
+			Retention:       retentionStore,
+			RetentionCoord:  stdioRetentionCoord,
+			ListChannelLive: listChannelLive,
+			ListAllLive:     listAllLive,
 			Auth:            authSvc,
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := store.Get(msg.ChannelID); err == nil {
@@ -736,6 +796,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Users:           userStore,
 			Profiles:        profileStore,
 			Avatars:         avatarStorage,
+			Attachments:     attachmentStore,
+			Retention:       retentionStore,
+			RetentionCoord:  retentionCoord,
+			ListChannelLive: listChannelLive,
+			ListAllLive:     listAllLive,
 			Auth:            authSvc,
 			AuthMode:        string(cfg.EffectiveAuthMode()),
 			AllowAnonymous:  authSvc == nil || (!authSvc.RequiresSessionForToken() && !authSvc.HasInstancePassphrase()),

@@ -93,12 +93,15 @@ func NewMumboServer(
 	registerMumboTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
 	registerMumboMessagingTools(srv, cfg, store, eventLog, presence)
 	registerMumboIdentityTools(srv, cfg)
+	registerMumboOpsTools(srv, cfg, store, minter, eventLog, presence)
 	if cfg.MCPAllowAdminTools {
 		registerMumboAdminTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
 		registerMumboDirectMessageTools(srv, eventLog)
 		registerMumboIdentityAdminTools(srv, store, eventLog)
+		registerMumboOpsAdminTools(srv, cfg, store, eventLog)
 		registerMumboAdminResources(srv, cfg, store, eventLog, serverInfoSnapshot)
 		registerMumboIdentityAdminResources(srv)
+		registerMumboOpsAdminResources(srv, cfg)
 	}
 	registerMumboResources(srv, cfg, store, eventLog, presence, serverInfoSnapshot)
 	registerMumboPrompts(srv)

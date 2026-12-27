@@ -567,7 +567,42 @@ func NewHandlerWithOptions(
 			SessionRevoker:  s.sessionRevoker,
 			Profiles:        s.profiles,
 			Avatars:         s.avatars,
-			Auth:            s.auth,
+			Attachments:     s.attachments,
+			Retention:       s.retention,
+			RetentionCoord:  s.retentionCoord,
+			ListChannelLive: func(channelID string) any {
+				ch, err := s.channels.Get(channelID)
+				if err != nil {
+					return nil
+				}
+				voiceRT, streamRT, streamSplit, _ := s.resolveChannelNodes(ch)
+				streams := s.mergedLiveStreams(ch.ID, "")
+				displayRoom := ch.RoomName()
+				if streamSplit {
+					displayRoom = ch.LiveRoomName()
+				}
+				return channelLiveResponse{
+					ChannelID:            ch.ID,
+					RoomName:             displayRoom,
+					VoiceNodeID:          voiceRT.Node.ID,
+					StreamNodeID:         streamRT.Node.ID,
+					StreamNodeRegion:     streamRT.Node.Region,
+					StreamSplit:          streamSplit,
+					E2EEEnabled:          ch.E2EEEnabled,
+					WHIPAvailable:        streamRT.Ingress != nil && !ch.E2EEEnabled,
+					MaxConcurrentStreams: s.cfg.EffectiveLiveMaxConcurrentStreams(),
+					ActiveCount:          len(streams),
+					Streams:              streams,
+				}
+			},
+			ListAllLive: func() any {
+				items := s.mergedLiveStreams("", "")
+				if items == nil {
+					items = []presence.LiveStream{}
+				}
+				return items
+			},
+			Auth: s.auth,
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
 					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
