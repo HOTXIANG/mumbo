@@ -532,7 +532,7 @@ export class MumboWebClientController {
           const redactedErr = splitSnap.error_message
             ? redactMediaErrorMessage(splitSnap.error_message, [this.activeJoinToken])
             : null;
-          if (splitSnap.status === "disconnected") {
+          if (splitSnap.status === "disconnected" || splitSnap.status === "failed") {
             this.activeLiveTokenRole = null;
           }
           this.patch({
@@ -4213,7 +4213,7 @@ export class MumboWebClientController {
   private async ensureSplitStreamConnection(
     channelId: string,
     role: LiveStreamTokenRole,
-  ): Promise<{ split: boolean; connected: boolean; error?: string }> {
+  ): Promise<{ split: boolean; connected: boolean; stale?: boolean; error?: string }> {
     const api = this.api;
     const voiceToken = this.activeJoinToken;
     if (
@@ -4222,7 +4222,7 @@ export class MumboWebClientController {
       this.state.joinedChannelId !== channelId ||
       this.state.connectionState.status !== "connected"
     ) {
-      return { split: false, connected: false };
+      return { split: true, connected: false, stale: true };
     }
     if (!this.state.isStreamRoomSplit) {
       return { split: false, connected: false };
@@ -4256,7 +4256,7 @@ export class MumboWebClientController {
       liveTokenUrl = liveToken.url;
       liveTokenSecret = liveToken.token;
       if (!isStillValid()) {
-        return { split: false, connected: false };
+        return { split: true, connected: false, stale: true };
       }
       this.patch({
         activeStreamNodeId: liveToken.stream_node_id || this.state.activeStreamNodeId,
@@ -4274,8 +4274,11 @@ export class MumboWebClientController {
         role: liveToken.role ?? role,
       });
       if (!isStillValid()) {
-        await this.transport.disconnectStreamRoom?.().catch(() => undefined);
-        return { split: false, connected: false };
+        // Only tear down if this call is still the newest generation (avoid killing a preempting room).
+        if (splitGen === this.splitStreamGen) {
+          await this.transport.disconnectStreamRoom?.().catch(() => undefined);
+        }
+        return { split: true, connected: false, stale: true };
       }
       this.activeLiveTokenRole = liveToken.role ?? role;
       this.patch({
@@ -4286,7 +4289,7 @@ export class MumboWebClientController {
     } catch (err) {
       if (isStreamNotSplitError(err)) {
         if (!isStillValid()) {
-          return { split: false, connected: false };
+          return { split: true, connected: false, stale: true };
         }
         // Clean 409 stream_not_split fallback: keep Voice connected, clear split state, zero error banner.
         this.activeLiveTokenRole = null;
@@ -4300,7 +4303,7 @@ export class MumboWebClientController {
         return { split: false, connected: false };
       }
       if (!isStillValid()) {
-        return { split: false, connected: false };
+        return { split: true, connected: false, stale: true };
       }
       const rawMessage = err instanceof Error ? err.message : String(err);
       const redacted = redactMediaErrorMessage(rawMessage, [
@@ -4593,6 +4596,7 @@ export class MumboWebClientController {
     ) {
       const splitRes = await this.ensureSplitStreamConnection(channelId, "viewer");
       if (
+        splitRes.stale ||
         this.disposed ||
         this.state.joinedChannelId !== channelId ||
         this.state.connectionState.status !== "connected"
@@ -4724,6 +4728,7 @@ export class MumboWebClientController {
     if (this.state.isStreamRoomSplit) {
       const splitRes = await this.ensureSplitStreamConnection(channelId, "broadcaster");
       if (
+        splitRes.stale ||
         this.disposed ||
         this.state.joinedChannelId !== channelId ||
         this.state.connectionState.status !== "connected"

@@ -590,24 +590,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         />
       )}
 
-      {nodeSettingsChannelId && (() => {
-        const targetChannel = state.channels.find((c) => c.id === nodeSettingsChannelId);
-        if (!targetChannel) return null;
-        return (
-          <ChannelNodeSettingsModal
-            channel={targetChannel}
-            mediaNodes={state.mediaNodes}
-            loading={state.mediaNodesLoading}
-            error={state.mediaNodesError}
-            onRefresh={() => void controller.refreshMediaNodes()}
-            onSave={(voiceNodeId, streamNodeId) =>
-              controller.updateChannelMediaNodes(targetChannel.id, voiceNodeId, streamNodeId)
-            }
-            onClose={() => setNodeSettingsChannelId(null)}
-          />
-        );
-      })()}
-
       {renderToasts()}
       <UpdatePromptPill
         update={state.update}

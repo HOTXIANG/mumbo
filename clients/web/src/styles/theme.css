@@ -7962,8 +7962,9 @@ textarea:focus-visible {
   --split-error-border: rgba(255, 149, 0, 0.28);
   --split-banner-bg: rgba(255, 149, 0, 0.10);
   --split-banner-border: rgba(255, 149, 0, 0.32);
-  --split-banner-btn-bg: #ff8c00;
-  --split-banner-btn-hover: #e07b00;
+  --split-banner-btn-bg: #b85600;
+  --split-banner-btn-hover: #9c4900;
+  --split-banner-btn-fg: #ffffff;
   --node-health-healthy: #28c840;
   --node-health-degraded: #ff9500;
   --node-health-unhealthy: #ff3b30;
@@ -7982,6 +7983,7 @@ textarea:focus-visible {
     --split-banner-border: rgba(255, 159, 10, 0.32);
     --split-banner-btn-bg: #ff9f0a;
     --split-banner-btn-hover: #ffb340;
+    --split-banner-btn-fg: #1c1c1e;
   }
 }
 
@@ -7996,6 +7998,7 @@ textarea:focus-visible {
   --split-banner-border: rgba(255, 159, 10, 0.32);
   --split-banner-btn-bg: #ff9f0a;
   --split-banner-btn-hover: #ffb340;
+  --split-banner-btn-fg: #1c1c1e;
 }
 
 .golive-header-right {
@@ -8088,7 +8091,7 @@ textarea:focus-visible {
   border-radius: 8px;
   border: none;
   background: var(--split-banner-btn-bg);
-  color: #ffffff;
+  color: var(--split-banner-btn-fg);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -8194,7 +8197,7 @@ textarea:focus-visible {
   padding: 5px 8px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-elevated, var(--glass-bg-elevated));
+  background: var(--bg-chat);
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 500;
@@ -8252,6 +8255,6 @@ textarea:focus-visible {
   .split-node-badge,
   .split-stream-error-banner,
   .channel-nodes-group {
-    background: var(--surface-elevated, #2c2c2e);
+    background: var(--bg-chat);
   }
 }

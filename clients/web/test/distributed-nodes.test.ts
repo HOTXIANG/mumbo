@@ -668,7 +668,49 @@ test("MumboWebClientController orchestrates split watch, 409 fallback, mid-sessi
   assert.equal(controller.getState().splitStreamError, null);
   assert.equal(controller.getState().connectionState.status, "connected");
 
-  // 7) Zero raw JWT leakage anywhere in serialized view state.
+  // 7) Preempted ensureSplitStreamConnection must NOT tear down the newer generation's room
+  //    and stale callers must bail without subscribing/toasting.
+  const staleTokenReady = new Promise<void>((resolve) => {
+    delayedTokenCreated = resolve;
+  });
+  resolveDelayedToken = undefined;
+  liveTokenMode = "delay";
+  await controller.joinChannel("stage");
+  const firstWatch = controller.watchStream("st-1");
+  await staleTokenReady;
+  const firstResolver = resolveDelayedToken as ((res: Response) => void) | undefined;
+  assert.ok(firstResolver);
+
+  // Switch to instant OK and preempt with a newer broadcaster connection on the same channel.
+  liveTokenMode = "ok";
+  const preemptShare = controller.startScreenShare("1080p60", true);
+  assert.equal(await preemptShare, true);
+  const activeStreamRoom = rooms[rooms.length - 1]!;
+  const disconnectsBeforeStaleResolve = activeStreamRoom.disconnectCalls;
+  const toastsBeforeStaleResolve = controller.getState().toasts.length;
+
+  // Now resolve the stale first watch token response — it must NOT disconnect activeStreamRoom.
+  firstResolver(
+    makeJsonResponse({
+      url: "wss://egress-eu.example.invalid",
+      token: SYNTHETIC_JWT_LIVE,
+      channel_id: "stage",
+      room_name: "mumbo-live-stage",
+      stream_node_id: "eu-central",
+      stream_node_region: "eu-central",
+      role: "viewer",
+      identity: "alice",
+      display_name: "Alice",
+      expires_at: "2026-12-27T12:00:00Z",
+    }),
+  );
+  await firstWatch;
+  assert.equal(activeStreamRoom.disconnectCalls, disconnectsBeforeStaleResolve);
+  assert.equal(transport.isStreamRoomSplit(), true);
+  assert.equal(controller.getState().splitStreamStatus, "connected");
+  assert.equal(controller.getState().toasts.length, toastsBeforeStaleResolve);
+
+  // 8) Zero raw JWT leakage anywhere in serialized view state.
   const serialized = JSON.stringify(controller.getState());
   assert.equal(serialized.includes(SYNTHETIC_JWT_VOICE), false);
   assert.equal(serialized.includes(SYNTHETIC_JWT_LIVE), false);
@@ -694,4 +736,5 @@ test("static UI hygiene: zero dangerouslySetInnerHTML and zero per-row backdrop-
   const badgeEnd = css.indexOf("}", badgeStart);
   const badgeBody = css.slice(badgeStart, badgeEnd);
   assert.equal(/backdrop-filter\s*:/i.test(badgeBody), false, ".split-node-badge must stay scroll-safe with zero live backdrop-filter");
+  assert.equal(css.includes("--surface-elevated"), false, "theme.css must not reference undefined --surface-elevated");
 });
