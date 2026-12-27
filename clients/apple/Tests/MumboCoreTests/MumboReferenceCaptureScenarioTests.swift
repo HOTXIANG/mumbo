@@ -3,12 +3,12 @@ import Foundation
 import XCTest
 
 final class MumboReferenceCaptureScenarioTests: XCTestCase {
-    func testAllTwelveCanonicalScenariosAreUnique() {
+    func testAllFifteenCanonicalScenariosAreUnique() {
         let scenarios = MumboUIReferenceScenario.allCases
-        XCTAssertEqual(scenarios.count, 12)
+        XCTAssertEqual(scenarios.count, 15)
 
         let rawValues = scenarios.map(\.rawValue)
-        XCTAssertEqual(Set(rawValues).count, 12)
+        XCTAssertEqual(Set(rawValues).count, 15)
 
         let expected: Set<String> = [
             "welcome",
@@ -16,7 +16,10 @@ final class MumboReferenceCaptureScenarioTests: XCTestCase {
             "sidebar-search-revealed",
             "quicklook",
             "message-actions",
+            "message-actions-states",
             "live-stage",
+            "live-stage-ondemand",
+            "live-stage-active-stats",
             "go-live-direct",
             "go-live-whip",
             "go-live-whip-e2ee",

@@ -1040,7 +1040,7 @@ private struct ChannelRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Spacer().frame(width: CGFloat(depth) * MumboChannelMetrics.indentUnit)
 
                 if !node.children.isEmpty {
@@ -1075,8 +1075,10 @@ private struct ChannelRowView: View {
                     ))
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if isSwitchingTarget {
                     ChannelRowSwitchingIndicator(progress: switchProgress)
@@ -1151,9 +1153,11 @@ private struct ChannelRowView: View {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
+                        .lineLimit(1)
                         .padding(.horizontal, unreadCount < 10 ? 0 : 5)
                         .frame(minWidth: 18, minHeight: 18)
                         .background(Color.red, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                         .accessibilityLabel("\(unreadCount) unread messages")
                 }
 
@@ -1161,16 +1165,20 @@ private struct ChannelRowView: View {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(participants.count >= node.channel.maxUsers ? .red : .secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 6)
                         .frame(minHeight: 20)
                         .background(Color.primary.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 } else if !participants.isEmpty {
                     Text("\(participants.count)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 6)
                         .frame(minHeight: 20)
                         .background(Color.primary.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)

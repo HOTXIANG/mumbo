@@ -15,7 +15,10 @@ ALL_SCENARIOS=(
   sidebar-search-revealed
   quicklook
   message-actions
+  message-actions-states
   live-stage
+  live-stage-ondemand
+  live-stage-active-stats
   go-live-direct
   go-live-whip
   go-live-whip-e2ee

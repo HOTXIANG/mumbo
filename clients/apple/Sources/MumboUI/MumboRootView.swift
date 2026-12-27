@@ -788,7 +788,7 @@ public struct MumboWorkspaceView: View {
                 }
             }
             .navigationTitle("")
-            .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 292, max: 360)
         } detail: {
             Group {
                 if store.isConnectedToServer {
