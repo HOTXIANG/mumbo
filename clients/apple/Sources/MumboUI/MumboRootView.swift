@@ -206,6 +206,17 @@ public enum MumboMacToolbarLayout {
         pillRadius + (CGFloat(index) * buttonCenterSpacing)
     }
 
+    /// Column that hosts the audio pill. Compact width collapses to one column, so the pill
+    /// stays with the channel list there; the split layout matches macOS and uses the detail.
+    public enum HostColumn: Equatable, Sendable {
+        case sidebar
+        case detail
+    }
+
+    public static func hostColumn(isRegularWidth: Bool) -> HostColumn {
+        isRegularWidth ? .detail : .sidebar
+    }
+
     public static let primaryItems: [PrimaryItem] = PrimaryItem.allCases
     public static let compactPrimaryItems: [CompactPrimaryItem] = CompactPrimaryItem.allCases
     public static let moreMenuItems: [MoreMenuItem] = MoreMenuItem.allCases
@@ -223,10 +234,49 @@ public enum MumboMacToolbarLayout {
     }
 }
 
+/// Pure, offline-testable choice of the iOS / iPadOS workspace root.
+///
+/// Regular width keeps one split view mounted across login and logout, as macOS does.
+/// Compact width shows the single-column Welcome screen until a server is connected.
+public enum MumboAdaptiveWorkspaceLayout {
+    public enum Root: Equatable, Sendable {
+        case splitView
+        case audioMixer
+        case compactWelcome
+    }
+
+    public enum Detail: Equatable, Sendable {
+        case audioMixer
+        case conversation
+        case welcome
+    }
+
+    public static func root(
+        isConnected: Bool,
+        isRegularWidth: Bool,
+        activePage: MumboWorkspacePage
+    ) -> Root {
+        if isConnected || isRegularWidth { return .splitView }
+        return activePage == .audioMixer ? .audioMixer : .compactWelcome
+    }
+
+    public static func detail(isConnected: Bool, activePage: MumboWorkspacePage) -> Detail {
+        if activePage == .audioMixer { return .audioMixer }
+        return isConnected ? .conversation : .welcome
+    }
+}
+
 /// Pure, offline-testable visibility state machine for the sidebar pull-to-reveal capsule search bar.
 public struct SidebarSearchState: Equatable, Sendable {
     public static let pullRevealThreshold: CGFloat = 28.0
     public static let pullDismissThreshold: CGFloat = 18.0
+
+    public static let transitionCooldown: TimeInterval = 0.28
+
+    /// Whether enough time passed since the last reveal/hide to accept another one.
+    public static func allowsTransition(now: TimeInterval, lastTransition: TimeInterval) -> Bool {
+        now - lastTransition >= transitionCooldown
+    }
 
     public private(set) var isRevealed: Bool
     public private(set) var isFocused: Bool
@@ -321,8 +371,12 @@ public struct MumboWorkspaceView: View {
     @State private var searchState = SidebarSearchState()
     @StateObject private var searchPullCooldown = SidebarSearchPullCooldown()
     @FocusState private var isSearchFocused: Bool
-    #if os(macOS)
     @StateObject private var welcomeHubState = WelcomeHubState()
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    #endif
+    #if os(macOS)
     #if DEBUG
     @State private var captureGoLiveInitialTab: GoLiveTab = .quickShare
     #endif
@@ -369,12 +423,19 @@ public struct MumboWorkspaceView: View {
             #if os(macOS)
             macPersistentSplitView
             #else
-            if store.isConnectedToServer {
-                connectedSplitView
-            } else if activePage == .audioMixer {
-                audioMixerPage
-            } else {
-                WelcomeView(store: store, preferences: preferences)
+            Group {
+                switch MumboAdaptiveWorkspaceLayout.root(
+                    isConnected: store.isConnectedToServer,
+                    isRegularWidth: isRegularWidth,
+                    activePage: activePage
+                ) {
+                case .splitView:
+                    adaptiveSplitView
+                case .audioMixer:
+                    audioMixerPage
+                case .compactWelcome:
+                    WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
+                }
             }
             #endif
 
@@ -944,7 +1005,10 @@ public struct MumboWorkspaceView: View {
                         candidate.handlePullOffset(offset)
                         guard candidate.shouldShowBar != wasShown else { return }
                         let now = ProcessInfo.processInfo.systemUptime
-                        guard now - searchPullCooldown.lastTransitionUptime >= 0.28 else { return }
+                        guard SidebarSearchState.allowsTransition(
+                            now: now,
+                            lastTransition: searchPullCooldown.lastTransitionUptime
+                        ) else { return }
                         searchPullCooldown.lastTransitionUptime = now
                         withAnimation(searchRevealAnimation) {
                             searchState = candidate
@@ -1089,6 +1153,7 @@ public struct MumboWorkspaceView: View {
                 .onChange(of: store.sessionScopeGeneration) { _, _ in
                     AttachmentPrefetchCache.shared.clearAll()
                     MumboAttachmentDimensionCache.shared.clearAll()
+                    MumboPhotoStackPresentationCache.shared.clearAll()
                     MumboImageCornerColorSampler.shared.clearAll()
                     MumboRestrictedMessageBodyCache.shared.clearAll()
                     Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
@@ -1102,20 +1167,58 @@ public struct MumboWorkspaceView: View {
     }
 
     #if !os(macOS)
-    private var connectedSplitView: some View {
-        NavigationSplitView {
-            connectedSidebarContent
-                .navigationTitle(store.serverInfo?.name ?? "Mumbo")
-                .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
-                .toolbar {
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    /// Split view shared by iPhone (collapsed) and iPad. In regular width it stays mounted
+    /// after logout and only swaps its column contents, so columns never collapse or jump.
+    private var adaptiveSplitView: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            Group {
+                if store.isConnectedToServer {
+                    connectedSidebarContent
+                } else {
+                    WelcomeSidebarContent(store: store, preferences: preferences, state: welcomeHubState)
+                }
+            }
+            .navigationTitle(store.isConnectedToServer ? (store.serverInfo?.name ?? "Mumbo") : "")
+            .navigationBarTitleDisplayMode(store.isConnectedToServer ? .automatic : .inline)
+            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
+            .toolbar {
+                if store.isConnectedToServer,
+                   MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .sidebar {
                     mainToolbarContent
                 }
-        } detail: {
-            if activePage == .audioMixer {
-                audioMixerPage
-            } else {
-                detailView
             }
+        } detail: {
+            Group {
+                switch MumboAdaptiveWorkspaceLayout.detail(
+                    isConnected: store.isConnectedToServer,
+                    activePage: activePage
+                ) {
+                case .audioMixer:
+                    audioMixerPage
+                case .conversation:
+                    detailView
+                        .navigationTitle(selectedChannel.map { "# \($0.name)" } ?? "")
+                case .welcome:
+                    WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !store.isConnectedToServer {
+                    WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
+                } else if MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .detail {
+                    mainToolbarContent
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))
+        .onAppear {
+            welcomeHubState.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
         }
     }
     #endif
@@ -1202,10 +1305,9 @@ public struct MumboWorkspaceView: View {
         #endif
     }
 
-    @ToolbarContentBuilder
-    private var mainToolbarContent: some ToolbarContent {
-        #if os(macOS)
-        let controlsRow = HStack(spacing: 0) {
+    /// Concentric `[Deafen | Mute | Leave]` row shared by the macOS and iOS / iPadOS toolbars.
+    private var audioControlsRow: some View {
+        HStack(spacing: 0) {
             macAudioToolbarButton(control: .deafen)
             macAudioToolbarButton(control: .mute)
 
@@ -1224,45 +1326,57 @@ public struct MumboWorkspaceView: View {
             }
         }
         .frame(height: MumboMacToolbarLayout.pillHeight)
+    }
 
+    #if !os(macOS)
+    @ToolbarContentBuilder
+    private var compactAudioPillToolbarItem: some ToolbarContent {
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        if #available(iOS 26.0, *) {
             ToolbarItem(placement: .primaryAction) {
-                controlsRow
+                audioControlsRow
                     .glassEffect(.regular.interactive(), in: Capsule())
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
             ToolbarItem(placement: .primaryAction) {
-                controlsRow
+                audioControlsRow
+                    .modifier(ToolbarPillMaterialModifier())
             }
         }
         #else
         ToolbarItem(placement: .primaryAction) {
-            controlsRow
+            audioControlsRow
+                .modifier(ToolbarPillMaterialModifier())
+        }
+        #endif
+    }
+    #endif
+
+    @ToolbarContentBuilder
+    private var mainToolbarContent: some ToolbarContent {
+        #if os(macOS)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .primaryAction) {
+                audioControlsRow
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                audioControlsRow
+            }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) {
+            audioControlsRow
         }
         #endif
         #else
-        ToolbarItemGroup(placement: .primaryAction) {
-            macAudioToolbarButton(control: .deafen)
-            macAudioToolbarButton(control: .mute)
+        compactAudioPillToolbarItem
 
-            if store.isVoiceActive {
-                Button(role: .destructive) {
-                    InteractionFeedback.action()
-                    Task { await store.leaveChannel() }
-                } label: {
-                    Image(systemName: "phone.down.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.red)
-                        .frame(width: 24, height: 24)
-                        .padding(.horizontal, 4)
-                        .contentShape(Rectangle())
-                }
-                .help("Leave Voice Channel")
-                .accessibilityLabel("Leave Voice Channel")
-            }
-
+        ToolbarItem(placement: .primaryAction) {
             Menu {
                 if store.isVoiceActive {
                     Button {
@@ -1453,9 +1567,7 @@ public struct MumboWorkspaceView: View {
             }
             .contentTransition(.symbolEffect(.replace))
         }
-        #if os(macOS)
         .buttonStyle(MacToolbarCompactIconButtonStyle())
-        #endif
         .disabled(isLocked)
         .accessibilityLabel(title)
         .help(tooltip)
@@ -1812,6 +1924,7 @@ public struct MumboWorkspaceView: View {
                     onOpenStreamsPanel: {
                         showingStreamsPanel = true
                     },
+                    isWindowActive: store.isApplicationActive,
                     onMarkConversationRead: { messageID, seq in
                         if let pmTarget = directMessageTarget {
                             store.scheduleMarkDirectRead(
@@ -1826,6 +1939,9 @@ public struct MumboWorkspaceView: View {
                                 seq: seq
                             )
                         }
+                    },
+                    onBottomLockChanged: { isLocked in
+                        store.setFocusedConversationPinnedToBottom(isLocked)
                     },
                     onComposerTypingChanged: { isTyping in
                         if let pmTarget = directMessageTarget {
@@ -2288,7 +2404,6 @@ private struct SidebarSearchCapsuleModifier: ViewModifier {
     }
 }
 
-#if os(macOS)
 private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         HoverBody(configuration: configuration)
@@ -2312,11 +2427,28 @@ private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
                         .padding(3)
                 )
                 .opacity(isEnabled ? 1.0 : 0.45)
+                #if os(macOS)
                 .contentShape(Circle())
+                #else
+                .contentShape(Rectangle())
+                #endif
                 .onHover { hovering in
                     isHovered = hovering
                 }
         }
+    }
+}
+
+#if !os(macOS)
+/// iOS 17–25 fallback for the toolbar pill; iOS 26+ uses native Liquid Glass.
+private struct ToolbarPillMaterialModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
     }
 }
 #endif

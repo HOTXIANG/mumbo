@@ -57,10 +57,27 @@ Source: `clients/apple/Sources/MumboUI/MessageActionsUI.swift`
 
 ## 3. Interaction & State Logic
 
-1. **Context Menu (Native):**
-   - macOS: right-click context menu; iOS: long-press context menu.
-   - Available on non-system, `.sent`, non-deleted messages with a `serverMessageID`.
-   - Menu order: `Add Reaction` submenu (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, divider, `More Emoji…`), `Reply`, `Edit` (author-only), `Delete` (destructive; author OR channel `manage_messages`, never for another user's DM), divider, `Read by…`.
+1. **Unified Bubble Context Menu & Text Selection Contract (Native):**
+   - **Entry points:** macOS right-click / Ctrl-click (both directly on message text via `MumboSelectableMessageTextView` and on bubble padding, containers, quote headers, reaction rows, or bubbleless 1–3 emoji messages via `MumboUnifiedBubbleContextMenuModifier`); iOS/iPadOS long-press / secondary-click via the same unified SwiftUI `.contextMenu`.
+   - **Right-click non-auto-selection & selection preservation (macOS):**
+     - `MumboSelectableMessageTextView` (`NSTextView` subclass `MumboMessageNSTextView`, zero blur/shaders) preserves native left-drag, double-click, triple-click, `Cmd+C`, Markdown formatting, auto-links, `mumbo-mention://` click callbacks, and pointing-hand hover cursors.
+     - Overriding `rightMouseDown(with:)`, Ctrl-click handling in `mouseDown(with:)`, and `menu(for:)` skips AppKit's default word auto-selection and never shows macOS's generic text menu (`Look Up` / `Services`) in place of the bubble menu.
+     - Any existing non-empty user selection (`selectedRange().length > 0`) inside the bubble is preserved across secondary-click. Right-clicking bubble padding or container space reads the active selection inside that same bubble's text view via `MumboMessageSelectionRegistry` (per-row invalidation fires only when selection presence flips empty ↔ non-empty, keeping scrolling unaffected). Focusing another message bubble in the same window clears the prior bubble's stale selection.
+   - **iOS/iPadOS gesture deconfliction:**
+     - When `RestrictedMessageBodyView` renders inside a bubble with the unified `.contextMenu` (`bubbleMenu != nil`), inner SwiftUI `.textSelection(.enabled)` is disabled so long-press / secondary-click always presents the full unified bubble menu without being hijacked by the generic `Copy` / `Share` bar. Links and `mumbo-mention://` taps stay interactive, and standalone `RestrictedMessageBodyView` instances (`bubbleMenu == nil`) retain `.textSelection(.enabled)`.
+   - **Dynamic `Copy` vs `Copy Selected Text` semantics (`MumboMessageCopyAction`):**
+     - System events, deleted tombstones, and empty full bodies omit the copy item (`.none`).
+     - When the same bubble has a non-empty selection (`selectedText` extracted safely with UTF-16 clamping and surrogate-pair safety), the first item reads `"Copy Selected Text"` / `"复制所选文本"` and copies **only** the selected substring.
+     - When nothing is selected in that bubble (including bubbleless 1–3 emoji messages), the first item reads `"Copy"` / `"复制"` and copies the full raw `message.body`.
+   - **Canonical unified menu order** (shared descriptor, identical across text `NSMenu` and container `.contextMenu`):
+     1. `"Copy Selected Text"` / `"Copy"` (when `MumboMessageCopyAction != .none`, SF Symbol `doc.on.doc`)
+     2. `Add Reaction` submenu (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, divider, `More Emoji…`) — when `.sent`, non-system, non-deleted, and `serverMessageID != nil`
+     3. `Reply` — when `.sent`, non-system, non-deleted, and `serverMessageID != nil`
+     4. `Edit` — author-only (`senderID == localIdentity`)
+     5. `Delete` — destructive; author OR channel `manage_messages`, never for another user's DM
+     6. Divider
+     7. `Read by…` — on `.sent`, non-system, non-deleted messages
+   - **Non-Apple parity note:** Android, Windows, Linux, and Web must replicate this exact single unified menu order, right-click/secondary-click non-auto-selection, selection preservation, and dynamic `Copy` vs `Copy Selected Text` label/payload contract using their native UI SDKs.
 2. **Quoted Reply:**
    - Selecting `Reply` opens `MumboComposerActionBannerView` (`.reply`) above the composer and focuses input.
    - Pressing `Escape` or clicking `×` cancels the reply.

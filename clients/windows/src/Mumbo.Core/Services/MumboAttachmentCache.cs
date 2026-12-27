@@ -690,8 +690,19 @@ public sealed class MumboAttachmentCache : IDisposable
             return;
         }
 
-        string serverKey = NormalizeServerKey(serverUrl);
-        string trimmedIdentity = (identity ?? string.Empty).Trim();
+        MarkExpiredCore(
+            NormalizeServerKey(serverUrl),
+            (identity ?? string.Empty).Trim(),
+            attachmentId);
+    }
+
+    private void MarkExpiredCore(
+        string serverKey,
+        string trimmedIdentity,
+        string attachmentId,
+        ulong? expectedEpoch = null,
+        long? expectedTrackerToken = null)
+    {
         var filesToDelete = new List<string>();
         var hoverCtsToCancel = new List<CancellationTokenSource>();
         var changesToEmit = new List<(string AttachmentId, OriginalDownloadState State)>();
@@ -699,6 +710,15 @@ public sealed class MumboAttachmentCache : IDisposable
 
         lock (_sync)
         {
+            if (expectedEpoch is { } epoch && expectedTrackerToken is { } trackerToken
+                && (_epoch != epoch
+                    || !_activeEager.TryGetValue(attachmentId, out ActiveEagerEntry? active)
+                    || active.Epoch != epoch
+                    || active.TrackerToken != trackerToken))
+            {
+                return;
+            }
+
             AttachmentVariant[] variants =
             [
                 AttachmentVariant.Thumb,
@@ -1411,7 +1431,7 @@ public sealed class MumboAttachmentCache : IDisposable
         ScopeTokenHolder scopeHolder)
     {
         OriginalDownloadState? resultState = null;
-        string? storedPath = null;
+        bool completedAtomically = false;
         try
         {
             CancellationToken token = scopeHolder.Token;
@@ -1440,16 +1460,13 @@ public sealed class MumboAttachmentCache : IDisposable
                 return;
             }
 
-            storedPath = StoreOriginalFileForEpoch(
+            _ = StoreOriginalFileForEpoch(
                 item.Key,
                 data,
                 item.MimeType,
                 item.Epoch,
                 expectedTrackerToken: trackerToken);
-
-            resultState = storedPath is not null
-                ? OriginalDownloadState.Ready(storedPath)
-                : OriginalDownloadState.Idle;
+            completedAtomically = true;
         }
         catch (OperationCanceledException) when (scopeHolder.Token.IsCancellationRequested)
         {
@@ -1457,8 +1474,13 @@ public sealed class MumboAttachmentCache : IDisposable
         }
         catch (MumboApiException api) when (api.StatusCode == HttpStatusCode.Gone)
         {
-            MarkExpired(item.Key.AttachmentId, item.Key.ServerKey, item.Key.Identity);
-            resultState = null;
+            MarkExpiredCore(
+                item.Key.ServerKey,
+                item.Key.Identity,
+                item.Key.AttachmentId,
+                expectedEpoch: item.Epoch,
+                expectedTrackerToken: trackerToken);
+            completedAtomically = true;
         }
         catch (Exception ex)
         {
@@ -1466,7 +1488,11 @@ public sealed class MumboAttachmentCache : IDisposable
         }
         finally
         {
-            CompleteEagerRequest(item.Key.AttachmentId, item.Epoch, trackerToken, resultState);
+            if (!completedAtomically)
+            {
+                CompleteEagerRequest(item.Key.AttachmentId, item.Epoch, trackerToken, resultState);
+            }
+
             scopeHolder.Release();
         }
     }
@@ -1527,6 +1553,7 @@ public sealed class MumboAttachmentCache : IDisposable
         string? filePath;
         List<string> filesToDelete = [];
         var changesToEmit = new List<(string AttachmentId, OriginalDownloadState State)>();
+        List<(EagerQueueItem Item, long TrackerToken, ScopeTokenHolder ScopeHolder)> toStart = [];
 
         lock (_sync)
         {
@@ -1608,10 +1635,17 @@ public sealed class MumboAttachmentCache : IDisposable
                 SetOriginalStateLocked(key.AttachmentId, OriginalDownloadState.Idle, changesToEmit);
                 filePath = null;
             }
+
+            if (expectedTrackerToken is not null)
+            {
+                _activeEager.Remove(key.AttachmentId);
+                toStart = PumpEagerQueueLocked(changesToEmit);
+            }
         }
 
         DeleteFilesBestEffort(filesToDelete);
         NotifyStateObservers(changesToEmit);
+        StartEagerWorkers(toStart);
         return filePath;
     }
 

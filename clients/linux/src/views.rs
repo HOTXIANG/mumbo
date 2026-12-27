@@ -67,13 +67,14 @@ use crate::chat_presentation::{
     dm_ignored_label, dm_new_title, dm_no_matching_people_label, dm_online_label,
     dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
     edit_banner_cancel_label, edit_banner_title_label, edited_caption_label,
-    filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
-    format_time_separator_label, format_typing_summary_localized, format_unread_badge,
-    hover_max_width_chars, is_locked_to_bottom, is_message_mentioning_user, is_no_op_edit,
-    max_bubble_width, mention_all_subtitle, mention_badge_a11y_label, menu_edit_message_label,
-    next_typing_expiry_delay_ms, partition_image_filenames, paste_rejection_message,
-    plan_channel_tree_patch, plan_timeline_diff, resolve_delivery_caption_with_receipts,
-    resolve_latest_editable_message, round_to_centi, should_show_scroll_to_bottom,
+    extract_label_selected_text, filter_dm_picker_users, format_dm_preview,
+    format_dm_relative_time, format_time_separator_label, format_typing_summary_localized,
+    format_unread_badge, hover_max_width_chars, is_locked_to_bottom, is_message_mentioning_user,
+    is_no_op_edit, max_bubble_width, mention_all_subtitle, mention_badge_a11y_label,
+    menu_edit_message_label, next_typing_expiry_delay_ms, partition_image_filenames,
+    paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
+    resolve_delivery_caption_with_receipts, resolve_latest_editable_message,
+    resolve_message_copy_action, round_to_centi, should_show_scroll_to_bottom,
     should_show_send_button, should_show_time_separator, stable_text_hash,
     tokenize_message_mentions, typing_dot_offset, typing_dot_opacity, BubblePosition,
     ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp, ChannelTreeSnapshotKey,
@@ -10661,7 +10662,15 @@ fn build_message_bubble_row(
         } else {
             None
         };
-        attach_label_read_by_context_menu(ctx, &bubble, target, edit_target, ctx.reader_locale);
+        attach_label_read_by_context_menu(
+            ctx,
+            &bubble,
+            target,
+            edit_target,
+            msg.body.clone(),
+            msg.deleted_at.is_some(),
+            ctx.reader_locale,
+        );
     }
 
     if shows_tail {
@@ -12641,35 +12650,124 @@ fn attach_label_read_by_context_menu(
     label: &gtk::Label,
     target: InspectedMessageTarget,
     edit_target: Option<ChannelMessage>,
+    raw_body: String,
+    is_deleted: bool,
     locale: ReaderLocale,
 ) {
-    let group = gio::SimpleActionGroup::new();
-    let menu = gio::Menu::new();
-    if let Some(edit_msg) = edit_target {
-        let edit_action = gio::SimpleAction::new("edit-message", None);
-        let ctx_e = Rc::clone(ctx);
-        edit_action.connect_activate(move |_, _| {
-            start_editing_message(&ctx_e, edit_msg.clone());
-        });
-        group.add_action(&edit_action);
-        menu.append(
-            Some(menu_edit_message_label(locale)),
-            Some("mumbo.edit-message"),
-        );
-    }
-    let action = gio::SimpleAction::new("read-by", None);
-    let ctx_a = Rc::clone(ctx);
-    let lbl_weak = label.downgrade();
-    action.connect_activate(move |_, _| {
-        if let Some(anchor) = lbl_weak.upgrade() {
-            open_reader_inspector_popover(&ctx_a, &anchor, target.clone());
-        }
-    });
-    group.add_action(&action);
-    label.insert_action_group("mumbo", Some(&group));
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
 
-    menu.append(Some(menu_read_by_label(locale)), Some("mumbo.read-by"));
-    label.set_extra_menu(Some(&menu));
+    let ctx_rc = Rc::clone(ctx);
+    let lbl_weak = label.downgrade();
+    let raw_body_rc = Rc::new(raw_body);
+    let active_popover: Rc<RefCell<Option<glib::WeakRef<gtk::Popover>>>> =
+        Rc::new(RefCell::new(None));
+
+    right_click.connect_pressed(move |gesture, _, x, y| {
+        let Some(anchor) = lbl_weak.upgrade() else {
+            return;
+        };
+        // Claim button-3 in capture phase so GtkLabel's built-in menu never runs,
+        // never auto-selects the word under the cursor, and preserves any selection.
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+
+        let prev = active_popover.borrow_mut().take();
+        if let Some(prev_pop) = prev.and_then(|w| w.upgrade()) {
+            prev_pop.popdown();
+        }
+
+        let selected_text = anchor
+            .selection_bounds()
+            .and_then(|(s, e)| extract_label_selected_text(anchor.text().as_str(), s, e));
+        let copy_action =
+            resolve_message_copy_action(raw_body_rc.as_str(), is_deleted, selected_text.as_deref());
+
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.set_margin_start(6);
+        menu_box.set_margin_end(6);
+        menu_box.set_margin_top(6);
+        menu_box.set_margin_bottom(6);
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(&anchor);
+        popover.set_has_arrow(false);
+        popover.set_autohide(true);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+        if let Some(copy_label) = copy_action.menu_label(locale) {
+            let copy_item = make_overflow_menu_button(copy_label, false);
+            let pop_copy = popover.clone();
+            let lbl_copy = anchor.downgrade();
+            let raw_body_copy = Rc::clone(&raw_body_rc);
+            copy_item.connect_clicked(move |_| {
+                // Re-read the live UTF-8 selection right on click (never capture a stale slice).
+                if let Some(live_label) = lbl_copy.upgrade() {
+                    let live_selected = live_label.selection_bounds().and_then(|(s, e)| {
+                        extract_label_selected_text(live_label.text().as_str(), s, e)
+                    });
+                    let live_action = resolve_message_copy_action(
+                        raw_body_copy.as_str(),
+                        is_deleted,
+                        live_selected.as_deref(),
+                    );
+                    if let Some((payload, display)) = live_action
+                        .payload()
+                        .and_then(|p| gdk::Display::default().map(|d| (p, d)))
+                    {
+                        display.clipboard().set_text(payload);
+                    }
+                }
+                pop_copy.popdown();
+            });
+            menu_box.append(&copy_item);
+        }
+
+        if let Some(edit_msg) = edit_target.clone() {
+            let edit_item = make_overflow_menu_button(menu_edit_message_label(locale), false);
+            let pop_edit = popover.clone();
+            let ctx_edit = Rc::clone(&ctx_rc);
+            edit_item.connect_clicked(move |_| {
+                pop_edit.popdown();
+                start_editing_message(&ctx_edit, edit_msg.clone());
+            });
+            menu_box.append(&edit_item);
+        }
+
+        let read_by_item = make_overflow_menu_button(menu_read_by_label(locale), false);
+        let pop_read_by = popover.clone();
+        let ctx_open = Rc::clone(&ctx_rc);
+        let target_open = target.clone();
+        let anchor_open = anchor.downgrade();
+        read_by_item.connect_clicked(move |_| {
+            pop_read_by.popdown();
+            if let Some(a) = anchor_open.upgrade() {
+                open_reader_inspector_popover(&ctx_open, &a, target_open.clone());
+            }
+        });
+        menu_box.append(&read_by_item);
+
+        let active_pop_closed = Rc::clone(&active_popover);
+        popover.connect_closed(move |closed_pop| {
+            let is_current = active_pop_closed
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+                .as_ref()
+                .is_some_and(|p| p == closed_pop);
+            if is_current {
+                *active_pop_closed.borrow_mut() = None;
+            }
+            if closed_pop.parent().is_some() {
+                closed_pop.unparent();
+            }
+        });
+        *active_popover.borrow_mut() = Some(popover.downgrade());
+        popover.set_child(Some(&menu_box));
+        popover.popup();
+    });
+
+    label.add_controller(right_click);
 }
 
 fn clear_edit_highlight(ctx: &Rc<UiContext>) {

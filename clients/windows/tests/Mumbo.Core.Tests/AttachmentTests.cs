@@ -1881,4 +1881,675 @@ public sealed class AttachmentTests
         await session.LeaveChannelAsync();
         Assert.False(File.Exists(videoPath));
     }
+
+    [Fact]
+    public async Task UploadPendingAttachmentAsync_EnforcesMutuallyExclusiveChannelAndDirectMessageTargets()
+    {
+        byte[] imageBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+        var uploads = new List<(string? ChannelId, string? RecipientIdentity)>();
+        var sentMessages = new List<string>();
+        int nextAtt = 1;
+
+        using var handler = new StubHandler(async req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.2.0", "1", "ws://127.0.0.1:7880", "root", 2));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse(
+                [
+                    new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z"),
+                    new Channel("room2", "root", "Room 2", "", 1, 0, "mumbo-room2", "2026-12-25T00:00:00Z"),
+                ]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    "ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/attachments")
+            {
+                string? chan = null;
+                string? recipient = null;
+                var multipart = Assert.IsType<MultipartFormDataContent>(req.Content);
+                foreach (HttpContent part in multipart)
+                {
+                    string? fieldName = part.Headers.ContentDisposition?.Name?.Trim('"');
+                    if (fieldName == "channel_id")
+                    {
+                        chan = await part.ReadAsStringAsync();
+                    }
+                    else if (fieldName == "recipient_identity")
+                    {
+                        recipient = await part.ReadAsStringAsync();
+                    }
+                }
+
+                uploads.Add((chan, recipient));
+                string attId = MakeId(nextAtt++);
+                return JsonResp(HttpStatusCode.Created, MakeAttachment(attId));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/channels/root/messages")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-chan",
+                        Seq: 1,
+                        ClientMsgId: "11111111-1111-1111-1111-111111111111",
+                        Scope: "channel",
+                        SenderIdentity: "alice",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        ChannelId: "root",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(1)]),
+                    Deduplicated: false));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/direct-messages/bob")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-dm",
+                        Seq: 2,
+                        ClientMsgId: "22222222-2222-2222-2222-222222222222",
+                        Scope: "direct",
+                        SenderIdentity: "alice",
+                        RecipientIdentity: "bob",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(2)]),
+                    Deduplicated: false));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("b1", "Local", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        // Channel upload sends channel_id only.
+        AttachmentResponse channelUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "chan.jpg", channelId: "root");
+        Assert.True(await session.SendChatMessageAsync("root", "", [channelUploaded.Id]));
+
+        // Direct message upload sends recipient_identity only.
+        AttachmentResponse dmUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "dm.jpg", recipientIdentity: "bob");
+        Assert.True(await session.SendDirectMessageAsync("bob", "", [dmUploaded.Id]));
+
+        // Implicit target when DM conversation is focused sends recipient_identity only.
+        session.OpenDirectConversation("carol");
+        _ = await session.UploadPendingAttachmentAsync(imageBytes, "image/jpeg", "implicit-dm.jpg");
+
+        // Passing both channelId and recipientIdentity throws and sends no HTTP request.
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            session.UploadPendingAttachmentAsync(
+                imageBytes, "image/jpeg", "both.jpg", channelId: "root", recipientIdentity: "bob"));
+
+        Assert.Equal(3, uploads.Count);
+        Assert.Equal(("root", null), uploads[0]);
+        Assert.Equal((null, "bob"), uploads[1]);
+        Assert.Equal((null, "carol"), uploads[2]);
+        Assert.Equal(["/api/v1/channels/root/messages", "/api/v1/direct-messages/bob"], sentMessages);
+    }
+
+    [Fact]
+    public async Task UploadPendingAttachmentAsync_BindsTargetAcrossConversationSwitchAndBlocksCrossSend()
+    {
+        byte[] imageBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+        var uploads = new List<(string? ChannelId, string? RecipientIdentity)>();
+        var sentMessages = new List<string>();
+        var uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUpload = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateNextUpload = true;
+        int nextAtt = 11;
+
+        using var handler = new StubHandler(async req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.2.0", "1", "ws://127.0.0.1:7880", "root", 2));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse(
+                [
+                    new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z"),
+                ]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    "ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/attachments")
+            {
+                string? chan = null;
+                string? recipient = null;
+                var multipart = Assert.IsType<MultipartFormDataContent>(req.Content);
+                foreach (HttpContent part in multipart)
+                {
+                    string? fieldName = part.Headers.ContentDisposition?.Name?.Trim('"');
+                    if (fieldName == "channel_id")
+                    {
+                        chan = await part.ReadAsStringAsync();
+                    }
+                    else if (fieldName == "recipient_identity")
+                    {
+                        recipient = await part.ReadAsStringAsync();
+                    }
+                }
+
+                uploads.Add((chan, recipient));
+                if (gateNextUpload)
+                {
+                    gateNextUpload = false;
+                    uploadStarted.TrySetResult();
+                    return await releaseUpload.Task;
+                }
+
+                return JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(nextAtt++)));
+            }
+
+            if (req.Method == HttpMethod.Post && path.StartsWith("/api/v1/direct-messages/", StringComparison.Ordinal))
+            {
+                sentMessages.Add(path);
+                string peer = path["/api/v1/direct-messages/".Length..];
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: $"msg-{peer}",
+                        Seq: 1,
+                        ClientMsgId: "33333333-3333-3333-3333-333333333333",
+                        Scope: "direct",
+                        SenderIdentity: "alice",
+                        RecipientIdentity: peer,
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(10)]),
+                    Deduplicated: false));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/channels/root/messages")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-chan",
+                        Seq: 2,
+                        ClientMsgId: "44444444-4444-4444-4444-444444444444",
+                        Scope: "channel",
+                        SenderIdentity: "alice",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        ChannelId: "root",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(11)]),
+                    Deduplicated: false));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("b1", "Local", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        // 1. In-flight DM upload for bob keeps target=bob even after switching to carol.
+        session.OpenDirectConversation("bob");
+        Task<AttachmentResponse> bobUploadTask = session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "bob.jpg", recipientIdentity: "bob");
+        await uploadStarted.Task;
+
+        session.OpenDirectConversation("carol");
+        releaseUpload.SetResult(JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(10))));
+        AttachmentResponse bobUploaded = await bobUploadTask;
+
+        Assert.Equal((null, "bob"), uploads[0]);
+        // Must not be sent to carol or to channel root.
+        Assert.False(await session.SendDirectMessageAsync("carol", "", [bobUploaded.Id]));
+        Assert.False(await session.SendChatMessageAsync("root", "", [bobUploaded.Id]));
+        Assert.Empty(sentMessages);
+
+        // Sending to its bound target bob still succeeds.
+        session.OpenDirectConversation("bob");
+        Assert.True(await session.SendDirectMessageAsync("bob", "", [bobUploaded.Id]));
+        Assert.Equal(["/api/v1/direct-messages/bob"], sentMessages);
+
+        // 2. Channel-bound upload cannot be sent in a DM.
+        session.CloseDirectConversation();
+        AttachmentResponse rootUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "root.jpg", channelId: "root");
+        Assert.Equal(("root", null), uploads[1]);
+
+        session.OpenDirectConversation("bob");
+        Assert.False(await session.SendDirectMessageAsync("bob", "", [rootUploaded.Id]));
+        Assert.Equal(["/api/v1/direct-messages/bob"], sentMessages);
+
+        // 3. Stale upload finishing after LeaveChannelAsync does not repopulate metadata.
+        uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseUpload = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateNextUpload = true;
+        Task<AttachmentResponse> staleTask = session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "stale.jpg", recipientIdentity: "bob");
+        await uploadStarted.Task;
+
+        await session.LeaveChannelAsync();
+        releaseUpload.SetResult(JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(12))));
+        _ = await staleTask;
+        Assert.Null(session.GetAttachmentMetadata(MakeId(12)));
+    }
+
+    [Fact]
+    public void FormatAttachmentUploadFailureMessage_MapsErrorsWithoutLeakingSecretsOrPaths()
+    {
+        const string winPath = @"C:\Users\alice\private\photo.png";
+        const string posixPath = "/Users/alice/private/photo.png";
+        const string dmBody = "secret direct message body";
+        string rawDetails = $"{winPath} {posixPath} {TestJwt} {dmBody}";
+
+        string[] messages =
+        [
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new TimeoutException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new TaskCanceledException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Unauthorized, "unauthorized", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Forbidden, "forbidden", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "direct_messages_disabled", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "e2ee_attachment_plaintext_forbidden", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "attachment_scope_conflict", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "attachment_scope_mismatch", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.RequestEntityTooLarge, "payload_too_large", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.UnsupportedMediaType, "unsupported_media_type", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.TooManyRequests, "rate_limited", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.InternalServerError, "server_error", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new HttpRequestException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new InvalidDataException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new UnauthorizedAccessException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new IOException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new InvalidOperationException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new ArgumentException(rawDetails)),
+        ];
+
+        Assert.Contains("expired", messages[2], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Direct messages are disabled", messages[4], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("encrypted channel", messages[5], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("current conversation", messages[6], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("current conversation", messages[7], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("upload limit", messages[8], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("PNG, JPEG, GIF, and WebP", messages[9], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("500", messages[11], StringComparison.OrdinalIgnoreCase);
+
+        foreach (string msg in messages)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(msg));
+            Assert.DoesNotContain(winPath, msg);
+            Assert.DoesNotContain(posixPath, msg);
+            Assert.DoesNotContain(TestJwt, msg);
+            Assert.DoesNotContain(dmBody, msg);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_ReadyObserverSeesAtomicTrackingInvariants()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxTotalBytes: 1024 * 1024,
+                maxEntries: 32,
+                maxDiskBytes: 1024 * 1024,
+                maxDiskEntries: 32,
+                maxConcurrentEagerDownloads: 2,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+            string[] ids = Enumerable.Range(1, 4).Select(MakeId).ToArray();
+            var started = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var release = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var readySnapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (int Active, int Queued, bool SelfReady)>(
+                StringComparer.Ordinal);
+            var readySignaled = ids.ToDictionary(
+                id => id,
+                _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                StringComparer.Ordinal);
+            var eventSnapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (int Active, int Queued)>(
+                StringComparer.Ordinal);
+            var promotedStatesAtReady = new System.Collections.Concurrent.ConcurrentDictionary<string, OriginalDownloadStatus>(
+                StringComparer.Ordinal);
+            Exception? lockProbeError = null;
+
+            cache.OriginalDownloadStateChanged += (_, args) =>
+            {
+                if (args.State.Status == OriginalDownloadStatus.Ready)
+                {
+                    eventSnapshots[args.AttachmentId] = (cache.EagerActiveCount, cache.EagerQueuedCount);
+                }
+            };
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (state.Status != OriginalDownloadStatus.Ready)
+                {
+                    return;
+                }
+
+                int observedActive = cache.EagerActiveCount;
+                int observedQueued = cache.EagerQueuedCount;
+                bool selfReady = cache.GetOriginalDownloadState(id).IsReady;
+                readySnapshots[id] = (observedActive, observedQueued, selfReady);
+
+                if (id == ids[0])
+                {
+                    promotedStatesAtReady[ids[2]] = cache.GetOriginalDownloadState(ids[2]).Status;
+                }
+                else if (id == ids[1])
+                {
+                    promotedStatesAtReady[ids[3]] = cache.GetOriginalDownloadState(ids[3]).Status;
+                }
+
+                Task probe = Task.Run(() =>
+                {
+                    _ = cache.EagerActiveCount;
+                    _ = cache.EagerQueuedCount;
+                    _ = cache.GetOriginalDownloadState(id);
+                });
+                if (!probe.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    lockProbeError = new InvalidOperationException("Deadlock detected: Ready observer invoked while holding cache lock.");
+                }
+
+                readySignaled[id].TrySetResult();
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                ids,
+                async (id, ct) =>
+                {
+                    started[id].TrySetResult();
+                    return await release[id].Task.WaitAsync(ct);
+                });
+
+            await Task.WhenAll(started[ids[0]].Task, started[ids[1]].Task);
+            Assert.Equal(2, cache.EagerActiveCount);
+            Assert.Equal(2, cache.EagerQueuedCount);
+
+            // Completing id0 atomically removes id0 from _activeEager and promotes id2 from queue.
+            release[ids[0]].SetResult(validPng);
+            await readySignaled[ids[0]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await started[ids[2]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((2, 1, true), readySnapshots[ids[0]]);
+            Assert.Equal((2, 1), eventSnapshots[ids[0]]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, promotedStatesAtReady[ids[2]]);
+
+            // Completing id1 atomically removes id1 and promotes id3.
+            release[ids[1]].SetResult(validPng);
+            await readySignaled[ids[1]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await started[ids[3]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((2, 0, true), readySnapshots[ids[1]]);
+            Assert.Equal((2, 0), eventSnapshots[ids[1]]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, promotedStatesAtReady[ids[3]]);
+
+            // Completing id2 leaves only id3 active and queue empty.
+            release[ids[2]].SetResult(validPng);
+            await readySignaled[ids[2]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((1, 0, true), readySnapshots[ids[2]]);
+            Assert.Equal((1, 0), eventSnapshots[ids[2]]);
+
+            // Completing final item id3 exposes Active == 0 and Queued == 0 inside the Ready callback itself.
+            release[ids[3]].SetResult(validPng);
+            await readySignaled[ids[3]].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((0, 0, true), readySnapshots[ids[3]]);
+            Assert.Equal((0, 0), eventSnapshots[ids[3]]);
+
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            Assert.Null(lockProbeError);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_Expired410ObserverSeesAtomicTrackingInvariants()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxConcurrentEagerDownloads: 1,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8];
+            var id1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var id2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId2 = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var id3Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseId3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, (OriginalDownloadStatus Status, int Active, int Queued)>(
+                StringComparer.Ordinal);
+            var signaled = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource>(
+                StringComparer.Ordinal);
+            signaled[ValidAttachmentId1] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            signaled[ValidAttachmentId2] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            signaled[ValidAttachmentId3] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            OriginalDownloadStatus? id2StatusOnId1Expired = null;
+            Exception? lockProbeError = null;
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (state.Status is not (OriginalDownloadStatus.Expired or OriginalDownloadStatus.Ready))
+                {
+                    return;
+                }
+
+                snapshots[id] = (state.Status, cache.EagerActiveCount, cache.EagerQueuedCount);
+                if (id == ValidAttachmentId1 && state.Status == OriginalDownloadStatus.Expired)
+                {
+                    id2StatusOnId1Expired = cache.GetOriginalDownloadState(ValidAttachmentId2).Status;
+                }
+
+                Task probe = Task.Run(() =>
+                {
+                    _ = cache.EagerActiveCount;
+                    _ = cache.EagerQueuedCount;
+                    _ = cache.GetOriginalDownloadState(id);
+                });
+                if (!probe.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    lockProbeError = new InvalidOperationException("Deadlock detected: Expired/Ready observer invoked while holding cache lock.");
+                }
+
+                signaled[id].TrySetResult();
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1, ValidAttachmentId2],
+                async (id, ct) =>
+                {
+                    if (id == ValidAttachmentId1)
+                    {
+                        id1Started.TrySetResult();
+                        await releaseId1.Task.WaitAsync(ct);
+                        throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                    }
+
+                    id2Started.TrySetResult();
+                    return await releaseId2.Task.WaitAsync(ct);
+                });
+
+            await id1Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(1, cache.EagerActiveCount);
+            Assert.Equal(1, cache.EagerQueuedCount);
+
+            // HTTP 410 on id1 must atomically mark id1 Expired, remove it from _activeEager, and promote id2.
+            releaseId1.SetResult();
+            await signaled[ValidAttachmentId1].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await id2Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Expired, 1, 0), snapshots[ValidAttachmentId1]);
+            Assert.Equal(OriginalDownloadStatus.Downloading, id2StatusOnId1Expired);
+
+            releaseId2.SetResult(validPng);
+            await signaled[ValidAttachmentId2].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Ready, 0, 0), snapshots[ValidAttachmentId2]);
+
+            // Sole HTTP 410 with empty queue must expose Active == 0 and Queued == 0 inside the Expired callback.
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId3],
+                async (_, ct) =>
+                {
+                    id3Started.TrySetResult();
+                    await releaseId3.Task.WaitAsync(ct);
+                    throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                });
+
+            await id3Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            releaseId3.SetResult();
+            await signaled[ValidAttachmentId3].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal((OriginalDownloadStatus.Expired, 0, 0), snapshots[ValidAttachmentId3]);
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            Assert.Null(lockProbeError);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_StaleEpoch410_NeverMarksNewEpochExpired()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(diskCacheBaseDirectory: tempDir);
+            var oldStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var newStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseNew = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 4, 5, 6];
+            int observedExpired = 0;
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (id == ValidAttachmentId1 && state.Status == OriginalDownloadStatus.Expired)
+                {
+                    Interlocked.Increment(ref observedExpired);
+                }
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, _) =>
+                {
+                    oldStarted.TrySetResult();
+                    await releaseOld.Task;
+                    throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                });
+
+            await oldStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            cache.ClearForChannelSwitch();
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, ct) =>
+                {
+                    newStarted.TrySetResult();
+                    return await releaseNew.Task.WaitAsync(ct);
+                });
+
+            await newStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            // Stale epoch hits 410 Gone after epoch switch; must not expire or remove new epoch entry.
+            releaseOld.SetResult();
+            await Task.Delay(50);
+
+            Assert.Equal(0, Volatile.Read(ref observedExpired));
+            Assert.Equal(OriginalDownloadStatus.Downloading, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(1, cache.EagerActiveCount);
+
+            releaseNew.SetResult(validPng);
+            await WaitUntilAsync(() => cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady);
+            Assert.Equal(0, Volatile.Read(ref observedExpired));
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
 }

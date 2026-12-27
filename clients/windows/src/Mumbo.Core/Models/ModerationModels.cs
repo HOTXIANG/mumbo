@@ -652,6 +652,7 @@ public static class AclPermissionNames
     public const string Camera = "camera";
     public const string WriteAcl = "write_acl";
     public const string Move = "move";
+    public const string ManageMessages = "manage_messages";
     public const string CreateInvite = "create_invite";
 
     public static IReadOnlyList<string> All { get; } =
@@ -665,6 +666,7 @@ public static class AclPermissionNames
         Camera,
         WriteAcl,
         Move,
+        ManageMessages,
         CreateInvite,
     ];
 
@@ -684,6 +686,7 @@ public static class AclPermissionNames
         Camera => "Camera Video",
         WriteAcl => "Manage ACL",
         Move => "Move Participants",
+        ManageMessages => "Manage Messages",
         CreateInvite => "Create Invites",
         _ => permission,
     };
