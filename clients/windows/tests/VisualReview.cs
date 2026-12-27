@@ -82,6 +82,8 @@ public sealed partial class MainWindow
             MessagesPane.SetConnected(false);
             HeaderLatencyDot.Fill = new SolidColorBrush(Microsoft.UI.Colors.MediumSeaGreen);
             await Frame("unjoined");
+            await CheckChannelClicks("Voice Test", "test1");
+            ChannelTreePane.UpdateTree(tree, selectedChannelId: "Root");
 
             LeaveVoiceButton.Visibility = Visibility.Visible;
             LeaveVoiceButton.IsEnabled = true;
@@ -244,6 +246,89 @@ public sealed partial class MainWindow
             File.WriteAllText(Path.Combine(ReviewDir, "error.txt"), ex.ToString());
             Environment.Exit(1);
         }
+    }
+
+    // Real mouse input, because only the system decides which clicks become Tapped or DoubleTapped.
+    private async Task CheckChannelClicks(string target, string other)
+    {
+        ChannelTreePane.ChannelSelected -= ChannelTreePane_ChannelSelected;
+        ChannelTreePane.ChannelJoinRequested -= ChannelTreePane_ChannelJoinRequested;
+        var selected = new List<string>();
+        var joined = new List<string>();
+        void OnSelected(object? sender, Channel channel) => selected.Add(channel.Id);
+        void OnJoin(object? sender, Channel channel) => joined.Add(channel.Id);
+        ChannelTreePane.ChannelSelected += OnSelected;
+        ChannelTreePane.ChannelJoinRequested += OnJoin;
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        SetForegroundWindow(hwnd);
+
+        async Task Click(string channel, int count, string[] expectedJoins, string what)
+        {
+            await Task.Delay(900); // Longer than any double-click interval, so checks stay independent.
+            selected.Clear();
+            joined.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                FrameworkElement row = ByName(ChannelTreePane, $"Channel {channel}")
+                    ?? throw new InvalidOperationException($"No row for {channel}");
+                var point = row.TransformToVisual(null).TransformPoint(new(row.ActualWidth / 2, row.ActualHeight / 2));
+                var screen = new ScreenPoint
+                {
+                    X = (int)(point.X * Content.XamlRoot.RasterizationScale),
+                    Y = (int)(point.Y * Content.XamlRoot.RasterizationScale),
+                };
+                ClientToScreen(hwnd, ref screen);
+                SetCursorPos(screen.X, screen.Y);
+                await Task.Delay(40);
+                mouse_event(0x0002, 0, 0, 0, 0);
+                await Task.Delay(30);
+                mouse_event(0x0004, 0, 0, 0, 0);
+                await Task.Delay(60);
+            }
+
+            await Task.Delay(400);
+            if (!joined.SequenceEqual(expectedJoins) || !selected.Contains(channel))
+                throw new InvalidOperationException(
+                    $"{what}: joined [{string.Join(", ", joined)}], selected [{string.Join(", ", selected)}]");
+        }
+
+        await Click(other, 1, [], "Single click");
+        await Click(target, 2, [target], "Double-click on an unselected channel");
+        await Click(target, 2, [target], "Double-click on the selected channel");
+        await Click(target, 1, [], "Single click on the selected channel");
+
+        ChannelTreePane.ChannelSelected -= OnSelected;
+        ChannelTreePane.ChannelJoinRequested -= OnJoin;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct ScreenPoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ClientToScreen(nint hwnd, ref ScreenPoint point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, nuint extraInfo);
+
+    private static FrameworkElement? ByName(DependencyObject root, string name)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); ++i)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement element && Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(element) == name) return element;
+            if (ByName(child, name) is { } found) return found;
+        }
+        return null;
     }
 
     private static void Invoke(Button button) =>

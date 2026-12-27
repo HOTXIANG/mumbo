@@ -131,6 +131,10 @@ public sealed partial class ChannelTreePane : UserControl
     private readonly Dictionary<string, CachedTreeRow> _rowCacheByKey = new(StringComparer.Ordinal);
     private readonly SidebarSearchState _searchState = new();
 
+    // Patches a channel row's selection look in place. Replacing the row between the two clicks of a
+    // double-click would break WinUI's tap recognition.
+    private readonly Dictionary<string, Action<bool>> _channelSelectionSetters = new(StringComparer.Ordinal);
+
     private sealed record CachedTreeRow(
         string Signature,
         UIElement Element,
@@ -936,6 +940,10 @@ public sealed partial class ChannelTreePane : UserControl
             foreach (string key in staleKeys)
             {
                 _rowCacheByKey.Remove(key);
+                if (key.StartsWith("C:", StringComparison.Ordinal))
+                {
+                    _channelSelectionSetters.Remove(key[2..]);
+                }
             }
         }
 
@@ -1583,7 +1591,7 @@ public sealed partial class ChannelTreePane : UserControl
         int unreadCount = GetUnreadCount(channel.Id);
         int mentionCount = GetMentionUnreadCount(channel.Id);
         bool canDelete = _canDeleteChannel?.Invoke(channel.Id) ?? (channel.ParentId is not null);
-        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(channel.MyPermissions?.Enter == false ? 0 : 1)}{(channel.HasPassword ? 1 : 0)}{(int)node.PresentationKind}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(channel.MyPermissions?.Enter == false ? 0 : 1)}{(channel.HasPassword ? 1 : 0)}{(int)node.PresentationKind}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
 
         ChannelNode capturedNode = node;
         int capturedDepth = depth;
@@ -1594,6 +1602,10 @@ public sealed partial class ChannelTreePane : UserControl
             channelRowSig,
             () => BuildChannelRow(capturedNode, capturedDepth, capturedParticipantCount, capturedCollapsed),
             null);
+        if (_channelSelectionSetters.TryGetValue(channel.Id, out Action<bool>? setSelected))
+        {
+            setSelected(isSelected);
+        }
 
         foreach (ParticipantState participant in visibleParticipants)
         {
@@ -1690,7 +1702,7 @@ public sealed partial class ChannelTreePane : UserControl
             && sp.IsInFlight();
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
-        string? surfaceStyle = isActive ? "MacRowActiveSurfaceStyle"
+        string? ResolveSurfaceStyle() => isActive ? "MacRowActiveSurfaceStyle"
             : isSelected ? "MacRowSelectedSurfaceStyle"
             : isSwitching || presentation.UsesRowSurfaceWhenUnselected ? "MacRowSurfaceStyle"
             : null;
@@ -1715,6 +1727,7 @@ public sealed partial class ChannelTreePane : UserControl
             surface.ClearValue(MacSurface.FillProperty);
             surface.ClearValue(MacSurface.StrokeProperty);
             surface.ClearValue(MacSurface.StrokeWidthProperty);
+            string? surfaceStyle = ResolveSurfaceStyle();
             surface.Style = surfaceStyle is null ? null : MacStyle(surfaceStyle);
             if (isSwitching && !isActive && !isSelected)
             {
@@ -1723,11 +1736,32 @@ public sealed partial class ChannelTreePane : UserControl
             }
         }
 
-        if (surfaceStyle == "MacRowSurfaceStyle" && !isSwitching)
+        if (!isActive && !isSwitching && presentation.UsesRowSurfaceWhenUnselected)
         {
-            card.PointerEntered += (_, _) => surface.Style = MacStyle("MacRowHoverSurfaceStyle");
-            card.PointerExited += (_, _) => surface.Style = MacStyle("MacRowSurfaceStyle");
+            card.PointerEntered += (_, _) =>
+            {
+                if (!isSelected)
+                {
+                    surface.Style = MacStyle("MacRowHoverSurfaceStyle");
+                }
+            };
+            card.PointerExited += (_, _) =>
+            {
+                if (!isSelected)
+                {
+                    surface.Style = MacStyle("MacRowSurfaceStyle");
+                }
+            };
         }
+
+        _channelSelectionSetters[channel.Id] = selected =>
+        {
+            if (isSelected != selected)
+            {
+                isSelected = selected;
+                RestoreChannelCardStyle();
+            }
+        };
 
         card.DragOver += (_, e) =>
         {
@@ -1850,6 +1884,7 @@ public sealed partial class ChannelTreePane : UserControl
 
             string channelId = channel.Id;
             chevronBtn.Tapped += (_, e) => e.Handled = true;
+            chevronBtn.DoubleTapped += (_, e) => e.Handled = true;
             chevronBtn.Click += (_, _) =>
             {
                 if (!_collapsedChannelIds.Remove(channelId))
@@ -2166,7 +2201,15 @@ public sealed partial class ChannelTreePane : UserControl
                 e.Handled = true;
             }
         };
-        card.Tapped += (_, _) =>
+        // WinUI raises DoubleTapped instead of a second Tapped for the second click of a double-click.
+        card.Tapped += (_, _) => HandleTap(isSystemDoubleTap: false);
+        card.DoubleTapped += (_, e) =>
+        {
+            e.Handled = true;
+            HandleTap(isSystemDoubleTap: true);
+        };
+
+        void HandleTap(bool isSystemDoubleTap)
         {
             ChannelRowTapDecision decision = ChannelRowPresentation.ResolveTap(
                 presentationKind,
@@ -2174,7 +2217,8 @@ public sealed partial class ChannelTreePane : UserControl
                 _lastChannelTapId,
                 _lastChannelTapTimeMs,
                 Environment.TickCount64,
-                GetDoubleClickTime());
+                GetDoubleClickTime(),
+                isSystemDoubleTap);
             _lastChannelTapId = decision.NextLastTapChannelId;
             _lastChannelTapTimeMs = decision.NextLastTapTimestampMs;
 
@@ -2208,7 +2252,7 @@ public sealed partial class ChannelTreePane : UserControl
                     ChannelJoinRequested?.Invoke(this, channel);
                     break;
             }
-        };
+        }
 
         ToolTipService.SetToolTip(card, presentation.FormatRowToolTip(channel.Name, channel.Description, isCollapsed));
         AutomationProperties.SetName(card, presentation.FormatRowAccessibilityName(channel.Name));
