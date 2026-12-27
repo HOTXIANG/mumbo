@@ -365,6 +365,8 @@ data class ChannelChatMessage(
     val clientMsgId: String = "",
     val mentionIdentities: List<String> = emptyList(),
     val mentionAll: Boolean = false,
+    val editedAt: String? = null,
+    val deletedAt: String? = null,
 )
 
 @Immutable

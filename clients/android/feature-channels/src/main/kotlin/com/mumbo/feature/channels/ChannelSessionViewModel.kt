@@ -41,6 +41,7 @@ import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.network.UpdateChannelRequest
 import com.mumbo.core.network.UpdateCheckResult
+import com.mumbo.core.network.UpdateMessageRequest
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.network.redactSensitiveMediaText
 import com.mumbo.feature.channels.ui.UpdateInstallPhase
@@ -2503,6 +2504,273 @@ class ChannelSessionViewModel(
         }
     }
 
+    fun editChannelMessage(
+        channelId: String,
+        messageId: String,
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+        mentionAll: Boolean = false,
+        onResult: ((success: Boolean, isDeletedConflict: Boolean) -> Unit)? = null,
+    ) {
+        val cleanChannelId = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val body = rawBody.trim()
+        if (cleanChannelId.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
+        val state = _uiState.value
+        val localIdentity = state.activeBookmark?.identity?.trim()
+        val previous = state.chatMessagesByChannel[cleanChannelId]
+            ?.firstOrNull { it.id == cleanMessageId }
+            ?: return
+        if (!MentionsAndDmPolicy.canEditMessage(previous, localIdentity)) return
+        if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(body, previous.body)) {
+            onResult?.invoke(true, false)
+            return
+        }
+        val (validatedMentions, validatedMentionAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = false,
+        )
+        val optimistic = previous.copy(
+            body = body,
+            mentionIdentities = validatedMentions,
+            mentionAll = validatedMentionAll,
+        )
+        _uiState.update { current ->
+            val updated = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
+                if (msg.id == cleanMessageId) optimistic else msg
+            }
+            current.copy(
+                chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to updated),
+            )
+        }
+
+        val client = apiClient
+        val scope = captureScope()
+        val token = scope?.joinToken?.takeIf { it.isNotBlank() }
+        if (client == null || token == null || scope == null) {
+            onResult?.invoke(true, false)
+            return
+        }
+
+        viewModelScope.launch {
+            val request = UpdateMessageRequest(
+                body = body,
+                mentionIdentities = validatedMentions,
+                mentionAll = validatedMentionAll,
+            )
+            runCatching {
+                client.updateChannelMessage(
+                    channelId = cleanChannelId,
+                    messageId = cleanMessageId,
+                    request = request,
+                    joinToken = token,
+                )
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onSuccess
+                val confirmed = messageDtoToUi(
+                    dto = response.message,
+                    defaultChannelId = cleanChannelId,
+                    localIdentity = scope.identity,
+                ).copy(
+                    isLocal = previous.isLocal || response.message.senderIdentity == scope.identity,
+                    deliveryState = MessageDeliveryState.SENT,
+                    deliveryError = null,
+                )
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[cleanChannelId].orEmpty()
+                    val updated = if (existing.any { it.id == confirmed.id }) {
+                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                    } else {
+                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to updated),
+                    )
+                }
+                onResult?.invoke(true, false)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[cleanChannelId].orEmpty()
+                    val restored = existing.map { msg ->
+                        if (msg.id == cleanMessageId) previous else msg
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to restored),
+                    )
+                }
+                val isDeletedConflict = err is MumboApiException.HttpError && err.isMessageDeleted
+                val isChinese = ReadReceiptPolicy.isChineseLocale()
+                if (isDeletedConflict) {
+                    loadChannelHistory(cleanChannelId)
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "消息已删除，无法编辑。" else "Message was deleted and cannot be edited.",
+                    )
+                } else {
+                    val safeErr = redactToken(
+                        err.message ?: if (isChinese) "编辑消息失败。" else "Failed to edit message.",
+                        token,
+                    )
+                    showFeedback(FeedbackType.Error, safeErr)
+                }
+                onResult?.invoke(false, isDeletedConflict)
+            }
+        }
+    }
+
+    fun editDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+        onResult: ((success: Boolean, isDeletedConflict: Boolean) -> Unit)? = null,
+    ) {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val body = rawBody.trim()
+        if (cleanPeer.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
+        val state = _uiState.value
+        val localIdentity = state.activeBookmark?.identity?.trim()
+        val previous = state.directMessagesByPeer[cleanPeer]
+            ?.firstOrNull { it.id == cleanMessageId }
+            ?: return
+        if (!MentionsAndDmPolicy.canEditMessage(previous, localIdentity)) return
+        if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(body, previous.body)) {
+            onResult?.invoke(true, false)
+            return
+        }
+        val (safeMentions, _) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = true,
+        )
+        val optimistic = previous.copy(
+            body = body,
+            mentionIdentities = safeMentions,
+            mentionAll = false,
+        )
+        val previousConversation = state.directConversations.firstOrNull { it.peerIdentity == cleanPeer }
+        val optimisticPreview = MentionsAndDmPolicy.formatDirectMessagePreview(body, previous.attachmentIds.size)
+        _uiState.update { current ->
+            val updatedThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
+                if (msg.id == cleanMessageId) optimistic else msg
+            }
+            val updatedConversations = current.directConversations.map { conv ->
+                if (conv.peerIdentity == cleanPeer && conv.lastMessageId == cleanMessageId) {
+                    conv.copy(lastMessagePreview = optimisticPreview)
+                } else {
+                    conv
+                }
+            }
+            current.copy(
+                directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to updatedThread),
+                directConversations = updatedConversations,
+            )
+        }
+
+        val client = apiClient
+        val scope = captureScope()
+        val token = scope?.joinToken?.takeIf { it.isNotBlank() }
+        if (client == null || token == null || scope == null) {
+            onResult?.invoke(true, false)
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val response = client.updateDirectMessage(
+                    peerIdentity = cleanPeer,
+                    messageId = cleanMessageId,
+                    request = UpdateMessageRequest(
+                        body = body,
+                        mentionIdentities = safeMentions,
+                        mentionAll = null,
+                    ),
+                    bearerToken = token,
+                )
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                val confirmed = messageDtoToUi(
+                    dto = response.message,
+                    defaultChannelId = cleanPeer,
+                    localIdentity = scope.identity,
+                    forceDirect = true,
+                ).copy(
+                    isLocal = previous.isLocal || response.message.senderIdentity == scope.identity,
+                    deliveryState = MessageDeliveryState.SENT,
+                    deliveryError = null,
+                    mentionAll = false,
+                )
+                val confirmedPreview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                    confirmed.body,
+                    confirmed.attachmentIds.size,
+                )
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[cleanPeer].orEmpty()
+                    val updatedThread = if (existing.any { it.id == confirmed.id }) {
+                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                    } else {
+                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                    }
+                    val updatedConversations = current.directConversations.map { conv ->
+                        if (conv.peerIdentity == cleanPeer && conv.lastMessageId == confirmed.id) {
+                            conv.copy(lastMessagePreview = confirmedPreview)
+                        } else {
+                            conv
+                        }
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to updatedThread),
+                        directConversations = updatedConversations,
+                    )
+                }
+                onResult?.invoke(true, false)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                _uiState.update { current ->
+                    val restoredThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
+                        if (msg.id == cleanMessageId) previous else msg
+                    }
+                    val restoredConversations = if (previousConversation != null) {
+                        current.directConversations.map { conv ->
+                            if (conv.peerIdentity == cleanPeer && conv.lastMessageId == cleanMessageId) {
+                                conv.copy(lastMessagePreview = previousConversation.lastMessagePreview)
+                            } else {
+                                conv
+                            }
+                        }
+                    } else {
+                        current.directConversations
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to restoredThread),
+                        directConversations = restoredConversations,
+                    )
+                }
+                val isDeletedConflict = err is MumboApiException.HttpError && err.isMessageDeleted
+                val isChinese = ReadReceiptPolicy.isChineseLocale()
+                if (isDeletedConflict) {
+                    loadDirectMessages(cleanPeer)
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "消息已删除，无法编辑。" else "Message was deleted and cannot be edited.",
+                    )
+                } else {
+                    // Generic non-leaky error string: never log or surface DM bodies/peers/tokens.
+                    showFeedback(
+                        FeedbackType.Error,
+                        if (isChinese) "无法编辑私信。" else "Direct message could not be edited.",
+                    )
+                }
+                onResult?.invoke(false, isDeletedConflict)
+            }
+        }
+    }
+
     fun sendChatMessage(
         rawBody: String,
         mentionIdentities: List<String> = emptyList(),
@@ -3689,6 +3957,9 @@ class ChannelSessionViewModel(
             } catch (_: Throwable) {
                 if (!isScopeValid(scope)) return@launch
                 _uiState.value.currentChatChannelId?.let { loadChannelHistory(it) }
+                _uiState.value.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    loadDirectMessages(it)
+                }
                 startPollingFallback(client)
             }
         }
@@ -3708,6 +3979,10 @@ class ChannelSessionViewModel(
                 val chatChannel = _uiState.value.currentChatChannelId
                 if (chatChannel != null && isScopeValid(scope)) {
                     loadChannelHistory(chatChannel)
+                }
+                val activePeer = _uiState.value.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
+                if (activePeer != null && isScopeValid(scope)) {
+                    loadDirectMessages(activePeer)
                 }
             }
         }
@@ -3860,6 +4135,66 @@ class ChannelSessionViewModel(
                         "${converted.senderName} mentioned you"
                     }
                     showFeedback(FeedbackType.Info, mentionLabel)
+                }
+            }
+
+            PublicEvent.TYPE_MESSAGE_UPDATED -> {
+                val dto = event.message ?: return
+                if (dto.scope == "direct" || !dto.recipientIdentity.isNullOrBlank()) return
+                val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
+                    ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[targetChannelId].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    if (!alreadyPresent) return@update current
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
+                    )
+                }
+            }
+
+            PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED -> {
+                val dto = event.message ?: return
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                // Fail closed: silently drop unauthorized third-party events without logging.
+                val peerIdentity = MentionsAndDmPolicy.resolveDirectPeerIdentity(dto, localIdentity) ?: return
+                val converted = messageDtoToUi(
+                    dto = dto,
+                    defaultChannelId = peerIdentity,
+                    localIdentity = localIdentity,
+                    forceDirect = true,
+                )
+                val preview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                    body = converted.body,
+                    attachmentCount = converted.attachmentIds.size,
+                )
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[peerIdentity].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    if (!alreadyPresent) return@update current
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val updatedConversations = current.directConversations.map { conv ->
+                        if (conv.peerIdentity == peerIdentity && conv.lastMessageId == converted.id) {
+                            conv.copy(lastMessagePreview = preview)
+                        } else {
+                            conv
+                        }
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (peerIdentity to merged),
+                        directConversations = updatedConversations,
+                    )
                 }
             }
 
@@ -4611,6 +4946,8 @@ class ChannelSessionViewModel(
             clientMsgId = dto.clientMsgId,
             mentionIdentities = dto.mentionIdentities,
             mentionAll = if (isDirect) false else dto.mentionAll,
+            editedAt = dto.editedAt,
+            deletedAt = dto.deletedAt,
         )
     }
 

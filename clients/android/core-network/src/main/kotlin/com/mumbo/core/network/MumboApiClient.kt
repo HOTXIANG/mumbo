@@ -58,6 +58,9 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
 
         val isStreamNotSplit: Boolean
             get() = statusCode == 409 && code == "stream_not_split"
+
+        val isMessageDeleted: Boolean
+            get() = statusCode == 409 && code == "message_deleted"
     }
 
     class DecodingError(reason: String, cause: Throwable? = null) :
@@ -170,6 +173,18 @@ interface MumboControlPlaneClient {
     }
 
     /**
+     * Updates an authored channel message via `PATCH /api/v1/channels/{id}/messages/{messageId}`.
+     */
+    suspend fun updateChannelMessage(
+        channelId: String,
+        messageId: String,
+        request: UpdateMessageRequest,
+        joinToken: String,
+    ): MessageMutationResponse {
+        throw UnsupportedOperationException("updateChannelMessage is not implemented")
+    }
+
+    /**
      * Lists paginated channel messages (newest-first) via `GET /api/v1/channels/{id}/messages`.
      */
     suspend fun listChannelMessages(
@@ -233,6 +248,19 @@ interface MumboControlPlaneClient {
         bearerToken: String,
     ): MessageMutationResponse {
         throw UnsupportedOperationException("sendDirectMessage is not implemented")
+    }
+
+    /**
+     * Updates an authored direct message via `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}`.
+     * Must set `Cache-Control: no-store` and fail closed client-side if `request.mentionAll == true`.
+     */
+    suspend fun updateDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        request: UpdateMessageRequest,
+        bearerToken: String,
+    ): MessageMutationResponse {
+        throw UnsupportedOperationException("updateDirectMessage is not implemented")
     }
 
     /**
@@ -693,6 +721,30 @@ class MumboApiClient(
         return decode(MessageMutationResponse.serializer(), body)
     }
 
+    override suspend fun updateChannelMessage(
+        channelId: String,
+        messageId: String,
+        request: UpdateMessageRequest,
+        joinToken: String,
+    ): MessageMutationResponse {
+        val cleanChannel = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanToken = joinToken.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+
+        val encoded = json.encodeToString(UpdateMessageRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "messages", cleanMessageId))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .patch(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(MessageMutationResponse.serializer(), body)
+    }
+
     override suspend fun listChannelMessages(
         channelId: String,
         before: String?,
@@ -818,6 +870,37 @@ class MumboApiClient(
         val extraRedactions = listOfNotNull(
             sanitizedRequest.body.takeIf { it.isNotEmpty() },
             cleanPeer,
+        )
+        val body = execute(httpRequest, redactSecret = cleanToken, extraSecrets = extraRedactions)
+        return decode(MessageMutationResponse.serializer(), body)
+    }
+
+    override suspend fun updateDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        request: UpdateMessageRequest,
+        bearerToken: String,
+    ): MessageMutationResponse {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanToken = bearerToken.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        require(request.mentionAll != true) { "mention_all is forbidden on direct messages" }
+
+        val encoded = json.encodeToString(UpdateMessageRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer, "messages", cleanMessageId))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .patch(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val extraRedactions = listOfNotNull(
+            request.body.takeIf { it.isNotEmpty() },
+            cleanPeer,
+            cleanMessageId,
         )
         val body = execute(httpRequest, redactSecret = cleanToken, extraSecrets = extraRedactions)
         return decode(MessageMutationResponse.serializer(), body)
@@ -1644,6 +1727,7 @@ class MumboApiClient(
          */
         internal fun isEphemeralPrivateEvent(event: PublicEvent): Boolean =
             event.type == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED ||
+                event.type == PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED ||
                 event.type == PublicEvent.TYPE_TYPING_UPDATED ||
                 (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct")
 

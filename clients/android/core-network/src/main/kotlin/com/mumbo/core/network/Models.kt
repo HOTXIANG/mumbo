@@ -383,7 +383,9 @@ data class PublicEvent(
         const val TYPE_CHANNEL_DELETED = "channel_deleted"
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
         const val TYPE_MESSAGE_CREATED = "message_created"
+        const val TYPE_MESSAGE_UPDATED = "message_updated"
         const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
+        const val TYPE_DIRECT_MESSAGE_UPDATED = "direct_message_updated"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
         const val TYPE_TYPING_UPDATED = "typing_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
@@ -979,6 +981,27 @@ data class CreateMessageRequest(
     val mentionAll: Boolean = false,
 )
 
+/**
+ * Request body for `PATCH /api/v1/channels/{id}/messages/{messageId}` and
+ * `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}`.
+ * Optional nullable fields are omitted when `null` (`explicitNulls = false`), preserving existing
+ * server values; passing an explicit empty list for [mentionIdentities] serializes `[]` to clear.
+ * Overrides [toString] so message bodies are never leaked into logs.
+ */
+@Serializable
+data class UpdateMessageRequest(
+    val body: String,
+    val format: String? = null,
+    @SerialName("mention_identities")
+    val mentionIdentities: List<String>? = null,
+    @SerialName("mention_all")
+    val mentionAll: Boolean? = null,
+) {
+    override fun toString(): String =
+        "UpdateMessageRequest(bodyLength=${body.length}, format=${format ?: "<omitted>"}, " +
+            "mentionCount=${mentionIdentities?.size ?: -1}, mentionAll=$mentionAll)"
+}
+
 @Serializable
 data class MessageDto(
     val id: String,
@@ -1008,6 +1031,10 @@ data class MessageDto(
     val mentionAll: Boolean = false,
     @SerialName("created_at")
     val createdAt: String = "",
+    @SerialName("edited_at")
+    val editedAt: String? = null,
+    @SerialName("deleted_at")
+    val deletedAt: String? = null,
 ) {
     /** Redacts direct-message bodies and participant identities from accidental log formatting. */
     override fun toString(): String =
@@ -1016,7 +1043,8 @@ data class MessageDto(
         } else {
             "MessageDto(id=$id, seq=$seq, scope=$scope, channelId=$channelId, " +
                 "senderIdentity=$senderIdentity, attachmentCount=${attachmentIds.size}, " +
-                "mentionCount=${mentionIdentities.size}, mentionAll=$mentionAll, createdAt=$createdAt)"
+                "mentionCount=${mentionIdentities.size}, mentionAll=$mentionAll, " +
+                "createdAt=$createdAt, editedAt=$editedAt, deletedAt=$deletedAt)"
         }
 }
 

@@ -18,6 +18,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -84,6 +86,7 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
@@ -93,6 +96,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkChatRead
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneInTalk
@@ -159,6 +163,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -175,6 +181,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -233,6 +242,8 @@ import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatTimelineContentType
+import com.mumbo.feature.channels.ComposerQuickEditKey
+import com.mumbo.feature.channels.ComposerQuickEditKeyAction
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
 import com.mumbo.feature.channels.LocalInputMonitorState
@@ -255,6 +266,7 @@ import com.mumbo.feature.channels.chatMessageContentType
 import com.mumbo.feature.channels.conversationScrollStateKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -883,6 +895,8 @@ fun RoomChatPane(
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onSendMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    onEditMessage: ((messageId: String, body: String, mentionIdentities: List<String>, mentionAll: Boolean, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
+    onEditDirectMessage: ((messageId: String, body: String, mentionIdentities: List<String>, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
     mentionCandidates: List<MentionCandidate> = emptyList(),
     localIdentity: String? = null,
     ignoredIdentities: Set<String> = emptySet(),
@@ -906,6 +920,7 @@ fun RoomChatPane(
     val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
 
     val textFieldState = rememberTextFieldState()
+    val composerFocusRequester = remember { FocusRequester() }
     var isComposerFocused by remember { mutableStateOf(false) }
     var showPlusMenu by remember { mutableStateOf(false) }
     var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
@@ -936,6 +951,24 @@ fun RoomChatPane(
     )
     var hasAnchoredInitialHistory by rememberSaveable(effectiveConversationKey) {
         mutableStateOf(false)
+    }
+    var editingMessage by remember(effectiveConversationKey) {
+        mutableStateOf<EditingMessageDraft?>(null)
+    }
+    var highlightedMessageId by remember(effectiveConversationKey) {
+        mutableStateOf<String?>(null)
+    }
+    val currentEffectiveConversationKey by rememberUpdatedState(effectiveConversationKey)
+    val currentOnEditMessage by rememberUpdatedState(onEditMessage)
+    val currentOnEditDirectMessage by rememberUpdatedState(onEditDirectMessage)
+    val hasActiveEditHandler = if (isDirectChat) onEditDirectMessage != null else onEditMessage != null
+
+    LaunchedEffect(highlightedMessageId) {
+        val targetId = highlightedMessageId ?: return@LaunchedEffect
+        delay(1_500L)
+        if (highlightedMessageId == targetId) {
+            highlightedMessageId = null
+        }
     }
 
     LaunchedEffect(effectiveConversationKey) {
@@ -1086,12 +1119,21 @@ fun RoomChatPane(
         it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
     }
     val hasPendingAttachment = pendingAttachments.isNotEmpty()
-    val showSendButton = ReadReceiptPolicy.shouldShowComposerSendButton(
-        draftText = draftText,
-        hasReadyAttachment = hasReadyAttachment,
-        hasPendingAttachment = hasPendingAttachment,
-    )
-    val canSend = !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
+    val isEditingMessage = editingMessage != null
+    val showSendButton = if (isEditingMessage) {
+        draftText.isNotBlank()
+    } else {
+        ReadReceiptPolicy.shouldShowComposerSendButton(
+            draftText = draftText,
+            hasReadyAttachment = hasReadyAttachment,
+            hasPendingAttachment = hasPendingAttachment,
+        )
+    }
+    val canSend = if (isEditingMessage) {
+        draftText.isNotBlank()
+    } else {
+        !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
+    }
     val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
     // Track pre-existing history IDs per conversation so only newly arriving messages animate in.
@@ -1157,9 +1199,108 @@ fun RoomChatPane(
         }
     }
 
+    val cancelEditing: (Boolean) -> Unit = { keepFocus ->
+        editingMessage = null
+        textFieldState.clearText()
+        lastObservedTypingDraft = ""
+        currentOnComposerTypingStopped?.invoke()
+        selectedMentionIdentities = emptyList()
+        mentionDismissedAtStart = -1
+        mentionHighlightIndex = 0
+        if (keepFocus) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
+    val startEditingMessage: (ChannelChatMessage) -> Unit = { target ->
+        val editHandlerAvailable = if (isDirectChat) {
+            currentOnEditDirectMessage != null
+        } else {
+            currentOnEditMessage != null
+        }
+        if (editHandlerAvailable && MentionsAndDmPolicy.canEditMessage(target, localIdentity)) {
+            editingMessage = EditingMessageDraft(
+                id = target.id,
+                originalBody = target.body,
+                isDirect = isDirectChat,
+            )
+            textFieldState.edit {
+                replace(0, length, target.body)
+                selection = TextRange(target.body.length)
+            }
+            selectedMentionIdentities = target.mentionIdentities
+            mentionDismissedAtStart = -1
+            mentionHighlightIndex = 0
+            lastObservedTypingDraft = ""
+            currentOnComposerTypingStopped?.invoke()
+            runCatching { composerFocusRequester.requestFocus() }
+            highlightedMessageId = target.id
+            val targetIndex = messages.indexOfFirst { it.id == target.id }
+            if (targetIndex >= 0) {
+                coroutineScope.launch {
+                    if (reducedMotion) {
+                        listState.scrollToItem(targetIndex)
+                    } else {
+                        listState.animateScrollToItem(targetIndex)
+                    }
+                }
+            }
+        }
+    }
+
     val send = {
         val trimmed = textFieldState.text.toString().trim()
-        if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
+        val activeEdit = editingMessage
+        if (activeEdit != null) {
+            if (trimmed.isNotEmpty()) {
+                if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(trimmed, activeEdit.originalBody)) {
+                    cancelEditing(true)
+                } else {
+                    val (validMentions, validAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+                        body = trimmed,
+                        selectedIdentities = selectedMentionIdentities,
+                        isDirectMessage = activeEdit.isDirect,
+                    )
+                    val submittedConversationKey = currentEffectiveConversationKey
+                    val submittedDraft = trimmed
+                    val submittedMentions = validMentions
+                    editingMessage = null
+                    textFieldState.clearText()
+                    lastObservedTypingDraft = ""
+                    currentOnComposerTypingStopped?.invoke()
+                    selectedMentionIdentities = emptyList()
+                    mentionDismissedAtStart = -1
+                    mentionHighlightIndex = 0
+                    val onEditResult: (Boolean, Boolean) -> Unit = { success, isDeletedConflict ->
+                        if (!success && !isDeletedConflict && currentEffectiveConversationKey == submittedConversationKey) {
+                            editingMessage = activeEdit
+                            textFieldState.edit {
+                                replace(0, length, submittedDraft)
+                                selection = TextRange(submittedDraft.length)
+                            }
+                            selectedMentionIdentities = submittedMentions
+                            runCatching { composerFocusRequester.requestFocus() }
+                        }
+                    }
+                    if (activeEdit.isDirect) {
+                        currentOnEditDirectMessage?.invoke(
+                            activeEdit.id,
+                            submittedDraft,
+                            submittedMentions,
+                            onEditResult,
+                        )
+                    } else {
+                        currentOnEditMessage?.invoke(
+                            activeEdit.id,
+                            submittedDraft,
+                            submittedMentions,
+                            validAll,
+                            onEditResult,
+                        )
+                    }
+                }
+            }
+        } else if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
             val (validMentions, validAll) = MentionsAndDmPolicy.extractSubmittedMentions(
                 body = trimmed,
                 selectedIdentities = selectedMentionIdentities,
@@ -1423,6 +1564,13 @@ fun RoomChatPane(
                                 loadAvatar = loadAvatar,
                                 localIdentity = localIdentity,
                                 isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
+                                isHighlighted = highlightedMessageId == msg.id,
+                                canEdit = hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity),
+                                onEdit = if (hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity)) {
+                                    { startEditingMessage(msg) }
+                                } else {
+                                    null
+                                },
                                 mentionDisplayNameLookup = mentionDisplayNameLookup,
                                 onTapMentionUser = onTapMentionUser,
                                 onOpenDirectMessage = onOpenDirectMessage,
@@ -1649,6 +1797,34 @@ fun RoomChatPane(
                     isChinese = isChinese,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
+            }
+
+            // Static Edit Banner inside composer dock chrome (flat alpha surface + hairline border, zero shaders).
+            AnimatedVisibility(
+                visible = editingMessage != null,
+                enter = if (reducedMotion) {
+                    fadeIn(tween(120))
+                } else {
+                    fadeIn(tween(160)) + slideInVertically(tween(160)) { it / 2 }
+                },
+                exit = if (reducedMotion) {
+                    fadeOut(tween(100))
+                } else {
+                    fadeOut(tween(120)) + slideOutVertically(tween(120)) { it / 2 }
+                },
+            ) {
+                editingMessage?.let { activeEdit ->
+                    ComposerEditBanner(
+                        previewBody = activeEdit.originalBody,
+                        isChinese = isChinese,
+                        onCancel = { cancelEditing(true) },
+                        modifier = Modifier.padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            bottom = 6.dp,
+                        ),
+                    )
+                }
             }
 
             // Pending attachment strip preserving natural aspect ratios (`84×58dp` max, `12dp` radius)
@@ -1882,38 +2058,90 @@ fun RoomChatPane(
                             },
                             modifier = Modifier
                                 .weight(1f)
+                                .focusRequester(composerFocusRequester)
                                 .onPreviewKeyEvent { keyEvent ->
-                                    if (!isMentionPopoverOpen || keyEvent.type != KeyEventType.KeyDown) {
+                                    if (keyEvent.type != KeyEventType.KeyDown) {
                                         return@onPreviewKeyEvent false
                                     }
-                                    when (keyEvent.key) {
-                                        Key.DirectionDown -> {
+                                    val isImeComposing = textFieldState.composition != null
+                                    if (isImeComposing) {
+                                        return@onPreviewKeyEvent false
+                                    }
+                                    if (isMentionPopoverOpen) {
+                                        when (keyEvent.key) {
+                                            Key.Tab -> {
+                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                                if (chosen != null) acceptMentionCandidate(chosen)
+                                                return@onPreviewKeyEvent true
+                                            }
+                                            Key.Enter, Key.NumPadEnter -> {
+                                                if (keyEvent.isShiftPressed) {
+                                                    return@onPreviewKeyEvent false
+                                                }
+                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                                if (chosen != null) acceptMentionCandidate(chosen)
+                                                return@onPreviewKeyEvent true
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
+                                    val normalizedKey = when (keyEvent.key) {
+                                        Key.DirectionUp -> ComposerQuickEditKey.DIRECTION_UP
+                                        Key.DirectionDown -> ComposerQuickEditKey.DIRECTION_DOWN
+                                        Key.Escape -> ComposerQuickEditKey.ESCAPE
+                                        else -> ComposerQuickEditKey.OTHER
+                                    }
+                                    val hasModifier = keyEvent.isShiftPressed ||
+                                        keyEvent.isAltPressed ||
+                                        keyEvent.isCtrlPressed ||
+                                        keyEvent.isMetaPressed
+                                    val canEditLastMessage = hasActiveEditHandler &&
+                                        MentionsAndDmPolicy.resolveLatestEditableMessage(
+                                            messages = messages,
+                                            localIdentity = localIdentity,
+                                        ) != null
+                                    when (
+                                        MentionsAndDmPolicy.resolveComposerQuickEditKeyAction(
+                                            key = normalizedKey,
+                                            isImeComposing = false,
+                                            isMentionPopoverOpen = isMentionPopoverOpen,
+                                            hasModifierKeys = hasModifier,
+                                            draftIsEmpty = textFieldState.text.isEmpty(),
+                                            hasPendingAttachments = pendingAttachments.isNotEmpty(),
+                                            isEditing = editingMessage != null,
+                                            isReplying = false,
+                                            canEditLastMessage = canEditLastMessage,
+                                        )
+                                    ) {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_DOWN -> {
                                             mentionHighlightIndex = (mentionHighlightIndex + 1) % filteredMentionCandidates.size
                                             true
                                         }
-                                        Key.DirectionUp -> {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_UP -> {
                                             mentionHighlightIndex = (mentionHighlightIndex - 1 + filteredMentionCandidates.size) % filteredMentionCandidates.size
                                             true
                                         }
-                                        Key.Tab -> {
-                                            val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
-                                            if (chosen != null) acceptMentionCandidate(chosen)
-                                            true
-                                        }
-                                        Key.Enter, Key.NumPadEnter -> {
-                                            if (keyEvent.isShiftPressed) {
-                                                false
-                                            } else {
-                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
-                                                if (chosen != null) acceptMentionCandidate(chosen)
-                                                true
-                                            }
-                                        }
-                                        Key.Escape -> {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_DISMISS -> {
                                             activeMentionQuery?.let { mentionDismissedAtStart = it.startIndex }
                                             true
                                         }
-                                        else -> false
+                                        ComposerQuickEditKeyAction.START_QUICK_EDIT -> {
+                                            val target = MentionsAndDmPolicy.resolveLatestEditableMessage(
+                                                messages = messages,
+                                                localIdentity = localIdentity,
+                                            )
+                                            if (target != null) {
+                                                startEditingMessage(target)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        ComposerQuickEditKeyAction.CANCEL_EDIT_KEEP_FOCUS -> {
+                                            cancelEditing(true)
+                                            true
+                                        }
+                                        ComposerQuickEditKeyAction.PASS_THROUGH -> false
                                     }
                                 }
                                 .contentReceiver(receiveContentListener)
@@ -2520,6 +2748,9 @@ private fun ChatBubbleGroupItem(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
     localIdentity: String? = null,
     isPeerIgnored: Boolean = false,
+    isHighlighted: Boolean = false,
+    canEdit: Boolean = false,
+    onEdit: (() -> Unit)? = null,
     mentionDisplayNameLookup: (String) -> String? = { null },
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
     onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
@@ -2558,6 +2789,8 @@ private fun ChatBubbleGroupItem(
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
     var showSenderMenu by remember(message.id) { mutableStateOf(false) }
+    var showOwnMessageMenu by remember(message.id) { mutableStateOf(false) }
+    val isEdited = !message.editedAt.isNullOrBlank()
     var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
     val currentOnBubbleBoundsChanged by rememberUpdatedState(onBubbleBoundsChanged)
     DisposableEffect(message.id) {
@@ -2638,7 +2871,7 @@ private fun ChatBubbleGroupItem(
         )
     }
 
-    val bubbleModifier = when (tone) {
+    val baseBubbleModifier = when (tone) {
         ChatBubbleTone.OUTGOING -> Modifier
             .clip(bubbleShape)
             .background(
@@ -2709,6 +2942,15 @@ private fun ChatBubbleGroupItem(
                 color = palette.chatBubbleFailedBorder,
                 shape = bubbleShape,
             )
+    }
+    val bubbleModifier = if (isHighlighted) {
+        baseBubbleModifier.border(
+            width = 2.dp,
+            color = palette.warningOrange,
+            shape = bubbleShape,
+        )
+    } else {
+        baseBubbleModifier
     }
 
     val revealRampPx = with(density) { 40.dp.toPx() }.coerceAtLeast(1f)
@@ -2944,8 +3186,23 @@ private fun ChatBubbleGroupItem(
             }
 
             if (message.body.isNotBlank()) {
-                val bubbleCustomActions = remember(canInspectReaders, isChinese, onInspectReaders, onToggleTimestampReveal) {
+                val bubbleCustomActions = remember(
+                    canInspectReaders,
+                    canEdit,
+                    isChinese,
+                    onInspectReaders,
+                    onEdit,
+                    onToggleTimestampReveal,
+                ) {
                     buildList {
+                        if (canEdit && onEdit != null) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
+                                    onEdit()
+                                    true
+                                },
+                            )
+                        }
                         if (canInspectReaders) {
                             add(
                                 CustomAccessibilityAction(if (isChinese) "查看已读人员" else "Read by…") {
@@ -2962,7 +3219,56 @@ private fun ChatBubbleGroupItem(
                         )
                     }
                 }
-                Box {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (canEdit && onEdit != null && message.isLocal) {
+                        Box {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showOwnMessageMenu = true }
+                                    .semantics {
+                                        contentDescription = if (isChinese) "消息操作" else "Message actions"
+                                    },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreHoriz,
+                                    contentDescription = null,
+                                    tint = palette.labelTertiary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOwnMessageMenu,
+                                onDismissRequest = { showOwnMessageMenu = false },
+                                containerColor = palette.secondaryBackground,
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "编辑" else "Edit",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null,
+                                            tint = palette.warningOrange,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOwnMessageMenu = false
+                                        onEdit()
+                                    },
+                                )
+                            }
+                        }
+                    }
                     Box(
                         modifier = bubbleModifier
                             .onGloballyPositioned { coords ->
@@ -3112,6 +3418,13 @@ private fun ChatBubbleGroupItem(
                         }
 
                         MessageDeliveryState.SENT -> {
+                            if (isEdited) {
+                                Text(
+                                    text = if (isChinese) "(已编辑)" else "(edited)",
+                                    fontSize = 11.sp,
+                                    color = palette.labelTertiary,
+                                )
+                            }
                             if (isDirectChat && isReadByPeer) {
                                 val dmPeerId = directPeerIdentity?.trim().orEmpty()
                                 val dmPeerName = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: dmPeerId
@@ -3248,38 +3561,73 @@ private fun ChatBubbleGroupItem(
                     }
                 }
             } else if (!isDirectChat && watermarkReaders.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .padding(
-                            top = 3.dp,
-                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth + 2.dp,
-                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 2.dp else 0.dp,
-                        )
-                        .clip(CircleShape)
-                        .then(
-                            if (onInspectReaders != null) {
-                                Modifier.clickable(onClick = onInspectReaders)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(
+                        top = 3.dp,
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth + 2.dp,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 2.dp else 0.dp,
+                    ),
                 ) {
-                    ReaderAvatarStack(
-                        readers = watermarkReaders,
-                        ringColor = palette.background,
-                        locale = locale,
-                        loadAvatar = loadAvatar,
-                        accessibilityHint = inspectHint,
-                    )
+                    if (isEdited) {
+                        Text(
+                            text = if (isChinese) "(已编辑)" else "(edited)",
+                            fontSize = 11.sp,
+                            color = palette.labelTertiary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .then(
+                                if (onInspectReaders != null) {
+                                    Modifier.clickable(onClick = onInspectReaders)
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
+                        ReaderAvatarStack(
+                            readers = watermarkReaders,
+                            ringColor = palette.background,
+                            locale = locale,
+                            loadAvatar = loadAvatar,
+                            accessibilityHint = inspectHint,
+                        )
+                    }
                 }
             } else if (isTimestampRevealed && !showSenderHeader) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(
+                        top = 2.dp,
+                        start = if (message.isLocal) 6.dp else NeoMumbleTokens.IMessageTailWidth + 6.dp,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 6.dp else 6.dp,
+                    ),
+                ) {
+                    if (isEdited) {
+                        Text(
+                            text = if (isChinese) "(已编辑)" else "(edited)",
+                            fontSize = 11.sp,
+                            color = palette.labelTertiary,
+                        )
+                    }
+                    Text(
+                        text = message.timestampLabel,
+                        fontSize = 11.sp,
+                        color = palette.labelTertiary,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                }
+            } else if (isEdited) {
                 Text(
-                    text = message.timestampLabel,
+                    text = if (isChinese) "(已编辑)" else "(edited)",
                     fontSize = 11.sp,
                     color = palette.labelTertiary,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFeatureSettings = "tnum",
-                    ),
                     modifier = Modifier.padding(
                         top = 2.dp,
                         start = if (message.isLocal) 6.dp else NeoMumbleTokens.IMessageTailWidth + 6.dp,
@@ -3287,6 +3635,96 @@ private fun ChatBubbleGroupItem(
                     ),
                 )
             }
+        }
+    }
+}
+
+private data class EditingMessageDraft(
+    val id: String,
+    val originalBody: String,
+    val isDirect: Boolean,
+)
+
+/**
+ * Static composer Edit Banner replicating `docs/ui-reference/message-actions/README.md`:
+ * `2.5.dp` orange leading strip, `12.dp` corners, `12.dp`/`7.dp` padding, flat alpha surface
+ * with `0.75.dp` hairline border (strictly zero live blur/refraction shaders).
+ */
+@Composable
+private fun ComposerEditBanner(
+    previewBody: String,
+    isChinese: Boolean,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val accent = palette.warningOrange
+    val surfaceColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.06f)
+    } else {
+        Color.Black.copy(alpha = 0.045f)
+    }
+    val borderColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.12f)
+    } else {
+        Color.Black.copy(alpha = 0.09f)
+    }
+    val singleLinePreview = remember(previewBody) {
+        previewBody.replace('\n', ' ').replace('\r', ' ').trim()
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(surfaceColor)
+            .border(width = 0.75.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.5.dp)
+                .fillMaxHeight()
+                .heightIn(min = 24.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (isChinese) "编辑消息" else "Editing message",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = singleLinePreview,
+                fontSize = 12.sp,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCancel)
+                .semantics {
+                    contentDescription = if (isChinese) "取消编辑" else "Cancel edit"
+                },
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
