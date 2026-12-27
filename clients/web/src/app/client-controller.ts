@@ -134,6 +134,22 @@ import type {
 } from "./state.ts";
 import { LocalMicPreviewController } from "./local-mic-preview.ts";
 import type { LocalMicPreviewDeps } from "./local-mic-preview.ts";
+import {
+  checkForWebUpdate,
+  createInitialWebUpdateState,
+  getRuntimeWebVersion,
+  isValidUpdateChannel,
+  loadUpdatePreferences,
+  parseSemVer,
+  saveUpdatePreferences,
+  validateCustomManifestUrl,
+} from "../update-checker.ts";
+import type {
+  UpdateChannel,
+  UpdatePreferences,
+  WebUpdateCheckResult,
+  WebUpdateCheckState,
+} from "../update-checker.ts";
 
 export const PREFERENCES_AUDIO_LEASE = "preferences:audio";
 export const AUDIO_MIXER_LEASE = "audio-mixer";
@@ -153,6 +169,10 @@ export interface MumboWebClientControllerOptions {
   attachmentCacheMaxEntries?: number;
   maxConcurrentEagerDownloads?: number;
   readCursorDebounceMs?: number;
+  updateFetchImpl?: typeof fetch;
+  currentWebVersion?: string;
+  reloadPage?: () => void;
+  updateNow?: () => Date;
 }
 
 export interface MoveParticipantResult {
@@ -202,6 +222,9 @@ export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
   private readonly session: MumboWebSessionController;
   private readonly fetchImpl: typeof fetch;
+  private readonly updateFetchImpl: typeof fetch;
+  private readonly reloadPage: () => void;
+  private readonly updateNow: () => Date;
   private readonly mcpBridge: MumboWebClientMCPBridge;
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
@@ -303,6 +326,9 @@ export class MumboWebClientController {
   private joinTiming: JoinTimingDiagnostics | null = null;
   private speculativeToken: SpeculativeTokenEntry | null = null;
   private typingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private updateCheckAbort: AbortController | null = null;
+  private updateCheckGen = 0;
+  private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
@@ -320,6 +346,15 @@ export class MumboWebClientController {
       },
     });
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.updateFetchImpl = options.updateFetchImpl ?? this.fetchImpl;
+    this.reloadPage =
+      options.reloadPage ??
+      (() => {
+        if (typeof window !== "undefined" && typeof window.location?.reload === "function") {
+          window.location.reload();
+        }
+      });
+    this.updateNow = options.updateNow ?? (() => new Date());
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
     this.createObjectUrl =
       options.createObjectUrl ??
@@ -395,11 +430,17 @@ export class MumboWebClientController {
     this.storage = options.storage;
     const initialAudioPrefs = loadAudioPreferences(this.storage);
     const initialMentionPrefs = loadMentionPreferences(this.storage);
+    const initialUpdatePrefs = loadUpdatePreferences(this.storage);
+    const initialWebVersion =
+      options.currentWebVersion && parseSemVer(options.currentWebVersion)
+        ? options.currentWebVersion
+        : getRuntimeWebVersion();
     this.state = {
       ...this.state,
       audioPrefs: initialAudioPrefs,
       notifyChatMention: initialMentionPrefs.notifyChatMention,
       ignoredIdentities: initialMentionPrefs.ignoredIdentities,
+      update: createInitialWebUpdateState(initialWebVersion, initialUpdatePrefs),
     };
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
@@ -607,6 +648,194 @@ export class MumboWebClientController {
     if (tab === "audio" && this.state.preferencesOpen) {
       void this.localMicPreview.refreshDevices();
     }
+  }
+
+  private persistUpdatePreferences(next: WebUpdateCheckState): void {
+    const prefs: UpdatePreferences = {
+      channel: next.channel,
+      autoCheckEnabled: next.autoCheckEnabled,
+      customManifestUrl: next.customManifestUrl,
+      dismissedVersion: next.dismissedVersion,
+      lastCheckedAt: next.lastCheckedAt,
+    };
+    saveUpdatePreferences(prefs, this.storage);
+  }
+
+  private patchUpdate(partial: Partial<WebUpdateCheckState>): WebUpdateCheckState {
+    const next: WebUpdateCheckState = {
+      ...this.state.update,
+      ...partial,
+    };
+    this.patch({ update: next });
+    return next;
+  }
+
+  scheduleDeferredUpdateCheck(delayMs = 1500): void {
+    if (this.disposed || !this.state.update.autoCheckEnabled) return;
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+    }
+    const safeDelay = Math.max(0, Math.floor(delayMs));
+    this.deferredUpdateTimer = setTimeout(() => {
+      this.deferredUpdateTimer = null;
+      if (this.disposed || !this.state.update.autoCheckEnabled) return;
+      void this.checkForUpdates();
+    }, safeDelay);
+  }
+
+  async checkForUpdates(): Promise<WebUpdateCheckResult> {
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+    this.updateCheckAbort?.abort();
+    const abortController = new AbortController();
+    this.updateCheckAbort = abortController;
+    const gen = ++this.updateCheckGen;
+
+    const current = this.state.update;
+    this.patchUpdate({ status: "checking", errorMessage: null });
+
+    const result = await checkForWebUpdate({
+      currentVersion: current.currentVersion,
+      channel: current.channel,
+      customManifestUrl: current.customManifestUrl,
+      fetchImpl: this.updateFetchImpl,
+      signal: abortController.signal,
+      now: this.updateNow,
+    });
+
+    if (this.disposed || gen !== this.updateCheckGen) {
+      return result;
+    }
+    if (this.updateCheckAbort === abortController) {
+      this.updateCheckAbort = null;
+    }
+
+    if (result.status === "available") {
+      const next = this.patchUpdate({
+        status: "available",
+        latestVersion: result.manifest.version,
+        latestChannel: result.manifest.channel,
+        releaseTag: result.manifest.tag,
+        releaseNotesUrl: result.manifest.release_notes_url ?? null,
+        releaseNotesMarkdown: result.manifest.release_notes_markdown ?? null,
+        minSupportedVersion: result.manifest.min_supported_version ?? null,
+        updateRequired: result.updateRequired,
+        artifact: result.artifact,
+        lastCheckedAt: result.checkedAt,
+        errorMessage: null,
+      });
+      this.persistUpdatePreferences(next);
+      return result;
+    }
+
+    if (result.status === "up_to_date") {
+      const next = this.patchUpdate({
+        status: "up_to_date",
+        latestVersion: result.manifest.version,
+        latestChannel: result.manifest.channel,
+        releaseTag: result.manifest.tag,
+        releaseNotesUrl: result.manifest.release_notes_url ?? null,
+        releaseNotesMarkdown: result.manifest.release_notes_markdown ?? null,
+        minSupportedVersion: result.manifest.min_supported_version ?? null,
+        updateRequired: false,
+        artifact: null,
+        lastCheckedAt: result.checkedAt,
+        errorMessage: null,
+      });
+      this.persistUpdatePreferences(next);
+      return result;
+    }
+
+    const next = this.patchUpdate({
+      status: "error",
+      lastCheckedAt: result.checkedAt,
+      errorMessage: result.errorMessage,
+    });
+    this.persistUpdatePreferences(next);
+    return result;
+  }
+
+  setUpdateChannel(channel: UpdateChannel): void {
+    if (!isValidUpdateChannel(channel)) return;
+    if (this.state.update.channel === channel) return;
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
+    const next = this.patchUpdate({
+      channel,
+      status: "idle",
+      latestVersion: null,
+      latestChannel: null,
+      releaseTag: null,
+      releaseNotesUrl: null,
+      releaseNotesMarkdown: null,
+      minSupportedVersion: null,
+      updateRequired: false,
+      artifact: null,
+      errorMessage: null,
+    });
+    this.persistUpdatePreferences(next);
+  }
+
+  setAutoCheckForUpdates(enabled: boolean): void {
+    const next = this.patchUpdate({ autoCheckEnabled: Boolean(enabled) });
+    this.persistUpdatePreferences(next);
+    if (!next.autoCheckEnabled && this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+  }
+
+  setCustomUpdateManifestUrl(
+    rawUrl: string,
+  ): { ok: true; url: string } | { ok: false; message: string } {
+    const validated = validateCustomManifestUrl(rawUrl);
+    if (!validated.ok) {
+      return validated;
+    }
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
+    const next = this.patchUpdate({
+      customManifestUrl: validated.url,
+      status: "idle",
+      latestVersion: null,
+      latestChannel: null,
+      releaseTag: null,
+      releaseNotesUrl: null,
+      releaseNotesMarkdown: null,
+      minSupportedVersion: null,
+      updateRequired: false,
+      artifact: null,
+      errorMessage: null,
+    });
+    this.persistUpdatePreferences(next);
+    return { ok: true, url: validated.url };
+  }
+
+  dismissUpdatePrompt(version?: string): void {
+    const target = version ?? this.state.update.latestVersion;
+    if (!target || !parseSemVer(target)) return;
+    const next = this.patchUpdate({ dismissedVersion: target });
+    this.persistUpdatePreferences(next);
+  }
+
+  clearDismissedUpdateVersion(): void {
+    if (this.state.update.dismissedVersion === null) return;
+    const next = this.patchUpdate({ dismissedVersion: null });
+    this.persistUpdatePreferences(next);
+  }
+
+  reloadForUpdate(options: { confirmedActiveCall?: boolean } = {}): boolean {
+    const inVoice = this.state.connectionState.status === "connected";
+    if (inVoice && options.confirmedActiveCall !== true) {
+      return false;
+    }
+    this.wipeEphemeralWhipSession();
+    this.reloadPage();
+    return true;
   }
 
   setWorkspacePage(page: WorkspacePage): void {
@@ -4363,6 +4592,13 @@ export class MumboWebClientController {
     }
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
