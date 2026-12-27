@@ -91,6 +91,7 @@ use crate::chat_presentation::{
     TYPING_MAX_VISIBLE_MINI_AVATARS, TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE,
     TYPING_MINI_AVATAR_STEP,
 };
+use crate::emoji_only::{classify_emoji_only, EmojiOnlyKind};
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
     compress_image_async, decode_texture_async, present_gallery, spawn_to_main, GalleryOptions,
@@ -622,6 +623,25 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-pos-last,
 .mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-tail-shown {
     border-radius: 18px;
+}
+/* Bubbleless emoji-only chat messages (Apple #834 benchmark; zero blur/shadow) */
+.mumbo-emoji-only-large {
+    font-size: 56px;
+    line-height: 1.08;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 2px 0;
+}
+.mumbo-emoji-only-medium {
+    font-size: 40px;
+    line-height: 1.1;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 2px 0;
 }
 /* Centered time separator, hover/swipe-reveal timestamp, and delivery caption */
 .mumbo-time-separator {
@@ -10361,33 +10381,47 @@ fn build_message_bubble_row(
     hover_time.set_valign(gtk::Align::End);
     hover_time.set_margin_bottom(3);
 
-    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
-    let is_mentioned_self_or_all = if !msg.is_local && !msg.is_direct && !local_id.is_empty() {
-        let core_msg = mumbo_core::ChatMessage {
-            id: msg.server_id.clone().unwrap_or_default(),
-            seq: msg.seq.unwrap_or(0),
-            client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
-            scope: mumbo_core::MessageScope::Channel,
-            channel_id: Some(msg.channel_id.clone()),
-            sender_identity: msg.sender_identity.clone(),
-            sender_display_name: Some(msg.sender_display_name.clone()),
-            recipient_identity: None,
-            body: msg.body.clone(),
-            format: mumbo_core::MessageFormat::Plain,
-            reply_to_id: None,
-            tree_root_id: None,
-            attachment_ids: msg.attachment_ids.clone(),
-            mention_identities: msg.mention_identities.clone(),
-            mention_all: msg.mention_all,
-            created_at: msg.timestamp_label.clone(),
-            edited_at: msg.edited_at.clone(),
-            deleted_at: msg.deleted_at.clone(),
-            reactions: Vec::new(),
-        };
-        is_message_mentioning_user(&core_msg, local_id)
+    let emoji_kind = if msg.is_system {
+        EmojiOnlyKind::Standard
     } else {
-        false
+        classify_emoji_only(
+            &msg.body,
+            msg.deleted_at.is_some(),
+            !msg.attachment_ids.is_empty(),
+            false,
+        )
     };
+    let is_emoji_only = emoji_kind != EmojiOnlyKind::Standard;
+    let shows_tail = shows_tail && !is_emoji_only;
+
+    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
+    let is_mentioned_self_or_all =
+        if !is_emoji_only && !msg.is_local && !msg.is_direct && !local_id.is_empty() {
+            let core_msg = mumbo_core::ChatMessage {
+                id: msg.server_id.clone().unwrap_or_default(),
+                seq: msg.seq.unwrap_or(0),
+                client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
+                scope: mumbo_core::MessageScope::Channel,
+                channel_id: Some(msg.channel_id.clone()),
+                sender_identity: msg.sender_identity.clone(),
+                sender_display_name: Some(msg.sender_display_name.clone()),
+                recipient_identity: None,
+                body: msg.body.clone(),
+                format: mumbo_core::MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: msg.attachment_ids.clone(),
+                mention_identities: msg.mention_identities.clone(),
+                mention_all: msg.mention_all,
+                created_at: msg.timestamp_label.clone(),
+                edited_at: msg.edited_at.clone(),
+                deleted_at: msg.deleted_at.clone(),
+                reactions: Vec::new(),
+            };
+            is_message_mentioning_user(&core_msg, local_id)
+        } else {
+            false
+        };
 
     let bubble_overlay = gtk::Overlay::new();
     let bubble = gtk::Label::new(None);
@@ -10396,13 +10430,13 @@ fn build_message_bubble_row(
     bubble.set_selectable(true);
     bubble.set_xalign(0.0);
     let viewport_w = ctx.widgets.messages_scroll.width();
-    if viewport_w > 120 {
+    if !is_emoji_only && viewport_w > 120 {
         let max_px = max_bubble_width_for_hover(viewport_w);
         bubble.set_max_width_chars((max_px / 7).max(16));
     }
 
-    let has_structured_mentions =
-        !msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all);
+    let has_structured_mentions = !is_emoji_only
+        && (!msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all));
     if has_structured_mentions {
         let markup = build_mention_pango_markup(
             &msg.body,
@@ -10438,29 +10472,36 @@ fn build_message_bubble_row(
             glib::Propagation::Proceed
         });
     } else {
+        // Keep exact raw `msg.body` on the selectable label so GTK4's built-in
+        // `clipboard.copy` action, Ctrl+C, primary selection, and AT-SPI always
+        // preserve raw text (e.g. `" 😀  🔥 "`).
         bubble.set_text(&msg.body);
     }
 
-    // Dedicated 1:1 DM thread uses standard iMessage blue/gray bubbles (matching Apple #572).
-    bubble.add_css_class(if msg.is_local {
-        "mumbo-msg-outgoing"
+    if let Some(emoji_css) = emoji_kind.css_class() {
+        bubble.add_css_class(emoji_css);
     } else {
-        "mumbo-msg-incoming"
-    });
-    bubble.add_css_class(if msg.is_local {
-        "mumbo-bubble-outgoing"
-    } else {
-        "mumbo-bubble-incoming"
-    });
-    if is_mentioned_self_or_all {
-        bubble.add_css_class("mumbo-msg-mention-highlight");
-    }
-    bubble.add_css_class(position.css_class());
-    if is_rtl {
-        bubble.add_css_class("mumbo-msg-rtl");
-    }
-    if shows_tail {
-        bubble.add_css_class("mumbo-tail-shown");
+        // Dedicated 1:1 DM thread uses standard iMessage blue/gray bubbles (matching Apple #572).
+        bubble.add_css_class(if msg.is_local {
+            "mumbo-msg-outgoing"
+        } else {
+            "mumbo-msg-incoming"
+        });
+        bubble.add_css_class(if msg.is_local {
+            "mumbo-bubble-outgoing"
+        } else {
+            "mumbo-bubble-incoming"
+        });
+        if is_mentioned_self_or_all {
+            bubble.add_css_class("mumbo-msg-mention-highlight");
+        }
+        bubble.add_css_class(position.css_class());
+        if is_rtl {
+            bubble.add_css_class("mumbo-msg-rtl");
+        }
+        if shows_tail {
+            bubble.add_css_class("mumbo-tail-shown");
+        }
     }
 
     // Reserve `TAIL_WIDTH` on the sender edge so every bubble shares a crisp vertical spine.
