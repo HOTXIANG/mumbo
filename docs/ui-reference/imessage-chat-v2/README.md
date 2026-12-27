@@ -15,7 +15,7 @@
 | v2 component matrix & chrome reference: uniform `18pt` bubble corners (incoming & outgoing `.single` / `.first` / `.middle` / `.last`), `Read` (DM) & `Read by 2` (channel) captions, empty composer (no `↑`) vs. populated composer (embedded `↑` inside right edge), consolidated `+` menu items with active Streams badge, and sidebar unread badges (`3`, `99+`) + channel context menu actions | ![Components v2 Light](screenshots/macos-imessage-v2-composer-and-menu-light.png) | ![Components v2 Dark](screenshots/macos-imessage-v2-composer-and-menu-dark.png) | `780 × 760` |
 
 > **Synthetic demo data & capture notes (zero real credentials / zero PII):**
-> - Rendered directly from real `MumboUI` views inside an offscreen `NSHostingView` window on macOS and captured at 2× Retina (`1240 × 1840` and `1560 × 1520` px).
+> - Captured directly from real `MumboUI` views on macOS `27.3.1` (`26C91`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) at 2× Retina (`1240 × 1840` and `1560 × 1520` px; zero `cacheDisplay` / unfocused bitmap fallback; losslessly optimized PNGs).
 > - All identities (`Maya`, `Alex`, `Sam`), channel (`Studio-Lobby`), RFC 2606 links (`https://example.org/studio-notes`), and procedural PNG cards (`Sunset Ridge`, `Ocean Dusk`, `Studio Acoustic`, `Alpine Mist`) are 100% synthetic.
 
 ---
