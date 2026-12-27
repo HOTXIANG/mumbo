@@ -786,6 +786,259 @@ pub fn derive_tray_menu_state(snapshot: &SessionSnapshot, window_visible: bool) 
     }
 }
 
+/// Pure sidebar display and interaction classification derived from ACL state
+/// and tree structure (aligned with `docs/ui-reference/channel-tree-categories/README.md`).
+/// No separate server-side category/folder entity is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelPresentationKind {
+    /// Enterable channel without a password (`enter != false && !has_password`).
+    Channel,
+    /// Enterable channel requiring a password (`enter != false && has_password`).
+    PasswordChannel,
+    /// Non-enterable parent node (`enter == false && has_children`), styled as a category/folder.
+    CategoryFolder,
+    /// Non-enterable leaf node (`enter == false && !has_children`), styled as restricted.
+    RestrictedChannel,
+}
+
+impl ChannelPresentationKind {
+    /// Whether the caller is permitted to join this node.
+    pub const fn is_enterable(self) -> bool {
+        matches!(self, Self::Channel | Self::PasswordChannel)
+    }
+
+    /// Whether this node represents a structural folder/category grouping.
+    pub const fn is_category_folder(self) -> bool {
+        matches!(self, Self::CategoryFolder)
+    }
+
+    /// Whether the context menu should expose the Join/Rejoin action.
+    pub const fn shows_join_action(self) -> bool {
+        self.is_enterable()
+    }
+
+    /// Compact tag included in incremental channel-tree cache keys.
+    pub const fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Channel => "ch",
+            Self::PasswordChannel => "pw",
+            Self::CategoryFolder => "cat",
+            Self::RestrictedChannel => "res",
+        }
+    }
+
+    pub const fn accessibility_label(self) -> &'static str {
+        match self {
+            Self::Channel => "Channel",
+            Self::PasswordChannel => "Password-protected channel",
+            Self::CategoryFolder => "Category folder",
+            Self::RestrictedChannel => "Restricted channel",
+        }
+    }
+}
+
+/// Tap outcome emitted by a sidebar channel row after presentation-kind gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRowTapAction {
+    Select,
+    SelectAndJoin,
+    ToggleCollapse,
+}
+
+/// Canonical GTK4 visual and interaction tokens for sidebar channel rows across
+/// all 4 presentation kinds (zero per-row blur/GL shaders).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelRowPresentation {
+    pub kind: ChannelPresentationKind,
+    pub leading_icon_name: &'static str,
+    pub leading_icon_pixel_size: i32,
+    pub row_css_class: &'static str,
+    pub uses_flat_surface_when_unselected: bool,
+    pub shows_trailing_password_badge: bool,
+    pub shows_join_menu_action: bool,
+    pub resting_opacity: f64,
+    pub top_margin_px: i32,
+    pub leading_icon_a11y_label: &'static str,
+}
+
+impl ChannelRowPresentation {
+    /// Resolves GTK4 presentation tokens matching `docs/ui-reference/channel-tree-categories/README.md`.
+    pub const fn resolve(
+        kind: ChannelPresentationKind,
+        is_active: bool,
+        is_collapsed: bool,
+    ) -> Self {
+        match kind {
+            ChannelPresentationKind::Channel => Self {
+                kind,
+                leading_icon_name: if is_active {
+                    "audio-speakers-symbolic"
+                } else {
+                    "view-list-bullet-symbolic"
+                },
+                leading_icon_pixel_size: 16,
+                row_css_class: "mumbo-channel-row-open",
+                uses_flat_surface_when_unselected: false,
+                shows_trailing_password_badge: false,
+                shows_join_menu_action: true,
+                resting_opacity: 1.0,
+                top_margin_px: 0,
+                leading_icon_a11y_label: "Channel",
+            },
+            ChannelPresentationKind::PasswordChannel => Self {
+                kind,
+                leading_icon_name: if is_active {
+                    "audio-speakers-symbolic"
+                } else {
+                    "view-list-bullet-symbolic"
+                },
+                leading_icon_pixel_size: 16,
+                row_css_class: "mumbo-channel-row-password",
+                uses_flat_surface_when_unselected: false,
+                shows_trailing_password_badge: true,
+                shows_join_menu_action: true,
+                resting_opacity: 1.0,
+                top_margin_px: 0,
+                leading_icon_a11y_label: "Password-protected channel",
+            },
+            ChannelPresentationKind::CategoryFolder => Self {
+                kind,
+                leading_icon_name: if is_collapsed {
+                    "folder-symbolic"
+                } else {
+                    "folder-open-symbolic"
+                },
+                leading_icon_pixel_size: 15,
+                row_css_class: "mumbo-channel-row-category",
+                uses_flat_surface_when_unselected: true,
+                shows_trailing_password_badge: false,
+                shows_join_menu_action: false,
+                resting_opacity: 1.0,
+                top_margin_px: 2,
+                leading_icon_a11y_label: "Category folder",
+            },
+            ChannelPresentationKind::RestrictedChannel => Self {
+                kind,
+                leading_icon_name: "action-unavailable-symbolic",
+                leading_icon_pixel_size: 15,
+                row_css_class: "mumbo-channel-row-restricted",
+                uses_flat_surface_when_unselected: true,
+                shows_trailing_password_badge: false,
+                shows_join_menu_action: false,
+                resting_opacity: 0.78,
+                top_margin_px: 0,
+                leading_icon_a11y_label: "Restricted channel",
+            },
+        }
+    }
+}
+
+/// Returns whether the caller can enter `channel`.
+/// Missing permissions (`my_permissions == None`) are treated as enterable to prevent false lockouts.
+pub fn channel_is_enterable(channel: &Channel) -> bool {
+    !matches!(channel.my_permissions.as_ref(), Some(perms) if !perms.enter)
+}
+
+/// Derives the 4-state sidebar presentation kind for `channel`.
+/// `restricted` (`enter == false`) strictly takes precedence over `has_password`.
+pub fn channel_presentation_kind(channel: &Channel, has_children: bool) -> ChannelPresentationKind {
+    if !channel_is_enterable(channel) {
+        if has_children {
+            ChannelPresentationKind::CategoryFolder
+        } else {
+            ChannelPresentationKind::RestrictedChannel
+        }
+    } else if channel.has_password {
+        ChannelPresentationKind::PasswordChannel
+    } else {
+        ChannelPresentationKind::Channel
+    }
+}
+
+/// Resolves single-click vs. double-click interaction for a channel tree row.
+pub const fn resolve_channel_row_tap(
+    kind: ChannelPresentationKind,
+    is_double_click: bool,
+) -> ChannelRowTapAction {
+    match kind {
+        ChannelPresentationKind::CategoryFolder => ChannelRowTapAction::ToggleCollapse,
+        ChannelPresentationKind::RestrictedChannel => ChannelRowTapAction::Select,
+        ChannelPresentationKind::Channel | ChannelPresentationKind::PasswordChannel => {
+            if is_double_click {
+                ChannelRowTapAction::SelectAndJoin
+            } else {
+                ChannelRowTapAction::Select
+            }
+        }
+    }
+}
+
+/// Returns whether `flat_channels[index]` has at least one child in DFS pre-order.
+pub fn channel_has_children(flat_channels: &[FlatChannelEntry], index: usize) -> bool {
+    let Some(entry) = flat_channels.get(index) else {
+        return false;
+    };
+    flat_channels
+        .get(index + 1)
+        .is_some_and(|next| next.depth > entry.depth)
+}
+
+/// Flattened sidebar row paired with derived presentation kind and collapse state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleChannelEntry<'a> {
+    pub entry: &'a FlatChannelEntry,
+    pub has_children: bool,
+    pub kind: ChannelPresentationKind,
+    pub is_collapsed: bool,
+}
+
+/// Filters collapsed category-folder descendants from DFS `flat_channels`.
+/// When `search_active` is `true`, all entries remain visible so matches are never hidden.
+/// Only `CategoryFolder` nodes honor collapse state so enterable parents cannot get stuck hidden.
+pub fn visible_channel_entries<'a>(
+    flat_channels: &'a [FlatChannelEntry],
+    collapsed_ids: &HashSet<String>,
+    search_active: bool,
+) -> Vec<VisibleChannelEntry<'a>> {
+    let mut visible = Vec::with_capacity(flat_channels.len());
+    let mut collapsed_depth: Option<usize> = None;
+
+    for (index, entry) in flat_channels.iter().enumerate() {
+        if let Some(depth) = collapsed_depth {
+            if entry.depth > depth {
+                continue;
+            }
+            collapsed_depth = None;
+        }
+        let has_children = channel_has_children(flat_channels, index);
+        let kind = channel_presentation_kind(&entry.channel, has_children);
+        let is_collapsed = !search_active
+            && kind.is_category_folder()
+            && collapsed_ids.contains(&entry.channel.id);
+        visible.push(VisibleChannelEntry {
+            entry,
+            has_children,
+            kind,
+            is_collapsed,
+        });
+        if is_collapsed {
+            collapsed_depth = Some(entry.depth);
+        }
+    }
+
+    visible
+}
+
+/// Toggles collapse state for `channel_id` and returns the new collapsed boolean.
+pub fn toggle_channel_collapsed(collapsed_ids: &mut HashSet<String>, channel_id: &str) -> bool {
+    if collapsed_ids.remove(channel_id) {
+        false
+    } else {
+        collapsed_ids.insert(channel_id.to_string());
+        true
+    }
+}
+
 /// User-facing badge descriptor derived from optional channel capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelBadge {
@@ -10180,5 +10433,280 @@ mod join_latency_tests {
             .participant_membership
             .push(("bob".to_string(), "Bob".to_string(), false));
         assert_eq!(base.diff(&member_next), VoicePollDelta::SnapshotRequired);
+    }
+
+    fn make_test_channel(
+        id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        has_password: bool,
+        my_permissions: Option<EffectivePermissions>,
+    ) -> Channel {
+        Channel {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            name: name.to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: format!("room-{id}"),
+            e2ee_enabled: false,
+            e2ee_mode: String::new(),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            my_permissions: my_permissions.map(|p| mumbo_core::EffectivePermissions {
+                traverse: p.traverse,
+                enter: p.enter,
+                speak: p.speak,
+                text_message: p.text_message,
+                screen_share: p.screen_share,
+                screen_share_audio: p.screen_share_audio,
+                camera: p.camera,
+                write_acl: p.write_acl,
+                manage_messages: false,
+                create_invite: p.create_invite,
+            }),
+        }
+    }
+
+    fn restricted_perms() -> EffectivePermissions {
+        EffectivePermissions {
+            traverse: true,
+            enter: false,
+            ..EffectivePermissions::default()
+        }
+    }
+
+    fn enterable_perms() -> EffectivePermissions {
+        EffectivePermissions {
+            traverse: true,
+            enter: true,
+            ..EffectivePermissions::default()
+        }
+    }
+
+    #[test]
+    fn channel_presentation_kind_matches_four_state_matrix_and_edge_cases() {
+        // Missing permissions default to enterable to avoid false lockouts.
+        let missing_perms = make_test_channel("open-nil", None, "Lobby", false, None);
+        assert!(channel_is_enterable(&missing_perms));
+        assert_eq!(
+            channel_presentation_kind(&missing_perms, false),
+            ChannelPresentationKind::Channel
+        );
+        assert_eq!(
+            channel_presentation_kind(&missing_perms, true),
+            ChannelPresentationKind::Channel
+        );
+
+        let pw_nil = make_test_channel("pw-nil", None, "VIP", true, None);
+        assert_eq!(
+            channel_presentation_kind(&pw_nil, false),
+            ChannelPresentationKind::PasswordChannel
+        );
+        assert_eq!(
+            channel_presentation_kind(&pw_nil, true),
+            ChannelPresentationKind::PasswordChannel
+        );
+
+        let open_enter = make_test_channel("open", None, "General", false, Some(enterable_perms()));
+        assert_eq!(
+            channel_presentation_kind(&open_enter, true),
+            ChannelPresentationKind::Channel
+        );
+
+        // Restricted takes precedence over password-protected.
+        let restricted_pw_parent =
+            make_test_channel("cat", None, "Voice Lounges", true, Some(restricted_perms()));
+        assert!(!channel_is_enterable(&restricted_pw_parent));
+        assert_eq!(
+            channel_presentation_kind(&restricted_pw_parent, true),
+            ChannelPresentationKind::CategoryFolder
+        );
+        assert_eq!(
+            channel_presentation_kind(&restricted_pw_parent, false),
+            ChannelPresentationKind::RestrictedChannel
+        );
+
+        let restricted_leaf = make_test_channel(
+            "staff",
+            Some("cat"),
+            "Staff Only",
+            false,
+            Some(restricted_perms()),
+        );
+        assert_eq!(
+            channel_presentation_kind(&restricted_leaf, false),
+            ChannelPresentationKind::RestrictedChannel
+        );
+    }
+
+    #[test]
+    fn channel_row_presentation_tokens_match_apple_reference() {
+        let open = ChannelRowPresentation::resolve(ChannelPresentationKind::Channel, false, false);
+        assert!(!open.uses_flat_surface_when_unselected);
+        assert!(!open.shows_trailing_password_badge);
+        assert!(open.shows_join_menu_action);
+        assert_eq!(open.resting_opacity, 1.0);
+        assert_eq!(open.top_margin_px, 0);
+
+        let active_open =
+            ChannelRowPresentation::resolve(ChannelPresentationKind::Channel, true, false);
+        assert_eq!(active_open.leading_icon_name, "audio-speakers-symbolic");
+
+        let pw =
+            ChannelRowPresentation::resolve(ChannelPresentationKind::PasswordChannel, false, false);
+        assert!(!pw.uses_flat_surface_when_unselected);
+        assert!(pw.shows_trailing_password_badge);
+        assert!(pw.shows_join_menu_action);
+
+        let cat_expanded =
+            ChannelRowPresentation::resolve(ChannelPresentationKind::CategoryFolder, false, false);
+        assert_eq!(cat_expanded.leading_icon_name, "folder-open-symbolic");
+        assert!(cat_expanded.uses_flat_surface_when_unselected);
+        assert!(!cat_expanded.shows_trailing_password_badge);
+        assert!(!cat_expanded.shows_join_menu_action);
+        assert_eq!(cat_expanded.resting_opacity, 1.0);
+        assert_eq!(cat_expanded.top_margin_px, 2);
+
+        let cat_collapsed =
+            ChannelRowPresentation::resolve(ChannelPresentationKind::CategoryFolder, false, true);
+        assert_eq!(cat_collapsed.leading_icon_name, "folder-symbolic");
+
+        let restricted = ChannelRowPresentation::resolve(
+            ChannelPresentationKind::RestrictedChannel,
+            false,
+            false,
+        );
+        assert_eq!(restricted.leading_icon_name, "action-unavailable-symbolic");
+        assert!(restricted.uses_flat_surface_when_unselected);
+        assert!(!restricted.shows_trailing_password_badge);
+        assert!(!restricted.shows_join_menu_action);
+        assert!((restricted.resting_opacity - 0.78).abs() < f64::EPSILON);
+        assert_eq!(restricted.top_margin_px, 0);
+    }
+
+    #[test]
+    fn channel_row_tap_gating_blocks_joining_non_enterable_nodes() {
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::Channel, false),
+            ChannelRowTapAction::Select
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::Channel, true),
+            ChannelRowTapAction::SelectAndJoin
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::PasswordChannel, false),
+            ChannelRowTapAction::Select
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::PasswordChannel, true),
+            ChannelRowTapAction::SelectAndJoin
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::CategoryFolder, false),
+            ChannelRowTapAction::ToggleCollapse
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::CategoryFolder, true),
+            ChannelRowTapAction::ToggleCollapse
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::RestrictedChannel, false),
+            ChannelRowTapAction::Select
+        );
+        assert_eq!(
+            resolve_channel_row_tap(ChannelPresentationKind::RestrictedChannel, true),
+            ChannelRowTapAction::Select
+        );
+    }
+
+    #[test]
+    fn visible_channel_entries_collapse_category_and_respect_search_and_acl_changes() {
+        let flat = vec![
+            FlatChannelEntry {
+                channel: make_test_channel("cat", None, "Events", false, Some(restricted_perms())),
+                depth: 0,
+            },
+            FlatChannelEntry {
+                channel: make_test_channel(
+                    "townhall",
+                    Some("cat"),
+                    "Town Hall",
+                    false,
+                    Some(enterable_perms()),
+                ),
+                depth: 1,
+            },
+            FlatChannelEntry {
+                channel: make_test_channel(
+                    "nested",
+                    Some("townhall"),
+                    "Backstage",
+                    false,
+                    Some(enterable_perms()),
+                ),
+                depth: 2,
+            },
+            FlatChannelEntry {
+                channel: make_test_channel(
+                    "leaf",
+                    None,
+                    "Staff Only",
+                    false,
+                    Some(restricted_perms()),
+                ),
+                depth: 0,
+            },
+            FlatChannelEntry {
+                channel: make_test_channel("parent-open", None, "Lounge", false, None),
+                depth: 0,
+            },
+            FlatChannelEntry {
+                channel: make_test_channel("child-open", Some("parent-open"), "Chill", false, None),
+                depth: 1,
+            },
+        ];
+
+        let mut collapsed = HashSet::new();
+        assert!(toggle_channel_collapsed(&mut collapsed, "cat"));
+        let collapsed_view = visible_channel_entries(&flat, &collapsed, false);
+        let ids: Vec<&str> = collapsed_view
+            .iter()
+            .map(|v| v.entry.channel.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["cat", "leaf", "parent-open", "child-open"]);
+        assert!(collapsed_view[0].is_collapsed);
+        assert!(collapsed_view[0].has_children);
+        assert_eq!(
+            collapsed_view[0].kind,
+            ChannelPresentationKind::CategoryFolder
+        );
+        assert_eq!(
+            collapsed_view[1].kind,
+            ChannelPresentationKind::RestrictedChannel
+        );
+
+        // Search keeps descendants visible even if folder was collapsed.
+        let search_view = visible_channel_entries(&flat, &collapsed, true);
+        assert_eq!(search_view.len(), flat.len());
+        assert!(!search_view[0].is_collapsed);
+
+        // Enterable parents do not stay collapsed if ACL flips from restricted to enterable.
+        assert!(toggle_channel_collapsed(&mut collapsed, "parent-open"));
+        let open_parent_view = visible_channel_entries(&flat, &collapsed, false);
+        assert!(open_parent_view
+            .iter()
+            .any(|v| v.entry.channel.id == "child-open"));
+
+        // Expanding category restores all descendants.
+        assert!(!toggle_channel_collapsed(&mut collapsed, "cat"));
+        let expanded_view = visible_channel_entries(&flat, &collapsed, false);
+        assert_eq!(expanded_view.len(), flat.len());
+        assert!(!expanded_view[0].is_collapsed);
     }
 }
