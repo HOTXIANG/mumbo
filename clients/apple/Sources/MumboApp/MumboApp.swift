@@ -17,12 +17,15 @@ struct MumboApp: App {
     #endif
     @StateObject private var store: MumboSessionStore
     private let videoViewProvider: LiveKitVideoViewFactory
-    @StateObject private var preferences = MumboPreferencesStore()
+    @StateObject private var preferences: MumboPreferencesStore
+    @StateObject private var updateService: AppUpdateService
     @StateObject private var rackManager = AudioPluginRackManager.shared
     @State private var notificationPresenter = MumboNotificationPresenter()
 
     @State private var didBootstrapRack = false
     @State private var didBindNotifications = false
+    @State private var didRunLaunchUpdateCheck = false
+    @State private var showingUpdateSheet = false
     @State private var settingsTab: MumboPreferencesTab = .profile
     @State private var pendingRecoveryContext: MumboAudioPluginStartupRecoveryContext?
     #if DEBUG
@@ -35,7 +38,30 @@ struct MumboApp: App {
             voiceTransport: transport,
             audioSessionCoordinator: transport.audioSessionCoordinator
         )
+        let prefs = MumboPreferencesStore()
         _store = StateObject(wrappedValue: sessionStore)
+        _preferences = StateObject(wrappedValue: prefs)
+        _updateService = StateObject(
+            wrappedValue: AppUpdateService(
+                preferences: prefs,
+                currentVersion: PreferencesView.appShortVersion,
+                openExternalURL: { url in
+                    #if os(macOS)
+                    return NSWorkspace.shared.open(url)
+                    #elseif os(iOS)
+                    UIApplication.shared.open(url)
+                    return true
+                    #else
+                    return false
+                    #endif
+                },
+                requestTermination: {
+                    #if os(macOS)
+                    NSApp.terminate(nil)
+                    #endif
+                }
+            )
+        )
         self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
@@ -51,9 +77,31 @@ struct MumboApp: App {
                 rackManager: rackManager,
                 videoViewProvider: videoViewProvider
             )
+                .environment(\.mumboUpdateService, updateService)
                 .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
                 .onOpenURL { url in
                     store.handleDeepLink(url)
+                }
+                .onChange(of: store.isVoiceActive) { _, isActive in
+                    updateService.syncVoiceActiveState(isActive)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mumboCheckForUpdates)) { _ in
+                    showingUpdateSheet = true
+                    if !updateService.state.isBusy {
+                        Task {
+                            _ = await updateService.checkForUpdates(
+                                manual: true,
+                                isVoiceActive: store.isVoiceActive
+                            )
+                        }
+                    }
+                }
+                .sheet(isPresented: $showingUpdateSheet) {
+                    UpdateSheetView(
+                        updateService: updateService,
+                        isVoiceActive: store.isVoiceActive,
+                        onDismiss: { showingUpdateSheet = false }
+                    )
                 }
                 #if os(macOS)
                 .frame(minWidth: 480, minHeight: 400)
@@ -141,7 +189,7 @@ struct MumboApp: App {
         #if os(macOS)
         .defaultSize(width: 1_100, height: 820)
         .commands {
-            MumboAppCommands(store: store, appDelegate: appDelegate)
+            MumboAppCommands(store: store, appDelegate: appDelegate, updateService: updateService)
         }
         #endif
         #if os(macOS)
@@ -163,7 +211,8 @@ struct MumboApp: App {
                 preferences: preferences,
                 rackManager: rackManager,
                 initialTab: settingsTab,
-                selectedTab: $settingsTab
+                selectedTab: $settingsTab,
+                updateService: updateService
             )
             .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
         }
@@ -228,10 +277,29 @@ struct MumboApp: App {
         }
 
         store.startNetworkPathMonitoring()
+        scheduleLaunchUpdateCheckIfNeeded()
 
         #if DEBUG
         startDebugMCPBridgeIfEnabled()
         #endif
+    }
+
+    private func scheduleLaunchUpdateCheckIfNeeded() {
+        guard !didRunLaunchUpdateCheck else { return }
+        didRunLaunchUpdateCheck = true
+        guard preferences.autoCheckForUpdatesEnabled else { return }
+
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard preferences.autoCheckForUpdatesEnabled else { return }
+            let result = await updateService.checkForUpdates(
+                manual: false,
+                isVoiceActive: store.isVoiceActive
+            )
+            if case .updateAvailable = result {
+                showingUpdateSheet = !store.isVoiceActive
+            }
+        }
     }
 
     #if DEBUG
@@ -267,9 +335,18 @@ struct MumboApp: App {
 private struct MumboAppCommands: Commands {
     @ObservedObject var store: MumboSessionStore
     let appDelegate: MumboMacAppDelegate
+    @ObservedObject var updateService: AppUpdateService
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") {
+                appDelegate.reopenMainWindow()
+                NotificationCenter.default.post(name: .mumboCheckForUpdates, object: nil)
+            }
+            .disabled(updateService.state.isBusy)
+        }
+
         CommandGroup(replacing: .newItem) {
             Button("Show Mumbo") {
                 appDelegate.reopenMainWindow()
