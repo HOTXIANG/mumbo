@@ -3995,7 +3995,8 @@ public final class MumboSessionStore: ObservableObject {
         attachmentIDs: [String] = [],
         format: MumboMessageFormat = .plain,
         mentionIdentities: [String] = [],
-        mentionAll: Bool = false
+        mentionAll: Bool = false,
+        replyToID: String? = nil
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachmentIDs.isEmpty else { return false }
@@ -4021,6 +4022,9 @@ public final class MumboSessionStore: ObservableObject {
         let senderID = activeBookmark?.identity ?? "local"
         let senderName = activeBookmark?.displayName ?? senderID
         let sanitizedMentions = MumboMentionParser.sanitizeIdentities(mentionIdentities)
+        let normalizedReplyToID = (replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        }
         let optimistic = MumboChatMessage(
             id: clientUUID,
             clientMsgID: clientMsgID,
@@ -4034,7 +4038,8 @@ public final class MumboSessionStore: ObservableObject {
             attachmentIDs: attachmentIDs,
             mentionIdentities: sanitizedMentions,
             mentionAll: mentionAll,
-            sentAt: Date()
+            sentAt: Date(),
+            replyToID: normalizedReplyToID
         )
         if activeOutboundTypingTarget == .channel(targetChannelID) {
             stopOutboundTyping()
@@ -4073,6 +4078,7 @@ public final class MumboSessionStore: ObservableObject {
             senderDisplayName: optimistic.senderName,
             body: optimistic.body,
             format: optimistic.format,
+            replyToID: optimistic.replyToID,
             attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs,
             mentionIdentities: optimistic.mentionIdentities.isEmpty ? nil : optimistic.mentionIdentities,
             mentionAll: optimistic.mentionAll ? true : nil
@@ -4141,6 +4147,540 @@ public final class MumboSessionStore: ObservableObject {
         }
         list[idx] = list[idx].withDeliveryState(.failed, failureReason: reason)
         chatMessagesByChannel[channelID] = list
+    }
+
+    // MARK: - Message Edit, Delete & Emoji Reactions (#695)
+
+    /// Returns `true` when the local user may delete the given channel message
+    /// (either its author or a channel participant with `manage_messages`).
+    public func canDeleteChannelMessage(_ message: MumboChatMessage, in channelID: String) -> Bool {
+        guard message.kind != .systemEvent,
+              message.kind != .directMessage,
+              !message.isDeleted,
+              message.serverMessageID != nil else {
+            return false
+        }
+        if message.senderID == activeBookmark?.identity {
+            return true
+        }
+        return channels.first(where: { $0.id == channelID })?.myPermissions?.manageMessages == true
+    }
+
+    /// Optimistically edits an authored channel message and rolls back on failure.
+    @discardableResult
+    public func editChannelMessage(
+        messageID: String,
+        channelID: String,
+        body: String,
+        format: MumboMessageFormat? = nil,
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
+    ) async -> Bool {
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty,
+              let apiClient,
+              let token = activeJoinToken,
+              var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard !previous.isDeleted,
+              previous.senderID == activeBookmark?.identity else {
+            showToast("Only the author can edit this message.", type: .error)
+            return false
+        }
+        let sanitizedMentions = mentionIdentities.map(MumboMentionParser.sanitizeIdentities)
+        list[idx] = previous.applyingEdit(
+            body: trimmedBody,
+            format: format,
+            editedAt: Date(),
+            mentionIdentities: sanitizedMentions,
+            mentionAll: mentionAll
+        )
+        chatMessagesByChannel[channelID] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let request = UpdateMessageRequest(
+            body: trimmedBody,
+            format: format,
+            mentionIdentities: sanitizedMentions,
+            mentionAll: mentionAll
+        )
+        do {
+            let response = try await apiClient.editChannelMessage(
+                channelID: channelID,
+                messageID: messageID,
+                request: request,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            applyUpdatedChannelMessage(response.message, defaultChannelID: channelID)
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreChannelMessage(previous, in: channelID)
+            showToast("Failed to edit message: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Optimistically tombstones a channel message and rolls back on failure.
+    @discardableResult
+    public func deleteChannelMessage(
+        messageID: String,
+        channelID: String
+    ) async -> Bool {
+        guard let apiClient,
+              let token = activeJoinToken,
+              var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard canDeleteChannelMessage(previous, in: channelID) else {
+            showToast("You do not have permission to delete this message.", type: .error)
+            return false
+        }
+        list[idx] = previous.applyingDeletion(deletedAt: Date())
+        chatMessagesByChannel[channelID] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        do {
+            let response = try await apiClient.deleteChannelMessage(
+                channelID: channelID,
+                messageID: messageID,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            applyUpdatedChannelMessage(response.message, defaultChannelID: channelID)
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreChannelMessage(previous, in: channelID)
+            showToast("Failed to delete message: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Optimistically toggles an emoji reaction on a channel message and rolls back on failure.
+    @discardableResult
+    public func toggleChannelReaction(
+        messageID: String,
+        channelID: String,
+        emoji: String
+    ) async -> Bool {
+        let trimmedEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmoji.isEmpty,
+              let apiClient,
+              let token = activeJoinToken,
+              var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard !previous.isDeleted else { return false }
+        let (optimisticReactions, isAdding) = MumboReactionPolicy.applyOptimisticToggle(
+            to: previous.reactions,
+            emoji: trimmedEmoji
+        )
+        list[idx] = previous.withReactions(optimisticReactions)
+        chatMessagesByChannel[channelID] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        do {
+            let response: MessageReactionResponse
+            if isAdding {
+                response = try await apiClient.addChannelReaction(
+                    channelID: channelID,
+                    messageID: messageID,
+                    emoji: trimmedEmoji,
+                    bearerToken: token
+                )
+            } else {
+                response = try await apiClient.removeChannelReaction(
+                    channelID: channelID,
+                    messageID: messageID,
+                    emoji: trimmedEmoji,
+                    bearerToken: token
+                )
+            }
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            if var current = chatMessagesByChannel[channelID],
+               let currentIdx = current.firstIndex(where: { $0.serverMessageID == messageID }) {
+                current[currentIdx] = current[currentIdx].withReactions(response.reactions)
+                chatMessagesByChannel[channelID] = current
+            }
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreChannelMessage(previous, in: channelID)
+            showToast("Failed to update reaction: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Optimistically edits an authored direct message and rolls back on failure.
+    @discardableResult
+    public func editDirectMessage(
+        peerIdentity: String,
+        messageID: String,
+        body: String,
+        format: MumboMessageFormat? = nil,
+        mentionIdentities: [String]? = nil
+    ) async -> Bool {
+        let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peer.isEmpty,
+              !trimmedBody.isEmpty,
+              let apiClient,
+              let token = activeJoinToken,
+              var list = directMessagesByPeer[peer],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard !previous.isDeleted,
+              previous.senderID == activeBookmark?.identity else {
+            showToast("Only the author can edit this message.", type: .error)
+            return false
+        }
+        let sanitizedMentions = mentionIdentities.map(MumboMentionParser.sanitizeIdentities)
+        let optimistic = previous.applyingEdit(
+            body: trimmedBody,
+            format: format,
+            editedAt: Date(),
+            mentionIdentities: sanitizedMentions,
+            mentionAll: false
+        )
+        list[idx] = optimistic
+        directMessagesByPeer[peer] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let request = UpdateMessageRequest(
+            body: trimmedBody,
+            format: format,
+            mentionIdentities: sanitizedMentions,
+            mentionAll: nil
+        )
+        do {
+            let response = try await apiClient.editDirectMessage(
+                peerIdentity: peer,
+                messageID: messageID,
+                request: request,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            applyUpdatedDirectMessage(response.message, peerIdentity: peer)
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreDirectMessage(previous, peerIdentity: peer)
+            showToast("Failed to edit direct message.", type: .error)
+            return false
+        }
+    }
+
+    /// Optimistically tombstones an authored direct message and rolls back on failure.
+    /// Note: `manage_messages` never applies to direct messages.
+    @discardableResult
+    public func deleteDirectMessage(
+        peerIdentity: String,
+        messageID: String
+    ) async -> Bool {
+        let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peer.isEmpty,
+              let apiClient,
+              let token = activeJoinToken,
+              var list = directMessagesByPeer[peer],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard !previous.isDeleted,
+              previous.senderID == activeBookmark?.identity else {
+            showToast("Only the author can delete this direct message.", type: .error)
+            return false
+        }
+        list[idx] = previous.applyingDeletion(deletedAt: Date())
+        directMessagesByPeer[peer] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        do {
+            let response = try await apiClient.deleteDirectMessage(
+                peerIdentity: peer,
+                messageID: messageID,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            applyUpdatedDirectMessage(response.message, peerIdentity: peer)
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreDirectMessage(previous, peerIdentity: peer)
+            showToast("Failed to delete direct message.", type: .error)
+            return false
+        }
+    }
+
+    /// Optimistically toggles an emoji reaction on a direct message and rolls back on failure.
+    @discardableResult
+    public func toggleDirectReaction(
+        peerIdentity: String,
+        messageID: String,
+        emoji: String
+    ) async -> Bool {
+        let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmoji = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peer.isEmpty,
+              !trimmedEmoji.isEmpty,
+              let apiClient,
+              let token = activeJoinToken,
+              var list = directMessagesByPeer[peer],
+              let idx = list.firstIndex(where: { $0.serverMessageID == messageID }) else {
+            return false
+        }
+        let previous = list[idx]
+        guard !previous.isDeleted else { return false }
+        let (optimisticReactions, isAdding) = MumboReactionPolicy.applyOptimisticToggle(
+            to: previous.reactions,
+            emoji: trimmedEmoji
+        )
+        list[idx] = previous.withReactions(optimisticReactions)
+        directMessagesByPeer[peer] = list
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        do {
+            let response: MessageReactionResponse
+            if isAdding {
+                response = try await apiClient.addDirectReaction(
+                    peerIdentity: peer,
+                    messageID: messageID,
+                    emoji: trimmedEmoji,
+                    bearerToken: token
+                )
+            } else {
+                response = try await apiClient.removeDirectReaction(
+                    peerIdentity: peer,
+                    messageID: messageID,
+                    emoji: trimmedEmoji,
+                    bearerToken: token
+                )
+            }
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            if var current = directMessagesByPeer[peer],
+               let currentIdx = current.firstIndex(where: { $0.serverMessageID == messageID }) {
+                current[currentIdx] = current[currentIdx].withReactions(response.reactions)
+                directMessagesByPeer[peer] = current
+            }
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            restoreDirectMessage(previous, peerIdentity: peer)
+            showToast("Failed to update reaction.", type: .error)
+            return false
+        }
+    }
+
+    private func restoreChannelMessage(_ previous: MumboChatMessage, in channelID: String) {
+        guard var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: {
+                  $0.id == previous.id
+                      || (previous.serverMessageID != nil && $0.serverMessageID == previous.serverMessageID)
+              }) else {
+            return
+        }
+        list[idx] = previous
+        chatMessagesByChannel[channelID] = list
+    }
+
+    private func restoreDirectMessage(_ previous: MumboChatMessage, peerIdentity: String) {
+        guard var list = directMessagesByPeer[peerIdentity],
+              let idx = list.firstIndex(where: {
+                  $0.id == previous.id
+                      || (previous.serverMessageID != nil && $0.serverMessageID == previous.serverMessageID)
+              }) else {
+            return
+        }
+        list[idx] = previous
+        directMessagesByPeer[peerIdentity] = list
+    }
+
+    private func applyUpdatedChannelMessage(_ serverMessage: MumboMessage, defaultChannelID: String) {
+        let targetChannelID = (serverMessage.channelID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? defaultChannelID
+        guard var list = chatMessagesByChannel[targetChannelID],
+              let idx = list.firstIndex(where: {
+                  $0.serverMessageID == serverMessage.id
+                      || $0.clientMsgID == serverMessage.clientMsgID.lowercased()
+              }) else {
+            return
+        }
+        let updated = list[idx].reconciled(with: serverMessage)
+        guard updated != list[idx] else { return }
+        list[idx] = updated
+        chatMessagesByChannel[targetChannelID] = list
+    }
+
+    private func applyUpdatedDirectMessage(_ serverMessage: MumboMessage, peerIdentity: String) {
+        guard var list = directMessagesByPeer[peerIdentity],
+              let idx = list.firstIndex(where: {
+                  $0.serverMessageID == serverMessage.id
+                      || $0.clientMsgID == serverMessage.clientMsgID.lowercased()
+              }) else {
+            return
+        }
+        let updated = list[idx].reconciled(with: serverMessage)
+        if updated != list[idx] {
+            list[idx] = updated
+            directMessagesByPeer[peerIdentity] = list
+        }
+        // Keep the sidebar conversation preview synced if the latest message changed or was deleted.
+        if let convIdx = directConversations.firstIndex(where: { $0.peerIdentity == peerIdentity }) {
+            let conv = directConversations[convIdx]
+            if conv.lastMessageID == serverMessage.id || conv.lastMessageID == serverMessage.clientMsgID.lowercased() {
+                let nextPreview = updated.isDeleted
+                    ? ""
+                    : MumboDirectMessagePolicy.formatPreview(
+                        body: updated.body,
+                        attachmentCount: updated.attachmentIDs.count
+                    )
+                var next = directConversations
+                next[convIdx] = MumboDirectConversation(
+                    peerIdentity: conv.peerIdentity,
+                    peerDisplayName: conv.peerDisplayName,
+                    peerHasAvatar: conv.peerHasAvatar,
+                    peerAvatarETag: conv.peerAvatarETag,
+                    lastMessageID: conv.lastMessageID,
+                    lastMessageSeq: conv.lastMessageSeq,
+                    lastMessagePreview: nextPreview,
+                    lastMessageSenderIdentity: conv.lastMessageSenderIdentity,
+                    lastMessageAt: conv.lastMessageAt,
+                    unreadCount: conv.unreadCount
+                )
+                directConversationsMutationGeneration &+= 1
+                directConversations = next
+            }
+        }
+    }
+
+    private func applyReactionUpdatedEvent(_ event: MumboServerEvent) {
+        guard let payload = event.reaction else { return }
+        let localID = activeBookmark?.identity
+        if payload.scope == "channel" {
+            let channelID = (payload.channelID ?? event.channelID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !channelID.isEmpty,
+                  var list = chatMessagesByChannel[channelID],
+                  let idx = list.firstIndex(where: { $0.serverMessageID == payload.messageID }) else {
+                return
+            }
+            guard !list[idx].isDeleted else { return }
+            let nextReactions = MumboReactionPolicy.applyingServerEvent(
+                to: list[idx].reactions,
+                emoji: payload.emoji,
+                count: payload.count,
+                actor: payload.actor,
+                action: payload.action,
+                localIdentity: localID
+            )
+            guard nextReactions != list[idx].reactions else { return }
+            list[idx] = list[idx].withReactions(nextReactions)
+            chatMessagesByChannel[channelID] = list
+        } else if payload.scope == "direct" {
+            guard let peer = MumboReactionPolicy.resolveAuthorizedDirectPeer(
+                for: payload,
+                localIdentity: localID
+            ),
+            var list = directMessagesByPeer[peer],
+            let idx = list.firstIndex(where: { $0.serverMessageID == payload.messageID }) else {
+                return
+            }
+            guard !list[idx].isDeleted else { return }
+            let nextReactions = MumboReactionPolicy.applyingServerEvent(
+                to: list[idx].reactions,
+                emoji: payload.emoji,
+                count: payload.count,
+                actor: payload.actor,
+                action: payload.action,
+                localIdentity: localID
+            )
+            guard nextReactions != list[idx].reactions else { return }
+            list[idx] = list[idx].withReactions(nextReactions)
+            directMessagesByPeer[peer] = list
+        }
     }
 
     /// Loads the caller's 1:1 direct-message conversation inbox (`GET /api/v1/direct-messages`).
@@ -4275,7 +4815,8 @@ public final class MumboSessionStore: ObservableObject {
         body: String,
         attachmentIDs: [String] = [],
         format: MumboMessageFormat = .plain,
-        mentionIdentities: [String] = []
+        mentionIdentities: [String] = [],
+        replyToID: String? = nil
     ) async -> Bool {
         let trimmedPeer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4292,6 +4833,9 @@ public final class MumboSessionStore: ObservableObject {
             $0.isEmpty ? nil : $0
         } ?? trimmedPeer
         let sanitizedMentions = MumboMentionParser.sanitizeIdentities(mentionIdentities)
+        let normalizedReplyToID = (replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        }
         let optimistic = MumboChatMessage(
             id: clientUUID,
             clientMsgID: clientMsgID,
@@ -4307,7 +4851,8 @@ public final class MumboSessionStore: ObservableObject {
             attachmentIDs: attachmentIDs,
             mentionIdentities: sanitizedMentions,
             mentionAll: false,
-            sentAt: Date()
+            sentAt: Date(),
+            replyToID: normalizedReplyToID
         )
         if activeOutboundTypingTarget == .direct(trimmedPeer) {
             stopOutboundTyping()
@@ -4345,6 +4890,7 @@ public final class MumboSessionStore: ObservableObject {
             senderDisplayName: optimistic.senderName,
             body: optimistic.body,
             format: optimistic.format,
+            replyToID: optimistic.replyToID,
             attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs,
             mentionIdentities: optimistic.mentionIdentities.isEmpty ? nil : optimistic.mentionIdentities,
             mentionAll: nil
@@ -5670,10 +6216,19 @@ public final class MumboSessionStore: ObservableObject {
                 || (message.serverMessageID != nil && $0.serverMessageID == message.serverMessageID)
         }) {
             let existing = list[existingIdx]
-            if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+            let shouldReconcileServerState = message.serverMessageID != nil
+                && (existing.serverMessageID == nil
+                    || existing.deliveryState != .sent
+                    || fromHistory
+                    || message.editedAt != existing.editedAt
+                    || message.deletedAt != existing.deletedAt
+                    || message.reactions != existing.reactions
+                    || message.body != existing.body
+                    || message.replyToID != existing.replyToID)
+            if shouldReconcileServerState {
                 let tsFormatter = ISO8601DateFormatter()
                 tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                list[existingIdx] = existing.reconciled(with: MumboMessage(
+                let reconciled = existing.reconciled(with: MumboMessage(
                     id: message.serverMessageID!,
                     seq: message.seq ?? existing.seq ?? 0,
                     clientMsgID: message.clientMsgID,
@@ -5683,12 +6238,19 @@ public final class MumboSessionStore: ObservableObject {
                     senderDisplayName: message.senderName,
                     body: message.body,
                     format: message.format,
+                    replyToID: message.replyToID,
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
                     mentionIdentities: message.mentionIdentities.isEmpty ? nil : message.mentionIdentities,
                     mentionAll: message.mentionAll ? true : nil,
-                    createdAt: tsFormatter.string(from: message.sentAt)
+                    createdAt: tsFormatter.string(from: message.sentAt),
+                    editedAt: message.editedAt.map { tsFormatter.string(from: $0) },
+                    deletedAt: message.deletedAt.map { tsFormatter.string(from: $0) },
+                    reactions: message.reactions
                 ))
-                chatMessagesByChannel[targetChannelID] = list
+                if reconciled != existing {
+                    list[existingIdx] = reconciled
+                    chatMessagesByChannel[targetChannelID] = list
+                }
             }
             seenMessageIDsByChannel[targetChannelID, default: []].insert(idKey)
             seenClientMsgKeysByChannel[targetChannelID, default: []].insert(clientKey)
@@ -5868,7 +6430,16 @@ public final class MumboSessionStore: ObservableObject {
                 || (message.serverMessageID != nil && $0.serverMessageID == message.serverMessageID)
         }) {
             let existing = list[existingIdx]
-            if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+            let shouldReconcileServerState = message.serverMessageID != nil
+                && (existing.serverMessageID == nil
+                    || existing.deliveryState != .sent
+                    || fromHistory
+                    || message.editedAt != existing.editedAt
+                    || message.deletedAt != existing.deletedAt
+                    || message.reactions != existing.reactions
+                    || message.body != existing.body
+                    || message.replyToID != existing.replyToID)
+            if shouldReconcileServerState {
                 let tsFormatter = ISO8601DateFormatter()
                 tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                 let reconciled = existing.reconciled(with: MumboMessage(
@@ -5881,12 +6452,18 @@ public final class MumboSessionStore: ObservableObject {
                     recipientIdentity: message.recipientID,
                     body: message.body,
                     format: message.format,
+                    replyToID: message.replyToID,
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
-                    createdAt: tsFormatter.string(from: message.sentAt)
+                    createdAt: tsFormatter.string(from: message.sentAt),
+                    editedAt: message.editedAt.map { tsFormatter.string(from: $0) },
+                    deletedAt: message.deletedAt.map { tsFormatter.string(from: $0) },
+                    reactions: message.reactions
                 ))
-                list[existingIdx] = reconciled
-                directMessagesByPeer[peerIdentity] = list
-                upsertDirectConversation(from: reconciled, peerIdentity: peerIdentity)
+                if reconciled != existing {
+                    list[existingIdx] = reconciled
+                    directMessagesByPeer[peerIdentity] = list
+                    upsertDirectConversation(from: reconciled, peerIdentity: peerIdentity)
+                }
             }
             seenClientMsgKeysByPeer[peerIdentity, default: []].insert(clientKey)
             return
@@ -6844,8 +7421,14 @@ public final class MumboSessionStore: ObservableObject {
 
                 if needsFallbackRefresh {
                     await self.refreshChannelsAndPresence(silent: true)
+                    if let focusedCh = self.focusedChannelID ?? self.activeChannelID {
+                        _ = await self.loadChannelHistory(channelID: focusedCh, loadMore: false)
+                    }
                     if self.activeJoinToken != nil {
                         _ = await self.refreshDirectConversations()
+                        if let focusedPeer = self.focusedDirectPeerID {
+                            _ = await self.loadDirectMessages(peerIdentity: focusedPeer, loadMore: false)
+                        }
                     }
                     needsFallbackRefresh = false
                 }
@@ -6876,8 +7459,14 @@ public final class MumboSessionStore: ObservableObject {
                         }
                         if event.type == "lag" {
                             await self.refreshChannelsAndPresence(silent: true)
+                            if let focusedCh = self.focusedChannelID ?? self.activeChannelID {
+                                _ = await self.loadChannelHistory(channelID: focusedCh, loadMore: false)
+                            }
                             if self.activeJoinToken != nil {
                                 _ = await self.refreshDirectConversations()
+                                if let focusedPeer = self.focusedDirectPeerID {
+                                    _ = await self.loadDirectMessages(peerIdentity: focusedPeer, loadMore: false)
+                                }
                             }
                             continue
                         }
@@ -6971,6 +7560,12 @@ public final class MumboSessionStore: ObservableObject {
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
                 upsertChannelMessage(converted, fromHistory: false, isReplayed: isReplayed)
             }
+        case "message_updated", "message_edited", "message_deleted":
+            if let message = event.message, message.scope != .direct {
+                eventSequenceApplied &+= 1
+                let targetChannelID = event.channelID ?? message.channelID ?? activeChannelID ?? "root"
+                applyUpdatedChannelMessage(message, defaultChannelID: targetChannelID)
+            }
         case "direct_message_created":
             guard let message = event.message,
                   let localID = activeBookmark?.identity,
@@ -6986,6 +7581,18 @@ public final class MumboSessionStore: ObservableObject {
                 recipientName: peerDisplayName
             )
             upsertDirectMessage(converted, peerIdentity: peer, fromHistory: false, isReplayed: isReplayed)
+        case "direct_message_updated", "direct_message_edited", "direct_message_deleted":
+            guard let message = event.message,
+                  let localID = activeBookmark?.identity,
+                  MumboDirectMessagePolicy.isAuthorizedDirectMessageEvent(message, localIdentity: localID),
+                  let peer = MumboDirectMessagePolicy.peerIdentity(for: message, localIdentity: localID) else {
+                return
+            }
+            eventSequenceApplied &+= 1
+            applyUpdatedDirectMessage(message, peerIdentity: peer)
+        case "message_reactions_updated":
+            eventSequenceApplied &+= 1
+            applyReactionUpdatedEvent(event)
         case "read_cursor_updated":
             eventSequenceApplied &+= 1
             applyReadCursorUpdatedEvent(event)
