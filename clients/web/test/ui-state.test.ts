@@ -2667,8 +2667,23 @@ test("Issue #617: pull-up-to-hide sidebar search cooldown, toolbar pill order, r
   assert.ok(cssSrc.includes("--unread-badge-bg: #d93025;"));
   const channelBadgeRule = cssSrc.match(/\.channel-unread-badge\s*\{[^}]*\}/)?.[0] ?? "";
   const scrollBadgeRule = cssSrc.match(/\.chat-scroll-badge\s*\{[^}]*\}/)?.[0] ?? "";
+  const dmBadgeRule = cssSrc.match(/\.dm-unread-badge\s*\{[^}]*\}/)?.[0] ?? "";
   assert.ok(channelBadgeRule.includes("var(--unread-badge-bg)"));
   assert.ok(scrollBadgeRule.includes("var(--unread-badge-bg)"));
+  assert.ok(cssSrc.includes("--dm-unread-bg: var(--unread-badge-bg);"));
+  assert.ok(!cssSrc.includes("--dm-unread-bg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--dm-unread-fg: #ffffff;"));
+  assert.ok(
+    /background\s*:\s*var\(--(?:dm-unread-bg|unread-badge-bg)\)/.test(dmBadgeRule),
+    "Expected .dm-unread-badge background to bind to --dm-unread-bg or --unread-badge-bg",
+  );
+  assert.ok(dmBadgeRule.includes("var(--dm-unread-fg)"));
+  // Non-goals: keep DM back button, incoming @user pill, and amber @ unread badge untouched.
+  assert.ok(cssSrc.includes("--dm-back-fg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--dm-back-fg: #93c5fd;"));
+  assert.ok(cssSrc.includes("--mention-user-pill-fg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--mention-user-pill-fg: #93c5fd;"));
+  assert.ok(cssSrc.includes("--mention-badge-bg: #b45309;"));
 
   const contrastVsWhite = (hex: string) => {
     const ch = (v: number) => {

@@ -6404,7 +6404,7 @@ textarea:focus-visible {
   --mention-outgoing-pill-fg: #ffffff;
   --mention-row-active-bg: rgba(0, 122, 255, 0.14);
   --mention-online-dot: #34c759;
-  --dm-unread-bg: #1d4ed8;
+  --dm-unread-bg: var(--unread-badge-bg);
   --dm-unread-fg: #ffffff;
   --dm-back-bg: #ddeaf7;
   --dm-back-fg: #1d4ed8;
