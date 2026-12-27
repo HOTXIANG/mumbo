@@ -73,13 +73,17 @@ import type {
 import type { PresenceParticipant } from "../index.ts";
 import {
   TYPING_UI_TOKENS,
+  clampContextMenuPosition,
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
   clipRectToViewport,
   createThumbnailFrameRegistry,
+  extractBubbleSelectedText,
   formatTypingSummary,
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
+  resolveEffectiveBubbleSelectedText,
+  resolveMessageCopyAction,
   resolveMessageTails,
   shouldAllowTimelineSwipeStart,
   shouldBlurOnBlankAreaClick,
@@ -114,6 +118,7 @@ import {
   IconChevronLeft,
   IconClockHistory,
   IconClose,
+  IconCopy,
   IconEdit,
   IconImagePlus,
   IconLock,
@@ -205,6 +210,76 @@ interface MessageContextMenuState {
   x: number;
   y: number;
   anchorRect: AnchorRect;
+  selectedText: string;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  const savedRanges: Range[] = [];
+  if (selection && selection.rangeCount > 0) {
+    for (let i = 0; i < selection.rangeCount; i += 1) {
+      try {
+        savedRanges.push(selection.getRangeAt(i).cloneRange());
+      } catch {
+        // Ignore non-clonable ranges.
+      }
+    }
+  }
+  const activeEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  try {
+    document.body.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    if (typeof textarea.setSelectionRange === "function") {
+      textarea.setSelectionRange(0, text.length);
+    }
+    return typeof document.execCommand === "function"
+      ? document.execCommand("copy")
+      : false;
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+    if (selection && savedRanges.length > 0) {
+      try {
+        selection.removeAllRanges();
+        for (const range of savedRanges) {
+          selection.addRange(range);
+        }
+      } catch {
+        // Ignore restore failures if nodes detached.
+      }
+    }
+    if (activeEl && activeEl.isConnected) {
+      try {
+        activeEl.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus restore failures.
+      }
+    }
+  }
 }
 
 interface SenderContextMenuState {
@@ -551,20 +626,33 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                 e.stopPropagation();
                 const target = e.currentTarget as HTMLElement;
                 const rect = target.getBoundingClientRect();
-                const menuW = 168;
+                const selectedText = extractBubbleSelectedText(
+                  typeof window !== "undefined" ? window.getSelection() : null,
+                  target,
+                );
+                const copyActionKind = resolveMessageCopyAction({
+                  body: entry.body,
+                  deletedAt: entry.deletedAt,
+                  selectedText,
+                  locale,
+                }).kind;
+                const menuW = 208;
+                const menuH = copyActionKind !== "none" ? 132 : 88;
                 const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
                 const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                const pos = clampContextMenuPosition(e.clientX, e.clientY, menuW, menuH, vw, vh);
                 onMsgContextMenuOpen(
                   {
                     messageId: entry.id,
-                    x: Math.max(8, Math.min(vw - menuW - 8, e.clientX)),
-                    y: Math.max(8, Math.min(vh - 48, e.clientY)),
+                    x: pos.left,
+                    y: pos.top,
                     anchorRect: {
                       top: rect.top,
                       left: rect.left,
                       bottom: rect.bottom,
                       right: rect.right,
                     },
+                    selectedText,
                   },
                   target,
                 );
@@ -930,6 +1018,7 @@ export function ChatPane({
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const msgContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const msgContextMenuBubbleRef = useRef<HTMLElement | null>(null);
   const senderContextMenuRef = useRef<HTMLDivElement | null>(null);
   const profilePopoverRef = useRef<HTMLDivElement | null>(null);
   const lastInspectorTriggerRef = useRef<HTMLElement | null>(null);
@@ -1353,7 +1442,10 @@ export function ChatPane({
   }, [profilePopover]);
 
   useEffect(() => {
-    if (!msgContextMenu) return;
+    if (!msgContextMenu) {
+      msgContextMenuBubbleRef.current = null;
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMsgContextMenu(null);
@@ -2199,6 +2291,7 @@ export function ChatPane({
   const handleMsgContextMenuOpen = useCallback(
     (menuState: MessageContextMenuState, trigger: HTMLElement) => {
       lastInspectorTriggerRef.current = trigger;
+      msgContextMenuBubbleRef.current = trigger;
       setMsgContextMenu(menuState);
     },
     [],
@@ -3005,6 +3098,14 @@ export function ChatPane({
         const canEditCtxEntry = Boolean(
           ctxEntry && isMessageEditableByUser(ctxEntry, state.identity) && hasEditCallback,
         );
+        const copyAction = ctxEntry
+          ? resolveMessageCopyAction({
+              body: ctxEntry.body,
+              deletedAt: ctxEntry.deletedAt,
+              selectedText: msgContextMenu.selectedText,
+              locale,
+            })
+          : null;
         return (
           <div
             ref={msgContextMenuRef}
@@ -3013,6 +3114,40 @@ export function ChatPane({
             aria-label={receiptLabels.readReceiptsLabel}
             style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
           >
+            {copyAction && copyAction.kind !== "none" && ctxEntry && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="chat-plus-menu-item chat-msg-context-item"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const liveSelection =
+                      typeof window !== "undefined" ? window.getSelection() : null;
+                    const bubbleEl = msgContextMenuBubbleRef.current;
+                    const effectiveSelectedText = resolveEffectiveBubbleSelectedText(
+                      liveSelection,
+                      bubbleEl && bubbleEl.isConnected ? bubbleEl : null,
+                      msgContextMenu.selectedText,
+                    );
+                    const liveAction = resolveMessageCopyAction({
+                      body: ctxEntry.body,
+                      deletedAt: ctxEntry.deletedAt,
+                      selectedText: effectiveSelectedText,
+                      locale,
+                    });
+                    if (liveAction.kind !== "none") {
+                      void copyTextToClipboard(liveAction.text);
+                    }
+                    setMsgContextMenu(null);
+                  }}
+                >
+                  <IconCopy size={14} />
+                  <span>{copyAction.label}</span>
+                </button>
+                <div class="chat-menu-divider" role="separator" />
+              </>
+            )}
             {canEditCtxEntry && ctxEntry && (
               <>
                 <button
