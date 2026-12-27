@@ -573,6 +573,8 @@ impl MessageDto {
             mention_identities: self.mention_identities.clone(),
             mention_all: scope != mumbo_core::MessageScope::Direct && self.mention_all,
             created_at: self.created_at.clone(),
+            edited_at: None,
+            deleted_at: None,
         }
     }
 

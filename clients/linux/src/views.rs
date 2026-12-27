@@ -9541,6 +9541,8 @@ fn build_message_bubble_row(
             mention_identities: msg.mention_identities.clone(),
             mention_all: msg.mention_all,
             created_at: msg.timestamp_label.clone(),
+            edited_at: None,
+            deleted_at: None,
         };
         is_message_mentioning_user(&core_msg, local_id)
     } else {
