@@ -206,6 +206,7 @@ type Config struct {
 	LiveKitTokenRevocationEnabled   bool
 	LiveKitTokenRevocationTTL       time.Duration
 	DataPath                        string
+	NodesPath                       string
 	DBDriver                        string
 	DBDSN                           string
 	PolicyPath                      string
@@ -527,6 +528,7 @@ func LoadFromEnv() (Config, error) {
 		LiveKitTokenRevocationEnabled:   DefaultLiveKitTokenRevocationEnabled,
 		LiveKitTokenRevocationTTL:       DefaultLiveKitTokenRevocationTTL,
 		DataPath:                        dataPath,
+		NodesPath:                       getStr("MUMBO_NODES_PATH", ""),
 		DBDriver:                        dbDriver,
 		DBDSN:                           dbDSN,
 		PolicyPath:                      policyPath,

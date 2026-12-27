@@ -61,6 +61,8 @@ func registerMumboAdminTools(
 				"audio_profile":      map[string]any{"type": "string", "enum": []string{"voice", "low_bandwidth", "music_hifi"}},
 				"allow_screen_share": map[string]any{"type": "boolean"},
 				"allow_video":        map[string]any{"type": "boolean"},
+				"voice_node_id":      map[string]any{"type": "string"},
+				"stream_node_id":     map[string]any{"type": "string"},
 				"e2ee_enabled":       map[string]any{"type": "boolean"},
 			},
 		},
@@ -78,6 +80,8 @@ func registerMumboAdminTools(
 			AudioProfile     *string `json:"audio_profile"`
 			AllowScreenShare *bool   `json:"allow_screen_share"`
 			AllowVideo       *bool   `json:"allow_video"`
+			VoiceNodeID      *string `json:"voice_node_id"`
+			StreamNodeID     *string `json:"stream_node_id"`
 			E2EEEnabled      *bool   `json:"e2ee_enabled"`
 		}
 		if err := decodeToolArgs(args, &in); err != nil {
@@ -86,6 +90,24 @@ func registerMumboAdminTools(
 		id := strings.TrimSpace(in.ID)
 		if id == "" {
 			return ToolErrorResult("id is required"), nil
+		}
+		deps := srv.dependencies()
+		if in.VoiceNodeID != nil || in.StreamNodeID != nil {
+			var vid, sid string
+			if in.VoiceNodeID != nil {
+				vid = *in.VoiceNodeID
+			}
+			if in.StreamNodeID != nil {
+				sid = *in.StreamNodeID
+			}
+			if strings.TrimSpace(vid) != "" || strings.TrimSpace(sid) != "" {
+				if deps.Nodes == nil {
+					return ToolErrorResult("node_not_found: media node registry is not configured"), nil
+				}
+				if err := deps.Nodes.ValidateChannelBinding(vid, sid); err != nil {
+					return ToolErrorResult(err.Error()), nil
+				}
+			}
 		}
 		updated, err := store.Update(id, channel.UpdateRequest{
 			ParentID:         in.ParentID,
@@ -99,12 +121,13 @@ func registerMumboAdminTools(
 			AudioProfile:     in.AudioProfile,
 			AllowScreenShare: in.AllowScreenShare,
 			AllowVideo:       in.AllowVideo,
+			VoiceNodeID:      in.VoiceNodeID,
+			StreamNodeID:     in.StreamNodeID,
 			E2EEEnabled:      in.E2EEEnabled,
 		})
 		if err != nil {
 			return ToolErrorResult(err.Error()), nil
 		}
-		deps := srv.dependencies()
 		eventLog.Record("channel_updated", updated.ID, map[string]any{
 			"channel_id":   updated.ID,
 			"room_name":    updated.RoomName(),
@@ -1829,6 +1852,34 @@ func registerOpsTools(
 			"effective_summary":    acl.Evaluate(path, allACLs, acl.Subject{IsAdmin: true}),
 			"affected_channel_ids": affectedIDs,
 		})
+	})
+
+	// list_media_nodes (read-only, strictly redacted)
+	srv.RegisterTool(Tool{
+		Name:        "list_media_nodes",
+		Description: "List registered distributed Media Nodes with redacted credentials, capabilities, health snapshots, and bound channel counts. Never exposes api_secret or raw api_key.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties":           map[string]any{},
+		},
+	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
+		deps := srv.dependencies()
+		if deps.Nodes == nil {
+			return ToolJSONResult(map[string]any{"items": []any{}})
+		}
+		list := deps.Nodes.List()
+		items := make([]any, len(list))
+		for i, n := range list {
+			view := n.Redact()
+			if store != nil {
+				vc, sc := store.CountByNodeID(n.ID)
+				view.VoiceChannelCount = vc
+				view.StreamChannelCount = sc
+			}
+			items[i] = view
+		}
+		return ToolJSONResult(map[string]any{"items": items})
 	})
 }
 

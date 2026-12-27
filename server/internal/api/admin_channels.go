@@ -63,6 +63,18 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if req.VoiceNodeID != nil || req.StreamNodeID != nil {
+		var vid, sid string
+		if req.VoiceNodeID != nil {
+			vid = *req.VoiceNodeID
+		}
+		if req.StreamNodeID != nil {
+			sid = *req.StreamNodeID
+		}
+		if !s.validateChannelNodeBindings(w, vid, sid) {
+			return
+		}
+	}
 
 	updated, err := s.channels.Update(id, req)
 	if err != nil {

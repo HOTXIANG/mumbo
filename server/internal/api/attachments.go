@@ -100,6 +100,11 @@ type attachmentEncryptionPolicy struct {
 }
 
 func (s *Server) authenticateJoinTokenWithRoom(w http.ResponseWriter, r *http.Request) (string, string, bool) {
+	verifier, _ := s.minter.(livekit.IdentityTokenVerifier)
+	return s.authenticateJoinTokenWithVerifier(w, r, verifier)
+}
+
+func (s *Server) authenticateJoinTokenWithVerifier(w http.ResponseWriter, r *http.Request, verifier livekit.IdentityTokenVerifier) (string, string, bool) {
 	rawHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if rawHeader == "" || !strings.HasPrefix(strings.ToLower(rawHeader), "bearer ") {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
@@ -110,8 +115,7 @@ func (s *Server) authenticateJoinTokenWithRoom(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
 		return "", "", false
 	}
-	verifier, ok := s.minter.(livekit.IdentityTokenVerifier)
-	if !ok {
+	if verifier == nil {
 		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "token verifier is not configured")
 		return "", "", false
 	}

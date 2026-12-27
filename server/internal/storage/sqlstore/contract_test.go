@@ -1332,6 +1332,23 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 	// Simulate a pre-v3 schema (messages table without mention_identities_json / mention_all).
 	stmts := []string{
 		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE channels (
+			id TEXT PRIMARY KEY,
+			parent_id TEXT NULL REFERENCES channels(id),
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			position INTEGER NOT NULL DEFAULT 0,
+			max_users INTEGER NOT NULL DEFAULT 0,
+			temporary INTEGER NOT NULL DEFAULT 0,
+			password_hash TEXT NOT NULL DEFAULT '',
+			audio_profile TEXT NOT NULL DEFAULT 'voice',
+			allow_screen_share INTEGER NOT NULL DEFAULT 0,
+			allow_video INTEGER NOT NULL DEFAULT 0,
+			room_name TEXT NOT NULL,
+			e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+			e2ee_mode TEXT NOT NULL DEFAULT 'none',
+			created_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE messages (
 			seq INTEGER PRIMARY KEY,
 			id TEXT NOT NULL UNIQUE,
