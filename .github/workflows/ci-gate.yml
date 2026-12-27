@@ -6,6 +6,10 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [main]
+  # Auto-merged commits do not trigger `push`, so this daily run checks main and
+  # fills the dependency caches that pull requests restore from.
+  schedule:
+    - cron: "17 20 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -19,6 +23,9 @@ jobs:
   detect-changes:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       server: ${{ steps.filter.outputs.server }}
       apple: ${{ steps.filter.outputs.apple }}
@@ -41,6 +48,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TEXT_ONLY_EDIT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess
@@ -68,6 +78,28 @@ jobs:
               )
               return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
+          def already_passed(head: str) -> bool:
+              # Editing a PR title or description does not change the code. When CI Gate
+              # already succeeded for this commit, only PR Governance has to run again.
+              # Any lookup problem falls back to running every affected module.
+              res = subprocess.run(
+                  [
+                      "gh", "api",
+                      f"repos/{os.environ['REPO']}/actions/workflows/ci-gate.yml/runs"
+                      f"?event=pull_request&status=success&head_sha={head}",
+                      "--jq", ".workflow_runs[0].html_url // empty",
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              url = res.stdout.strip()
+              if res.returncode != 0:
+                  print(f"::warning::Could not look up earlier CI Gate runs: {res.stderr.strip()}")
+                  return False
+              if url:
+                  print(f"Text-only PR edit; reusing module results from {url}")
+              return bool(url)
+
           run_all = False
           changed: list[str] = []
 
@@ -75,7 +107,8 @@ jobs:
               base = os.environ["BASE_SHA"]
               head = os.environ["HEAD_SHA"]
               subprocess.run(["git", "fetch", "origin", base, head, "--quiet"], check=False)
-              changed = git_diff(base, head, triple=True)
+              if os.environ["TEXT_ONLY_EDIT"] != "true" or not already_passed(head):
+                  changed = git_diff(base, head, triple=True)
           elif event == "push":
               before = os.environ["BEFORE_SHA"]
               curr = os.environ["CURRENT_SHA"]
