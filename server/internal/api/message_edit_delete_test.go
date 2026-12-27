@@ -101,7 +101,7 @@ func TestChannelMessageEditDeletePermissionsTombstoneAndReplayScrub(t *testing.T
 
 	// Seed users: mod has Moderator role (manage_messages by default), bob is plain member.
 	if _, err := userStore.Create(context.Background(), users.CreateInput{
-		Identity: "mod", DisplayName: "Mod", Roles: []string{rbac.RoleModerator},
+		Identity: "usr_mod", DisplayName: "Mod", Roles: []string{rbac.RoleModerator},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestChannelMessageEditDeletePermissionsTombstoneAndReplayScrub(t *testing.T
 
 	aliceTok := mintBearerForTest(t, minter, "alice", general.RoomName())
 	bobTok := mintBearerForTest(t, minter, "bob", general.RoomName())
-	modTok := mintBearerForTest(t, minter, "mod", general.RoomName())
+	modTok := mintBearerForTest(t, minter, "usr_mod", general.RoomName())
 
 	// Capture event ID before message creation so we can verify replay scrubbing.
 	hub.mu.RLock()
@@ -188,7 +188,7 @@ func TestChannelMessageEditDeletePermissionsTombstoneAndReplayScrub(t *testing.T
 
 	updW := doJSONAuthReq(t, h, http.MethodPatch, "/api/v1/channels/"+general.ID+"/messages/"+msgID, aliceTok, map[string]any{
 		"body":               "edited secret text @mod",
-		"mention_identities": []string{"mod"},
+		"mention_identities": []string{"usr_mod"},
 	})
 	if updW.Code != http.StatusOK {
 		t.Fatalf("alice PATCH failed: %d %s", updW.Code, updW.Body.String())
