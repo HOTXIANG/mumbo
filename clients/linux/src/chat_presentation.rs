@@ -1807,6 +1807,110 @@ pub fn menu_edit_message_label(locale: ReaderLocale) -> &'static str {
     }
 }
 
+/// Dynamic copy action displayed at the top of a unified message bubble menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageCopyAction {
+    /// No copy item (deleted tombstone or empty raw body).
+    None,
+    /// Copy the full raw message body (`"Copy"` / `"复制"`).
+    CopyMessage { text: String },
+    /// Copy only the currently selected UTF-8 substring (`"Copy Selected Text"` / `"复制所选文本"`).
+    CopySelectedText { text: String },
+}
+
+impl MessageCopyAction {
+    /// Returns the localized menu label for this copy action, or `None` when omitted.
+    pub fn menu_label(&self, locale: ReaderLocale) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::CopyMessage { .. } => Some(menu_copy_message_label(locale)),
+            Self::CopySelectedText { .. } => Some(menu_copy_selected_text_label(locale)),
+        }
+    }
+
+    /// Returns the exact text payload to place on the clipboard, or `None` when omitted.
+    pub fn payload(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::CopyMessage { text } | Self::CopySelectedText { text } => Some(text.as_str()),
+        }
+    }
+}
+
+/// Localized context menu item label for copying the full message body.
+pub fn menu_copy_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy",
+        ReaderLocale::ZhHans => "复制",
+    }
+}
+
+/// Localized context menu item label for copying the active text selection.
+pub fn menu_copy_selected_text_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy Selected Text",
+        ReaderLocale::ZhHans => "复制所选文本",
+    }
+}
+
+/// Extracts a UTF-8-safe substring using Unicode scalar (`.chars()`) bounds matching
+/// GTK4's `Label::selection_bounds()` semantics.
+///
+/// Reversed bounds (`start_char > end_char`) are normalized, negative bounds clamp to `0`,
+/// and oversized bounds clamp to the end of `label_text`. Returns `None` when empty or
+/// collapsed; never slices raw UTF-8 byte offsets.
+pub fn extract_label_selected_text(
+    label_text: &str,
+    start_char: i32,
+    end_char: i32,
+) -> Option<String> {
+    if label_text.is_empty() || start_char == end_char {
+        return None;
+    }
+    let lo = start_char.min(end_char).max(0) as usize;
+    let hi = start_char.max(end_char).max(0) as usize;
+    if lo == hi {
+        return None;
+    }
+    let mut start_byte = label_text.len();
+    let mut end_byte = label_text.len();
+    for (idx, (byte_pos, _)) in label_text.char_indices().enumerate() {
+        if idx == lo {
+            start_byte = byte_pos;
+        }
+        if idx == hi {
+            end_byte = byte_pos;
+            break;
+        }
+    }
+    if start_byte >= end_byte {
+        return None;
+    }
+    Some(label_text[start_byte..end_byte].to_string())
+}
+
+/// Resolves whether a message bubble menu shows `Copy`, `Copy Selected Text`, or no copy item.
+///
+/// Always prefers `raw_body` (preserving exact whitespace and emoji spacing) for full-message
+/// copy so structured-mention Pango markup never alters the copied payload.
+pub fn resolve_message_copy_action(
+    raw_body: &str,
+    is_deleted: bool,
+    selected_text: Option<&str>,
+) -> MessageCopyAction {
+    if is_deleted || raw_body.is_empty() {
+        return MessageCopyAction::None;
+    }
+    if let Some(selected) = selected_text.filter(|s| !s.is_empty()) {
+        return MessageCopyAction::CopySelectedText {
+            text: selected.to_string(),
+        };
+    }
+    MessageCopyAction::CopyMessage {
+        text: raw_body.to_string(),
+    }
+}
+
 /// Arbitrates composer key events according to `docs/ui-reference/mentions-and-direct-messages/README.md` §4.
 pub fn decide_composer_mention_key(
     key_name: &str,
@@ -4771,5 +4875,131 @@ mod tests {
             plan_timeline_diff(&[base], &[deleted]),
             TimelineDiffOp::Reset
         );
+    }
+
+    #[test]
+    fn extract_label_selected_text_handles_utf8_bounds_safely() {
+        assert_eq!(extract_label_selected_text("", 0, 4), None);
+        assert_eq!(extract_label_selected_text("hello", 2, 2), None);
+        assert_eq!(
+            extract_label_selected_text("hello world", 0, 5).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello world", 5, 0).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello", 0, 99).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(extract_label_selected_text("hello", 20, 30), None);
+        assert_eq!(extract_label_selected_text("hello", -3, -1), None);
+        assert_eq!(
+            extract_label_selected_text("hello", -2, 3).as_deref(),
+            Some("hel")
+        );
+        assert_eq!(
+            extract_label_selected_text("hello", i32::MIN, i32::MAX).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好世界", 1, 3).as_deref(),
+            Some("好世")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好🔥世界", 2, 3).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("你好🔥世界", 3, 2).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text(" 😀  🔥 ", 1, 2).as_deref(),
+            Some("😀")
+        );
+        assert_eq!(
+            extract_label_selected_text(" 😀  🔥 ", 4, 5).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("A👨‍👩‍👧‍👦B", 1, 8).as_deref(),
+            Some("👨‍👩‍👧‍👦")
+        );
+        assert_eq!(
+            extract_label_selected_text("🔥", 0, 1).as_deref(),
+            Some("🔥")
+        );
+        assert_eq!(
+            extract_label_selected_text("Hey  @alice  check", 5, 11).as_deref(),
+            Some("@alice")
+        );
+    }
+
+    #[test]
+    fn resolve_message_copy_action_and_bilingual_labels() {
+        assert_eq!(menu_copy_message_label(ReaderLocale::En), "Copy");
+        assert_eq!(menu_copy_message_label(ReaderLocale::ZhHans), "复制");
+        assert_eq!(
+            menu_copy_selected_text_label(ReaderLocale::En),
+            "Copy Selected Text"
+        );
+        assert_eq!(
+            menu_copy_selected_text_label(ReaderLocale::ZhHans),
+            "复制所选文本"
+        );
+
+        let full = resolve_message_copy_action(" 😀  🔥 ", false, None);
+        assert_eq!(
+            full,
+            MessageCopyAction::CopyMessage {
+                text: " 😀  🔥 ".to_string()
+            }
+        );
+        assert_eq!(full.menu_label(ReaderLocale::En), Some("Copy"));
+        assert_eq!(full.menu_label(ReaderLocale::ZhHans), Some("复制"));
+        assert_eq!(full.payload(), Some(" 😀  🔥 "));
+
+        let full_empty_sel = resolve_message_copy_action("  hi @alice  \n", false, Some(""));
+        assert_eq!(
+            full_empty_sel,
+            MessageCopyAction::CopyMessage {
+                text: "  hi @alice  \n".to_string()
+            }
+        );
+
+        let selected = resolve_message_copy_action("Hey @alice check", false, Some("@alice"));
+        assert_eq!(
+            selected,
+            MessageCopyAction::CopySelectedText {
+                text: "@alice".to_string()
+            }
+        );
+        assert_eq!(
+            selected.menu_label(ReaderLocale::En),
+            Some("Copy Selected Text")
+        );
+        assert_eq!(
+            selected.menu_label(ReaderLocale::ZhHans),
+            Some("复制所选文本")
+        );
+        assert_eq!(selected.payload(), Some("@alice"));
+
+        let deleted_no_sel = resolve_message_copy_action("gone", true, None);
+        let deleted_with_sel = resolve_message_copy_action("gone", true, Some("go"));
+        let empty_body = resolve_message_copy_action("", false, None);
+        let empty_body_with_sel = resolve_message_copy_action("", false, Some("stale"));
+        for none_action in [
+            deleted_no_sel,
+            deleted_with_sel,
+            empty_body,
+            empty_body_with_sel,
+        ] {
+            assert_eq!(none_action, MessageCopyAction::None);
+            assert_eq!(none_action.menu_label(ReaderLocale::En), None);
+            assert_eq!(none_action.menu_label(ReaderLocale::ZhHans), None);
+            assert_eq!(none_action.payload(), None);
+        }
     }
 }
