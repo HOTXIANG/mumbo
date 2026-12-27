@@ -329,6 +329,16 @@ func TestOpenAPIFixtures_SSEEventsRoundTrip(t *testing.T) {
 				}
 			},
 		},
+		{
+			file:     "sse_message_reactions_updated.json",
+			wantType: PublicEventMessageReactionsUpdated,
+			required: []string{"id", "timestamp", "type", "identity", "action", "reaction"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Reaction == nil || ev.Reaction.MessageID != "msg-1001" || ev.Reaction.Emoji != "👍" || ev.Reaction.Count != 2 || ev.Reaction.Action != "added" {
+					t.Fatalf("unexpected message_reactions_updated payload: %+v", ev)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

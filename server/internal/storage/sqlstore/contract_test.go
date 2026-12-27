@@ -619,6 +619,257 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 	t.Run("messages_edit_delete", func(t *testing.T) {
 		runMessageEditDeleteContract(t, s.messages, s.advanceClock)
 	})
+
+	t.Run("messages_reactions", func(t *testing.T) {
+		runMessageReactionsContract(t, s.messages, s.advanceClock)
+	})
+}
+
+func runMessageReactionsContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+
+	msg1, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb1-1111-4111-8111-111111111111",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "react target 1",
+	})
+	if err != nil {
+		t.Fatalf("Create msg1 failed: %v", err)
+	}
+	msg2, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb2-2222-4222-8222-222222222222",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "bob",
+		Body:           "react target 2",
+	})
+	if err != nil {
+		t.Fatalf("Create msg2 failed: %v", err)
+	}
+	dmMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "bbbbbbb3-3333-4333-8333-333333333333",
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "alice",
+		RecipientIdentity: "bob",
+		Body:              "dm react target",
+	})
+	if err != nil {
+		t.Fatalf("Create dmMsg failed: %v", err)
+	}
+
+	// Idempotent add: adding twice changes only once and keeps count == 1.
+	r1, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	})
+	if err != nil || !r1.Changed || r1.Count != 1 {
+		t.Fatalf("first AddReaction failed: %+v err=%v", r1, err)
+	}
+	r2, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	})
+	if err != nil || r2.Changed || r2.Count != 1 {
+		t.Fatalf("duplicate AddReaction should be idempotent: %+v err=%v", r2, err)
+	}
+
+	// Wrong channel / scope returns ErrNotFound.
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "wrong-room",
+		Identity: "bob", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong channel, got %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "carol",
+		Identity: "carol", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for third-party DM reaction, got %v", err)
+	}
+
+	// Invalid emoji returns ErrInvalidInput.
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "not-emoji",
+	}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for plain text, got %v", err)
+	}
+
+	// Batch loading across multiple messages with viewer-specific reacted_by_me and deterministic ordering.
+	advanceClock(time.Second)
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "🔥",
+	}); err != nil {
+		t.Fatalf("AddReaction 🔥 failed: %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg2.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "❤️",
+	}); err != nil {
+		t.Fatalf("AddReaction ❤️ on msg2 failed: %v", err)
+	}
+	batchAlice, err := msgStore.GetReactionsBatch([]string{msg1.ID, msg2.ID, "missing-id"}, "alice")
+	if err != nil {
+		t.Fatalf("GetReactionsBatch alice failed: %v", err)
+	}
+	if len(batchAlice[msg1.ID]) != 2 ||
+		batchAlice[msg1.ID][0].Emoji != "👍" || batchAlice[msg1.ID][0].Count != 1 || !batchAlice[msg1.ID][0].ReactedByMe ||
+		batchAlice[msg1.ID][1].Emoji != "🔥" || batchAlice[msg1.ID][1].Count != 1 || batchAlice[msg1.ID][1].ReactedByMe {
+		t.Fatalf("unexpected batchAlice[msg1]: %+v", batchAlice[msg1.ID])
+	}
+	if len(batchAlice[msg2.ID]) != 1 || batchAlice[msg2.ID][0].ReactedByMe {
+		t.Fatalf("unexpected batchAlice[msg2]: %+v", batchAlice[msg2.ID])
+	}
+
+	// Concurrent double-add: exactly one caller wins (Changed == true), final count == 1.
+	const workers = 6
+	addResCh := make(chan message.ReactionResult, workers)
+	addErrCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			r, e := msgStore.AddReaction(message.ReactionInput{
+				MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+				Identity: "carol", Emoji: "🎉",
+			})
+			addResCh <- r
+			addErrCh <- e
+		}()
+	}
+	changedCount := 0
+	for i := range workers {
+		if e := <-addErrCh; e != nil {
+			t.Fatalf("concurrent AddReaction[%d] failed: %v", i, e)
+		}
+		if (<-addResCh).Changed {
+			changedCount++
+		}
+	}
+	if changedCount != 1 {
+		t.Fatalf("expected exactly 1 Changed=true across concurrent adds, got %d", changedCount)
+	}
+
+	// Concurrent double-remove: exactly one caller wins (Changed == true), final count == 0.
+	remResCh := make(chan message.ReactionResult, workers)
+	remErrCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			r, e := msgStore.RemoveReaction(message.ReactionInput{
+				MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+				Identity: "carol", Emoji: "🎉",
+			})
+			remResCh <- r
+			remErrCh <- e
+		}()
+	}
+	remChangedCount := 0
+	for i := range workers {
+		if e := <-remErrCh; e != nil {
+			t.Fatalf("concurrent RemoveReaction[%d] failed: %v", i, e)
+		}
+		if (<-remResCh).Changed {
+			remChangedCount++
+		}
+	}
+	if remChangedCount != 1 {
+		t.Fatalf("expected exactly 1 Changed=true across concurrent removes, got %d", remChangedCount)
+	}
+
+	// Distinct emoji cap: 20 distinct emoji allowed; 21st rejected; adding another user to existing emoji succeeds!
+	capMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb4-4444-4444-8444-444444444444",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "cap target",
+	})
+	if err != nil {
+		t.Fatalf("Create capMsg failed: %v", err)
+	}
+	capEmojis := []string{
+		"😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉",
+		"😊", "😇", "🥰", "😍", "🤩", "😘", "😗", "😚", "😙", "😋",
+	}
+	for _, em := range capEmojis {
+		if _, err := msgStore.AddReaction(message.ReactionInput{
+			MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+			Identity: "alice", Emoji: em,
+		}); err != nil {
+			t.Fatalf("AddReaction(%s) within cap failed: %v", em, err)
+		}
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "😛",
+	}); !errors.Is(err, message.ErrReactionLimitExceeded) {
+		t.Fatalf("expected ErrReactionLimitExceeded for 21st emoji, got %v", err)
+	}
+	existingRes, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: capEmojis[0],
+	})
+	if err != nil || !existingRes.Changed || existingRes.Count != 2 {
+		t.Fatalf("adding existing emoji at 20-distinct cap must succeed: %+v err=%v", existingRes, err)
+	}
+
+	// Deleting a message removes its reactions and subsequent reactions return ErrNotFound.
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+	}); err != nil {
+		t.Fatalf("Delete msg1 failed: %v", err)
+	}
+	afterDel, err := msgStore.GetReactionsBatch([]string{msg1.ID}, "alice")
+	if err != nil || len(afterDel[msg1.ID]) != 0 {
+		t.Fatalf("expected deleted message reactions cleared, got %+v err=%v", afterDel, err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound reacting to deleted msg, got %v", err)
+	}
+	if _, err := msgStore.RemoveReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound removing reaction on deleted msg, got %v", err)
+	}
+
+	// Retention cleanup removes reactions along with pruned messages.
+	advanceClock(2 * time.Hour)
+	time.Sleep(5 * time.Millisecond)
+	keptMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb5-5555-4555-8555-555555555555",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "fresh msg",
+	})
+	if err != nil {
+		t.Fatalf("Create keptMsg failed: %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: keptMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "⭐",
+	}); err != nil {
+		t.Fatalf("AddReaction keptMsg failed: %v", err)
+	}
+	pruned, err := msgStore.PruneExpired(keptMsg.CreatedAt)
+	if err != nil || pruned == 0 {
+		t.Fatalf("PruneExpired failed: pruned=%d err=%v", pruned, err)
+	}
+	afterPrune, err := msgStore.GetReactionsBatch([]string{msg2.ID, capMsg.ID, keptMsg.ID}, "alice")
+	if err != nil {
+		t.Fatalf("GetReactionsBatch after prune failed: %v", err)
+	}
+	if len(afterPrune[msg2.ID]) != 0 || len(afterPrune[capMsg.ID]) != 0 {
+		t.Fatalf("expected pruned message reactions removed, got %+v", afterPrune)
+	}
+	if len(afterPrune[keptMsg.ID]) != 1 || afterPrune[keptMsg.ID][0].Emoji != "⭐" {
+		t.Fatalf("expected keptMsg reaction preserved, got %+v", afterPrune[keptMsg.ID])
+	}
 }
 
 func runMessageEditDeleteContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
@@ -938,6 +1189,7 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 
 func TestStoreContracts_Memory(t *testing.T) {
 	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(time.Duration) {})
+	runMessageReactionsContract(t, message.NewMemoryStore(), func(time.Duration) {})
 }
 
 func TestStoreContracts_JSON(t *testing.T) {
@@ -962,6 +1214,7 @@ func TestStoreContracts_Postgres(t *testing.T) {
 
 	// Clean tables before running contract test so re-runs are isolated.
 	for _, table := range []string{
+		"message_reactions",
 		"dm_read_cursors",
 		"message_read_cursors",
 		"messages",
