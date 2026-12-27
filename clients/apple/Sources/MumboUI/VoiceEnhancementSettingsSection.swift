@@ -46,8 +46,109 @@ public enum VoiceEnhancementTierBadge: Equatable, Sendable {
     }
 }
 
+/// Pure presentation model for the compact AEC / residual-echo telemetry diagnostic row.
+public struct VoiceEnhancementAECTelemetryPresentation: Equatable, Sendable {
+    public let statusLabel: String
+    public let erleLabel: String
+    public let badgeLabel: String
+    public let detailSummary: String
+    public let systemImage: String
+    public let isWarning: Bool
+    public let isHardwareVerified: Bool
+
+    public init(
+        statusLabel: String,
+        erleLabel: String,
+        badgeLabel: String,
+        detailSummary: String,
+        systemImage: String,
+        isWarning: Bool,
+        isHardwareVerified: Bool
+    ) {
+        self.statusLabel = statusLabel
+        self.erleLabel = erleLabel
+        self.badgeLabel = badgeLabel
+        self.detailSummary = detailSummary
+        self.systemImage = systemImage
+        self.isWarning = isWarning
+        self.isHardwareVerified = isHardwareVerified
+    }
+}
+
 /// Pure formatting helpers for `VoiceEnhancementSettingsSection` (offline unit-testable in `MumboUITests`).
 public enum VoiceEnhancementUIFormatting {
+    public static func aecTelemetryPresentation(
+        for runtimeState: VoiceEnhancementRuntimeState,
+        isBypassedForHiRes: Bool
+    ) -> VoiceEnhancementAECTelemetryPresentation {
+        let telemetry = runtimeState.aecTelemetry ?? .idle
+        let badgeLabel = telemetry.hardwareDeviceVerified ? "Hardware Verified" : "Synthetic / Post-APM"
+
+        if isBypassedForHiRes || runtimeState.isBypassedForHiRes {
+            return VoiceEnhancementAECTelemetryPresentation(
+                statusLabel: "AEC Bypassed (Hi-Res)",
+                erleLabel: "ERLE —",
+                badgeLabel: badgeLabel,
+                detailSummary: "Far-end tap and residual fallback bypassed to keep Music Hi-Fi bit-identical.",
+                systemImage: "music.note",
+                isWarning: false,
+                isHardwareVerified: telemetry.hardwareDeviceVerified
+            )
+        }
+
+        if runtimeState.activeTier == .off {
+            return VoiceEnhancementAECTelemetryPresentation(
+                statusLabel: "AEC Bypassed (Off)",
+                erleLabel: "ERLE —",
+                badgeLabel: badgeLabel,
+                detailSummary: "Residual software echo fallback disabled while voice enhancement tier is Off.",
+                systemImage: "waveform.slash",
+                isWarning: false,
+                isHardwareVerified: telemetry.hardwareDeviceVerified
+            )
+        }
+
+        let erleLabel = telemetry.farEndReferenceActive || telemetry.residualFallbackActive || telemetry.erleDB > 0.0
+            ? String(format: "ERLE %.1f dB", telemetry.erleDB)
+            : "ERLE —"
+        let clipPercent = String(format: "%.2f%%", telemetry.doubleTalkClipRatio * 100.0)
+        let tapSummary = telemetry.farEndReferenceActive ? "Far-end tap active" : "Far-end tap idle"
+
+        if telemetry.howlingDetected {
+            return VoiceEnhancementAECTelemetryPresentation(
+                statusLabel: "Howling Detected",
+                erleLabel: erleLabel,
+                badgeLabel: badgeLabel,
+                detailSummary: "\(tapSummary) • Clip \(clipPercent) • Reduce speaker volume or switch to headphones.",
+                systemImage: "exclamationmark.triangle.fill",
+                isWarning: true,
+                isHardwareVerified: telemetry.hardwareDeviceVerified
+            )
+        }
+
+        if telemetry.residualFallbackActive {
+            return VoiceEnhancementAECTelemetryPresentation(
+                statusLabel: "Residual Fallback Active",
+                erleLabel: erleLabel,
+                badgeLabel: badgeLabel,
+                detailSummary: "\(tapSummary) • Clip \(clipPercent) • Residual software echo suppression engaged.",
+                systemImage: "waveform.badge.minus",
+                isWarning: true,
+                isHardwareVerified: telemetry.hardwareDeviceVerified
+            )
+        }
+
+        return VoiceEnhancementAECTelemetryPresentation(
+            statusLabel: telemetry.farEndReferenceActive ? "Software AEC Active" : "Software AEC Standby",
+            erleLabel: erleLabel,
+            badgeLabel: badgeLabel,
+            detailSummary: "\(tapSummary) • Clip \(clipPercent) • Default custom renderer remains gated off.",
+            systemImage: telemetry.farEndReferenceActive ? "waveform.path.ecg" : "waveform",
+            isWarning: false,
+            isHardwareVerified: telemetry.hardwareDeviceVerified
+        )
+    }
+
     public static func tierBadge(
         for tier: VoiceEnhancementTier,
         isBypassedForHiRes: Bool,
@@ -164,6 +265,8 @@ public struct VoiceEnhancementSettingsSection: View {
             }
 
             tierPickerBlock
+
+            aecTelemetryDiagnosticRow
 
             voiceprintManagementRow
 
@@ -356,6 +459,60 @@ public struct VoiceEnhancementSettingsSection: View {
         .accessibilityLabel("\(tier.displayName), \(badge.accessibilitySummary)")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityIdentifier("voice_ai_tier_row_\(tier.rawValue)")
+    }
+
+    private var aecTelemetryDiagnosticRow: some View {
+        let presentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: effectiveRuntimeState,
+            isBypassedForHiRes: isBypassedForHiRes
+        )
+        let accent: Color = presentation.isWarning
+            ? .orange
+            : (presentation.isHardwareVerified ? .green : .secondary)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: presentation.systemImage)
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                Text(presentation.statusLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(presentation.erleLabel)
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(presentation.badgeLabel)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (presentation.isHardwareVerified ? Color.green : Color.secondary).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(presentation.isHardwareVerified ? Color.green : Color.secondary)
+            }
+            Text(presentation.detailSummary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(presentation.isWarning ? Color.orange.opacity(0.10) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    presentation.isWarning ? Color.orange.opacity(0.30) : Color.primary.opacity(0.06),
+                    lineWidth: 1
+                )
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(presentation.statusLabel), \(presentation.erleLabel), \(presentation.badgeLabel). \(presentation.detailSummary)")
+        .accessibilityIdentifier("voice_ai_aec_telemetry_row")
     }
 
     private var voiceprintManagementRow: some View {

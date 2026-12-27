@@ -169,4 +169,106 @@ final class VoiceEnhancementUITests: XCTestCase {
             voiceprintStore: vpStore
         )
     }
+
+    func testAECTelemetryPresentationCoversActiveFallbackHowlingAndBypassStates() {
+        let hiResState = VoiceEnhancementRuntimeState(
+            configuredTier: .studioAI,
+            activeTier: .off,
+            fallbackReason: .hiResOrMusicBypass,
+            isBypassedForHiRes: true
+        )
+        let hiResPresentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: hiResState,
+            isBypassedForHiRes: true
+        )
+        XCTAssertEqual(hiResPresentation.statusLabel, "AEC Bypassed (Hi-Res)")
+        XCTAssertEqual(hiResPresentation.badgeLabel, "Synthetic / Post-APM")
+        XCTAssertFalse(hiResPresentation.isWarning)
+        XCTAssertFalse(hiResPresentation.isHardwareVerified)
+
+        let activeState = VoiceEnhancementRuntimeState(
+            configuredTier: .standard,
+            activeTier: .standard,
+            fallbackReason: .none,
+            aecTelemetry: VoiceEnhancementAECTelemetry(
+                erleDB: 19.4,
+                doubleTalkClipRatio: 0.002,
+                howlingDetected: false,
+                residualFallbackActive: false,
+                farEndReferenceActive: true,
+                hardwareDeviceVerified: false
+            )
+        )
+        let activePresentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: activeState,
+            isBypassedForHiRes: false
+        )
+        XCTAssertEqual(activePresentation.statusLabel, "Software AEC Active")
+        XCTAssertEqual(activePresentation.erleLabel, "ERLE 19.4 dB")
+        XCTAssertEqual(activePresentation.badgeLabel, "Synthetic / Post-APM")
+        XCTAssertFalse(activePresentation.isWarning)
+
+        let fallbackState = VoiceEnhancementRuntimeState(
+            configuredTier: .standard,
+            activeTier: .standard,
+            fallbackReason: .residualEchoFallback,
+            aecTelemetry: VoiceEnhancementAECTelemetry(
+                erleDB: 21.8,
+                doubleTalkClipRatio: 0.004,
+                howlingDetected: false,
+                residualFallbackActive: true,
+                farEndReferenceActive: true,
+                hardwareDeviceVerified: false
+            )
+        )
+        let fallbackPresentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: fallbackState,
+            isBypassedForHiRes: false
+        )
+        XCTAssertEqual(fallbackPresentation.statusLabel, "Residual Fallback Active")
+        XCTAssertEqual(fallbackPresentation.erleLabel, "ERLE 21.8 dB")
+        XCTAssertEqual(fallbackPresentation.badgeLabel, "Synthetic / Post-APM")
+        XCTAssertTrue(fallbackPresentation.isWarning)
+
+        let howlingState = VoiceEnhancementRuntimeState(
+            configuredTier: .standard,
+            activeTier: .standard,
+            fallbackReason: .residualEchoFallback,
+            aecTelemetry: VoiceEnhancementAECTelemetry(
+                erleDB: 4.2,
+                doubleTalkClipRatio: 0.02,
+                howlingDetected: true,
+                residualFallbackActive: true,
+                farEndReferenceActive: true,
+                hardwareDeviceVerified: false
+            )
+        )
+        let howlingPresentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: howlingState,
+            isBypassedForHiRes: false
+        )
+        XCTAssertEqual(howlingPresentation.statusLabel, "Howling Detected")
+        XCTAssertTrue(howlingPresentation.isWarning)
+        XCTAssertFalse(howlingPresentation.isHardwareVerified)
+
+        let verifiedState = VoiceEnhancementRuntimeState(
+            configuredTier: .standard,
+            activeTier: .standard,
+            fallbackReason: .none,
+            aecTelemetry: VoiceEnhancementAECTelemetry(
+                erleDB: 24.0,
+                doubleTalkClipRatio: 0.001,
+                howlingDetected: false,
+                residualFallbackActive: false,
+                farEndReferenceActive: true,
+                hardwareDeviceVerified: true
+            )
+        )
+        let verifiedPresentation = VoiceEnhancementUIFormatting.aecTelemetryPresentation(
+            for: verifiedState,
+            isBypassedForHiRes: false
+        )
+        XCTAssertEqual(verifiedPresentation.badgeLabel, "Hardware Verified")
+        XCTAssertTrue(verifiedPresentation.isHardwareVerified)
+    }
 }
