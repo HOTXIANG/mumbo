@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.MacControls.Gallery.MacServersPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:mac="using:Mumbo.Windows.MacControls"
+    IsTabStop="False">
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Grid x:Name="SidebarPane" Width="260" Background="{ThemeResource MacSidebarBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <StackPanel Margin="10,54,10,0">
+                <TextBlock Style="{StaticResource MacSectionTextStyle}" Margin="4,0,0,3" Text="Servers" />
+                <ListView x:Name="MainNav" SelectionMode="Single" SelectionChanged="Nav_SelectionChanged" AutomationProperties.Name="Servers">
+                    <ListViewItem Style="{StaticResource MacNavItemStyle}" AutomationProperties.Name="Favourites">
+                        <Grid Padding="8,0,6,0" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="20" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <mac:MacIcon Data="{StaticResource MacIconStar}" Width="19" Height="19" Foreground="{ThemeResource MacNavIconBrush}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Style="{StaticResource MacBodyTextStyle}" FontWeight="SemiBold" Text="Favourites" VerticalAlignment="Center" />
+                            <Border Grid.Column="2" Height="16" MinWidth="18" Padding="6,0,6,0" CornerRadius="8" Background="{ThemeResource MacCountPillBrush}" VerticalAlignment="Center">
+                                <TextBlock Style="{StaticResource MacCaptionTextStyle}" FontWeight="SemiBold" Text="2" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                        </Grid>
+                    </ListViewItem>
+                    <ListViewItem Style="{StaticResource MacNavItemStyle}" AutomationProperties.Name="Quick Connect">
+                        <Grid Padding="8,0,6,0" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="20" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <mac:MacIcon Data="{StaticResource MacIconBolt}" Width="19" Height="19" Foreground="{ThemeResource MacNavIconBrush}" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+                                <mac:MacIcon.RenderTransform>
+                                    <RotateTransform Angle="75" />
+                                </mac:MacIcon.RenderTransform>
+                            </mac:MacIcon>
+                            <TextBlock Grid.Column="1" Style="{StaticResource MacBodyTextStyle}" Text="Quick Connect" VerticalAlignment="Center" />
+                        </Grid>
+                    </ListViewItem>
+                    <ListViewItem Style="{StaticResource MacNavItemStyle}" AutomationProperties.Name="Recent">
+                        <Grid Padding="8,0,6,0" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="20" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <mac:MacIcon Data="{StaticResource MacIconClock}" Width="19" Height="19" Foreground="{ThemeResource MacNavIconBrush}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Style="{StaticResource MacBodyTextStyle}" Text="Recent" VerticalAlignment="Center" />
+                        </Grid>
+                    </ListViewItem>
+                </ListView>
+                <TextBlock Style="{StaticResource MacSectionTextStyle}" Margin="4,16,0,3" Text="Saved" />
+                <Grid Height="37" Padding="6,0,6,0" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Ellipse Width="8" Height="8" Fill="{ThemeResource MacOnlineBrush}" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource MacBodyTextStyle}" FontSize="12" FontWeight="Medium" Text="Demo Server" />
+                        <TextBlock Style="{StaticResource MacCaptionTextStyle}" Text="12 ms" />
+                    </StackPanel>
+                </Grid>
+                <Grid Height="37" Padding="6,0,6,0" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Ellipse Width="8" Height="8" Fill="{ThemeResource MacOnlineBrush}" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource MacBodyTextStyle}" FontSize="12" FontWeight="Medium" Text="Acoustic Lab" />
+                        <TextBlock Style="{StaticResource MacCaptionTextStyle}" Text="24 ms" />
+                    </StackPanel>
+                </Grid>
+                <TextBlock Style="{StaticResource MacSectionTextStyle}" Margin="4,16,0,3" Text="Setup" />
+                <ListView x:Name="SetupNav" SelectionMode="Single" SelectionChanged="Nav_SelectionChanged" AutomationProperties.Name="Setup">
+                    <ListViewItem Style="{StaticResource MacNavItemStyle}" AutomationProperties.Name="Microphone &amp; Audio">
+                        <Grid Padding="8,0,6,0" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="20" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <mac:MacIcon Data="{StaticResource MacIconWaveform}" Width="19" Height="19" Foreground="{ThemeResource MacNavIconBrush}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Style="{StaticResource MacBodyTextStyle}" Text="Microphone &amp; Audio" VerticalAlignment="Center" />
+                            <Ellipse Grid.Column="2" Width="7" Height="7" Fill="{ThemeResource MacAttentionBrush}" VerticalAlignment="Center" />
+                        </Grid>
+                    </ListViewItem>
+                </ListView>
+            </StackPanel>
+            <Grid Grid.Row="1" Height="38" Padding="12,0,12,0" ColumnSpacing="8" BorderBrush="{ThemeResource MacDividerBrush}" BorderThickness="0,1,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <mac:MacIcon Data="{StaticResource MacIconAccount}" Width="19" Height="19" Foreground="{ThemeResource MacSecondaryLabelBrush}" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Style="{StaticResource MacCaptionTextStyle}" Text="Not signed in" VerticalAlignment="Center" />
+                <Button Grid.Column="2" Style="{StaticResource MacPlainButtonStyle}" Width="24" Height="24" AutomationProperties.Name="Preferences" ToolTipService.ToolTip="Preferences">
+                    <mac:MacIcon Data="{StaticResource MacIconGear}" Width="16" Height="16" Foreground="{ThemeResource MacSecondaryLabelBrush}" />
+                </Button>
+            </Grid>
+        </Grid>
+        <Border Grid.Column="1" Width="1" Background="{ThemeResource MacDividerBrush}" />
+
+        <ScrollViewer Grid.Column="2" Background="{ThemeResource MacWindowBrush}" Padding="0,48,0,0">
+            <StackPanel MaxWidth="720" Padding="28,24,28,24" Spacing="12">
+                <StackPanel Spacing="4" Margin="0,0,0,8">
+                    <TextBlock Style="{StaticResource MacTitleTextStyle}" Text="Favourites" />
+                    <TextBlock Style="{StaticResource MacBodyTextStyle}" FontSize="11" Foreground="{ThemeResource MacSecondaryLabelBrush}" Text="Select a saved server to join, or add a new one." />
+                </StackPanel>
+                <Button Style="{StaticResource MacCardButtonStyle}" Click="Card_Click" AutomationProperties.Name="Demo Server, 12 ms">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse Width="9.6" Height="9.6" Fill="{ThemeResource MacOnlineBrush}" VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Style="{StaticResource MacBodyTextStyle}" FontWeight="Bold" Text="Demo Server" />
+                            <TextBlock Style="{StaticResource MacCaptionTextStyle}" TextTrimming="CharacterEllipsis" Text="Alex (@alex) · http://demo.example.org:8080" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" Style="{StaticResource MacCaptionTextStyle}" FontWeight="Medium" Foreground="{ThemeResource MacOnlineLabelBrush}" Text="12 ms" VerticalAlignment="Center" />
+                        <mac:MacIcon Grid.Column="3" Data="{StaticResource MacIconChevronRight}" Width="11" Height="11" Foreground="{ThemeResource MacTertiaryLabelBrush}" VerticalAlignment="Center" />
+                    </Grid>
+                </Button>
+                <Button Style="{StaticResource MacCardButtonStyle}" Click="Card_Click" AutomationProperties.Name="Acoustic Lab, 24 ms">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse Width="9.6" Height="9.6" Fill="{ThemeResource MacOnlineBrush}" VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Style="{StaticResource MacBodyTextStyle}" FontWeight="Bold" Text="Acoustic Lab" />
+                            <TextBlock Style="{StaticResource MacCaptionTextStyle}" TextTrimming="CharacterEllipsis" Text="Alex (@alex) · http://lab.example.org:8080" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" Style="{StaticResource MacCaptionTextStyle}" FontWeight="Medium" Foreground="{ThemeResource MacOnlineLabelBrush}" Text="24 ms" VerticalAlignment="Center" />
+                        <mac:MacIcon Grid.Column="3" Data="{StaticResource MacIconChevronRight}" Width="11" Height="11" Foreground="{ThemeResource MacTertiaryLabelBrush}" VerticalAlignment="Center" />
+                    </Grid>
+                </Button>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

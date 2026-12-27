@@ -34,12 +34,15 @@ $scale = if ($screen.CurrentHorizontalResolution -ge 1840 -and $screen.CurrentVe
          elseif ($screen.CurrentVerticalResolution -ge 1060) { '1.4' } else { '1' }
 
 $states = @(
-    @{ Name = 'light'; Theme = 'light'; Draft = '' },
-    @{ Name = 'dark'; Theme = 'dark'; Draft = '' },
-    @{ Name = 'light-typing'; Theme = 'light'; Draft = "正在输入的内容会让输入框长高，`r发送按钮出现在右下角。" },
-    @{ Name = 'dark-typing'; Theme = 'dark'; Draft = "正在输入的内容会让输入框长高，`r发送按钮出现在右下角。" }
+    @{ Name = 'servers-light'; Page = 'servers'; Theme = 'light'; Draft = '' },
+    @{ Name = 'servers-dark'; Page = 'servers'; Theme = 'dark'; Draft = '' },
+    @{ Name = 'light'; Page = 'chat'; Theme = 'light'; Draft = '' },
+    @{ Name = 'dark'; Page = 'chat'; Theme = 'dark'; Draft = '' },
+    @{ Name = 'light-typing'; Page = 'chat'; Theme = 'light'; Draft = "正在输入的内容会让输入框长高，`r发送按钮出现在右下角。" },
+    @{ Name = 'dark-typing'; Page = 'chat'; Theme = 'dark'; Draft = "正在输入的内容会让输入框长高，`r发送按钮出现在右下角。" }
 )
 foreach ($state in $states) {
+    $env:MUMBO_GALLERY_PAGE = $state.Page
     $env:MUMBO_GALLERY_THEME = $state.Theme
     $env:MUMBO_GALLERY_DRAFT = $state.Draft
     $env:MUMBO_GALLERY_SCALE = $scale

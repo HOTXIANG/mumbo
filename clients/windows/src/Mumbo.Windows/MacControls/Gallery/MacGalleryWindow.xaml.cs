@@ -1,10 +1,13 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Color = global::Windows.UI.Color;
+using Rect = global::Windows.Foundation.Rect;
+using RectInt32 = global::Windows.Graphics.RectInt32;
 
 namespace Mumbo.Windows.MacControls.Gallery;
 
@@ -23,6 +26,7 @@ public sealed partial class MacGalleryWindow : Window
 
     private readonly double _scale;
     private MacMessageBubble? _lastSent;
+    private RectInt32[] _clickableAreas = [];
 
     public MacGalleryWindow()
     {
@@ -50,6 +54,9 @@ public sealed partial class MacGalleryWindow : Window
 
         FillSidebar();
         FillTimeline();
+        ServersPage.ServerOpened += (_, _) => ShowPage(chat: true);
+        ShowPage(string.Equals(Environment.GetEnvironmentVariable("MUMBO_GALLERY_PAGE"), "chat", StringComparison.OrdinalIgnoreCase));
+        Scene.LayoutUpdated += (_, _) => KeepToolsClickable();
 
         Composer.PlusMenu = CreatePlusMenu();
         Composer.Submitted += (_, text) => Send(text);
@@ -74,6 +81,45 @@ public sealed partial class MacGalleryWindow : Window
 
     private void ThemeButton_Click(object sender, RoutedEventArgs e) =>
         Host.RequestedTheme = Host.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
+
+    private void PageButton_Click(object sender, RoutedEventArgs e) => ShowPage(chat: ChatPage.Visibility == Visibility.Collapsed);
+
+    private void SidebarButton_Click(object sender, RoutedEventArgs e)
+    {
+        bool open = ChatSidebar.Visibility == Visibility.Collapsed;
+        ChatSidebar.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        ServersPage.IsSidebarOpen = open;
+        SidebarTool.Margin = new Thickness(open ? 216 : 8, 6, 0, 0);
+        ChatHeader.Margin = new Thickness(open ? 7 : 52, 0, 0, 0);
+    }
+
+    private void ShowPage(bool chat)
+    {
+        ChatPage.Visibility = chat ? Visibility.Visible : Visibility.Collapsed;
+        ServersPage.Visibility = chat ? Visibility.Collapsed : Visibility.Visible;
+        ServerTools.Visibility = ServersPage.Visibility;
+    }
+
+    /// <summary>The title strip drags the window, so the buttons drawn over it must be cut out of the drag area.</summary>
+    private void KeepToolsClickable()
+    {
+        if (Scene.XamlRoot is not { } root)
+        {
+            return;
+        }
+
+        RectInt32[] areas = [.. new FrameworkElement[] { SidebarTool, Tools }.Select(element =>
+        {
+            Rect bounds = element.TransformToVisual(null).TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+            double scale = root.RasterizationScale;
+            return new RectInt32((int)(bounds.X * scale), (int)(bounds.Y * scale), (int)(bounds.Width * scale), (int)(bounds.Height * scale));
+        })];
+        if (!areas.SequenceEqual(_clickableAreas))
+        {
+            _clickableAreas = areas;
+            InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, areas);
+        }
+    }
 
     private void FillSidebar()
     {
