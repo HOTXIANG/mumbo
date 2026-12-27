@@ -1892,6 +1892,75 @@ public struct MumboWorkspaceView: View {
                     },
                     onCleanupGalleryPreviews: {
                         store.cleanupAttachmentPreviews()
+                    },
+                    canManageMessages: channel.myPermissions?.manageMessages ?? false,
+                    onEditMessage: { message, newBody, mentionIdentities, mentionAll in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.editDirectMessage(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID,
+                                body: newBody,
+                                format: message.format,
+                                mentionIdentities: mentionIdentities
+                            )
+                        }
+                        return await store.editChannelMessage(
+                            messageID: messageID,
+                            channelID: message.channelID,
+                            body: newBody,
+                            format: message.format,
+                            mentionIdentities: mentionIdentities,
+                            mentionAll: mentionAll
+                        )
+                    },
+                    onDeleteMessage: { message in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.deleteDirectMessage(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID
+                            )
+                        }
+                        return await store.deleteChannelMessage(
+                            messageID: messageID,
+                            channelID: message.channelID
+                        )
+                    },
+                    onToggleReaction: { message, emoji in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.toggleDirectReaction(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID,
+                                emoji: emoji
+                            )
+                        }
+                        return await store.toggleChannelReaction(
+                            messageID: messageID,
+                            channelID: message.channelID,
+                            emoji: emoji
+                        )
+                    },
+                    onSendMessageWithReply: { text, attachmentIDs, mentionIdentities, mentionAll, replyToID in
+                        await store.sendChatMessage(
+                            text,
+                            channelID: channel.id,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities,
+                            mentionAll: mentionAll,
+                            replyToID: replyToID
+                        )
+                    },
+                    onSendDirectMessageWithReply: { target, text, attachmentIDs, mentionIdentities, replyToID in
+                        await store.sendDirectMessage(
+                            to: target.identity,
+                            displayName: target.displayName,
+                            body: text,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities,
+                            replyToID: replyToID
+                        )
                     }
                 )
                 .task(id: channel.id) {

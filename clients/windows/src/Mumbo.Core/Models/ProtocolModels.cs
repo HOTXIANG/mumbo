@@ -65,7 +65,8 @@ public sealed record EffectivePermissions(
     [property: JsonPropertyName("screen_share_audio")] bool ScreenShareAudio = false,
     [property: JsonPropertyName("camera")] bool Camera = false,
     [property: JsonPropertyName("write_acl")] bool WriteAcl = false,
-    [property: JsonPropertyName("move")] bool Move = false);
+    [property: JsonPropertyName("move")] bool Move = false,
+    [property: JsonPropertyName("create_invite")] bool CreateInvite = false);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(

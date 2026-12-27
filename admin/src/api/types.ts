@@ -565,7 +565,8 @@ export type ACLPermission =
   | "screen_share"
   | "screen_share_audio"
   | "camera"
-  | "write_acl";
+  | "write_acl"
+  | "create_invite";
 
 export interface ACLSyncError {
   channel_id?: string;
@@ -719,6 +720,8 @@ export interface AdminInvite {
   max_uses: number;
   uses: number;
   created_by?: string;
+  /** Set only on invites that members create for a channel. */
+  channel_id?: string;
   created_at: string;
   expires_at: string | null;
   revoked_at?: string | null;
@@ -777,6 +780,7 @@ export interface EffectivePermissions {
   screen_share_audio: boolean;
   camera: boolean;
   write_acl: boolean;
+  create_invite?: boolean;
 }
 
 export interface ChannelACLResponse {

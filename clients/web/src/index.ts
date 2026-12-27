@@ -158,6 +158,8 @@ export interface EffectivePermissions {
   write_acl: boolean;
   /** Optional for older servers; defaults to `false` when omitted. */
   move?: boolean;
+  /** Optional for older servers; may create invite links for the channel. */
+  create_invite?: boolean;
 }
 
 /** Normalizes server permissions so missing `move` strictly defaults to `false`. */

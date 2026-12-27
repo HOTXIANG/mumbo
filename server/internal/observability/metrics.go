@@ -71,6 +71,9 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/admin/overview":                                                    {},
 	"/api/v1/admin/rooms":                                                       {},
 
+	"/api/v1/channels/{id}/invites": {},
+	"/api/v1/invites/{id}":          {},
+
 	"/api/v1/admin/rooms/{roomName}/participants":                          {},
 	"/api/v1/admin/rooms/{roomName}/participants/{identity}/stats":         {},
 	"/api/v1/admin/rooms/{roomName}/participants/{identity}/kick":          {},

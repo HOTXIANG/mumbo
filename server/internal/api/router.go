@@ -91,6 +91,7 @@ type Server struct {
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
 	mentionAllLimiter       *clientRateLimiter
+	inviteLimiter           *clientRateLimiter
 	typingLimiter           *clientRateLimiter
 	typing                  *typingRegistry
 	attachmentUploadLimiter *clientRateLimiter
@@ -393,6 +394,9 @@ func NewHandlerWithOptions(
 		s.users = users.NewMemoryStore()
 	}
 	s.initAuthService()
+	if s.channels != nil {
+		s.channels.AddChangeListener(s.revokeInvitesOfDeletedChannel)
+	}
 	if s.agents == nil && s.rooms != nil {
 		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
 			s.agents = ad
@@ -424,6 +428,9 @@ func NewHandlerWithOptions(
 	}
 	if s.typingLimiter == nil {
 		s.typingLimiter = newClientRateLimiter(defaultTypingRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.inviteLimiter == nil {
+		s.inviteLimiter = newClientRateLimiter(inviteCreateLimit, inviteCreateWindow, nil)
 	}
 	if s.typing == nil {
 		s.typing = newTypingRegistry()
@@ -478,6 +485,9 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
 	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.handleUpdateChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
+	mux.HandleFunc("GET /api/v1/channels/{id}/invites", s.handleListChannelInvites)
+	mux.HandleFunc("POST /api/v1/channels/{id}/invites", s.handleCreateChannelInvite)
+	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.handleRevokeOwnInvite)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/participants/{identity}/move", s.rateLimitMiddleware("channel_move", s.channelMoveLimiter, s.handleMoveChannelParticipant))
