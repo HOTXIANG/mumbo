@@ -264,25 +264,30 @@ func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
 
 	reassigned := 0
 	effectiveTarget := ""
+	var validatedTarget *nodes.MediaNode
+	if reassignTo != "" {
+		if reassignTo == id {
+			writeError(w, http.StatusBadRequest, "invalid_request", "reassign_to must differ from the deleted node")
+			return
+		}
+		target, err := s.nodes.Get(reassignTo)
+		if err != nil {
+			writeNodeRegistryError(w, err)
+			return
+		}
+		if !target.Enabled {
+			writeError(w, http.StatusConflict, "node_disabled", "reassign_to media node is disabled")
+			return
+		}
+		validatedTarget = &target
+	}
 	if s.channels != nil {
 		voiceIDs, streamIDs := s.channels.ListByNodeID(id)
 		voiceCount, streamCount := len(voiceIDs), len(streamIDs)
 		if voiceCount > 0 || streamCount > 0 {
 			switch {
-			case reassignTo != "":
-				if reassignTo == id {
-					writeError(w, http.StatusBadRequest, "invalid_request", "reassign_to must differ from the deleted node")
-					return
-				}
-				target, err := s.nodes.Get(reassignTo)
-				if err != nil {
-					writeNodeRegistryError(w, err)
-					return
-				}
-				if !target.Enabled {
-					writeError(w, http.StatusConflict, "node_disabled", "reassign_to media node is disabled")
-					return
-				}
+			case validatedTarget != nil:
+				target := *validatedTarget
 				if voiceCount > 0 && !target.HasCapability(nodes.CapabilityVoice) {
 					writeError(w, http.StatusBadRequest, "node_capability_mismatch", "reassign_to node lacks required \"voice\" capability")
 					return

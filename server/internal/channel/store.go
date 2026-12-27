@@ -373,21 +373,36 @@ func (s *Store) Get(id string) (Channel, error) {
 }
 
 // GetByRoomName returns a copy of the channel mapped to the given LiveKit room name.
-// It matches both the primary voice room (`mumbo-<id>`) and the split live-stream
-// room (`mumbo-live-<id>`).
+// It performs a two-pass lookup: exact primary voice room (`ch.Room`) matches
+// take precedence over split live-stream room (`mumbo-live-<id>`) matches so
+// legacy channels whose IDs begin with "live-" are never misattributed.
 func (s *Store) GetByRoomName(roomName string) (Channel, bool) {
+	ch, _, ok := s.ResolveRoom(roomName)
+	return ch, ok
+}
+
+// ResolveRoom resolves roomName to its owning Channel and reports whether it
+// matched the split live-stream room (`isLive=true`) rather than the channel's
+// primary voice room (`isLive=false`). Exact primary room matches always win
+// over live-room prefix matches.
+func (s *Store) ResolveRoom(roomName string) (Channel, bool, bool) {
 	roomName = strings.TrimSpace(roomName)
 	if roomName == "" {
-		return Channel{}, false
+		return Channel{}, false, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, ch := range s.channels {
-		if ch.Room == roomName || LiveRoomName(ch.ID) == roomName {
-			return cloneChannel(ch), true
+		if ch.Room == roomName {
+			return cloneChannel(ch), false, true
 		}
 	}
-	return Channel{}, false
+	for _, ch := range s.channels {
+		if LiveRoomName(ch.ID) == roomName {
+			return cloneChannel(ch), true, true
+		}
+	}
+	return Channel{}, false, false
 }
 
 // CountByNodeID returns the number of channels explicitly bound to nodeID for
@@ -1149,6 +1164,11 @@ func sortChannels(channels []Channel) {
 
 func newChannelID(name string, existing map[string]Channel) (string, error) {
 	slug := slugify(name)
+	// Prevent new voice room names (`mumbo-<id>`) from colliding with the split
+	// live-stream room prefix (`mumbo-live-<id>`).
+	if slug == "live" || strings.HasPrefix(slug, "live-") {
+		slug = "ch-" + slug
+	}
 	for range 16 {
 		buf := make([]byte, 4)
 		if _, err := rand.Read(buf); err != nil {
@@ -1159,7 +1179,19 @@ func newChannelID(name string, existing map[string]Channel) (string, error) {
 		if slug != "" {
 			id = slug + "-" + suffix
 		}
-		if _, taken := existing[id]; !taken {
+		if _, taken := existing[id]; taken {
+			continue
+		}
+		primaryRoom := DefaultRoomPrefix + id
+		liveRoom := LiveRoomName(id)
+		collides := false
+		for _, ch := range existing {
+			if ch.Room == primaryRoom || ch.Room == liveRoom || LiveRoomName(ch.ID) == primaryRoom {
+				collides = true
+				break
+			}
+		}
+		if !collides {
 			return id, nil
 		}
 	}

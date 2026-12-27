@@ -464,3 +464,199 @@ func TestDistributedMediaNodesRoutingWebhooksAndGuards(t *testing.T) {
 		t.Fatalf("expected ShardA.VoiceNodeID cleared by force delete, got %q", reloadedUnsplit.VoiceNodeID)
 	}
 }
+
+type staticChannelPersistence struct {
+	items []channel.Channel
+}
+
+func (p *staticChannelPersistence) Load() ([]channel.Channel, error) { return p.items, nil }
+func (p *staticChannelPersistence) Save(items []channel.Channel) error {
+	p.items = append([]channel.Channel(nil), items...)
+	return nil
+}
+
+func TestLivePrefixCollisionSafetyAndPolishGuards(t *testing.T) {
+	const (
+		adminToken    = "admin-bootstrap-token-769-r2"
+		defaultKey    = "key-default"
+		defaultSecret = "secret-default-0123456789"
+		nodeBKey      = "key-node-b"
+		nodeBSecret   = "secret-node-b-0123456789"
+	)
+
+	// Pre-seed a legacy channel whose ID starts with "live-" so its voice room
+	// name is literally "mumbo-live-legacy-12345678".
+	legacyPersist := &staticChannelPersistence{
+		items: []channel.Channel{
+			{
+				ID:           "live-legacy-12345678",
+				ParentID:     ptrStr(channel.RootChannelID),
+				Name:         "Legacy Live",
+				MaxUsers:     1,
+				Room:         "mumbo-live-legacy-12345678",
+				AudioProfile: channel.AudioProfileVoice,
+				E2EEMode:     channel.E2EEModeNone,
+				CreatedAt:    time.Now().UTC(),
+			},
+		},
+	}
+	chStore, err := channel.NewPersistentStore(legacyPersist)
+	if err != nil {
+		t.Fatalf("NewPersistentStore: %v", err)
+	}
+
+	// Newly created "Live Chat" must not get a colliding live-* ID.
+	liveChat, err := chStore.Create(channel.CreateRequest{
+		Name:         "Live Chat",
+		MaxUsers:     1,
+		StreamNodeID: "node-b",
+	})
+	if err != nil {
+		t.Fatalf("create Live Chat: %v", err)
+	}
+	if strings.HasPrefix(liveChat.ID, "live-") || liveChat.ID == "live" {
+		t.Fatalf("expected non-colliding ID for 'Live Chat', got %q", liveChat.ID)
+	}
+
+	// Two-pass ResolveRoom: exact primary room always wins over live-room prefix.
+	resolved, isLive, ok := chStore.ResolveRoom("mumbo-live-legacy-12345678")
+	if !ok || isLive || resolved.ID != "live-legacy-12345678" {
+		t.Fatalf("expected legacy primary voice room, got id=%q isLive=%v ok=%v", resolved.ID, isLive, ok)
+	}
+	resolvedLive, isLive, ok := chStore.ResolveRoom(liveChat.LiveRoomName())
+	if !ok || !isLive || resolvedLive.ID != liveChat.ID {
+		t.Fatalf("expected split live room for Live Chat, got id=%q isLive=%v ok=%v", resolvedLive.ID, isLive, ok)
+	}
+
+	reg, err := nodes.NewRegistry(nil, nodes.RegistryOptions{
+		TokenTTL: time.Hour,
+		ClientFactory: func(n nodes.MediaNode) (nodes.ClientBundle, error) {
+			m, err := livekit.NewMinter(n.APIKey, n.APISecret, time.Hour)
+			if err != nil {
+				return nodes.ClientBundle{}, err
+			}
+			f := &fakeNodeMedia{}
+			return nodes.ClientBundle{
+				Minter:           m,
+				Verifier:         m,
+				IdentityVerifier: m,
+				PreviousVerifier: m,
+				Rooms:            f,
+				Ingress:          f,
+				IngressCreator:   f,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if err := reg.EnsureDefaultNode(nodes.DefaultNodeConfig{
+		WSURL:     "ws://default.local:7880",
+		APIKey:    defaultKey,
+		APISecret: defaultSecret,
+	}); err != nil {
+		t.Fatalf("EnsureDefaultNode: %v", err)
+	}
+	if _, err := reg.Create(nodes.CreateRequest{
+		ID:           "node-b",
+		Name:         "Stream Node B",
+		WSURL:        "wss://node-b.example.invalid",
+		APIKey:       nodeBKey,
+		APISecret:    nodeBSecret,
+		Capabilities: []string{"stream"},
+	}); err != nil {
+		t.Fatalf("create node-b: %v", err)
+	}
+	if _, err := reg.Create(nodes.CreateRequest{
+		ID:           "node-unused",
+		Name:         "Unused Node",
+		WSURL:        "wss://unused.example.invalid",
+		APIKey:       "key-unused",
+		APISecret:    "secret-unused-0123456789",
+		Capabilities: []string{"stream"},
+	}); err != nil {
+		t.Fatalf("create node-unused: %v", err)
+	}
+
+	tracker := presence.NewTracker()
+	defRT, _ := reg.DefaultNode()
+	adminSvc, err := adminauth.NewService(adminauth.Options{
+		BootstrapToken: adminToken,
+		CookiePath:     adminauth.SharedCookiePath,
+	})
+	if err != nil {
+		t.Fatalf("adminauth.NewService: %v", err)
+	}
+	cfg := config.Config{
+		ServerName:          "MumboTest",
+		ServerVersion:       "test",
+		ProtocolVersion:     "1",
+		LiveKitURL:          "ws://default.local:7880",
+		LiveKitAPIKey:       defaultKey,
+		LiveKitAPISecret:    defaultSecret,
+		TokenTTL:            time.Hour,
+		AdminEnabled:        true,
+		AdminBootstrapToken: adminToken,
+	}
+	handler := NewHandlerWithOptions(cfg, chStore, defRT.Minter, defRT.Verifier, nil,
+		WithAdminService(adminSvc),
+		WithNodeRegistry(reg),
+		WithPresenceTracker(tracker),
+		WithTokenRateLimiter(2, nil), // allows voice token + 1 live token, then 429
+	)
+
+	// 1. room_started on split live room must NOT create a phantom room in tracker.
+	liveStartBody := []byte(`{"event":"room_started","room":{"name":"` + liveChat.LiveRoomName() + `"}}`)
+	hdrB := signNodeWebhook(t, nodeBKey, nodeBSecret, liveStartBody)
+	if rec := doJSONReq(t, handler, http.MethodPost, "/api/v1/webhooks/livekit", strings.TrimPrefix(hdrB, "Bearer "), json.RawMessage(liveStartBody)); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on live room_started, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := tracker.ActiveRoomCount(); got != 0 {
+		t.Fatalf("expected 0 phantom rooms after live room_started, got %d", got)
+	}
+
+	// 2. participant_joined on BOTH "Live Chat" and legacy "live-legacy-12345678"
+	//    must be tracked in voice presence and enforce max_users=1.
+	for _, ch := range []channel.Channel{liveChat, {ID: "live-legacy-12345678", Room: "mumbo-live-legacy-12345678"}} {
+		joinBody := []byte(`{"event":"participant_joined","room":{"name":"` + ch.RoomName() + `"},"participant":{"identity":"first-user","name":"First"}}`)
+		hdrDef := signNodeWebhook(t, defaultKey, defaultSecret, joinBody)
+		if rec := doJSONReq(t, handler, http.MethodPost, "/api/v1/webhooks/livekit", strings.TrimPrefix(hdrDef, "Bearer "), json.RawMessage(joinBody)); rec.Code != http.StatusOK {
+			t.Fatalf("webhook join failed for %s: %d %s", ch.ID, rec.Code, rec.Body.String())
+		}
+		if got := tracker.RoomParticipantCount(ch.RoomName()); got != 1 {
+			t.Fatalf("expected 1 voice participant for %s (%s), got %d", ch.ID, ch.RoomName(), got)
+		}
+		fullRec := doJSONReq(t, handler, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token", "", map[string]any{"identity": "second-user"})
+		if fullRec.Code != http.StatusConflict || !strings.Contains(fullRec.Body.String(), "channel_full") {
+			t.Fatalf("expected 409 channel_full for %s, got %d %s", ch.ID, fullRec.Code, fullRec.Body.String())
+		}
+	}
+
+	// 3. DELETE with nonexistent reassign_to rejected even when 0 channels are bound.
+	if rec := doJSONReq(t, handler, http.MethodDelete, "/api/v1/admin/nodes/node-unused?reassign_to=does-not-exist", adminToken, nil); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "node_not_found") {
+		t.Fatalf("expected 404 node_not_found for bad reassign_to on unused node, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. /live/token enforces s.tokenLimiter (429 when limit exceeded).
+	rlHandler := NewHandlerWithOptions(cfg, chStore, defRT.Minter, defRT.Verifier, nil,
+		WithAdminService(adminSvc),
+		WithNodeRegistry(reg),
+		WithPresenceTracker(tracker),
+		WithTokenRateLimiter(2, nil),
+	)
+	voiceTok, err := defRT.Minter.MintJoinToken(livekit.TokenRequest{
+		Identity: "first-user",
+		RoomName: liveChat.RoomName(),
+	})
+	if err != nil {
+		t.Fatalf("MintJoinToken: %v", err)
+	}
+	r1 := doJSONReq(t, rlHandler, http.MethodPost, "/api/v1/channels/"+liveChat.ID+"/live/token", voiceTok.Token, map[string]any{"role": "viewer"})
+	r2 := doJSONReq(t, rlHandler, http.MethodPost, "/api/v1/channels/"+liveChat.ID+"/live/token", voiceTok.Token, map[string]any{"role": "viewer"})
+	r3 := doJSONReq(t, rlHandler, http.MethodPost, "/api/v1/channels/"+liveChat.ID+"/live/token", voiceTok.Token, map[string]any{"role": "viewer"})
+	if r1.Code != http.StatusOK || r2.Code != http.StatusOK || r3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected /live/token rate limit sequence 200,200,429; got %d,%d,%d", r1.Code, r2.Code, r3.Code)
+	}
+}
+
+func ptrStr(s string) *string { return &s }

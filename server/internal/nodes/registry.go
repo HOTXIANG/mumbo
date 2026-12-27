@@ -3,6 +3,7 @@ package nodes
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -594,8 +595,10 @@ func (r *Registry) Update(id string, req UpdateRequest) (UpdateOutcome, error) {
 		if err != nil {
 			return UpdateOutcome{}, err
 		}
-		next.Capabilities = caps
-		changed = append(changed, "capabilities")
+		if !slices.Equal(caps, prev.Capabilities) {
+			next.Capabilities = caps
+			changed = append(changed, "capabilities")
+		}
 	}
 	if req.Enabled != nil {
 		if prev.IsDefault && !*req.Enabled {

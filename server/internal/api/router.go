@@ -493,7 +493,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/participants/{identity}/move", s.rateLimitMiddleware("channel_move", s.channelMoveLimiter, s.handleMoveChannelParticipant))
-	mux.HandleFunc("POST /api/v1/channels/{id}/live/token", s.handleCreateChannelLiveToken)
+	mux.HandleFunc("POST /api/v1/channels/{id}/live/token", s.rateLimitMiddleware("live_token_mint", s.tokenLimiter, s.handleCreateChannelLiveToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/live/whip", s.handleCreateChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/live", s.handleGetChannelLive)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)
@@ -950,6 +950,10 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if strings.TrimSpace(req.VoiceNodeID) != "" || strings.TrimSpace(req.StreamNodeID) != "" {
+		writeError(w, http.StatusForbidden, "forbidden", "only admins may configure media node bindings")
+		return
+	}
 
 	parentID := strings.TrimSpace(req.ParentID)
 	if parentID == "" {
@@ -1088,16 +1092,8 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.VoiceNodeID != nil || req.StreamNodeID != nil {
-		var vid, sid string
-		if req.VoiceNodeID != nil {
-			vid = *req.VoiceNodeID
-		}
-		if req.StreamNodeID != nil {
-			sid = *req.StreamNodeID
-		}
-		if !s.validateChannelNodeBindings(w, vid, sid) {
-			return
-		}
+		writeError(w, http.StatusForbidden, "forbidden", "only admins may update media node bindings")
+		return
 	}
 
 	updated, err := s.channels.Update(id, req)
@@ -1815,12 +1811,35 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, isLiveRoom, isChannelRoom := channel.ParseChannelRoomName(event.Room.Name)
+	var isChannelRoom, isLiveRoom bool
+	if s.channels != nil {
+		if _, resolvedLive, ok := s.channels.ResolveRoom(event.Room.Name); ok {
+			isChannelRoom = true
+			isLiveRoom = resolvedLive
+		}
+	}
+	if !isChannelRoom {
+		_, isLiveRoom, isChannelRoom = channel.ParseChannelRoomName(event.Room.Name)
+	}
 	evName := strings.TrimSpace(event.Event)
-	// Avoid double-counting split live-room viewers toward voice presence or voice max_users.
-	// Screen-share/WHIP/ingress/egress/room_finished/participant_left still flow through so
-	// live stream state and SSE remain accurate.
-	skipVoicePresence := isChannelRoom && isLiveRoom && evName == "participant_joined"
+	// Avoid double-counting split live-room viewers or creating phantom live rooms
+	// in voice presence / max_users. Screen-share track events, WHIP/ingress/egress,
+	// room_finished, and participant_left still flow through so live stream state
+	// and SSE remain accurate.
+	skipVoicePresence := false
+	if isChannelRoom && isLiveRoom {
+		switch evName {
+		case "participant_joined", "room_started":
+			skipVoicePresence = true
+		case "track_published":
+			src := strings.ToUpper(strings.TrimSpace(event.Track.Source))
+			typ := strings.ToUpper(strings.TrimSpace(event.Track.Type))
+			isScreenShare := strings.Contains(src, "SCREEN_SHARE") || (typ == "VIDEO" && src == "")
+			if !isScreenShare {
+				skipVoicePresence = true
+			}
+		}
+	}
 	if !skipVoicePresence {
 		if s.presence != nil {
 			s.presence.HandleWebhookEvent(event, s.resolveChannelID)

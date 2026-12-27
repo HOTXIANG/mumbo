@@ -64,6 +64,10 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if req.VoiceNodeID != nil || req.StreamNodeID != nil {
+		if principal, ok := adminauth.PrincipalFromContext(r.Context()); !ok || !principal.Role.Allows(adminauth.RoleAdmin) {
+			writeError(w, http.StatusForbidden, "forbidden", "admin role is required to update media node bindings")
+			return
+		}
 		var vid, sid string
 		if req.VoiceNodeID != nil {
 			vid = *req.VoiceNodeID

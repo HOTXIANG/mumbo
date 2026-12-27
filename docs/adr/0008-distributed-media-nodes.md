@@ -25,7 +25,7 @@ Resolution rules:
 1. Effective voice node = `ch.VoiceNodeID` when non-empty, otherwise the `is_default` node (`"default"`).
 2. Effective stream node = `ch.StreamNodeID` when non-empty, otherwise the effective voice node (so sharding a channel to node A keeps its voice and stream unsplit on node A) when node A advertises `"stream"`, otherwise the default node.
 3. `stream_split = (voiceNode.ID != streamNode.ID)`.
-4. When `stream_split` is `true`, live streams run in `mumbo-live-<id>` on `streamNode`, and clients request scoped live-room tokens via `POST /api/v1/channels/{id}/live/token` (`409 stream_not_split` when unsplit).
+4. When `stream_split` is `true`, live streams run in `mumbo-live-<id>` on `streamNode`, and clients request scoped live-room tokens via `POST /api/v1/channels/{id}/live/token` (`409 stream_not_split` when unsplit). To prevent collisions with channels whose names begin with `"live"` (e.g., `"Live Chat"`), `newChannelID` prefixes `ch-` onto `live`/`live-*` slugs, and `Store.ResolveRoom` performs a two-pass lookup where exact primary voice room matches (`ch.Room`) always win over `mumbo-live-<id>` prefix matches for legacy databases.
 
 ### 2. Single-Node Backward Compatibility
 
