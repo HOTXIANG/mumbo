@@ -78,11 +78,11 @@ public sealed record Channel(
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
     [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
     [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null,
-    [property: JsonPropertyName("has_password")] bool? HasPassword = null)
+    [property: JsonPropertyName("has_password")] bool HasPassword = false)
 {
     /// <summary>Whether this channel requires a password to join.</summary>
     [JsonIgnore]
-    public bool IsPasswordProtected => HasPassword == true;
+    public bool IsPasswordProtected => HasPassword;
 
     /// <summary>
     /// Evaluated lock classification matching Apple <c>MumboChannel.lockState</c>.

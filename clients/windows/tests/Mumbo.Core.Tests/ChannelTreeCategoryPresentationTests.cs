@@ -10,7 +10,7 @@ public sealed class ChannelTreeCategoryPresentationTests
         string id = "ch-1",
         string? parentId = "root",
         string name = "General",
-        bool? hasPassword = null,
+        bool hasPassword = false,
         EffectivePermissions? permissions = null) =>
         new(
             Id: id,
@@ -63,6 +63,20 @@ public sealed class ChannelTreeCategoryPresentationTests
         Assert.False(withoutPassword!.IsPasswordProtected);
         Assert.Equal(ChannelLockState.Open, withoutPassword.LockState);
         Assert.True(withoutPassword.IsEnterable);
+    }
+
+    [Fact]
+    public void Channel_Serialization_EmitsBooleanHasPasswordMatchingRustFfi()
+    {
+        string defaultJson = JsonSerializer.Serialize(MakeChannel());
+        Assert.Contains("\"has_password\":false", defaultJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"has_password\":null", defaultJson, StringComparison.Ordinal);
+
+        string trueJson = JsonSerializer.Serialize(MakeChannel(hasPassword: true));
+        Assert.Contains("\"has_password\":true", trueJson, StringComparison.Ordinal);
+
+        string falseJson = JsonSerializer.Serialize(MakeChannel(hasPassword: false));
+        Assert.Contains("\"has_password\":false", falseJson, StringComparison.Ordinal);
     }
 
     [Fact]

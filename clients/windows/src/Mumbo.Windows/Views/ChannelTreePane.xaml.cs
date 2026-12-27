@@ -796,7 +796,7 @@ public sealed partial class ChannelTreePane : UserControl
             .Append(ch.AllowVideo ? '1' : '0')
             .Append(ch.MyPermissions?.Move == true ? '1' : '0')
             .Append(ch.MyPermissions?.Enter == false ? '0' : '1')
-            .Append(ch.HasPassword == true ? '1' : '0')
+            .Append(ch.HasPassword ? '1' : '0')
             .Append((int)node.PresentationKind)
             .Append(collapsed ? '1' : '0').Append(';');
 
@@ -1572,7 +1572,7 @@ public sealed partial class ChannelTreePane : UserControl
         int unreadCount = GetUnreadCount(channel.Id);
         int mentionCount = GetMentionUnreadCount(channel.Id);
         bool canDelete = _canDeleteChannel?.Invoke(channel.Id) ?? (channel.ParentId is not null);
-        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(channel.MyPermissions?.Enter == false ? 0 : 1)}{(channel.HasPassword == true ? 1 : 0)}{(int)node.PresentationKind}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(channel.MyPermissions?.Enter == false ? 0 : 1)}{(channel.HasPassword ? 1 : 0)}{(int)node.PresentationKind}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
 
         ChannelNode capturedNode = node;
         int capturedDepth = depth;
