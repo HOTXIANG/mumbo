@@ -13,6 +13,7 @@ import {
   CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
   DIRECT_MESSAGE_UI_STYLE,
   MENTION_UI_STYLE,
+  MESSAGE_EDIT_UI_STYLE,
   PASSIVE_SCROLL_LISTENER_OPTIONS,
   READ_RECEIPT_UI_STYLE,
   areChatGroupRowPropsEqual,
@@ -36,11 +37,16 @@ import {
   getDirectMessageLabels,
   getInitials,
   getMentionLabels,
+  getMessageEditLabels,
   getReadReceiptLabels,
   groupChatMessages,
   hasInFlightPendingAttachments,
+  isMessageEditableByUser,
   isMessageMentioningUser,
+  isUnchangedMessageEdit,
   readersForMessage,
+  resolveComposerQuickEditKeyAction,
+  resolveLatestEditableMessage,
   resolveReaderDisplayName,
   messageTokenCache,
   resolveTypingDisplayName,
@@ -51,6 +57,8 @@ import type {
   ChatGroupRowComparable,
   ChatMessageEntry,
   MentionCandidate,
+  MessageEditLabels,
+  MessageEditResult,
   ToastTone,
   TypingParticipantEntry,
   WebAppViewState,
@@ -93,6 +101,7 @@ import {
   IconBroadcast,
   IconChevronLeft,
   IconClose,
+  IconEdit,
   IconImagePlus,
   IconLock,
   IconMessage,
@@ -124,6 +133,18 @@ interface ChatPaneProps {
     retryId?: string,
     mentionIdentities?: string[],
   ) => void;
+  onEditMessage?: (
+    channelId: string,
+    messageId: string,
+    body: string,
+    mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+  ) => Promise<MessageEditResult>;
+  onEditDirectMessage?: (
+    peerIdentity: string,
+    messageId: string,
+    body: string,
+    mentionIdentities?: string[],
+  ) => Promise<MessageEditResult>;
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onCloseDirectMessage?: () => void;
   onOpenParticipantAudio?: (participant: PresenceParticipant) => void;
@@ -212,9 +233,17 @@ function BubbleTail({ isSelf }: { isSelf: boolean }) {
   );
 }
 
+interface EditingMessageState {
+  id: string;
+  originalBody: string;
+  isDirect: boolean;
+  targetId: string;
+}
+
 interface ChatGroupRowProps extends ChatGroupRowComparable {
   activeDirectPeer: string | null;
   receiptLabels: ReturnType<typeof getReadReceiptLabels>;
+  editLabels: MessageEditLabels;
   canOpenDirectMessage: boolean;
   onProfilePopoverOpen: (state: ProfilePopoverState) => void;
   onSenderContextMenuOpen: (state: SenderContextMenuState) => void;
@@ -326,6 +355,7 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
       participants,
       historySenderNames,
       receiptLabels,
+      editLabels,
       canOpenDirectMessage,
       onProfilePopoverOpen,
       onSenderContextMenuOpen,
@@ -541,6 +571,7 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
               return (
                 <div
                   key={entry.id}
+                  data-message-id={entry.id}
                   class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail ? " has-tail" : ""}`}
                 >
                   <div class="chat-item-row">
@@ -554,6 +585,9 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                           <span class="chat-mention-accent-bar" aria-hidden="true" />
                         )}
                         {this.renderContent(entry)}
+                        {Boolean(entry.editedAt) && !entry.deletedAt && (
+                          <span class="chat-edited-badge">{editLabels.editedBadge}</span>
+                        )}
                         {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
                       </div>
                     )}
@@ -787,6 +821,8 @@ export function ChatPane({
   onWatchStream,
   onSendMessage,
   onSendDirectMessage,
+  onEditMessage,
+  onEditDirectMessage,
   onOpenDirectMessage,
   onCloseDirectMessage,
   onOpenParticipantAudio,
@@ -824,9 +860,15 @@ export function ChatPane({
   const [mentionQueryState, setMentionQueryState] = useState<ActiveMentionQuery | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [editingMessage, setEditingMessage] = useState<EditingMessageState | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeViewKeyRef = useRef<string>("");
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const editingMessageRef = useRef<EditingMessageState | null>(null);
+  editingMessageRef.current = editingMessage;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -878,6 +920,7 @@ export function ChatPane({
   const locale = detectPreferredLocale();
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
   const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
+  const editLabels = useMemo(() => getMessageEditLabels(locale), [locale]);
   const ignoredSet = useMemo(() => new Set(state.ignoredIdentities), [state.ignoredIdentities]);
 
   const isDirectMode = state.activeDirectPeer !== null;
@@ -904,6 +947,7 @@ export function ChatPane({
     : "";
 
   const viewKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : (activeChannelId ?? "");
+  activeViewKeyRef.current = viewKey;
   const canCompose = isDirectMode
     ? Boolean(state.serverConnected && activeDirectPeer)
     : isInVoiceChannel;
@@ -937,7 +981,24 @@ export function ChatPane({
     ? (state.pendingAttachmentsByChannel[pendingScopeKey] ?? [])
     : [];
   const inFlightUploads = hasInFlightPendingAttachments(pendingAttachments);
-  const canSend = canCompose && canSendComposerDraft(draft, pendingAttachments);
+  const editingTargetEntry = editingMessage
+    ? entries.find((m) => m.id === editingMessage.id)
+    : undefined;
+  const editingTargetHasAttachments = Boolean(
+    editingTargetEntry?.attachmentIds && editingTargetEntry.attachmentIds.length > 0,
+  );
+  const canSend =
+    canCompose &&
+    (editingMessage
+      ? draft.trim().length > 0 ||
+        editingTargetHasAttachments ||
+        isUnchangedMessageEdit(editingMessage.originalBody, draft)
+      : canSendComposerDraft(draft, pendingAttachments));
+  const latestEditableMessage = useMemo(
+    () => resolveLatestEditableMessage(entries, state.identity),
+    [entries, state.identity],
+  );
+  const hasEditCallback = isDirectMode ? Boolean(onEditDirectMessage) : Boolean(onEditMessage);
   const channelGalleryIds = useMemo(() => collectChannelGalleryAttachmentIds(entries), [entries]);
   const historySenderNames = useMemo(() => buildHistorySenderNames(entries), [entries]);
   const rawTypingEntries: TypingParticipantEntry[] = isDirectMode
@@ -991,6 +1052,21 @@ export function ChatPane({
   useEffect(() => {
     return () => {
       onComposerTypingStop?.("switch");
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (highlightedElRef.current) {
+        highlightedElRef.current.classList.remove("edit-target-highlight");
+        highlightedElRef.current = null;
+      }
+      if (editingMessageRef.current) {
+        setEditingMessage(null);
+        setDraft("");
+        setMentionQueryState(null);
+        setMentionDismissedAt(null);
+        setMentionActiveIdx(0);
+      }
     };
   }, [viewKey, onComposerTypingStop]);
 
@@ -1459,10 +1535,193 @@ export function ChatPane({
     });
   };
 
+  const clearEditTargetHighlight = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (highlightedElRef.current) {
+      highlightedElRef.current.classList.remove("edit-target-highlight");
+      highlightedElRef.current = null;
+    }
+  }, []);
+
+  const flashEditTargetMessage = useCallback(
+    (messageId: string) => {
+      clearEditTargetHighlight();
+      const container = scrollRef.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(messageId)
+          : messageId.replace(/["\\]/g, "\\$&");
+      const target = container.querySelector(`[data-message-id="${escaped}"]`) as HTMLElement | null;
+      if (!target) return;
+      const prefersReducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      try {
+        target.scrollIntoView?.({
+          block: "center",
+          behavior: prefersReducedMotion ? "auto" : "smooth",
+        });
+      } catch {
+        // Ignore scrollIntoView errors in minimal environments.
+      }
+      target.classList.add("edit-target-highlight");
+      highlightedElRef.current = target;
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        if (highlightedElRef.current === target) {
+          target.classList.remove("edit-target-highlight");
+          highlightedElRef.current = null;
+        }
+      }, MESSAGE_EDIT_UI_STYLE.highlightDurationMs);
+    },
+    [clearEditTargetHighlight],
+  );
+
+  const focusComposerAtEnd = useCallback((textLength: number) => {
+    const el = composerRef.current;
+    if (el) {
+      el.focus({ preventScroll: true });
+      try {
+        el.setSelectionRange(textLength, textLength);
+      } catch {
+        // Ignore selection errors in test doubles.
+      }
+    }
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const current = composerRef.current;
+        if (!current) return;
+        current.focus({ preventScroll: true });
+        try {
+          current.setSelectionRange(textLength, textLength);
+        } catch {
+          // Ignore selection errors in test doubles.
+        }
+      });
+    }
+  }, []);
+
+  const startEditingMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      const targetId = isDirectMode ? activeDirectPeer : activeChannelId;
+      if (!targetId) return;
+      if (!isMessageEditableByUser(entry, state.identity)) return;
+      const canEdit = isDirectMode ? Boolean(onEditDirectMessage) : Boolean(onEditMessage);
+      if (!canEdit) return;
+      setMsgContextMenu(null);
+      setSenderContextMenu(null);
+      setPlusMenuOpen(false);
+      setMentionQueryState(null);
+      setMentionDismissedAt(null);
+      setMentionActiveIdx(0);
+      setEditingMessage({
+        id: entry.id,
+        originalBody: entry.body,
+        isDirect: isDirectMode,
+        targetId,
+      });
+      setDraft(entry.body);
+      flashEditTargetMessage(entry.id);
+      focusComposerAtEnd(entry.body.length);
+    },
+    [
+      isDirectMode,
+      activeDirectPeer,
+      activeChannelId,
+      state.identity,
+      onEditDirectMessage,
+      onEditMessage,
+      flashEditTargetMessage,
+      focusComposerAtEnd,
+    ],
+  );
+
+  const cancelEditing = useCallback(
+    (keepFocus = true) => {
+      setEditingMessage(null);
+      setDraft("");
+      setMentionQueryState(null);
+      setMentionDismissedAt(null);
+      setMentionActiveIdx(0);
+      clearEditTargetHighlight();
+      if (keepFocus) {
+        const el = composerRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          try {
+            el.setSelectionRange(0, 0);
+          } catch {
+            // Ignore selection errors in test doubles.
+          }
+        }
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            composerRef.current?.focus({ preventScroll: true });
+          });
+        }
+      }
+    },
+    [clearEditTargetHighlight],
+  );
+
   const submitDraft = () => {
     if (!canSend) return;
-    onComposerTypingStop?.("send");
     const text = draft.trim();
+    if (editingMessage) {
+      const snapshot = editingMessage;
+      const submittedDraft = draft;
+      const expectedViewKey = viewKey;
+      if (isUnchangedMessageEdit(snapshot.originalBody, draft)) {
+        cancelEditing(true);
+        return;
+      }
+      const targetHasAttachments = Boolean(
+        entries.find((m) => m.id === snapshot.id)?.attachmentIds?.length,
+      );
+      if (!text && !targetHasAttachments) {
+        return;
+      }
+      const knownIds = mentionCandidatePool.map((c) => c.identity);
+      const extracted = extractMentionsFromBody(text, knownIds, snapshot.isDirect);
+      setEditingMessage(null);
+      setDraft("");
+      setMentionQueryState(null);
+      setMentionDismissedAt(null);
+      setMentionActiveIdx(0);
+      setIntakeError(null);
+      clearEditTargetHighlight();
+      focusComposerAtEnd(0);
+
+      const editPromise =
+        snapshot.isDirect && onEditDirectMessage
+          ? onEditDirectMessage(snapshot.targetId, snapshot.id, text, extracted.mentionIdentities)
+          : !snapshot.isDirect && onEditMessage
+            ? onEditMessage(snapshot.targetId, snapshot.id, text, extracted)
+            : null;
+      if (editPromise) {
+        void editPromise.then((res) => {
+          if (
+            res &&
+            !res.ok &&
+            !res.deleted &&
+            activeViewKeyRef.current === expectedViewKey &&
+            editingMessageRef.current === null
+          ) {
+            setEditingMessage(snapshot);
+            setDraft(submittedDraft);
+            focusComposerAtEnd(submittedDraft.length);
+          }
+        });
+      }
+      return;
+    }
+
+    onComposerTypingStop?.("send");
     const knownIds = mentionCandidatePool.map((c) => c.identity);
     const extracted = extractMentionsFromBody(text, knownIds, isDirectMode);
     if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
@@ -1933,6 +2192,7 @@ export function ChatPane({
               participants={state.participants}
               historySenderNames={historySenderNames}
               receiptLabels={receiptLabels}
+              editLabels={editLabels}
               canOpenDirectMessage={Boolean(onOpenDirectMessage)}
               onProfilePopoverOpen={setProfilePopover}
               onSenderContextMenuOpen={setSenderContextMenu}
@@ -2005,6 +2265,30 @@ export function ChatPane({
       )}
 
       <div class="chat-composer-dock">
+        {editingMessage && (
+          <div
+            class="chat-edit-banner"
+            role="status"
+            aria-live="polite"
+            data-message-id={editingMessage.id}
+          >
+            <span class="chat-edit-banner-bar" aria-hidden="true" />
+            <div class="chat-edit-banner-body">
+              <span class="chat-edit-banner-title">{editLabels.editingTitle}</span>
+              <span class="chat-edit-banner-preview">{editingMessage.originalBody}</span>
+            </div>
+            <button
+              type="button"
+              class="chat-edit-banner-close"
+              aria-label={editLabels.cancelEditAria}
+              title={editLabels.cancelEditAria}
+              onClick={() => cancelEditing(true)}
+            >
+              <IconClose size={13} />
+            </button>
+          </div>
+        )}
+
         {isDirectMode && activeDirectPeer && (
           <div class="dm-privacy-footer">
             <IconLock size={11} />
@@ -2332,35 +2616,59 @@ export function ChatPane({
               }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
-                if (e.isComposing || e.keyCode === 229) return;
-                if (isMentionPopoverOpen) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setMentionActiveIdx(
-                      (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
-                    );
-                    return;
-                  }
-                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.altKey)) {
-                    e.preventDefault();
-                    const picked = mentionCandidates[clampedMentionIdx];
-                    if (picked) applyMentionCandidate(picked);
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setMentionDismissedAt(mentionQueryState?.startIndex ?? null);
-                    setMentionQueryState(null);
-                    return;
-                  }
+                const action = resolveComposerQuickEditKeyAction({
+                  key: e.key,
+                  keyCode: e.keyCode,
+                  isComposing: e.isComposing,
+                  shiftKey: e.shiftKey,
+                  altKey: e.altKey,
+                  metaKey: e.metaKey,
+                  ctrlKey: e.ctrlKey,
+                  isMentionPopoverOpen,
+                  draftLength: draft.length,
+                  pendingAttachmentCount: pendingAttachments.length,
+                  isEditing: Boolean(editingMessage),
+                  canCompose,
+                  hasEditableMessage: hasEditCallback && latestEditableMessage !== null,
+                });
+                if (action === "ignore" || action === "pass_through") return;
+                if (action === "mention_down") {
+                  e.preventDefault();
+                  setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
+                  return;
                 }
-                if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                if (action === "mention_up") {
+                  e.preventDefault();
+                  setMentionActiveIdx(
+                    (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
+                  );
+                  return;
+                }
+                if (action === "mention_accept") {
+                  e.preventDefault();
+                  const picked = mentionCandidates[clampedMentionIdx];
+                  if (picked) applyMentionCandidate(picked);
+                  return;
+                }
+                if (action === "mention_dismiss") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMentionDismissedAt(mentionQueryState?.startIndex ?? null);
+                  setMentionQueryState(null);
+                  return;
+                }
+                if (action === "cancel_edit") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelEditing(true);
+                  return;
+                }
+                if (action === "edit_last_message") {
+                  e.preventDefault();
+                  if (latestEditableMessage) startEditingMessage(latestEditableMessage);
+                  return;
+                }
+                if (action === "submit") {
                   e.preventDefault();
                   submitDraft();
                 }
@@ -2491,30 +2799,50 @@ export function ChatPane({
         );
       })()}
 
-      {msgContextMenu && (
-        <div
-          ref={msgContextMenuRef}
-          class="channel-context-menu chat-msg-context-menu"
-          role="menu"
-          aria-label={receiptLabels.readReceiptsLabel}
-          style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            class="chat-plus-menu-item chat-msg-context-item"
-            onClick={() => {
-              const { messageId, anchorRect } = msgContextMenu;
-              setInspectorAnchorRect(anchorRect);
-              setMsgContextMenu(null);
-              setInspectedMessageId(messageId);
-            }}
+      {msgContextMenu && (() => {
+        const ctxEntry = entries.find((m) => m.id === msgContextMenu.messageId);
+        const canEditCtxEntry = Boolean(
+          ctxEntry && isMessageEditableByUser(ctxEntry, state.identity) && hasEditCallback,
+        );
+        return (
+          <div
+            ref={msgContextMenuRef}
+            class="channel-context-menu chat-msg-context-menu"
+            role="menu"
+            aria-label={receiptLabels.readReceiptsLabel}
+            style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
           >
-            <IconMessageCheck size={14} />
-            <span>{receiptLabels.readByMenuItem}</span>
-          </button>
-        </div>
-      )}
+            {canEditCtxEntry && ctxEntry && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="chat-plus-menu-item chat-msg-context-item"
+                  onClick={() => startEditingMessage(ctxEntry)}
+                >
+                  <IconEdit size={14} />
+                  <span>{editLabels.editMenuItem}</span>
+                </button>
+                <div class="chat-menu-divider" role="separator" />
+              </>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              class="chat-plus-menu-item chat-msg-context-item"
+              onClick={() => {
+                const { messageId, anchorRect } = msgContextMenu;
+                setInspectorAnchorRect(anchorRect);
+                setMsgContextMenu(null);
+                setInspectedMessageId(messageId);
+              }}
+            >
+              <IconMessageCheck size={14} />
+              <span>{receiptLabels.readByMenuItem}</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {inspectedEntry && inspectedModel && (
         <ReaderInspectorPopover

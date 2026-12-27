@@ -21,6 +21,7 @@ import type {
   ChannelMessageDTO,
   MessageMutationResponse,
   SendChannelMessageRequest,
+  UpdateMessageRequest,
 } from "./attachments.ts";
 import { sanitizeLiveStream } from "./events.ts";
 
@@ -2153,6 +2154,110 @@ export class MumboAPIClient {
     return (await res.json()) as MessageMutationResponse;
   }
 
+  async updateChannelMessage(
+    channelId: string,
+    messageId: string,
+    body: UpdateMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: UpdateMessageRequest = {
+      body: body.body,
+    };
+    if (body.format !== undefined) {
+      payload.format = body.format;
+    }
+    if (body.mention_identities !== undefined) {
+      payload.mention_identities = sanitizeMentionIdentities(body.mention_identities);
+    }
+    if (body.mention_all !== undefined) {
+      payload.mention_all = body.mention_all === true;
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
+  async updateDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+    body: UpdateMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (body.mention_all === true) {
+      throw new MumboAPIError(
+        400,
+        "invalid_message",
+        "Direct messages cannot use @all mentions.",
+      );
+    }
+    const payload: UpdateMessageRequest = {
+      body: body.body,
+    };
+    if (body.format !== undefined) {
+      payload.format = body.format;
+    }
+    if (body.mention_identities !== undefined) {
+      payload.mention_identities = sanitizeMentionIdentities(body.mention_identities);
+    }
+    delete payload.mention_all;
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
   private async parseAPIError(
     res: Response,
     secrets: readonly (string | null | undefined)[] = [],
@@ -2556,6 +2661,7 @@ export type {
   OriginalDownloadStateChange,
   QuickLookOpenGate,
   SendChannelMessageRequest,
+  UpdateMessageRequest,
 } from "./attachments.ts";
 
 /**
