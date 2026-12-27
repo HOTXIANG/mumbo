@@ -68,6 +68,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
@@ -91,9 +93,307 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private val nextThumbnailOwnerId = AtomicLong(0L)
+
+/**
+ * Generates a unique, monotonic owner key for each mounted thumbnail composable instance.
+ */
+internal fun nextThumbnailOwnerKey(prefix: String): String =
+    "$prefix-${nextThumbnailOwnerId.incrementAndGet()}"
+
+/**
+ * Pure float rectangle in root coordinates, kept free of Android/Compose runtime dependencies
+ * so owner-scoped bounds resolution and viewport clipping can be verified in plain JVM tests.
+ */
+data class ThumbnailBoundsRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+    val centerX: Float get() = (left + right) / 2f
+    val centerY: Float get() = (top + bottom) / 2f
+
+    val isValid: Boolean
+        get() = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+            width > 0f && height > 0f
+}
+
+/**
+ * Resolved thumbnail source frame paired with its scaling mode:
+ * - `fillsBounds = true`: Photo Stack cards & Grid tiles (`ContentScale.Crop` / aspect-fill).
+ * - `fillsBounds = false`: Single frameless image cards (`ContentScale.Fit` / aspect-fit).
+ */
+data class ThumbnailSourceBoundsEntry(
+    val rect: ThumbnailBoundsRect,
+    val fillsBounds: Boolean,
+)
+
+/**
+ * Non-Snapshot holder for layout bounds updated during scrolling so `onGloballyPositioned`
+ * never triggers extra `LazyColumn` recompositions (`#677`).
+ */
+class MutableBoundsRef(var value: ThumbnailBoundsRect? = null)
+
+data class GalleryTransitionGeometry(
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+    val translationY: Float,
+    val alpha: Float,
+)
+
+private data class RegisteredBoundsEntry(
+    val ownerKey: String,
+    val fillsBounds: Boolean,
+    val boundsProvider: () -> ThumbnailBoundsRect?,
+)
+
+/**
+ * Owner-scoped live thumbnail source bounds registry mirroring Apple's
+ * `MumboQuickLookFrameStore` (`#707` / `#712`):
+ * - Every mounted thumbnail registers under its own stable [ownerKey]; channel switches never
+ *   globally clear newly mounted target-channel entries.
+ * - Primary entries (single card, front stack card, grid tile) take precedence over fallback
+ *   entries (hidden sibling cards in a fanned stack).
+ * - All resolved bounds are clipped to the visible `LazyColumn` viewport when provided.
+ */
+class GalleryThumbnailBoundsRegistry {
+    private val primaryEntries = LinkedHashMap<String, MutableList<RegisteredBoundsEntry>>()
+    private val fallbackEntries = LinkedHashMap<String, MutableList<RegisteredBoundsEntry>>()
+
+    @Volatile
+    private var viewportProvider: (() -> ThumbnailBoundsRect?)? = null
+
+    fun setViewportProvider(provider: (() -> ThumbnailBoundsRect?)?) {
+        viewportProvider = provider
+    }
+
+    fun registerPrimary(
+        attachmentId: String,
+        ownerKey: String,
+        fillsBounds: Boolean,
+        boundsProvider: () -> ThumbnailBoundsRect?,
+    ) {
+        updateEntry(primaryEntries, attachmentId, ownerKey, fillsBounds, boundsProvider)
+    }
+
+    fun registerFallback(
+        attachmentId: String,
+        ownerKey: String,
+        fillsBounds: Boolean,
+        boundsProvider: () -> ThumbnailBoundsRect?,
+    ) {
+        updateEntry(fallbackEntries, attachmentId, ownerKey, fillsBounds, boundsProvider)
+    }
+
+    fun unregisterOwner(ownerKey: String) {
+        removeOwnerFrom(primaryEntries, ownerKey)
+        removeOwnerFrom(fallbackEntries, ownerKey)
+    }
+
+    fun resolveEntry(attachmentId: String): ThumbnailSourceBoundsEntry? {
+        if (attachmentId.isBlank()) return null
+        val viewport = viewportProvider?.invoke()?.takeIf { it.isValid }
+        var sawAlivePrimary = false
+
+        val primaries = primaryEntries[attachmentId]
+        if (primaries != null) {
+            for (i in primaries.lastIndex downTo 0) {
+                val entry = primaries[i]
+                val raw = entry.boundsProvider() ?: continue
+                sawAlivePrimary = true
+                val clipped = clipBoundsToViewport(raw, viewport) ?: continue
+                return ThumbnailSourceBoundsEntry(
+                    rect = clipped,
+                    fillsBounds = entry.fillsBounds,
+                )
+            }
+        }
+
+        // If an alive primary owner is currently clipped completely outside the viewport,
+        // return null instead of jumping to a fallback card in another container.
+        if (sawAlivePrimary) {
+            return null
+        }
+
+        val fallbacks = fallbackEntries[attachmentId]
+        if (fallbacks != null) {
+            for (i in fallbacks.lastIndex downTo 0) {
+                val entry = fallbacks[i]
+                val raw = entry.boundsProvider() ?: continue
+                val clipped = clipBoundsToViewport(raw, viewport) ?: continue
+                return ThumbnailSourceBoundsEntry(
+                    rect = clipped,
+                    fillsBounds = entry.fillsBounds,
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun updateEntry(
+        table: MutableMap<String, MutableList<RegisteredBoundsEntry>>,
+        attachmentId: String,
+        ownerKey: String,
+        fillsBounds: Boolean,
+        boundsProvider: () -> ThumbnailBoundsRect?,
+    ) {
+        if (attachmentId.isBlank() || ownerKey.isBlank()) return
+        val list = table.getOrPut(attachmentId) { mutableListOf() }
+        list.removeAll { it.ownerKey == ownerKey }
+        list.add(
+            RegisteredBoundsEntry(
+                ownerKey = ownerKey,
+                fillsBounds = fillsBounds,
+                boundsProvider = boundsProvider,
+            ),
+        )
+    }
+
+    private fun removeOwnerFrom(
+        table: MutableMap<String, MutableList<RegisteredBoundsEntry>>,
+        ownerKey: String,
+    ) {
+        val iterator = table.entries.iterator()
+        while (iterator.hasNext()) {
+            val mapEntry = iterator.next()
+            mapEntry.value.removeAll { it.ownerKey == ownerKey }
+            if (mapEntry.value.isEmpty()) {
+                iterator.remove()
+            }
+        }
+    }
+}
+
+/**
+ * Clips [bounds] against [viewport] (when valid). Returns `null` when [bounds] is invalid or
+ * its visible intersection is `<= minVisiblePx` in either axis.
+ */
+fun clipBoundsToViewport(
+    bounds: ThumbnailBoundsRect?,
+    viewport: ThumbnailBoundsRect?,
+    minVisiblePx: Float = 1f,
+): ThumbnailBoundsRect? {
+    if (bounds == null || !bounds.isValid) return null
+    if (viewport == null || !viewport.isValid) return bounds
+    val left = maxOf(bounds.left, viewport.left)
+    val top = maxOf(bounds.top, viewport.top)
+    val right = minOf(bounds.right, viewport.right)
+    val bottom = minOf(bounds.bottom, viewport.bottom)
+    val width = right - left
+    val height = bottom - top
+    if (!width.isFinite() || !height.isFinite() || width <= minVisiblePx || height <= minVisiblePx) {
+        return null
+    }
+    return ThumbnailBoundsRect(left, top, right, bottom)
+}
+
+/**
+ * Computes aspect-fitted rectangle inside [container] matching Apple's
+ * `MacQuickLookPanelController.fittedScreenRect`.
+ */
+fun computeFittedBounds(
+    sourceWidth: Float,
+    sourceHeight: Float,
+    container: ThumbnailBoundsRect,
+): ThumbnailBoundsRect {
+    if (!container.isValid) return container
+    if (!sourceWidth.isFinite() || !sourceHeight.isFinite() || sourceWidth <= 0f || sourceHeight <= 0f) {
+        return container
+    }
+    val scale = min(container.width / sourceWidth, container.height / sourceHeight)
+    val fitW = sourceWidth * scale
+    val fitH = sourceHeight * scale
+    val left = container.centerX - fitW / 2f
+    val top = container.centerY - fitH / 2f
+    return ThumbnailBoundsRect(left, top, left + fitW, top + fitH)
+}
+
+/**
+ * Computes open/close gallery transform between thumbnail [originEntry] and the full-screen fitted
+ * image rect (`stageImageWidthPx × stageImageHeightPx`) centered at (`stageCenterX`, `stageCenterY`)
+ * in root coordinates:
+ * - `fillsBounds = true` (Photo Stack card / Grid tile with `ContentScale.Crop`): aspect-fill scale (`maxOf`).
+ * - `fillsBounds = false` (Single frameless image with `ContentScale.Fit`): aspect-fit scale (`minOf`).
+ */
+fun computeGalleryTransitionGeometry(
+    progress: Float,
+    originEntry: ThumbnailSourceBoundsEntry?,
+    sourceWidth: Float,
+    sourceHeight: Float,
+    stageImageWidthPx: Float,
+    stageImageHeightPx: Float,
+    stageCenterX: Float,
+    stageCenterY: Float,
+    reducedMotion: Boolean,
+): GalleryTransitionGeometry {
+    val safeProgress = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+    if (reducedMotion || originEntry == null || !originEntry.rect.isValid ||
+        !stageImageWidthPx.isFinite() || !stageImageHeightPx.isFinite() ||
+        stageImageWidthPx <= 0f || stageImageHeightPx <= 0f
+    ) {
+        return GalleryTransitionGeometry(
+            scaleX = 1f,
+            scaleY = 1f,
+            translationX = 0f,
+            translationY = 0f,
+            alpha = safeProgress,
+        )
+    }
+
+    val targetRect = if (originEntry.fillsBounds) {
+        originEntry.rect
+    } else {
+        computeFittedBounds(
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            container = originEntry.rect,
+        )
+    }
+
+    val ratioX = targetRect.width / stageImageWidthPx
+    val ratioY = targetRect.height / stageImageHeightPx
+    val originScale = if (originEntry.fillsBounds) {
+        maxOf(ratioX, ratioY)
+    } else {
+        minOf(ratioX, ratioY)
+    }.coerceIn(0.15f, 1f)
+
+    val deltaX = if (stageCenterX.isFinite() && targetRect.centerX.isFinite()) {
+        targetRect.centerX - stageCenterX
+    } else {
+        0f
+    }
+    val deltaY = if (stageCenterY.isFinite() && targetRect.centerY.isFinite()) {
+        targetRect.centerY - stageCenterY
+    } else {
+        0f
+    }
+    val inv = 1f - safeProgress
+    val currentScale = originScale + (1f - originScale) * safeProgress
+    return GalleryTransitionGeometry(
+        scaleX = currentScale,
+        scaleY = currentScale,
+        translationX = deltaX * inv,
+        translationY = deltaY * inv,
+        alpha = safeProgress.coerceIn(0.15f, 1f),
+    )
+}
+
+internal fun Rect.toThumbnailBoundsRect(): ThumbnailBoundsRect =
+    ThumbnailBoundsRect(left = left, top = top, right = right, bottom = bottom)
+
+internal fun ThumbnailBoundsRect.toComposeRect(): Rect =
+    Rect(left = left, top = top, right = right, bottom = bottom)
 
 private data class DecodedGalleryImage(
     val bitmap: ImageBitmap,
@@ -122,6 +422,8 @@ fun FullScreenImageGalleryDialog(
     onDismiss: () -> Unit,
     onCleanup: () -> Unit = {},
     originBounds: Rect? = null,
+    originFillsBounds: Boolean = false,
+    resolveOriginBounds: ((attachmentId: String) -> ThumbnailSourceBoundsEntry?)? = null,
     reducedMotion: Boolean = false,
     readyOriginalFilesById: Map<String, File> = emptyMap(),
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
@@ -187,6 +489,8 @@ fun FullScreenImageGalleryDialog(
     val currentReadyFiles by rememberUpdatedState(readyOriginalFilesById)
     val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
     val currentOnAttachmentExpired by rememberUpdatedState(onAttachmentExpired)
+    val currentResolveOriginBounds by rememberUpdatedState(resolveOriginBounds)
+    var stageCenterInRoot by remember { mutableStateOf(Offset.Unspecified) }
 
     // Start the zoom transition immediately (zero black hold) while seeding from cached thumbnail
     // and decoding the bounded `inSampleSize` original off the UI thread.
@@ -405,6 +709,14 @@ fun FullScreenImageGalleryDialog(
             it.left.isFinite() && it.top.isFinite() &&
             it.width.isFinite() && it.height.isFinite()
     }
+    val fallbackOriginEntry = remember(validOrigin, originFillsBounds) {
+        validOrigin?.let {
+            ThumbnailSourceBoundsEntry(
+                rect = it.toThumbnailBoundsRect(),
+                fillsBounds = originFillsBounds,
+            )
+        }
+    }
 
     Dialog(
         onDismissRequest = closeGallery,
@@ -483,6 +795,14 @@ fun FullScreenImageGalleryDialog(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                val rootRect = coords.boundsInRoot()
+                                if (!rootRect.isEmpty && rootRect.width > 0f && rootRect.height > 0f) {
+                                    stageCenterInRoot = rootRect.center
+                                }
+                            }
+                        }
                         .offset { IntOffset(0, animatedDismissY.roundToInt()) },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -491,30 +811,60 @@ fun FullScreenImageGalleryDialog(
                     val maxWidthPx = with(density) { stageMaxWidth.toPx() }.coerceAtLeast(1f)
                     val maxHeightPx = with(density) { stageMaxHeight.toPx() }.coerceAtLeast(1f)
 
-                    // Shared-transition scale & translation from origin thumbnail bounds.
-                    val stageTransitionScale: Float
-                    val stageTransitionTx: Float
-                    val stageTransitionTy: Float
-                    val stageTransitionAlpha: Float
-                    if (reducedMotion || validOrigin == null) {
-                        stageTransitionScale = 1f
-                        stageTransitionTx = 0f
-                        stageTransitionTy = 0f
-                        stageTransitionAlpha = safeProgress
-                    } else {
-                        val originScale = min(
-                            validOrigin.width / maxWidthPx,
-                            validOrigin.height / maxHeightPx,
-                        ).coerceIn(0.15f, 1f)
-                        val stageCenterX = maxWidthPx / 2f
-                        val stageCenterY = maxHeightPx / 2f
-                        val deltaX = validOrigin.center.x - stageCenterX
-                        val deltaY = validOrigin.center.y - stageCenterY
-                        stageTransitionScale = originScale + (1f - originScale) * safeProgress
-                        stageTransitionTx = deltaX * (1f - safeProgress)
-                        stageTransitionTy = deltaY * (1f - safeProgress)
-                        stageTransitionAlpha = safeProgress.coerceIn(0.15f, 1f)
+                    val currentThumbPreview = currentId?.let { thumbnailImages[it] }
+                    val currentSourceW = when {
+                        currentDecoded != null && currentDecoded.width > 0 -> currentDecoded.width.toFloat()
+                        currentMeta != null && currentMeta.width > 0 -> currentMeta.width.toFloat()
+                        currentThumbPreview != null && currentThumbPreview.width > 0 -> currentThumbPreview.width.toFloat()
+                        else -> 0f
                     }
+                    val currentSourceH = when {
+                        currentDecoded != null && currentDecoded.height > 0 -> currentDecoded.height.toFloat()
+                        currentMeta != null && currentMeta.height > 0 -> currentMeta.height.toFloat()
+                        currentThumbPreview != null && currentThumbPreview.height > 0 -> currentThumbPreview.height.toFloat()
+                        else -> 0f
+                    }
+                    val (currentFitW, currentFitH) = IMessageChatPresentation.computeQuickLookFitBounds(
+                        sourceWidthPx = currentSourceW,
+                        sourceHeightPx = currentSourceH,
+                        viewportWidthDp = stageMaxWidth.value,
+                        viewportHeightDp = stageMaxHeight.value,
+                        density = density.density,
+                        maxFraction = IMessageChatPresentation.QUICK_LOOK_MAX_SCREEN_FRACTION,
+                    )
+                    val activeOriginEntry = if (currentId != null) {
+                        val resolver = currentResolveOriginBounds
+                        if (resolver != null) {
+                            resolver(currentId)
+                        } else if (safePageIndex == safeInitialIndex) {
+                            fallbackOriginEntry
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    val resolvedStageCenterX = if (stageCenterInRoot != Offset.Unspecified) {
+                        stageCenterInRoot.x
+                    } else {
+                        maxWidthPx / 2f
+                    }
+                    val resolvedStageCenterY = if (stageCenterInRoot != Offset.Unspecified) {
+                        stageCenterInRoot.y
+                    } else {
+                        maxHeightPx / 2f
+                    }
+                    val stageTransition = computeGalleryTransitionGeometry(
+                        progress = safeProgress,
+                        originEntry = activeOriginEntry,
+                        sourceWidth = currentSourceW,
+                        sourceHeight = currentSourceH,
+                        stageImageWidthPx = (currentFitW * density.density).coerceAtLeast(1f),
+                        stageImageHeightPx = (currentFitH * density.density).coerceAtLeast(1f),
+                        stageCenterX = resolvedStageCenterX,
+                        stageCenterY = resolvedStageCenterY,
+                        reducedMotion = reducedMotion,
+                    )
 
                     HorizontalPager(
                         state = pagerState,
@@ -522,11 +872,11 @@ fun FullScreenImageGalleryDialog(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                scaleX = stageTransitionScale
-                                scaleY = stageTransitionScale
-                                translationX = stageTransitionTx
-                                translationY = stageTransitionTy
-                                alpha = stageTransitionAlpha
+                                scaleX = stageTransition.scaleX
+                                scaleY = stageTransition.scaleY
+                                translationX = stageTransition.translationX
+                                translationY = stageTransition.translationY
+                                alpha = stageTransition.alpha
                             },
                     ) { page ->
                         val id = attachmentIds.getOrNull(page) ?: return@HorizontalPager

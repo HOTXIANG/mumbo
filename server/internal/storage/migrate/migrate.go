@@ -323,6 +323,96 @@ var migrations = []migration{
 			`ALTER TABLE dm_read_cursors ADD COLUMN IF NOT EXISTS last_read_seq BIGINT NOT NULL DEFAULT 0`,
 		},
 	},
+	{
+		version: 5,
+		name:    "add_message_edit_and_delete",
+		sqlite: []string{
+			`ALTER TABLE messages ADD COLUMN edited_at TEXT NULL`,
+			`ALTER TABLE messages ADD COLUMN deleted_at TEXT NULL`,
+		},
+		postgres: []string{
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TEXT NULL`,
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TEXT NULL`,
+		},
+	},
+	{
+		version: 6,
+		name:    "add_message_reactions",
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS message_reactions (
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				emoji TEXT NOT NULL,
+				identity TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (message_id, emoji, identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions(message_id)`,
+		},
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS message_reactions (
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				emoji TEXT NOT NULL,
+				identity TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (message_id, emoji, identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions(message_id)`,
+		},
+	},
+	{
+		version: 7,
+		name:    "add_media_nodes_and_channel_routing",
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS media_nodes (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				region TEXT NOT NULL DEFAULT '',
+				ws_url TEXT NOT NULL,
+				api_url TEXT NOT NULL DEFAULT '',
+				public_whip_url TEXT NOT NULL DEFAULT '',
+				api_key TEXT NOT NULL DEFAULT '',
+				api_secret TEXT NOT NULL DEFAULT '',
+				capabilities_json TEXT NOT NULL DEFAULT '["voice","stream"]',
+				enabled INTEGER NOT NULL DEFAULT 1,
+				is_default INTEGER NOT NULL DEFAULT 0,
+				priority INTEGER NOT NULL DEFAULT 0,
+				max_rooms INTEGER NOT NULL DEFAULT 0,
+				health_status TEXT NOT NULL DEFAULT 'unknown',
+				health_latency_ms INTEGER NOT NULL DEFAULT 0,
+				last_probe_at TEXT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_media_nodes_api_key ON media_nodes(api_key) WHERE api_key <> ''`,
+			`ALTER TABLE channels ADD COLUMN voice_node_id TEXT NULL`,
+			`ALTER TABLE channels ADD COLUMN stream_node_id TEXT NULL`,
+		},
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS media_nodes (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				region TEXT NOT NULL DEFAULT '',
+				ws_url TEXT NOT NULL,
+				api_url TEXT NOT NULL DEFAULT '',
+				public_whip_url TEXT NOT NULL DEFAULT '',
+				api_key TEXT NOT NULL DEFAULT '',
+				api_secret TEXT NOT NULL DEFAULT '',
+				capabilities_json TEXT NOT NULL DEFAULT '["voice","stream"]',
+				enabled BOOLEAN NOT NULL DEFAULT TRUE,
+				is_default BOOLEAN NOT NULL DEFAULT FALSE,
+				priority INTEGER NOT NULL DEFAULT 0,
+				max_rooms INTEGER NOT NULL DEFAULT 0,
+				health_status TEXT NOT NULL DEFAULT 'unknown',
+				health_latency_ms INTEGER NOT NULL DEFAULT 0,
+				last_probe_at TEXT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_media_nodes_api_key ON media_nodes(api_key) WHERE api_key <> ''`,
+			`ALTER TABLE channels ADD COLUMN IF NOT EXISTS voice_node_id TEXT NULL`,
+			`ALTER TABLE channels ADD COLUMN IF NOT EXISTS stream_node_id TEXT NULL`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.

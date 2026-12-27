@@ -23,6 +23,12 @@ export interface WebVoiceJoinParams {
   display_name: string;
   audio_profile?: ChannelAudioProfile;
   audio_preset?: AudioProfilePreset;
+  voice_node_id?: string;
+  voice_node_region?: string;
+  stream_node_id?: string;
+  stream_node_region?: string;
+  stream_split?: boolean;
+  live_room_name?: string;
 }
 
 export interface WebVoiceSessionSnapshot {

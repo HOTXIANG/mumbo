@@ -24,6 +24,8 @@ public enum MumboDirectMessageUIStyle {
     public static let badgeMinWidth: CGFloat = 18
     public static let badgeHeight: CGFloat = 18
     public static let badgeFontSize: CGFloat = 10
+    public static let badgeSingleDigitHorizontalPadding: CGFloat = 0
+    public static let badgeMultiDigitHorizontalPadding: CGFloat = 5
     public static let pickerWidth: CGFloat = 280
     public static let pickerMaxHeight: CGFloat = 340
     public static let pickerAvatarSize: CGFloat = 28
@@ -32,9 +34,16 @@ public enum MumboDirectMessageUIStyle {
     public static let backButtonHorizontalPadding: CGFloat = 11
     public static let emptyStateAvatarSize: CGFloat = 56
 
-    /// Blue-700 (`#1D4ED8`) with pure white text = **6.70:1** WCAG AA contrast in Light & Dark modes.
-    public static let unreadBadgeFill = Color(red: 29.0 / 255.0, green: 78.0 / 255.0, blue: 216.0 / 255.0)
+    /// Accessible Apple red (`#D70015`, `rgb(215, 0, 21)`) with pure white text = **5.38:1**
+    /// WCAG AA contrast in Light & Dark modes, matching channel unread badges.
+    public static let unreadBadgeFill = Color(red: 215.0 / 255.0, green: 0.0 / 255.0, blue: 21.0 / 255.0)
     public static let unreadBadgeForeground = Color.white
+
+    /// Single-digit counts (`1`–`9`) use `0 pt` horizontal padding (`18 × 18 pt` circle);
+    /// multi-digit and capped counts (`10`–`99+`) use `5 pt`, matching `ChannelTreeView`.
+    public static func badgeHorizontalPadding(for count: Int) -> CGFloat {
+        count < 10 ? badgeSingleDigitHorizontalPadding : badgeMultiDigitHorizontalPadding
+    }
 
     /// Blue-700 (`#1D4ED8`) Light / Blue-300 (`#93C5FD`) Dark for high-contrast interactive accents.
     public static func backButtonForeground(for colorScheme: ColorScheme) -> Color {
@@ -215,7 +224,7 @@ public struct MumboDirectMessageBadgeView: View {
             Text(MumboDirectMessagePolicy.cappedBadgeText(for: count))
                 .font(.system(size: MumboDirectMessageUIStyle.badgeFontSize, weight: .bold).monospacedDigit())
                 .foregroundStyle(MumboDirectMessageUIStyle.unreadBadgeForeground)
-                .padding(.horizontal, 5)
+                .padding(.horizontal, MumboDirectMessageUIStyle.badgeHorizontalPadding(for: count))
                 .frame(
                     minWidth: MumboDirectMessageUIStyle.badgeMinWidth,
                     minHeight: MumboDirectMessageUIStyle.badgeHeight

@@ -40,6 +40,10 @@ const (
 	MaxMentionsPerMessage = 50
 	// MaxDirectPreviewRunes caps the UTF-8 rune length of DM inbox message previews.
 	MaxDirectPreviewRunes = 120
+	// MaxDistinctReactionsPerMessage caps how many distinct emoji reactions a single message may hold.
+	MaxDistinctReactionsPerMessage = 20
+	// MaxSearchQueryRunes caps the UTF-8 rune length of message search queries.
+	MaxSearchQueryRunes = 100
 
 	snapshotSchemaVersion = 1
 )
@@ -87,6 +91,10 @@ var (
 	ErrNotFound = errors.New("message not found")
 	// ErrIdempotencyConflict indicates client_msg_id was reused with a different sender, scope, or target.
 	ErrIdempotencyConflict = errors.New("client_msg_id already used for a different message")
+	// ErrMessageDeleted indicates an edit was attempted on a deleted message tombstone.
+	ErrMessageDeleted = errors.New("message has been deleted")
+	// ErrReactionLimitExceeded indicates a message already has MaxDistinctReactionsPerMessage distinct emoji.
+	ErrReactionLimitExceeded = errors.New("message already has maximum distinct emoji reactions")
 )
 
 var (
@@ -95,24 +103,85 @@ var (
 	dangerousSchemeRegex = regexp.MustCompile(`(?i)\b(?:javascript|vbscript)\s*:|\bdata\s*:\s*text/html\b`)
 )
 
+// ReactionSummary represents aggregated reaction state for one emoji on a message.
+type ReactionSummary struct {
+	Emoji       string `json:"emoji"`
+	Count       int    `json:"count"`
+	ReactedByMe bool   `json:"reacted_by_me"`
+}
+
+// ReactionInput describes adding or removing a user's emoji reaction on a message.
+type ReactionInput struct {
+	MessageID string
+	Scope     Scope
+	ChannelID string
+	IdentityA string
+	IdentityB string
+	Identity  string
+	Emoji     string
+}
+
+// ReactionResult captures the outcome of an idempotent add/remove reaction operation.
+type ReactionResult struct {
+	Message Message
+	Emoji   string
+	Count   int
+	Changed bool
+}
+
 // Message represents a persisted control-plane text message.
 type Message struct {
-	ID                string    `json:"id"`
-	Seq               uint64    `json:"seq"`
-	ClientMsgID       string    `json:"client_msg_id"`
-	Scope             Scope     `json:"scope"`
-	ChannelID         string    `json:"channel_id,omitempty"`
-	SenderIdentity    string    `json:"sender_identity"`
-	SenderDisplayName string    `json:"sender_display_name,omitempty"`
-	RecipientIdentity string    `json:"recipient_identity,omitempty"`
-	Body              string    `json:"body"`
-	Format            Format    `json:"format"`
-	ReplyToID         string    `json:"reply_to_id,omitempty"`
-	TreeRootID        string    `json:"tree_root_id,omitempty"`
-	AttachmentIDs     []string  `json:"attachment_ids,omitempty"`
-	MentionIdentities []string  `json:"mention_identities,omitempty"`
-	MentionAll        bool      `json:"mention_all,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                string            `json:"id"`
+	Seq               uint64            `json:"seq"`
+	ClientMsgID       string            `json:"client_msg_id"`
+	Scope             Scope             `json:"scope"`
+	ChannelID         string            `json:"channel_id,omitempty"`
+	SenderIdentity    string            `json:"sender_identity"`
+	SenderDisplayName string            `json:"sender_display_name,omitempty"`
+	RecipientIdentity string            `json:"recipient_identity,omitempty"`
+	Body              string            `json:"body"`
+	Format            Format            `json:"format"`
+	ReplyToID         string            `json:"reply_to_id,omitempty"`
+	TreeRootID        string            `json:"tree_root_id,omitempty"`
+	AttachmentIDs     []string          `json:"attachment_ids,omitempty"`
+	MentionIdentities []string          `json:"mention_identities,omitempty"`
+	MentionAll        bool              `json:"mention_all,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	EditedAt          *time.Time        `json:"edited_at,omitempty"`
+	DeletedAt         *time.Time        `json:"deleted_at,omitempty"`
+	Reactions         []ReactionSummary `json:"reactions,omitempty"`
+}
+
+// UpdateInput describes parameters for editing an existing message body, format, or mentions.
+// Target scope fields (Scope + ChannelID or IdentityA/IdentityB) are checked atomically so
+// cross-channel and cross-conversation edits fail with ErrNotFound.
+type UpdateInput struct {
+	ID                string
+	Scope             Scope
+	ChannelID         string
+	IdentityA         string
+	IdentityB         string
+	Body              string
+	Format            *Format
+	MentionIdentities *[]string
+	MentionAll        *bool
+}
+
+// DeleteInput identifies the message to tombstone and optional scope target constraints.
+type DeleteInput struct {
+	ID        string
+	Scope     Scope
+	ChannelID string
+	IdentityA string
+	IdentityB string
+}
+
+// DeleteResult captures the resulting tombstone message, any attachment references
+// cleared by this delete, and whether the message had already been deleted previously.
+type DeleteResult struct {
+	Message              Message
+	ClearedAttachmentIDs []string
+	AlreadyDeleted       bool
 }
 
 // CreateInput describes parameters for creating a channel or direct message.
@@ -153,6 +222,17 @@ type TreeBroadcastInput struct {
 type ListOptions struct {
 	Before string
 	Limit  int
+}
+
+// SearchOptions configures case-insensitive literal substring search within a
+// single conversation. Results are returned newest-first (descending Seq).
+type SearchOptions struct {
+	Query     string
+	From      string
+	Has       string
+	Before    string
+	Limit     int
+	NotBefore time.Time
 }
 
 // ListResult holds a page of message history and pagination metadata.
@@ -214,6 +294,9 @@ type DirectConversation struct {
 // FormatDirectMessagePreview builds a single-line, UTF-8-safe preview snippet for a
 // direct-message conversation summary. Attachment-only messages fall back to "[Image]".
 func FormatDirectMessagePreview(msg Message) string {
+	if msg.DeletedAt != nil {
+		return ""
+	}
 	collapsed := strings.Join(strings.Fields(strings.TrimSpace(msg.Body)), " ")
 	if collapsed != "" {
 		runes := []rune(collapsed)
@@ -248,6 +331,16 @@ type MessageStore interface {
 	// conversation between identityA and identityB.
 	ListDirectMessages(identityA, identityB string, opts ListOptions) (ListResult, error)
 
+	// SearchChannelMessages searches non-deleted, non-expired messages inside channelID
+	// (including ScopeChannel and ScopeTree messages targeting channelID), returning
+	// newest-first paginated matches (descending Seq).
+	SearchChannelMessages(channelID string, opts SearchOptions) (ListResult, error)
+
+	// SearchDirectMessages searches non-deleted, non-expired messages inside the
+	// symmetric conversation between identityA and identityB, returning newest-first
+	// paginated matches (descending Seq).
+	SearchDirectMessages(identityA, identityB string, opts SearchOptions) (ListResult, error)
+
 	// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
 	// the updated cursor with recomputed UnreadCount. Advances monotonically.
 	SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error)
@@ -272,10 +365,42 @@ type MessageStore interface {
 	// summaries sorted by last_message_at DESC, peer_identity ASC.
 	ListDirectConversations(identity string, limit int) ([]DirectConversation, error)
 
+	// Get returns a single message by ID or ErrNotFound.
+	Get(id string) (Message, error)
+
+	// Update edits an existing non-deleted message's body, format, and/or mentions
+	// without changing its ID, seq, created_at, or attachment references.
+	Update(in UpdateInput) (Message, error)
+
+	// Delete converts a message into a tombstone (keeping ID and seq) and clears
+	// body, mentions, and attachment references. Repeated deletes are idempotent
+	// and return AlreadyDeleted=true without modifying deleted_at.
+	Delete(in DeleteInput) (DeleteResult, error)
+
+	// HasAttachmentReference reports whether any non-deleted message still references attachmentID.
+	HasAttachmentReference(attachmentID string) (bool, error)
+
 	// PruneExpired removes all channel, tree, and direct messages created strictly
 	// before the cutoff timestamp while preserving read-cursor sequence monotonicity
 	// and unread counts. Returns the number of removed messages.
 	PruneExpired(before time.Time) (int, error)
+
+	// AddReaction idempotently records identity's emoji reaction on the target message.
+	// Changed is true only when a new reaction row was inserted.
+	// Returns ErrNotFound if missing, wrong scope, or deleted; ErrInvalidInput for
+	// invalid emoji; or ErrReactionLimitExceeded if adding a new distinct emoji exceeds
+	// MaxDistinctReactionsPerMessage.
+	AddReaction(in ReactionInput) (ReactionResult, error)
+
+	// RemoveReaction idempotently removes identity's emoji reaction on the target message.
+	// Changed is true only when an existing reaction row was removed.
+	// Returns ErrNotFound if missing, wrong scope, or deleted; ErrInvalidInput for invalid emoji.
+	RemoveReaction(in ReactionInput) (ReactionResult, error)
+
+	// GetReactionsBatch loads aggregated reaction summaries for the given message IDs
+	// in a single batched query (zero N+1), sorted deterministically by first-added
+	// timestamp ASC then emoji ASC. viewerIdentity controls reacted_by_me.
+	GetReactionsBatch(messageIDs []string, viewerIdentity string) (map[string][]ReactionSummary, error)
 }
 
 // ValidateClientMsgID validates that id is a UUID and returns its lowercase canonical form.
@@ -297,6 +422,37 @@ func NormalizeFormat(raw Format) (Format, error) {
 		return "", fmt.Errorf("%w: format must be %q or %q", ErrInvalidInput, FormatPlain, FormatMarkdown)
 	}
 	return cleaned, nil
+}
+
+// NormalizeSearchQuery trims surrounding whitespace, validates UTF-8, rejects NUL
+// bytes, and bounds length to 1..MaxSearchQueryRunes runes. Error messages never
+// echo the raw query string.
+func NormalizeSearchQuery(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: search query q must be valid UTF-8", ErrInvalidInput)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: search query q contains invalid NUL byte", ErrInvalidInput)
+	}
+	trimmed := strings.TrimSpace(raw)
+	runes := utf8.RuneCountInString(trimmed)
+	if runes == 0 {
+		return "", fmt.Errorf("%w: search query q must not be empty", ErrInvalidInput)
+	}
+	if runes > MaxSearchQueryRunes {
+		return "", fmt.Errorf("%w: search query q exceeds maximum length of %d characters", ErrInvalidInput, MaxSearchQueryRunes)
+	}
+	return trimmed, nil
+}
+
+// NormalizeSearchHas validates the optional "has" search filter.
+// Only empty and "image" are accepted.
+func NormalizeSearchHas(raw string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" || cleaned == "image" {
+		return cleaned, nil
+	}
+	return "", fmt.Errorf("%w: unsupported has filter (supported: image)", ErrInvalidInput)
 }
 
 // SanitizeAndValidateBody strips NUL and non-whitespace control characters,
@@ -499,12 +655,20 @@ type persistedDirectReadCursor struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+type persistedReaction struct {
+	MessageID string    `json:"message_id"`
+	Emoji     string    `json:"emoji"`
+	Identity  string    `json:"identity"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type snapshot struct {
 	SchemaVersion int                         `json:"schema_version"`
 	NextSeq       uint64                      `json:"next_seq"`
 	Messages      []Message                   `json:"messages"`
 	ReadCursors   []persistedReadCursor       `json:"read_cursors,omitempty"`
 	DMReadCursors []persistedDirectReadCursor `json:"dm_read_cursors,omitempty"`
+	Reactions     []persistedReaction         `json:"reactions,omitempty"`
 }
 
 type treeDedupKey struct {
@@ -527,6 +691,7 @@ type MemoryStore struct {
 	byTreeDedup   map[treeDedupKey][]string
 	readCursors   map[string]persistedReadCursor
 	dmReadCursors map[string]persistedDirectReadCursor
+	reactions     map[string]map[string]map[string]time.Time // messageID -> emoji -> identity -> createdAt
 }
 
 // NewMemoryStore creates an empty in-memory MessageStore.
@@ -539,6 +704,7 @@ func NewMemoryStore() *MemoryStore {
 		byTreeDedup:   make(map[treeDedupKey][]string),
 		readCursors:   make(map[string]persistedReadCursor),
 		dmReadCursors: make(map[string]persistedDirectReadCursor),
+		reactions:     make(map[string]map[string]map[string]time.Time),
 	}
 }
 
@@ -637,6 +803,26 @@ func (s *MemoryStore) loadLocked() error {
 		}
 		s.dmReadCursors[directReadCursorKey(drc.Identity, drc.PeerIdentity)] = drc
 	}
+	for _, rx := range snap.Reactions {
+		if rx.MessageID == "" || rx.Emoji == "" || rx.Identity == "" {
+			continue
+		}
+		m, found := s.byID[rx.MessageID]
+		if !found || m.DeletedAt != nil {
+			continue
+		}
+		byEmoji := s.reactions[rx.MessageID]
+		if byEmoji == nil {
+			byEmoji = make(map[string]map[string]time.Time)
+			s.reactions[rx.MessageID] = byEmoji
+		}
+		byUser := byEmoji[rx.Emoji]
+		if byUser == nil {
+			byUser = make(map[string]time.Time)
+			byEmoji[rx.Emoji] = byUser
+		}
+		byUser[rx.Identity] = rx.CreatedAt.UTC()
+	}
 	return nil
 }
 
@@ -666,12 +852,36 @@ func (s *MemoryStore) persistLocked() error {
 		return dmCursors[i].PeerIdentity < dmCursors[j].PeerIdentity
 	})
 
+	var reactions []persistedReaction
+	for msgID, byEmoji := range s.reactions {
+		for emoji, byUser := range byEmoji {
+			for identity, createdAt := range byUser {
+				reactions = append(reactions, persistedReaction{
+					MessageID: msgID,
+					Emoji:     emoji,
+					Identity:  identity,
+					CreatedAt: createdAt.UTC(),
+				})
+			}
+		}
+	}
+	sort.Slice(reactions, func(i, j int) bool {
+		if reactions[i].MessageID != reactions[j].MessageID {
+			return reactions[i].MessageID < reactions[j].MessageID
+		}
+		if reactions[i].Emoji != reactions[j].Emoji {
+			return reactions[i].Emoji < reactions[j].Emoji
+		}
+		return reactions[i].Identity < reactions[j].Identity
+	})
+
 	snap := snapshot{
 		SchemaVersion: snapshotSchemaVersion,
 		NextSeq:       s.nextSeq,
 		Messages:      s.messages,
 		ReadCursors:   cursors,
 		DMReadCursors: dmCursors,
+		Reactions:     reactions,
 	}
 	if snap.Messages == nil {
 		snap.Messages = []Message{}
@@ -995,7 +1205,7 @@ func (s *MemoryStore) ListChannelMessages(channelID string, opts ListOptions) (L
 		if hasBefore && m.Seq >= beforeSeq {
 			continue
 		}
-		matched = append(matched, m)
+		matched = append(matched, cloneStoredMessage(m))
 		if len(matched) == limit+1 {
 			break
 		}
@@ -1044,7 +1254,165 @@ func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListO
 		if hasBefore && m.Seq >= beforeSeq {
 			continue
 		}
-		matched = append(matched, m)
+		matched = append(matched, cloneStoredMessage(m))
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+// SearchChannelMessages searches non-deleted, non-expired messages inside channelID
+// using case-insensitive literal substring matching, ordered newest-first (descending Seq).
+func (s *MemoryStore) SearchChannelMessages(channelID string, opts SearchOptions) (ListResult, error) {
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	query, err := NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return ListResult{}, err
+	}
+	from, err := validateIdentityField("from", opts.From, false)
+	if err != nil {
+		return ListResult{}, err
+	}
+	has, err := NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	lowerQuery := strings.ToLower(query)
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	matched := make([]Message, 0, min(limit+1, 64))
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeChannel && m.Scope != ScopeTree {
+			continue
+		}
+		if m.ChannelID != cid {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		if from != "" && m.SenderIdentity != from {
+			continue
+		}
+		if has == "image" && len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(m.Body), lowerQuery) {
+			continue
+		}
+		matched = append(matched, cloneStoredMessage(m))
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+// SearchDirectMessages searches non-deleted, non-expired messages inside the symmetric
+// direct conversation between identityA and identityB using case-insensitive literal
+// substring matching, ordered newest-first (descending Seq).
+func (s *MemoryStore) SearchDirectMessages(identityA, identityB string, opts SearchOptions) (ListResult, error) {
+	a, err := validateIdentityField("identity", identityA, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	b, err := validateIdentityField("peer_identity", identityB, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	query, err := NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return ListResult{}, err
+	}
+	from, err := validateIdentityField("from", opts.From, false)
+	if err != nil {
+		return ListResult{}, err
+	}
+	has, err := NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	pairKey := directConversationKey(a, b)
+	lowerQuery := strings.ToLower(query)
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return m.Scope == ScopeDirect && directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	if from != "" && from != a && from != b {
+		return buildListResult(nil, limit), nil
+	}
+
+	matched := make([]Message, 0, min(limit+1, 64))
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeDirect {
+			continue
+		}
+		if directConversationKey(m.SenderIdentity, m.RecipientIdentity) != pairKey {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		if from != "" && m.SenderIdentity != from {
+			continue
+		}
+		if has == "image" && len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(m.Body), lowerQuery) {
+			continue
+		}
+		matched = append(matched, cloneStoredMessage(m))
 		if len(matched) == limit+1 {
 			break
 		}
@@ -1428,6 +1796,255 @@ func (s *MemoryStore) resolveDirectCursorSeqLocked(drc persistedDirectReadCursor
 	return seq
 }
 
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+func cloneStoredMessage(m Message) Message {
+	m.AttachmentIDs = slices.Clone(m.AttachmentIDs)
+	m.MentionIdentities = slices.Clone(m.MentionIdentities)
+	m.EditedAt = cloneTimePtr(m.EditedAt)
+	m.DeletedAt = cloneTimePtr(m.DeletedAt)
+	m.Reactions = slices.Clone(m.Reactions)
+	return m
+}
+
+func messageMatchesTarget(m Message, scope Scope, channelID, identityA, identityB string) bool {
+	if scope == "" {
+		return true
+	}
+	if scope == ScopeChannel || scope == ScopeTree {
+		if m.Scope != ScopeChannel && m.Scope != ScopeTree {
+			return false
+		}
+		return channelID != "" && m.ChannelID == channelID
+	}
+	if scope == ScopeDirect {
+		if m.Scope != ScopeDirect {
+			return false
+		}
+		if identityA == "" || identityB == "" {
+			return false
+		}
+		return directConversationKey(m.SenderIdentity, m.RecipientIdentity) == directConversationKey(identityA, identityB)
+	}
+	return false
+}
+
+// Get returns a single message by ID or ErrNotFound.
+func (s *MemoryStore) Get(id string) (Message, error) {
+	msgID, err := validateOptionalID("message_id", id)
+	if err != nil {
+		return Message{}, err
+	}
+	if msgID == "" {
+		return Message{}, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.byID[msgID]
+	if !ok {
+		return Message{}, ErrNotFound
+	}
+	return cloneStoredMessage(m), nil
+}
+
+// Update edits an existing non-deleted message's body, format, and/or mentions.
+func (s *MemoryStore) Update(in UpdateInput) (Message, error) {
+	msgID, err := validateOptionalID("message_id", in.ID)
+	if err != nil {
+		return Message{}, err
+	}
+	if msgID == "" {
+		return Message{}, ErrNotFound
+	}
+
+	var (
+		hasFormat    bool
+		nextFormat   Format
+		hasMentions  bool
+		nextMentions []string
+	)
+	if in.Format != nil {
+		f, err := NormalizeFormat(*in.Format)
+		if err != nil {
+			return Message{}, err
+		}
+		nextFormat = f
+		hasFormat = true
+	}
+	if in.MentionIdentities != nil {
+		mentions, err := ValidateMentionIdentities(*in.MentionIdentities)
+		if err != nil {
+			return Message{}, err
+		}
+		nextMentions = mentions
+		hasMentions = true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return Message{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return Message{}, ErrMessageDeleted
+	}
+	if existing.Scope == ScopeDirect && in.MentionAll != nil && *in.MentionAll {
+		return Message{}, fmt.Errorf("%w: mention_all is not allowed on direct messages", ErrInvalidInput)
+	}
+
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(existing.AttachmentIDs) == 0 {
+		body, err = SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return Message{}, err
+		}
+	}
+
+	updated := cloneStoredMessage(existing)
+	updated.Body = body
+	if hasFormat {
+		updated.Format = nextFormat
+	}
+	if hasMentions {
+		updated.MentionIdentities = slices.Clone(nextMentions)
+	}
+	if in.MentionAll != nil {
+		updated.MentionAll = *in.MentionAll
+	}
+	now := s.now()
+	updated.EditedAt = &now
+
+	idx := -1
+	for i := range s.messages {
+		if s.messages[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Message{}, ErrNotFound
+	}
+
+	prev := s.messages[idx]
+	prevClient, hadClient := s.byClientID[prev.ClientMsgID]
+	s.messages[idx] = updated
+	s.byID[msgID] = updated
+	if hadClient && prevClient.ID == msgID {
+		s.byClientID[prev.ClientMsgID] = updated
+	}
+
+	if err := s.persistLocked(); err != nil {
+		s.messages[idx] = prev
+		s.byID[msgID] = prev
+		if hadClient && prevClient.ID == msgID {
+			s.byClientID[prev.ClientMsgID] = prevClient
+		}
+		return Message{}, err
+	}
+	return cloneStoredMessage(updated), nil
+}
+
+// Delete converts a message into a tombstone (keeping ID and seq) and clears
+// body, mentions, and attachment references. Repeated deletes are idempotent.
+func (s *MemoryStore) Delete(in DeleteInput) (DeleteResult, error) {
+	msgID, err := validateOptionalID("message_id", in.ID)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if msgID == "" {
+		return DeleteResult{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return DeleteResult{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return DeleteResult{
+			Message:        cloneStoredMessage(existing),
+			AlreadyDeleted: true,
+		}, nil
+	}
+
+	clearedAttachments := slices.Clone(existing.AttachmentIDs)
+	tombstone := cloneStoredMessage(existing)
+	tombstone.Body = ""
+	tombstone.MentionIdentities = nil
+	tombstone.MentionAll = false
+	tombstone.AttachmentIDs = nil
+	tombstone.EditedAt = nil
+	now := s.now()
+	tombstone.DeletedAt = &now
+
+	idx := -1
+	for i := range s.messages {
+		if s.messages[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return DeleteResult{}, ErrNotFound
+	}
+
+	prev := s.messages[idx]
+	prevClient, hadClient := s.byClientID[prev.ClientMsgID]
+	prevReactions, hadReactions := s.reactions[msgID]
+	s.messages[idx] = tombstone
+	s.byID[msgID] = tombstone
+	delete(s.reactions, msgID)
+	if hadClient && prevClient.ID == msgID {
+		s.byClientID[prev.ClientMsgID] = tombstone
+	}
+
+	if err := s.persistLocked(); err != nil {
+		s.messages[idx] = prev
+		s.byID[msgID] = prev
+		if hadReactions {
+			s.reactions[msgID] = prevReactions
+		}
+		if hadClient && prevClient.ID == msgID {
+			s.byClientID[prev.ClientMsgID] = prevClient
+		}
+		return DeleteResult{}, err
+	}
+	return DeleteResult{
+		Message:              cloneStoredMessage(tombstone),
+		ClearedAttachmentIDs: clearedAttachments,
+		AlreadyDeleted:       false,
+	}, nil
+}
+
+// HasAttachmentReference reports whether any non-deleted message still references attachmentID.
+func (s *MemoryStore) HasAttachmentReference(attachmentID string) (bool, error) {
+	target := strings.TrimSpace(attachmentID)
+	if target == "" {
+		return false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.messages {
+		if m.DeletedAt != nil || len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if slices.Contains(m.AttachmentIDs, target) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // PruneExpired removes all channel, tree, and direct messages created strictly
 // before the cutoff timestamp while preserving read-cursor sequence monotonicity
 // and unread counts. On persistence failure, in-memory state is rolled back.
@@ -1442,10 +2059,12 @@ func (s *MemoryStore) PruneExpired(before time.Time) (int, error) {
 	}
 
 	kept := make([]Message, 0, len(s.messages))
+	prunedIDs := make([]string, 0)
 	removed := 0
 	for _, m := range s.messages {
 		if m.CreatedAt.UTC().Before(cutoff) {
 			removed++
+			prunedIDs = append(prunedIDs, m.ID)
 			continue
 		}
 		kept = append(kept, m)
@@ -1465,6 +2084,12 @@ func (s *MemoryStore) PruneExpired(before time.Time) (int, error) {
 	prevDMReadCursors := make(map[string]persistedDirectReadCursor, len(s.dmReadCursors))
 	for k, v := range s.dmReadCursors {
 		prevDMReadCursors[k] = v
+	}
+	prevReactions := make(map[string]map[string]map[string]time.Time, len(prunedIDs))
+	for _, id := range prunedIDs {
+		if r, ok := s.reactions[id]; ok {
+			prevReactions[id] = r
+		}
 	}
 
 	// Preserve resolved sequence numbers for any cursor pointing to a pruned message.
@@ -1505,6 +2130,9 @@ func (s *MemoryStore) PruneExpired(before time.Time) (int, error) {
 	s.byID = newByID
 	s.byClientID = newByClientID
 	s.byTreeDedup = newByTreeDedup
+	for _, id := range prunedIDs {
+		delete(s.reactions, id)
+	}
 
 	if err := s.persistLocked(); err != nil {
 		s.messages = prevMessages
@@ -1513,10 +2141,252 @@ func (s *MemoryStore) PruneExpired(before time.Time) (int, error) {
 		s.byTreeDedup = prevByTreeDedup
 		s.readCursors = prevReadCursors
 		s.dmReadCursors = prevDMReadCursors
+		for id, r := range prevReactions {
+			s.reactions[id] = r
+		}
 		return 0, err
 	}
 
 	return removed, nil
+}
+
+// AddReaction idempotently records identity's emoji reaction on the target message.
+func (s *MemoryStore) AddReaction(in ReactionInput) (ReactionResult, error) {
+	msgID, err := validateOptionalID("message_id", in.MessageID)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+	if msgID == "" {
+		return ReactionResult{}, ErrNotFound
+	}
+	identity, err := validateIdentityField("identity", in.Identity, true)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+	emoji, err := ValidateReactionEmoji(in.Emoji)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return ReactionResult{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return ReactionResult{}, ErrNotFound
+	}
+
+	byEmoji := s.reactions[msgID]
+	if byEmoji != nil {
+		if byUser := byEmoji[emoji]; byUser != nil {
+			if _, already := byUser[identity]; already {
+				return ReactionResult{
+					Message: cloneStoredMessage(existing),
+					Emoji:   emoji,
+					Count:   len(byUser),
+					Changed: false,
+				}, nil
+			}
+		} else if len(byEmoji) >= MaxDistinctReactionsPerMessage {
+			return ReactionResult{}, fmt.Errorf("%w: limit is %d distinct emoji", ErrReactionLimitExceeded, MaxDistinctReactionsPerMessage)
+		}
+	}
+
+	if byEmoji == nil {
+		byEmoji = make(map[string]map[string]time.Time)
+		s.reactions[msgID] = byEmoji
+	}
+	byUser := byEmoji[emoji]
+	createdEmojiMap := false
+	if byUser == nil {
+		byUser = make(map[string]time.Time)
+		byEmoji[emoji] = byUser
+		createdEmojiMap = true
+	}
+	byUser[identity] = s.now()
+
+	if err := s.persistLocked(); err != nil {
+		delete(byUser, identity)
+		if createdEmojiMap && len(byUser) == 0 {
+			delete(byEmoji, emoji)
+			if len(byEmoji) == 0 {
+				delete(s.reactions, msgID)
+			}
+		}
+		return ReactionResult{}, err
+	}
+	return ReactionResult{
+		Message: cloneStoredMessage(existing),
+		Emoji:   emoji,
+		Count:   len(byUser),
+		Changed: true,
+	}, nil
+}
+
+// RemoveReaction idempotently removes identity's emoji reaction on the target message.
+func (s *MemoryStore) RemoveReaction(in ReactionInput) (ReactionResult, error) {
+	msgID, err := validateOptionalID("message_id", in.MessageID)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+	if msgID == "" {
+		return ReactionResult{}, ErrNotFound
+	}
+	identity, err := validateIdentityField("identity", in.Identity, true)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+	emoji, err := ValidateReactionEmoji(in.Emoji)
+	if err != nil {
+		return ReactionResult{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return ReactionResult{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return ReactionResult{}, ErrNotFound
+	}
+
+	byEmoji := s.reactions[msgID]
+	if byEmoji == nil {
+		return ReactionResult{
+			Message: cloneStoredMessage(existing),
+			Emoji:   emoji,
+			Count:   0,
+			Changed: false,
+		}, nil
+	}
+	byUser := byEmoji[emoji]
+	if byUser == nil {
+		return ReactionResult{
+			Message: cloneStoredMessage(existing),
+			Emoji:   emoji,
+			Count:   0,
+			Changed: false,
+		}, nil
+	}
+	prevCreated, exists := byUser[identity]
+	if !exists {
+		return ReactionResult{
+			Message: cloneStoredMessage(existing),
+			Emoji:   emoji,
+			Count:   len(byUser),
+			Changed: false,
+		}, nil
+	}
+
+	delete(byUser, identity)
+	remaining := len(byUser)
+	if remaining == 0 {
+		delete(byEmoji, emoji)
+		if len(byEmoji) == 0 {
+			delete(s.reactions, msgID)
+		}
+	}
+
+	if err := s.persistLocked(); err != nil {
+		if s.reactions[msgID] == nil {
+			s.reactions[msgID] = byEmoji
+		}
+		if byEmoji[emoji] == nil {
+			byEmoji[emoji] = byUser
+		}
+		byUser[identity] = prevCreated
+		return ReactionResult{}, err
+	}
+	return ReactionResult{
+		Message: cloneStoredMessage(existing),
+		Emoji:   emoji,
+		Count:   remaining,
+		Changed: true,
+	}, nil
+}
+
+// GetReactionsBatch returns aggregated reaction summaries keyed by message ID,
+// sorted deterministically by first-added timestamp ASC then emoji ASC.
+func (s *MemoryStore) GetReactionsBatch(messageIDs []string, viewerIdentity string) (map[string][]ReactionSummary, error) {
+	out := make(map[string][]ReactionSummary)
+	if len(messageIDs) == 0 {
+		return out, nil
+	}
+	viewer := strings.TrimSpace(viewerIdentity)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	type aggItem struct {
+		emoji      string
+		count      int
+		reacted    bool
+		firstAdded time.Time
+	}
+
+	seen := make(map[string]struct{}, len(messageIDs))
+	for _, rawID := range messageIDs {
+		msgID := strings.TrimSpace(rawID)
+		if msgID == "" {
+			continue
+		}
+		if _, dup := seen[msgID]; dup {
+			continue
+		}
+		seen[msgID] = struct{}{}
+		byEmoji := s.reactions[msgID]
+		if len(byEmoji) == 0 {
+			continue
+		}
+		items := make([]aggItem, 0, len(byEmoji))
+		for emoji, byUser := range byEmoji {
+			if len(byUser) == 0 {
+				continue
+			}
+			var (
+				first   time.Time
+				reacted bool
+			)
+			for id, ts := range byUser {
+				if first.IsZero() || ts.Before(first) {
+					first = ts
+				}
+				if viewer != "" && id == viewer {
+					reacted = true
+				}
+			}
+			items = append(items, aggItem{
+				emoji:      emoji,
+				count:      len(byUser),
+				reacted:    reacted,
+				firstAdded: first,
+			})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			ti, tj := items[i].firstAdded.UTC(), items[j].firstAdded.UTC()
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return items[i].emoji < items[j].emoji
+		})
+		summaries := make([]ReactionSummary, len(items))
+		for i, item := range items {
+			summaries[i] = ReactionSummary{
+				Emoji:       item.emoji,
+				Count:       item.count,
+				ReactedByMe: item.reacted,
+			}
+		}
+		if len(summaries) > 0 {
+			out[msgID] = summaries
+		}
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) countDirectUnreadLocked(identity, peerIdentity string, afterSeq uint64) int {

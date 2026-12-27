@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="UpdateSectionTitle" xml:space="preserve"><value>软件更新</value></data>
+  <data name="UpdateStatusLabel" xml:space="preserve"><value>状态</value></data>
+  <data name="UpdateNeverChecked" xml:space="preserve"><value>从未检查</value></data>
+  <data name="UpdateLastCheckedPrefix" xml:space="preserve"><value>上次检查</value></data>
+  <data name="UpdateReadyToCheck" xml:space="preserve"><value>已启用自动检查，或可随时手动检查。</value></data>
+  <data name="UpdateChecking" xml:space="preserve"><value>正在检查更新…</value></data>
+  <data name="UpdateUpToDate" xml:space="preserve"><value>Mumbo 已是最新版本</value></data>
+  <data name="UpdateAvailable" xml:space="preserve"><value>有可用更新</value></data>
+  <data name="UpdateRequired" xml:space="preserve"><value>有必需更新可用</value></data>
+  <data name="UpdateRequiredBadge" xml:space="preserve"><value>必需</value></data>
+  <data name="UpdateDownloading" xml:space="preserve"><value>正在下载更新…</value></data>
+  <data name="UpdateVerifying" xml:space="preserve"><value>正在校验 SHA-256 摘要…</value></data>
+  <data name="UpdateReadyToInstall" xml:space="preserve"><value>更新已就绪，可重启安装</value></data>
+  <data name="UpdateReadyPausedForCall" xml:space="preserve"><value>更新已就绪（通话中已暂停自动重启）</value></data>
+  <data name="UpdateFallbackReady" xml:space="preserve"><value>已验证压缩包已保存（安装目录只读）</value></data>
+  <data name="UpdateFailed" xml:space="preserve"><value>更新失败</value></data>
+  <data name="UpdateChannelLabel" xml:space="preserve"><value>更新频道</value></data>
+  <data name="UpdateChannelStable" xml:space="preserve"><value>稳定版</value></data>
+  <data name="UpdateChannelPreview" xml:space="preserve"><value>预览版</value></data>
+  <data name="UpdateCheckButton" xml:space="preserve"><value>检查更新…</value></data>
+  <data name="UpdateCheckingButton" xml:space="preserve"><value>正在检查…</value></data>
+  <data name="UpdateDownloadButton" xml:space="preserve"><value>下载更新</value></data>
+  <data name="UpdateDownloadInstallButton" xml:space="preserve"><value>下载并安装</value></data>
+  <data name="UpdateRestartButton" xml:space="preserve"><value>重启以更新</value></data>
+  <data name="UpdateRestartAfterCallButton" xml:space="preserve"><value>通话结束后安装</value></data>
+  <data name="UpdateRestartInterruptButton" xml:space="preserve"><value>中断通话并重启</value></data>
+  <data name="UpdateSkipVersionButton" xml:space="preserve"><value>跳过此版本</value></data>
+  <data name="UpdateOpenDownloadFolderButton" xml:space="preserve"><value>打开下载文件夹</value></data>
+  <data name="UpdateOpenReleaseNotesButton" xml:space="preserve"><value>打开发布说明</value></data>
+  <data name="UpdateAutoCheckToggle" xml:space="preserve"><value>自动检查更新</value></data>
+  <data name="UpdateCustomMirrorLabel" xml:space="preserve"><value>自定义清单或镜像 URL（可选 HTTPS）</value></data>
+  <data name="UpdateCustomMirrorPlaceholder" xml:space="preserve"><value>https://mirror.example.invalid/mumbo/update-manifest.json</value></data>
+  <data name="UpdateApplyButton" xml:space="preserve"><value>应用</value></data>
+  <data name="UpdateResetButton" xml:space="preserve"><value>重置</value></data>
+  <data name="UpdateClearButton" xml:space="preserve"><value>清除</value></data>
+  <data name="UpdateSkippedVersionPrefix" xml:space="preserve"><value>已跳过版本</value></data>
+  <data name="UpdateReleaseNotesHeader" xml:space="preserve"><value>更新说明</value></data>
+  <data name="UpdateActiveCallBanner" xml:space="preserve"><value>语音通话进行中 — 更新不会自动重启。</value></data>
+  <data name="UpdateReadOnlyFallbackBanner" xml:space="preserve"><value>当前安装目录为只读。已将校验通过的更新压缩包保存到可写文件夹，无需管理员提权。</value></data>
+  <data name="UpdateCustomMirrorError" xml:space="preserve"><value>清单 URL 必须以 https:// 开头，且不能包含内嵌凭据或空白字符。</value></data>
+  <data name="UpdateSha256VerifiedPrefix" xml:space="preserve"><value>SHA-256 已校验</value></data>
+</root>

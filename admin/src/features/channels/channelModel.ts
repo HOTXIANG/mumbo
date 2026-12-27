@@ -4,6 +4,7 @@ import type {
   AdminRoomSummary,
   AudioProfile,
   Channel,
+  MediaNode,
   UpdateChannelRequest,
 } from "../../api/types.ts";
 
@@ -26,8 +27,21 @@ export interface ChannelEditDraft {
   e2eeEnabled: boolean;
   allowScreenShare: boolean;
   allowVideo: boolean;
+  voiceNodeId: string;
+  streamNodeId: string;
   newPassword: string;
   clearPassword: boolean;
+}
+
+export interface ChannelPatchOptions {
+  allowNodeBindings?: boolean;
+}
+
+export interface ResolvedChannelNodes {
+  voiceNodeId: string;
+  streamNodeId: string;
+  isSplit: boolean;
+  liveRoomName: string;
 }
 
 export type ChannelPatchResult =
@@ -204,14 +218,59 @@ export function createChannelEditDraft(channel: Channel): ChannelEditDraft {
     e2eeEnabled: Boolean(channel.e2ee_enabled),
     allowScreenShare: channel.allow_screen_share ?? true,
     allowVideo: channel.allow_video ?? true,
+    voiceNodeId: (channel.voice_node_id ?? "").trim(),
+    streamNodeId: (channel.stream_node_id ?? "").trim(),
     newPassword: "",
     clearPassword: false,
   };
 }
 
+/**
+ * Mirrors server `ResolveVoiceNode` + `ResolveStreamNode` rules so split-node
+ * badges match actual LiveKit room routing.
+ */
+export function resolveEffectiveNodeIds(
+  channel: Channel,
+  nodes: ReadonlyArray<MediaNode>,
+): ResolvedChannelNodes {
+  const defaultNode = nodes.find((n) => n.is_default);
+  const defaultId = defaultNode?.id || "default";
+
+  const explicitVoice = (channel.voice_node_id ?? "").trim();
+  const effectiveVoice = explicitVoice || defaultId;
+
+  const explicitStream = (channel.stream_node_id ?? "").trim();
+  let effectiveStream: string;
+  if (explicitStream) {
+    effectiveStream = explicitStream;
+  } else {
+    const voiceNode = explicitVoice ? nodes.find((n) => n.id === explicitVoice) : undefined;
+    if (voiceNode && voiceNode.enabled && voiceNode.capabilities.includes("stream")) {
+      effectiveStream = voiceNode.id;
+    } else {
+      effectiveStream = defaultId;
+    }
+  }
+
+  return {
+    voiceNodeId: effectiveVoice,
+    streamNodeId: effectiveStream,
+    isSplit: effectiveVoice !== effectiveStream,
+    liveRoomName: `mumbo-live-${channel.id}`,
+  };
+}
+
+export function isSplitNodeChannel(
+  channel: Channel,
+  nodes: ReadonlyArray<MediaNode>,
+): boolean {
+  return resolveEffectiveNodeIds(channel, nodes).isSplit;
+}
+
 export function buildChannelUpdatePatch(
   channel: Channel,
   draft: ChannelEditDraft,
+  options: ChannelPatchOptions = {},
 ): ChannelPatchResult {
   const patch: UpdateChannelRequest = {};
   const changedFields: string[] = [];
@@ -295,6 +354,23 @@ export function buildChannelUpdatePatch(
   if (draft.allowVideo !== currentVideo) {
     patch.allow_video = draft.allowVideo;
     changedFields.push("allow_video");
+  }
+
+  const allowNodeBindings = options.allowNodeBindings ?? true;
+  if (allowNodeBindings) {
+    const currentVoiceNode = (channel.voice_node_id ?? "").trim();
+    const nextVoiceNode = draft.voiceNodeId.trim();
+    if (nextVoiceNode !== currentVoiceNode) {
+      patch.voice_node_id = nextVoiceNode;
+      changedFields.push("voice_node_id");
+    }
+
+    const currentStreamNode = (channel.stream_node_id ?? "").trim();
+    const nextStreamNode = draft.streamNodeId.trim();
+    if (nextStreamNode !== currentStreamNode) {
+      patch.stream_node_id = nextStreamNode;
+      changedFields.push("stream_node_id");
+    }
   }
 
   if (draft.clearPassword && draft.newPassword.trim().length > 0) {

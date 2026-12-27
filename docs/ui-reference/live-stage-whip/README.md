@@ -39,7 +39,7 @@
 | Go Live Sheet — WHIP Stream Tab (Masked One-Time Key) | ![WHIP Masked Light](screenshots/go-live-whip-masked-light.png) | ![WHIP Masked Dark](screenshots/go-live-whip-masked-dark.png) |
 | Go Live Sheet — WHIP Tab Disabled on E2EE Channel | ![WHIP E2EE Disabled Light](screenshots/go-live-whip-e2ee-disabled-light.png) | ![WHIP E2EE Disabled Dark](screenshots/go-live-whip-e2ee-disabled-dark.png) |
 
-> All captures are rendered directly from real `MumboUI` views using strictly synthetic demo data (`Demo Server`, `Studio A`, `Lobby`, `Alice`, `Bob`, `whip.demo.local`). Zero real hostnames, tokens, stream keys, or PII appear in any image.
+> All captures are produced directly from real `MumboUI` views on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_LIVESTAGE_DIR`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1360 × 280`, `1360 × 740`, and `960 × 1080` px) with strictly synthetic demo data (`Demo Server`, `Studio A`, `Lobby`, `Alice`, `Bob`, `whip.demo.local`). Zero real hostnames, tokens, stream keys, or PII appear in any image.
 
 ---
 

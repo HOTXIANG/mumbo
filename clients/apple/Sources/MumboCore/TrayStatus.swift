@@ -13,6 +13,7 @@ public extension Notification.Name {
     static let mumboOpenRegisteredUsers = Notification.Name("com.mumbo.apple.openRegisteredUsers")
     static let mumboCreateChannel = Notification.Name("com.mumbo.apple.createChannel")
     static let mumboFocusSidebarSearch = Notification.Name("com.mumbo.apple.focusSidebarSearch")
+    static let mumboCheckForUpdates = Notification.Name("com.mumbo.apple.checkForUpdates")
 }
 
 /// Stable SwiftUI scene window identifiers shared across `MumboApp` and `MumboUI`.

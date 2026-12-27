@@ -267,10 +267,10 @@ final class MumboMCPTests: XCTestCase {
         let notifResp = await sendRPC(server, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         XCTAssertNil(notifResp)
 
-        // Tools list includes 21 canonical + 2 connected tools = 23.
+        // Tools list includes 35 canonical + 2 connected tools = 37.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let toolsCount = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count
-        XCTAssertEqual(toolsCount, 23)
+        XCTAssertEqual(toolsCount, 37)
 
         // Disconnected get_media_qos returns available=false and qos=null without fabricating metrics.
         let disconnectedQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
@@ -341,7 +341,13 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(okRPC?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["accepted"]?.boolValue, true)
 
         // Resources & prompts.
-        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos", "mumbo-client://chat", "mumbo-client://audio", "mumbo-client://audio-health"] {
+        for uri in [
+            "mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants",
+            "mumbo-client://events", "mumbo-client://media-qos", "mumbo-client://chat",
+            "mumbo-client://audio", "mumbo-client://audio-health",
+            "mumbo-client://direct-messages", "mumbo-client://social",
+            "mumbo-client://voice-ai", "mumbo-client://live-stage"
+        ] {
             let rr = await sendRPC(server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"\(uri)\"}}")
             XCTAssertNil(rr?.objectValue?["error"])
         }
@@ -388,7 +394,7 @@ final class MumboMCPTests: XCTestCase {
         // tools/list inputSchema parity across the canonical tools.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#)
         let tools = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? []
-        XCTAssertEqual(tools.count, 21)
+        XCTAssertEqual(tools.count, 35)
         func findTool(_ name: String) -> [String: JSONValue]? {
             tools.first(where: { $0.objectValue?["name"]?.stringValue == name })?.objectValue
         }
@@ -431,7 +437,7 @@ final class MumboMCPTests: XCTestCase {
         // resources/list includes description on mumbo-client://media-qos and mumbo-client://audio-health.
         let resResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#)
         let resources = resResp?.objectValue?["result"]?.objectValue?["resources"]?.arrayValue ?? []
-        XCTAssertEqual(resources.count, 8)
+        XCTAssertEqual(resources.count, 12)
         let mediaQoSRes = resources.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://media-qos" })?.objectValue
         XCTAssertFalse((mediaQoSRes?["description"]?.stringValue ?? "").isEmpty)
         let audioHealthRes = resources.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://audio-health" })?.objectValue
@@ -714,7 +720,7 @@ final class MumboMCPTests: XCTestCase {
         let server = MumboClientMCPServer(session: session)
 
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-        XCTAssertEqual(toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 23)
+        XCTAssertEqual(toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 37)
 
         let getResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_get_audio_rack","arguments":{}}}"#)
         XCTAssertEqual(getResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["safe_mode"]?.boolValue, false)
@@ -808,7 +814,7 @@ final class MumboMCPTests: XCTestCase {
             (initialTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
                 .compactMap { $0.objectValue?["name"]?.stringValue }
         )
-        XCTAssertEqual(initialToolNames.count, 21)
+        XCTAssertEqual(initialToolNames.count, 35)
         XCTAssertFalse(initialToolNames.contains("client_refresh_from_server"))
         XCTAssertFalse(initialToolNames.contains("client_join_channel"))
 
@@ -836,7 +842,7 @@ final class MumboMCPTests: XCTestCase {
             (connectedTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
                 .compactMap { $0.objectValue?["name"]?.stringValue }
         )
-        XCTAssertEqual(connectedToolNames.count, 23)
+        XCTAssertEqual(connectedToolNames.count, 37)
         XCTAssertTrue(connectedToolNames.contains("client_refresh_from_server"))
         XCTAssertTrue(connectedToolNames.contains("client_join_channel"))
 
@@ -885,7 +891,7 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertNil(controller.identity)
 
         let postDiscTools = await sendRPC(server, #"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#)
-        XCTAssertEqual(postDiscTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 21)
+        XCTAssertEqual(postDiscTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 35)
     }
 
     @MainActor
@@ -983,5 +989,359 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertFalse(store.isMuted)
         XCTAssertFalse(transport.isDeafened)
         XCTAssertFalse(transport.isMuted)
+    }
+
+    @MainActor
+    func testCanonicalV2ToolsResourcesPresentationKindsAndRedaction() async throws {
+        let session = MumboSessionController(platform: "apple", transport: MockVoiceTransport())
+        let server = MumboClientMCPServer(session: session)
+
+        // Exact 35 canonical tools, 12 resources, 2 prompts.
+        let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        let toolNames = Set(
+            (toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
+                .compactMap { $0.objectValue?["name"]?.stringValue }
+        )
+        XCTAssertEqual(toolNames.count, 35)
+        for required in [
+            "client_send_dm", "client_list_dms", "client_edit_message", "client_delete_message",
+            "client_toggle_reaction", "client_set_typing", "client_mark_read",
+            "client_set_social_relation", "client_set_channel_preference",
+            "client_get_voice_ai", "client_set_voice_ai", "client_set_loopback",
+            "client_set_live_stage", "client_get_unread_summary"
+        ] {
+            XCTAssertTrue(toolNames.contains(required), "Missing canonical v2 tool \(required)")
+        }
+
+        let resResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
+        let resURIs = Set(
+            (resResp?.objectValue?["result"]?.objectValue?["resources"]?.arrayValue ?? [])
+                .compactMap { $0.objectValue?["uri"]?.stringValue }
+        )
+        XCTAssertEqual(resURIs.count, 12)
+        for uri in [
+            "mumbo-client://direct-messages", "mumbo-client://social",
+            "mumbo-client://voice-ai", "mumbo-client://live-stage"
+        ] {
+            XCTAssertTrue(resURIs.contains(uri), "Missing canonical v2 resource \(uri)")
+        }
+
+        let promptsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#)
+        XCTAssertEqual(promptsResp?.objectValue?["result"]?.objectValue?["prompts"]?.arrayValue?.count, 2)
+
+        // Presentation kinds & is_enterable via MumboChannel.presentationKind(hasChildren:), NO is_category.
+        let syncResp = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"client_sync_channels","arguments":{"channels":[{"id":"cat","parent_id":null,"name":"Category","room_name":"mumbo-cat","position":0,"my_permissions":{"enter":false}},{"id":"general","parent_id":"cat","name":"General","room_name":"mumbo-general","position":0},{"id":"secret","parent_id":"cat","name":"Secret","room_name":"mumbo-secret","position":1,"has_password":true},{"id":"locked","parent_id":null,"name":"Locked Leaf","room_name":"mumbo-locked","position":1,"my_permissions":{"enter":false}}]}}}"#
+        )
+        let tree = try XCTUnwrap(
+            syncResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["tree"]?.arrayValue
+        )
+        XCTAssertEqual(tree.count, 2)
+        let catNode = try XCTUnwrap(tree[0].objectValue)
+        XCTAssertEqual(catNode["presentation_kind"]?.stringValue, "category_folder")
+        XCTAssertEqual(catNode["is_enterable"]?.boolValue, false)
+        XCTAssertNil(catNode["is_category"])
+        let catChildren = try XCTUnwrap(catNode["children"]?.arrayValue)
+        XCTAssertEqual(catChildren[0].objectValue?["presentation_kind"]?.stringValue, "channel")
+        XCTAssertEqual(catChildren[0].objectValue?["is_enterable"]?.boolValue, true)
+        XCTAssertEqual(catChildren[1].objectValue?["presentation_kind"]?.stringValue, "password_channel")
+        XCTAssertEqual(catChildren[1].objectValue?["is_enterable"]?.boolValue, true)
+        let lockedNode = try XCTUnwrap(tree[1].objectValue)
+        XCTAssertEqual(lockedNode["presentation_kind"]?.stringValue, "restricted_channel")
+        XCTAssertEqual(lockedNode["is_enterable"]?.boolValue, false)
+        XCTAssertNil(lockedNode["is_category"])
+
+        // client_connect rejects non-enterable channels (category_folder & restricted_channel).
+        let connectCat = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"client_connect","arguments":{"channel_id":"cat","room_name":"mumbo-cat","url":"ws://127.0.0.1:7880","token":"jwt-cat","identity":"alice"}}}"#
+        )
+        XCTAssertEqual(connectCat?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+        let connectLocked = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"client_connect","arguments":{"channel_id":"locked","room_name":"mumbo-locked","url":"ws://127.0.0.1:7880","token":"jwt-locked","identity":"alice"}}}"#
+        )
+        XCTAssertEqual(connectLocked?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+
+        // Connect to enterable channel.
+        let connectOk = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"client_connect","arguments":{"channel_id":"general","room_name":"mumbo-general","url":"ws://127.0.0.1:7880","token":"jwt-ok-secret","identity":"alice"}}}"#
+        )
+        XCTAssertNil(connectOk?.objectValue?["result"]?.objectValue?["isError"])
+
+        // Channel chat with mention creates unread/mention counts when off-channel.
+        let secretChatBody = "ULTRA_SECRET_CHANNEL_MSG_XYZ"
+        let chSend = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"client_send_chat\",\"arguments\":{\"channel_id\":\"secret\",\"sender\":\"bob\",\"text\":\"\(secretChatBody)\",\"mention_identities\":[\"alice\"],\"reply_to_id\":\"0\",\"attachment_ids\":[\"att-1\"]}}}"
+        )
+        let chMsg = try XCTUnwrap(chSend?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(chMsg["scope"]?.stringValue, "channel")
+        XCTAssertEqual(chMsg["deleted"]?.boolValue, false)
+        XCTAssertEqual(chMsg["attachment_ids"], .array([.string("att-1")]))
+        XCTAssertEqual(chMsg["reactions"], .array([]))
+        let chMsgID = try XCTUnwrap(chMsg["id"]?.intValue)
+
+        // DMs: reject empty, send, list summary & peer detail, limit clamping, redaction.
+        let badDM = await sendRPC(server, #"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"client_send_dm","arguments":{"peer_identity":"bob","text":""}}}"#)
+        XCTAssertEqual(badDM?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+
+        let secretDMBody = "PRIVATE_DM_BODY_DO_NOT_LOG_987"
+        let dmSend1 = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"client_send_dm\",\"arguments\":{\"peer_identity\":\"bob\",\"sender\":\"bob\",\"text\":\"\(secretDMBody)\"}}}"
+        )
+        let dmSC = try XCTUnwrap(dmSend1?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(dmSC["dm_count"]?.intValue, 1)
+        let dmID = try XCTUnwrap(dmSC["message"]?.objectValue?["id"]?.stringValue)
+
+        let dmSummary = await sendRPC(server, #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"client_list_dms","arguments":{}}}"#)
+        XCTAssertEqual(dmSummary?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["count"]?.intValue, 1)
+
+        let dmPeer = await sendRPC(server, #"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"client_list_dms","arguments":{"peer_identity":"bob","limit":999}}}"#)
+        let dmPeerSC = try XCTUnwrap(dmPeer?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(dmPeerSC["count"]?.intValue, 1)
+        XCTAssertEqual(dmPeerSC["unread_count"]?.intValue, 1)
+
+        // Unread summary reflects off-channel mention + DM.
+        let unreadResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"client_get_unread_summary","arguments":{}}}"#)
+        let unreadSC = try XCTUnwrap(unreadResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(unreadSC["total_unread_count"]?.intValue, 2)
+        XCTAssertEqual(unreadSC["total_unread_mention_count"]?.intValue, 1)
+
+        // Edit, reaction, delete (channel + DM).
+        let editedBody = "EDITED_SECRET_BODY_456"
+        let editResp = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"client_edit_message\",\"arguments\":{\"scope\":\"direct\",\"peer_identity\":\"bob\",\"message_id\":\"\(dmID)\",\"text\":\"\(editedBody)\"}}}"
+        )
+        XCTAssertEqual(editResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["message"]?.objectValue?["text"]?.stringValue, editedBody)
+        XCTAssertNotNil(editResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["message"]?.objectValue?["edited_at_ms"])
+
+        // Invalid emoji containing '/' rejected.
+        let badEmoji = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"client_toggle_reaction\",\"arguments\":{\"scope\":\"channel\",\"channel_id\":\"secret\",\"message_id\":\(chMsgID),\"emoji\":\"a/b\",\"action\":\"add\"}}}"
+        )
+        XCTAssertEqual(badEmoji?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+
+        _ = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"client_toggle_reaction\",\"arguments\":{\"scope\":\"channel\",\"channel_id\":\"secret\",\"message_id\":\(chMsgID),\"emoji\":\"👍\",\"action\":\"add\"}}}"
+        )
+        let reactResp = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"client_toggle_reaction\",\"arguments\":{\"scope\":\"channel\",\"channel_id\":\"secret\",\"message_id\":\(chMsgID),\"emoji\":\"🎉\",\"action\":\"add\",\"actor\":\"bob\"}}}"
+        )
+        let reactions = try XCTUnwrap(reactResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["reactions"]?.arrayValue)
+        XCTAssertEqual(reactions.count, 2)
+        XCTAssertEqual(reactions[0].objectValue?["emoji"]?.stringValue, "🎉")
+        XCTAssertEqual(reactions[0].objectValue?["reacted_by_me"]?.boolValue, false)
+        XCTAssertEqual(reactions[1].objectValue?["emoji"]?.stringValue, "👍")
+        XCTAssertEqual(reactions[1].objectValue?["reacted_by_me"]?.boolValue, true)
+
+        // Delete tombstone clears text & attachments and prevents subsequent edit/reaction.
+        let delResp = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"client_delete_message\",\"arguments\":{\"scope\":\"channel\",\"channel_id\":\"secret\",\"message_id\":\(chMsgID)}}}"
+        )
+        let delMsg = try XCTUnwrap(delResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["message"]?.objectValue)
+        XCTAssertEqual(delMsg["deleted"]?.boolValue, true)
+        XCTAssertEqual(delMsg["text"]?.stringValue, "")
+        XCTAssertEqual(delMsg["attachment_ids"], .array([]))
+
+        let editDeleted = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"client_edit_message\",\"arguments\":{\"scope\":\"channel\",\"channel_id\":\"secret\",\"message_id\":\(chMsgID),\"text\":\"nope\"}}}"
+        )
+        XCTAssertEqual(editDeleted?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+
+        // Typing & mark_read.
+        let typingResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"client_set_typing","arguments":{"scope":"direct","target_id":"bob","is_typing":true,"identity":"bob"}}}"#)
+        XCTAssertEqual(typingResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["active_typers"], .array([.string("bob")]))
+
+        let markDM = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"client_mark_read\",\"arguments\":{\"scope\":\"direct\",\"target_id\":\"bob\",\"last_read_message_id\":\"\(dmID)\"}}}"
+        )
+        XCTAssertEqual(markDM?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["unread_count"]?.intValue, 0)
+
+        let markCh = await sendRPC(
+            server,
+            "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"client_mark_read\",\"arguments\":{\"scope\":\"channel\",\"target_id\":\"secret\",\"last_read_message_id\":\"\(chMsgID)\"}}}"
+        )
+        XCTAssertEqual(markCh?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["unread_count"]?.intValue, 0)
+        XCTAssertEqual(markCh?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["unread_mention_count"]?.intValue, 0)
+
+        // Social relation & channel preference.
+        let socialResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"client_set_social_relation","arguments":{"identity":"eve","is_friend":true,"is_ignored":true,"alias":"Eve","note":"muted note"}}}"#)
+        let socialSC = try XCTUnwrap(socialResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(socialSC["is_ignored"]?.boolValue, true)
+        XCTAssertTrue(session.ignoredIdentities.contains("eve"))
+        let clearNote = await sendRPC(server, #"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"client_set_social_relation","arguments":{"identity":"eve","note":""}}}"#)
+        XCTAssertNil(clearNote?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["note"])
+
+        let badChanPref = await sendRPC(server, #"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"client_set_channel_preference","arguments":{"channel_id":"missing","pinned":true}}}"#)
+        XCTAssertEqual(badChanPref?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+        let okChanPref = await sendRPC(server, #"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"client_set_channel_preference","arguments":{"channel_id":"general","pinned":true,"hidden":false,"show_hidden_channels":true}}}"#)
+        XCTAssertEqual(okChanPref?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["pinned_channel_ids"], .array([.string("general")]))
+        XCTAssertEqual(okChanPref?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["show_hidden_channels"]?.boolValue, true)
+
+        // Voice AI defaults, enum validation, duck_factor clamping.
+        let voiceDefault = await sendRPC(server, #"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"client_get_voice_ai","arguments":{}}}"#)
+        let vDef = try XCTUnwrap(voiceDefault?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(vDef["tier"]?.stringValue, "off")
+        XCTAssertEqual(vDef["bvc_level"]?.stringValue, "off")
+        XCTAssertEqual(vDef["aec_mode"]?.stringValue, "software_aec3")
+        XCTAssertEqual(vDef["rnnoise_enabled"]?.boolValue, false)
+        XCTAssertEqual(vDef["priority_ducking_enabled"]?.boolValue, false)
+        XCTAssertEqual(vDef["duck_factor"], .double(0.35))
+        XCTAssertEqual(vDef["tts_enabled"]?.boolValue, false)
+        XCTAssertEqual(vDef["runtime_active"]?.boolValue, false)
+        XCTAssertEqual(vDef["fallback_reason"], .null)
+
+        let voiceBad = await sendRPC(server, #"{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"client_set_voice_ai","arguments":{"tier":"bogus"}}}"#)
+        XCTAssertEqual(voiceBad?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+        let voiceSet = await sendRPC(server, #"{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"client_set_voice_ai","arguments":{"tier":"enhanced","bvc_level":"high","duck_factor":2.5,"tts_enabled":true}}}"#)
+        let vSet = try XCTUnwrap(voiceSet?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(vSet["tier"]?.stringValue, "enhanced")
+        let duckNumeric: Double? = {
+            switch vSet["duck_factor"] {
+            case let .double(d): return d
+            case let .int(i): return Double(i)
+            default: return nil
+            }
+        }()
+        XCTAssertEqual(duckNumeric, 1.0)
+        XCTAssertEqual(vSet["runtime_active"]?.boolValue, true)
+        XCTAssertEqual(vSet["tts_enabled"]?.boolValue, true)
+
+        // Loopback clamping (0.0..2.0) and output_muted mirrors deafened.
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":true}}}"#)
+        let lbResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"client_set_loopback","arguments":{"mode":"local","gain":1.75}}}"#)
+        let lbSC = try XCTUnwrap(lbResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(lbSC["mode"]?.stringValue, "local")
+        XCTAssertEqual(lbSC["gain"], .double(1.75))
+        XCTAssertEqual(lbSC["is_active"]?.boolValue, true)
+        XCTAssertEqual(lbSC["output_muted"]?.boolValue, true)
+
+        // Live Stage strictly drops any WHIP stream_key / ingest_url.
+        let stageResp = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"client_set_live_stage","arguments":{"layout_mode":"spotlight","focused_stream_id":"s1","simulate_stream":{"action":"upsert","id":"s1","participant_identity":"bob","source":"whip","title":"OBS Feed","status":"live","stream_key":"SECRET_WHIP_KEY_999","ingest_url":"rtmp://secret.example/live"}}}}"#
+        )
+        let stageText = stageResp?.prettyJSONString() ?? ""
+        XCTAssertFalse(stageText.contains("SECRET_WHIP_KEY_999"))
+        XCTAssertFalse(stageText.contains("rtmp://secret.example"))
+        let stageSC = try XCTUnwrap(stageResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(stageSC["layout_mode"]?.stringValue, "spotlight")
+        XCTAssertEqual(stageSC["stream_count"]?.intValue, 1)
+
+        // Additive client_get_state fields.
+        let stateResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"client_get_state","arguments":{}}}"#)
+        let stateSC = try XCTUnwrap(stateResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(stateSC["dm_count"]?.intValue, 1)
+        XCTAssertEqual(stateSC["total_unread_count"]?.intValue, 0)
+        XCTAssertEqual(stateSC["total_unread_mention_count"]?.intValue, 0)
+        XCTAssertEqual(stateSC["loopback_mode"]?.stringValue, "local")
+        XCTAssertEqual(stateSC["stage_layout_mode"]?.stringValue, "spotlight")
+        XCTAssertEqual(stateSC["voice_ai_tier"]?.stringValue, "enhanced")
+
+        // Verify all 4 new resources readable and redacted.
+        for uri in ["mumbo-client://direct-messages", "mumbo-client://social", "mumbo-client://voice-ai", "mumbo-client://live-stage"] {
+            let rr = await sendRPC(server, "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"resources/read\",\"params\":{\"uri\":\"\(uri)\"}}")
+            XCTAssertNil(rr?.objectValue?["error"])
+            let text = rr?.prettyJSONString() ?? ""
+            XCTAssertFalse(text.contains("SECRET_WHIP_KEY_999"))
+            XCTAssertFalse(text.contains("rtmp://secret.example"))
+            XCTAssertFalse(text.contains("jwt-ok-secret"))
+        }
+
+        // Strict redaction check on events & diagnosticsLogBuffer: zero message bodies, JWTs, or WHIP secrets.
+        let eventsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"client_list_events","arguments":{"limit":256}}}"#)
+        let eventsText = eventsResp?.prettyJSONString() ?? ""
+        let logsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"query_diagnostics_logs","arguments":{"limit":256}}}"#)
+        let logsText = logsResp?.prettyJSONString() ?? ""
+        for secret in [
+            "jwt-cat", "jwt-locked", "jwt-ok-secret",
+            secretChatBody, secretDMBody, editedBody,
+            "SECRET_WHIP_KEY_999", "rtmp://secret.example"
+        ] {
+            XCTAssertFalse(eventsText.contains(secret), "Leaked into events: \(secret)")
+            XCTAssertFalse(logsText.contains(secret), "Leaked into diagnosticsLogBuffer: \(secret)")
+        }
+    }
+
+    @MainActor
+    func testLiveStoreBindingSyncsPreferencesLiveStageAndVoiceAI() async throws {
+        let suiteName = "mumbo.mcp.v2-live.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        prefs.voiceEnhancementTier = .studioAI
+        prefs.voiceProcessingEnabled = true
+        prefs.nonDuckingVoiceModeEnabled = true
+        prefs.prioritySpeakerDuckingEnabled = true
+        prefs.prioritySpeakerDuckFactor = 0.25
+        prefs.ttsEnabled = true
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            bookmarksStorageKey: "bookmarks",
+            recentServersStorageKey: "recents",
+            presencePollInterval: .seconds(60)
+        )
+        store.stageLayoutMode = .theatre
+        store.bindPreferences(prefs)
+
+        let controller = MumboSessionController(
+            platform: "apple",
+            apiClient: store.apiClient,
+            transport: store.voiceTransport,
+            channels: store.channels
+        )
+        controller.bind(to: store, preferences: prefs)
+        let server = MumboClientMCPServer(session: controller)
+
+        let voiceResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_get_voice_ai","arguments":{}}}"#)
+        let voiceSC = try XCTUnwrap(voiceResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(voiceSC["tier"]?.stringValue, "enhanced")
+        XCTAssertEqual(voiceSC["bvc_level"]?.stringValue, "low")
+        XCTAssertEqual(voiceSC["aec_mode"]?.stringValue, "software_aec3")
+        XCTAssertEqual(voiceSC["priority_ducking_enabled"]?.boolValue, true)
+        XCTAssertEqual(voiceSC["duck_factor"], .double(0.25))
+        XCTAssertEqual(voiceSC["tts_enabled"]?.boolValue, true)
+        XCTAssertEqual(voiceSC["runtime_active"]?.boolValue, true)
+
+        // Mutating preferences updates bound controller live.
+        prefs.voiceEnhancementTier = .voiceIsolationProTSE
+        prefs.ttsEnabled = false
+        let voiceUpdated = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_get_voice_ai","arguments":{}}}"#)
+        let voiceUpSC = try XCTUnwrap(voiceUpdated?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(voiceUpSC["tier"]?.stringValue, "ultra")
+        XCTAssertEqual(voiceUpSC["bvc_level"]?.stringValue, "high")
+        XCTAssertEqual(voiceUpSC["tts_enabled"]?.boolValue, false)
+
+        // Mutating Live Stage layout mode syncs live.
+        let stageInit = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://live-stage"}}"#)
+        let stageInitText = try XCTUnwrap(stageInit?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        let stageInitObj = try JSONDecoder().decode(JSONValue.self, from: Data(stageInitText.utf8)).objectValue
+        XCTAssertEqual(stageInitObj?["layout_mode"]?.stringValue, "spotlight")
+        store.stageLayoutMode = .inline
+        let stageInline = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"mumbo-client://live-stage"}}"#)
+        let stageInlineText = try XCTUnwrap(stageInline?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        let stageInlineObj = try JSONDecoder().decode(JSONValue.self, from: Data(stageInlineText.utf8)).objectValue
+        XCTAssertEqual(stageInlineObj?["layout_mode"]?.stringValue, "grid")
+
+        // showHiddenChannels syncs live.
+        prefs.showHiddenChannels = true
+        let socialResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"mumbo-client://social"}}"#)
+        let socialText = try XCTUnwrap(socialResp?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        let socialObj = try JSONDecoder().decode(JSONValue.self, from: Data(socialText.utf8)).objectValue
+        XCTAssertEqual(socialObj?["show_hidden_channels"]?.boolValue, true)
     }
 }

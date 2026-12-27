@@ -10,3 +10,10 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/mumbo-org/mumbo"
+
+[profile.release]
+# Shrink release shared libraries (mumbo_core, mumbo_voice) without disabling
+# stack unwinding: C-ABI boundaries in both crates rely on catch_unwind().
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -39,6 +39,8 @@ public struct ChannelEditSheet: View {
     private let onUpdate: ((_ id: String, _ request: UpdateChannelRequest) async -> Bool)?
     private let availableRoles: [RBACRole]
     private let canEditRoleACL: Bool
+    private let availableMediaNodes: [AdminMediaNode]
+    private let canEditMediaNodes: Bool
     private let onLoadRoleOverrides: ((_ channelID: String) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError>)?
     private let onSaveRoleOverrides: ((_ channelID: String, _ draft: ChannelRoleOverrideDraft) async -> Result<PutChannelRoleOverridesResponse, MumboModerationActionError>)?
 
@@ -53,6 +55,8 @@ public struct ChannelEditSheet: View {
     @State private var temporary: Bool
     @State private var passwordMode: PasswordMode
     @State private var passwordInput: String = ""
+    @State private var selectedVoiceNodeID: String
+    @State private var selectedStreamNodeID: String
     @State private var validationError: String?
     @State private var isSubmitting: Bool = false
 
@@ -77,6 +81,8 @@ public struct ChannelEditSheet: View {
         self.onUpdate = nil
         self.availableRoles = []
         self.canEditRoleACL = false
+        self.availableMediaNodes = []
+        self.canEditMediaNodes = false
         self.onLoadRoleOverrides = nil
         self.onSaveRoleOverrides = nil
         _name = State(initialValue: "")
@@ -86,6 +92,8 @@ public struct ChannelEditSheet: View {
         _selectedParentID = State(initialValue: parentChannel.id)
         _temporary = State(initialValue: false)
         _passwordMode = State(initialValue: .keep)
+        _selectedVoiceNodeID = State(initialValue: "")
+        _selectedStreamNodeID = State(initialValue: "")
     }
 
     /// Creates a sub-channel with optional `temporary` flag and initial password.
@@ -108,6 +116,8 @@ public struct ChannelEditSheet: View {
         self.onUpdate = nil
         self.availableRoles = []
         self.canEditRoleACL = false
+        self.availableMediaNodes = []
+        self.canEditMediaNodes = false
         self.onLoadRoleOverrides = nil
         self.onSaveRoleOverrides = nil
         _name = State(initialValue: "")
@@ -117,10 +127,13 @@ public struct ChannelEditSheet: View {
         _selectedParentID = State(initialValue: parentChannel.id)
         _temporary = State(initialValue: false)
         _passwordMode = State(initialValue: .keep)
+        _selectedVoiceNodeID = State(initialValue: "")
+        _selectedStreamNodeID = State(initialValue: "")
     }
 
     /// Edits or reparents an existing channel using a diff-only `PATCH` payload,
-    /// with an optional Roles & ACL tab backed by draft-isolated RBAC role overrides.
+    /// with an optional Roles & ACL tab backed by draft-isolated RBAC role overrides
+    /// and optional admin-only Voice / Live-Stream media node pickers.
     public init(
         channel: MumboChannel,
         allChannels: [MumboChannel],
@@ -128,6 +141,8 @@ public struct ChannelEditSheet: View {
         initialTab: EditorTab = .general,
         availableRoles: [RBACRole] = [],
         canEditRoleACL: Bool = false,
+        availableMediaNodes: [AdminMediaNode] = [],
+        canEditMediaNodes: Bool = false,
         onLoadRoleOverrides: ((_ channelID: String) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError>)? = nil,
         onSaveRoleOverrides: ((_ channelID: String, _ draft: ChannelRoleOverrideDraft) async -> Result<PutChannelRoleOverridesResponse, MumboModerationActionError>)? = nil,
         onUpdate: @escaping (_ id: String, _ request: UpdateChannelRequest) async -> Bool
@@ -139,6 +154,8 @@ public struct ChannelEditSheet: View {
         self.onUpdate = onUpdate
         self.availableRoles = availableRoles
         self.canEditRoleACL = canEditRoleACL
+        self.availableMediaNodes = availableMediaNodes
+        self.canEditMediaNodes = canEditMediaNodes
         self.onLoadRoleOverrides = onLoadRoleOverrides
         self.onSaveRoleOverrides = onSaveRoleOverrides
         _selectedTab = State(initialValue: (initialTab == .roleACL && canEditRoleACL) ? .roleACL : .general)
@@ -149,6 +166,8 @@ public struct ChannelEditSheet: View {
         _selectedParentID = State(initialValue: channel.parentID ?? rootChannelID)
         _temporary = State(initialValue: channel.isTemporary)
         _passwordMode = State(initialValue: .keep)
+        _selectedVoiceNodeID = State(initialValue: channel.normalizedVoiceNodeID ?? "")
+        _selectedStreamNodeID = State(initialValue: channel.normalizedStreamNodeID ?? "")
     }
 
     private var editingChannel: MumboChannel? {
@@ -194,7 +213,9 @@ public struct ChannelEditSheet: View {
                 maxUsers: maxUsers,
                 parentID: parentArg,
                 temporary: temporary,
-                passwordAction: passwordAction
+                passwordAction: passwordAction,
+                voiceNodeID: canEditMediaNodes ? .some(selectedVoiceNodeID) : nil,
+                streamNodeID: canEditMediaNodes ? .some(selectedStreamNodeID) : nil
             )
             return .success(req)
         } catch let err as MumboChannelEditValidationError {
@@ -410,10 +431,98 @@ public struct ChannelEditSheet: View {
                     Text("Passwords are never displayed, stored locally, or written to logs.")
                         .font(.caption2)
                 }
+
+                if shouldShowMediaNodeSection {
+                    mediaNodesSection
+                }
             }
             #if os(macOS)
             .formStyle(.grouped)
             #endif
+    }
+
+    private var shouldShowMediaNodeSection: Bool {
+        guard canEditMediaNodes else { return false }
+        if !availableMediaNodes.isEmpty { return true }
+        return !selectedVoiceNodeID.isEmpty || !selectedStreamNodeID.isEmpty
+    }
+
+    private var eligibleVoiceNodes: [AdminMediaNode] {
+        availableMediaNodes.filter {
+            ($0.enabled && $0.supports(.voice)) || $0.id == selectedVoiceNodeID
+        }
+    }
+
+    private var eligibleStreamNodes: [AdminMediaNode] {
+        availableMediaNodes.filter {
+            ($0.enabled && $0.supports(.stream)) || $0.id == selectedStreamNodeID
+        }
+    }
+
+    private func nodeHealthColor(_ status: MediaNodeHealthStatus) -> Color {
+        switch status {
+        case .healthy: return .green
+        case .degraded: return .orange
+        case .unhealthy: return .red
+        case .unknown: return .secondary
+        }
+    }
+
+    private func nodeHealthSymbol(_ status: MediaNodeHealthStatus) -> String {
+        switch status {
+        case .healthy: return "checkmark.circle.fill"
+        case .degraded: return "exclamationmark.triangle.fill"
+        case .unhealthy: return "xmark.octagon.fill"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+
+    private func nodePickerLabel(for node: AdminMediaNode) -> some View {
+        let regionText = node.region?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let suffix = regionText.isEmpty ? "" : " · \(regionText)"
+        let disabledTag = node.enabled ? "" : " (disabled)"
+        return Label {
+            Text("\(node.name)\(suffix)\(disabledTag)")
+        } icon: {
+            Image(systemName: nodeHealthSymbol(node.healthStatus))
+                .foregroundStyle(nodeHealthColor(node.healthStatus))
+        }
+    }
+
+    private var mediaNodesSection: some View {
+        Section {
+            Picker("Voice Node", selection: $selectedVoiceNodeID) {
+                Text("Default Node").tag("")
+                ForEach(eligibleVoiceNodes) { node in
+                    nodePickerLabel(for: node).tag(node.id)
+                }
+            }
+            .accessibilityLabel("Voice Node")
+
+            Picker("Live-Stream Node", selection: $selectedStreamNodeID) {
+                Text("Default Node").tag("")
+                ForEach(eligibleStreamNodes) { node in
+                    nodePickerLabel(for: node).tag(node.id)
+                }
+            }
+            .accessibilityLabel("Live-Stream Node")
+
+            if !selectedStreamNodeID.isEmpty && selectedStreamNodeID != selectedVoiceNodeID {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.blue)
+                    Text("Split routing active: screen share and WHIP run in an isolated Live-Stream room.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Media Nodes")
+        } footer: {
+            Text("Leave set to Default Node for standard single-node routing. Assign a separate Live-Stream node to offload video and WHIP traffic.")
+                .font(.caption2)
+        }
     }
 
     @ViewBuilder

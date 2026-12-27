@@ -15,6 +15,7 @@ pub mod mcp_bridge;
 pub mod message_alerts;
 pub mod read_receipts;
 pub mod state;
+pub mod updater;
 pub mod voice;
 pub mod voice_ai;
 pub mod voice_ai_ffi;
@@ -25,6 +26,8 @@ pub mod image_gallery;
 pub mod live_stage_view;
 #[cfg(feature = "gui")]
 pub mod photo_stack;
+#[cfg(feature = "gui")]
+pub mod update_view;
 #[cfg(feature = "gui")]
 pub mod views;
 #[cfg(feature = "gui")]

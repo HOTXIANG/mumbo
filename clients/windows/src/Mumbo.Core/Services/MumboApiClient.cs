@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Mumbo.Core.Models;
 
@@ -887,6 +888,59 @@ public sealed class MumboApiClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Edits an existing channel message authored by the caller
+    /// (<c>PATCH /api/v1/channels/{id}/messages/{messageId}</c>).
+    /// </summary>
+    public async Task<MessageMutationResponse> UpdateChannelMessageAsync(
+        string channelId,
+        string messageId,
+        UpdateMessageRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Body is null)
+        {
+            throw new ArgumentException("Message body must not be null.", nameof(request));
+        }
+
+        if (Encoding.UTF8.GetByteCount(request.Body) > AttachmentUploadLimits.MaxMessageBodyBytes)
+        {
+            throw new ArgumentException(
+                $"Message body exceeds {AttachmentUploadLimits.MaxMessageBodyBytes} UTF-8 bytes.",
+                nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedChannelId = Uri.EscapeDataString(channelId.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/messages/{encodedMessageId}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Patch, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageMutationResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>Lists paginated channel message history (newest-first).</summary>
     public async Task<MessageListResponse> ListChannelMessagesAsync(
         string channelId,
@@ -1336,6 +1390,66 @@ public sealed class MumboApiClient
         EnsureSameOrigin(targetUri);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageMutationResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Edits an existing 1:1 direct message authored by the caller
+    /// (<c>PATCH /api/v1/direct-messages/{identity}/messages/{messageId}</c>).
+    /// Always sets <c>Cache-Control: no-store</c> and rejects <c>mention_all: true</c> client-side.
+    /// </summary>
+    public async Task<MessageMutationResponse> UpdateDirectMessageAsync(
+        string peerIdentity,
+        string messageId,
+        UpdateMessageRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.MentionAll == true)
+        {
+            throw new ArgumentException("mention_all is forbidden in direct messages.", nameof(request));
+        }
+
+        if (request.Body is null)
+        {
+            throw new ArgumentException("Message body must not be null.", nameof(request));
+        }
+
+        if (Encoding.UTF8.GetByteCount(request.Body) > AttachmentUploadLimits.MaxMessageBodyBytes)
+        {
+            throw new ArgumentException(
+                $"Message body exceeds {AttachmentUploadLimits.MaxMessageBodyBytes} UTF-8 bytes.",
+                nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/messages/{encodedMessageId}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Patch, targetUri)
         {
             Content = JsonContent.Create(request, options: JsonOptions),
         };
