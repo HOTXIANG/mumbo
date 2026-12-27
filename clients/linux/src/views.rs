@@ -62,11 +62,11 @@ use crate::attachments::{
 };
 use crate::chat_presentation::{
     chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
-    decide_clipboard_paste, decide_composer_key_with_quick_edit, decide_composer_mention_key,
-    default_sender_pill_metrics, dm_action_label, dm_back_to_channel_label, dm_empty_inbox_label,
-    dm_empty_thread_title, dm_ignored_label, dm_new_title, dm_no_matching_people_label,
-    dm_online_label, dm_privacy_footer_label, dm_search_placeholder, dm_section_title,
-    dm_unread_a11y_label, edit_banner_cancel_label, edit_banner_title_label, edited_caption_label,
+    decide_clipboard_paste, decide_composer_key_with_quick_edit, default_sender_pill_metrics,
+    dm_action_label, dm_back_to_channel_label, dm_empty_inbox_label, dm_empty_thread_title,
+    dm_ignored_label, dm_new_title, dm_no_matching_people_label, dm_online_label,
+    dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
+    edit_banner_cancel_label, edit_banner_title_label, edited_caption_label,
     filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
     format_time_separator_label, format_typing_summary_localized, format_unread_badge,
     is_message_mentioning_user, is_no_op_edit, max_bubble_width_for_hover, mention_all_subtitle,
@@ -4907,8 +4907,8 @@ fn wire_signals(
             };
             let (
                 previous_snapshot,
-                api_client,
-                bearer_token,
+                client,
+                token,
                 epoch,
                 scope_gen,
                 server_key,
@@ -4916,6 +4916,22 @@ fn wire_signals(
                 next_snap,
             ) = match ctx_send.session.lock() {
                 Ok(mut state) => {
+                    let (Some(api_client), Some(bearer_token)) = (
+                        state.api_client(),
+                        state.active_join_token().map(str::to_string),
+                    ) else {
+                        drop(state);
+                        show_attachment_toast(
+                            &ctx_send,
+                            edit_banner_title_label(ctx_send.reader_locale),
+                            if matches!(ctx_send.reader_locale, ReaderLocale::ZhHans) {
+                                "未连接服务器，无法保存编辑。"
+                            } else {
+                                "Not connected to server; edit was not saved."
+                            },
+                        );
+                        return;
+                    };
                     let Some(prev) = state.begin_local_edit(
                         is_dm,
                         &target_id,
@@ -4930,8 +4946,8 @@ fn wire_signals(
                     };
                     (
                         prev,
-                        state.api_client(),
-                        state.active_join_token().map(str::to_string),
+                        api_client,
+                        bearer_token,
                         state.connection_epoch(),
                         state.session_scope_generation(),
                         state.server_key(),
@@ -4944,111 +4960,104 @@ fn wire_signals(
             cancel_editing_message(&ctx_send, true);
             apply_snapshot(&ctx_send, next_snap);
 
-            if let (Some(client), Some(token)) = (api_client, bearer_token) {
-                let req = UpdateMessageRequest {
-                    body: text.trim().to_string(),
-                    format: None,
-                    mention_identities: req_mentions,
-                    mention_all: req_mention_all,
-                };
-                let ctx_edit = Rc::clone(&ctx_send);
-                let session = Arc::clone(&ctx_send.session);
-                let target_id_worker = target_id.clone();
-                let target_id_cb = target_id.clone();
-                let msg_id_worker = server_msg_id.clone();
-                let token_worker = token.clone();
-                let draft_for_restore = text.clone();
-                spawn_to_main(
-                    move || {
-                        if is_dm {
-                            client.update_direct_message(
-                                &token_worker,
-                                &target_id_worker,
-                                &msg_id_worker,
-                                &req,
-                            )
-                        } else {
-                            client.update_channel_message(
-                                &token_worker,
-                                &target_id_worker,
-                                &msg_id_worker,
-                                &req,
-                            )
-                        }
-                    },
-                    move |result| match result {
-                        Ok(resp) => {
-                            let snap_opt = match session.lock() {
-                                Ok(mut guard) => {
-                                    if !guard.is_connected()
-                                        || guard.connection_epoch() != epoch
-                                        || guard.session_scope_generation() != scope_gen
-                                        || guard.server_key() != server_key
-                                        || guard.local_identity().map(str::to_string) != identity
-                                        || guard.active_join_token().map(str::to_string).as_deref()
-                                            != Some(token.as_str())
-                                    {
-                                        return;
-                                    }
-                                    if guard.confirm_local_edit(is_dm, &target_id_cb, &resp.message)
-                                    {
-                                        Some(guard.snapshot())
-                                    } else {
-                                        None
-                                    }
+            let req = UpdateMessageRequest {
+                body: text.trim().to_string(),
+                format: None,
+                mention_identities: req_mentions,
+                mention_all: req_mention_all,
+            };
+            let ctx_edit = Rc::clone(&ctx_send);
+            let session = Arc::clone(&ctx_send.session);
+            let target_id_worker = target_id.clone();
+            let target_id_cb = target_id.clone();
+            let msg_id_worker = server_msg_id.clone();
+            let token_worker = token.clone();
+            let draft_for_restore = text.clone();
+            spawn_to_main(
+                move || {
+                    if is_dm {
+                        client.update_direct_message(
+                            &token_worker,
+                            &target_id_worker,
+                            &msg_id_worker,
+                            &req,
+                        )
+                    } else {
+                        client.update_channel_message(
+                            &token_worker,
+                            &target_id_worker,
+                            &msg_id_worker,
+                            &req,
+                        )
+                    }
+                },
+                move |result| match result {
+                    Ok(resp) => {
+                        let snap_opt = match session.lock() {
+                            Ok(mut guard) => {
+                                if !guard.is_connected()
+                                    || guard.connection_epoch() != epoch
+                                    || guard.session_scope_generation() != scope_gen
+                                    || guard.server_key() != server_key
+                                    || guard.local_identity().map(str::to_string) != identity
+                                    || guard.active_join_token().map(str::to_string).as_deref()
+                                        != Some(token.as_str())
+                                {
+                                    return;
                                 }
-                                Err(_) => None,
-                            };
-                            if let Some(snap) = snap_opt {
-                                apply_snapshot(&ctx_edit, snap);
-                            }
-                        }
-                        Err(err) => {
-                            let snap_opt = match session.lock() {
-                                Ok(mut guard) => {
-                                    if !guard.is_connected()
-                                        || guard.connection_epoch() != epoch
-                                        || guard.session_scope_generation() != scope_gen
-                                        || guard.server_key() != server_key
-                                        || guard.local_identity().map(str::to_string) != identity
-                                        || guard.active_join_token().map(str::to_string).as_deref()
-                                            != Some(token.as_str())
-                                    {
-                                        return;
-                                    }
-                                    let _ = guard.rollback_local_edit(previous_snapshot.clone());
+                                if guard.confirm_local_edit(is_dm, &target_id_cb, &resp.message) {
                                     Some(guard.snapshot())
-                                }
-                                Err(_) => None,
-                            };
-                            if let Some(snap) = snap_opt {
-                                apply_snapshot(&ctx_edit, snap);
-                                restore_editing_draft(
-                                    &ctx_edit,
-                                    previous_snapshot,
-                                    &draft_for_restore,
-                                );
-                                let toast_msg = if is_dm {
-                                    // Never leak DM bodies, peer identities, or tokens in error toasts.
-                                    if matches!(ctx_edit.reader_locale, ReaderLocale::ZhHans) {
-                                        "私信无法编辑。"
-                                    } else {
-                                        "Message could not be updated."
-                                    }
-                                    .to_string()
                                 } else {
-                                    err.to_string()
-                                };
-                                show_attachment_toast(
-                                    &ctx_edit,
-                                    edit_banner_title_label(ctx_edit.reader_locale),
-                                    &toast_msg,
-                                );
+                                    None
+                                }
                             }
+                            Err(_) => None,
+                        };
+                        if let Some(snap) = snap_opt {
+                            apply_snapshot(&ctx_edit, snap);
                         }
-                    },
-                );
-            }
+                    }
+                    Err(err) => {
+                        let snap_opt = match session.lock() {
+                            Ok(mut guard) => {
+                                if !guard.is_connected()
+                                    || guard.connection_epoch() != epoch
+                                    || guard.session_scope_generation() != scope_gen
+                                    || guard.server_key() != server_key
+                                    || guard.local_identity().map(str::to_string) != identity
+                                    || guard.active_join_token().map(str::to_string).as_deref()
+                                        != Some(token.as_str())
+                                {
+                                    return;
+                                }
+                                let _ = guard.rollback_local_edit(previous_snapshot.clone());
+                                Some(guard.snapshot())
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some(snap) = snap_opt {
+                            apply_snapshot(&ctx_edit, snap);
+                            restore_editing_draft(&ctx_edit, previous_snapshot, &draft_for_restore);
+                            let toast_msg = if is_dm {
+                                // Never leak DM bodies, peer identities, or tokens in error toasts.
+                                if matches!(ctx_edit.reader_locale, ReaderLocale::ZhHans) {
+                                    "私信无法编辑。"
+                                } else {
+                                    "Message could not be updated."
+                                }
+                                .to_string()
+                            } else {
+                                err.to_string()
+                            };
+                            show_attachment_toast(
+                                &ctx_edit,
+                                edit_banner_title_label(ctx_edit.reader_locale),
+                                &toast_msg,
+                            );
+                        }
+                    }
+                },
+            );
             return;
         }
 
@@ -10462,6 +10471,7 @@ fn build_message_bubble_row(
     if let Some(target) = inspected_target_for_message(msg) {
         let edit_target = if msg.is_local
             && !msg.is_system
+            && !local_id.is_empty()
             && msg.deleted_at.is_none()
             && msg.sender_identity.trim() == local_id
             && msg
