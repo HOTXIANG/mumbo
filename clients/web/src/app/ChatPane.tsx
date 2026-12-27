@@ -18,6 +18,7 @@ import {
   PASSIVE_SCROLL_LISTENER_OPTIONS,
   READ_RECEIPT_UI_STYLE,
   areChatGroupRowPropsEqual,
+  centeringLeavesBottom,
   buildHistorySenderNames,
   clearMessageTokenCache,
   clearRememberedImageSizes,
@@ -937,6 +938,8 @@ export function ChatPane({
   const prevEntriesLenRef = useRef(0);
   const prevViewKeyRef = useRef<string | null>(null);
   const isJumpingRef = useRef(false);
+  /** Until this time, being near the bottom does not pin: a scroll away has just begun. */
+  const leavingBottomUntilRef = useRef(0);
   const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const expandAnchorRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
@@ -1436,7 +1439,7 @@ export function ChatPane({
       const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
       if (distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX) isJumpingRef.current = false;
       const { locked, showButton } = resolveScrollToBottomState(distance, isJumpingRef.current);
-      pinnedRef.current = locked;
+      pinnedRef.current = locked && performance.now() >= leavingBottomUntilRef.current;
       setIsLockedToBottom((prev) => (prev === locked ? prev : locked));
       setShowScrollToBottom((prev) => (prev === showButton ? prev : showButton));
       if (locked) {
@@ -1711,7 +1714,7 @@ export function ChatPane({
   }, []);
 
   const flashEditTargetMessage = useCallback(
-    (messageId: string) => {
+    (messageId: string, afterUnfold = false) => {
       clearEditTargetHighlight();
       const container = scrollRef.current;
       if (!container) return;
@@ -1720,7 +1723,27 @@ export function ChatPane({
           ? CSS.escape(messageId)
           : messageId.replace(/["\\]/g, "\\$&");
       const target = container.querySelector(`[data-message-id="${escaped}"]`) as HTMLElement | null;
-      if (!target) return;
+      if (!target) {
+        // The message can be folded away: show it first, then try once more.
+        const index = entries.findIndex((entry) => entry.id === messageId);
+        if (index < 0 || afterUnfold) return;
+        setWindowLimit((prev) => Math.max(prev, entries.length - index));
+        requestAnimationFrame(() => flashEditTargetRef.current(messageId, true));
+        return;
+      }
+      // The edit banner resizes the dock, which would pull a pinned timeline back
+      // to the bottom and cancel this scroll.
+      if (
+        centeringLeavesBottom(
+          target.getBoundingClientRect(),
+          container.getBoundingClientRect(),
+          container.scrollTop,
+        )
+      ) {
+        isJumpingRef.current = false;
+        pinnedRef.current = false;
+        leavingBottomUntilRef.current = performance.now() + 300;
+      }
       const prefersReducedMotion =
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
@@ -1743,8 +1766,10 @@ export function ChatPane({
         }
       }, MESSAGE_EDIT_UI_STYLE.highlightDurationMs);
     },
-    [clearEditTargetHighlight],
+    [clearEditTargetHighlight, entries],
   );
+  const flashEditTargetRef = useRef(flashEditTargetMessage);
+  flashEditTargetRef.current = flashEditTargetMessage;
 
   const focusComposerAtEnd = useCallback((textLength: number) => {
     const el = composerRef.current;
