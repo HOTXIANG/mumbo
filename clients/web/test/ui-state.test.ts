@@ -53,6 +53,7 @@ import {
   buildReaderInspectorModel,
   canMoveParticipant,
   canSendComposerDraft,
+  centeringLeavesBottom,
   classifyChannelPresentationKind,
   classifyLatencyTone,
   clearTypingForMessage,
@@ -3218,4 +3219,12 @@ test("channel tree 4-state presentation classification and interaction gating ma
   assert.ok(restrictedBlock.includes("opacity: 0.78"));
   assert.doesNotMatch(categoryBlock, /backdrop-filter/);
   assert.doesNotMatch(restrictedBlock, /backdrop-filter/);
+});
+
+test("Issue #706: editing an older message unlocks the timeline from the bottom", () => {
+  const container = { top: 48, height: 700 };
+  assert.equal(centeringLeavesBottom({ top: -900, height: 56 }, container, 1010), true);
+  // Already near the bottom, or nothing left to scroll: stay locked.
+  assert.equal(centeringLeavesBottom({ top: 520, height: 56 }, container, 1010), false);
+  assert.equal(centeringLeavesBottom({ top: 60, height: 56 }, container, 0), false);
 });

@@ -490,6 +490,16 @@ export function resolveScrollToBottomState(
   };
 }
 
+/** Whether centering a message in a timeline scrolls up far enough to unlock it from the bottom. */
+export function centeringLeavesBottom(
+  target: { top: number; height: number },
+  container: { top: number; height: number },
+  scrollTop: number,
+): boolean {
+  const scrollUpPx = container.top + container.height / 2 - (target.top + target.height / 2);
+  return Math.min(scrollUpPx, scrollTop) > CHAT_AUTO_SCROLL_THRESHOLD_PX;
+}
+
 /** Splits the loaded timeline into folded older messages and the visible tail. */
 export function foldTimelineEntries<T>(
   entries: readonly T[],
