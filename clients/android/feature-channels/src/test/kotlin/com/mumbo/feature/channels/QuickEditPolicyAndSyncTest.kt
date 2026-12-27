@@ -700,7 +700,11 @@ class QuickEditPolicyAndSyncTest {
 
         override suspend fun listPresence(): List<PresenceParticipant> = emptyList()
 
-        override fun streamEvents(lastEventId: String?, bearerToken: String?): Flow<PublicEvent> = events
+        override fun streamEvents(
+            lastEventId: String?,
+            types: List<String>,
+            bearerToken: String?,
+        ): Flow<PublicEvent> = events
 
         override suspend fun listChannelMessages(
             channelId: String,
