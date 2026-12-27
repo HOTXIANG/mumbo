@@ -1768,8 +1768,23 @@ public sealed partial class MessagesPane : UserControl
         }
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
+        bool isDeleted = message.DeletedAt is not null;
+        EmojiOnlyMessageKind emojiKind = hasText
+            ? EmojiOnlyMessageClassifier.Classify(
+                message.Body,
+                isDeleted: isDeleted,
+                hasAttachments: hasAttachments,
+                isFailed: isFailed)
+            : EmojiOnlyMessageKind.Standard;
+        bool isEmojiOnly = emojiKind != EmojiOnlyMessageKind.Standard;
+
         double topMargin = position is BubbleGroupPosition.First or BubbleGroupPosition.Single ? 2.0 : 0.0;
         double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 9.0 : 0.0;
+        if (isEmojiOnly)
+        {
+            topMargin = Math.Max(topMargin, EmojiOnlyMessageClassifier.VerticalSpacing);
+            bottomMargin = Math.Max(bottomMargin, EmojiOnlyMessageClassifier.VerticalSpacing);
+        }
 
         if (hasAttachments)
         {
@@ -1819,26 +1834,50 @@ public sealed partial class MessagesPane : UserControl
 
         if (hasText)
         {
-            BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
-            bool showTail = BubbleGroupingHelper.ShouldShowTail(position);
-            bool isMentionHighlighted = !isLocal
-                && !isFailed
-                && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
-
-            FrameworkElement bubbleElement = CreateBubbleElement(
-                message.Body,
-                radii,
-                showTail,
-                tailOnRight,
-                isLocal,
-                isFailed,
-                isMentionHighlighted: isMentionHighlighted,
-                mentionIdentities: message.MentionIdentities,
-                mentionAll: !IsDirectConversation && message.MentionAll);
-            if (isLocal && !showTail)
+            FrameworkElement bubbleElement;
+            if (isEmojiOnly)
             {
-                bubbleElement.Shadow = new ThemeShadow();
-                bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
+                // Bubbleless emoji-only rendering: zero fill, border, tail, ThemeShadow, or shaders.
+                double emojiFontSize = EmojiOnlyMessageClassifier.GetFontSize(emojiKind);
+                bubbleElement = new TextBlock
+                {
+                    Text = EmojiOnlyMessageClassifier.NormalizeForDisplay(message.Body),
+                    FontSize = emojiFontSize,
+                    Foreground = _primaryTextBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = isLocal ? TextAlignment.Right : TextAlignment.Left,
+                    HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    IsTextSelectionEnabled = true,
+                    IsColorFontEnabled = true,
+                    Margin = tailOnRight
+                        ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
+                        : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
+                };
+                AutomationProperties.SetName(bubbleElement, message.Body);
+            }
+            else
+            {
+                BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
+                bool showTail = BubbleGroupingHelper.ShouldShowTail(position);
+                bool isMentionHighlighted = !isLocal
+                    && !isFailed
+                    && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
+
+                bubbleElement = CreateBubbleElement(
+                    message.Body,
+                    radii,
+                    showTail,
+                    tailOnRight,
+                    isLocal,
+                    isFailed,
+                    isMentionHighlighted: isMentionHighlighted,
+                    mentionIdentities: message.MentionIdentities,
+                    mentionAll: !IsDirectConversation && message.MentionAll);
+                if (isLocal && !showTail)
+                {
+                    bubbleElement.Shadow = new ThemeShadow();
+                    bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
+                }
             }
             if (isSent)
             {
@@ -2613,6 +2652,18 @@ public sealed partial class MessagesPane : UserControl
     {
         var menu = new MenuFlyout();
 
+        if (!message.IsSystem && message.DeletedAt is null && !string.IsNullOrEmpty(message.Body))
+        {
+            string rawBody = message.Body;
+            var copyItem = new MenuFlyoutItem
+            {
+                Text = LocalizeUi("Copy", "复制"),
+                Icon = new FontIcon { Glyph = "\uE8C8" },
+            };
+            copyItem.Click += (_, _) => CopyTextToClipboard(rawBody);
+            menu.Items.Add(copyItem);
+        }
+
         bool isOwnEditable = !message.IsSystem
             && message.DeletedAt is null
             && !string.IsNullOrWhiteSpace(_localIdentity)
@@ -2641,6 +2692,20 @@ public sealed partial class MessagesPane : UserControl
         };
         menu.Items.Add(item);
         return menu;
+    }
+
+    private static void CopyTextToClipboard(string text)
+    {
+        try
+        {
+            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetText(text);
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        }
+        catch
+        {
+            // Clipboard access can fail in restricted/headless sessions; ignore gracefully.
+        }
     }
 
     private FrameworkElement GetPreferredInspectorAnchor(ChatMessage message)
