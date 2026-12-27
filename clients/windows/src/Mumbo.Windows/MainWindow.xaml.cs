@@ -1396,9 +1396,9 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         long messagesRevision = _session.ChatMessagesRevision;
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
-        if (isJoined && messages.Count > 0 && !string.IsNullOrEmpty(latestId))
+        if (isJoined)
         {
-            _session.MarkChannelMessageRead(selected.Id, latestId, messages[^1].Seq);
+            _session.MarkChannelRead(selected.Id);
         }
 
         if (joinedJustBecameTrue)
