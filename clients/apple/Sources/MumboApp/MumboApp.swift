@@ -16,10 +16,10 @@ struct MumboApp: App {
     @NSApplicationDelegateAdaptor(MumboMacAppDelegate.self) private var appDelegate
     #endif
     @StateObject private var store: MumboSessionStore
-    private let videoViewProvider: LiveKitVideoViewFactory
+    private let videoViewProvider: any LiveVideoViewProviding
     @StateObject private var preferences: MumboPreferencesStore
     @StateObject private var updateService: AppUpdateService
-    @StateObject private var rackManager = AudioPluginRackManager.shared
+    @StateObject private var rackManager: AudioPluginRackManager
     @State private var notificationPresenter = MumboNotificationPresenter()
 
     @State private var didBootstrapRack = false
@@ -31,8 +31,42 @@ struct MumboApp: App {
     #if DEBUG
     @State private var debugMCPBridge: MumboClientMCPHTTPBridge?
     #endif
+    #if os(macOS) && DEBUG
+    // Coordination note (#763): keep UI-reference capture hook isolated from updater setup.
+    private let captureContext: MumboReferenceCaptureContext?
+    #endif
 
     init() {
+        #if os(macOS) && DEBUG
+        let parsedCaptureConfig: MumboUIReferenceCaptureConfig?
+        do {
+            parsedCaptureConfig = try MumboUIReferenceCaptureParser.parseFromProcessInfo()
+        } catch {
+            let msg = "[MumboCaptureError] \(error.localizedDescription)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+            exit(2)
+        }
+        if let captureConfig = parsedCaptureConfig {
+            let context = MumboReferenceCaptureContext(config: captureConfig)
+            _store = StateObject(wrappedValue: context.store)
+            _preferences = StateObject(wrappedValue: context.preferences)
+            _updateService = StateObject(
+                wrappedValue: AppUpdateService(
+                    preferences: context.preferences,
+                    currentVersion: PreferencesView.appShortVersion,
+                    openExternalURL: { _ in false },
+                    requestTermination: {}
+                )
+            )
+            _rackManager = StateObject(wrappedValue: context.rackManager)
+            self.videoViewProvider = context.videoViewProvider
+            self.captureContext = context
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
+            return
+        }
+        self.captureContext = nil
+        #endif
         let transport = LiveKitVoiceTransport()
         let sessionStore = MumboSessionStore(
             voiceTransport: transport,
@@ -62,6 +96,7 @@ struct MumboApp: App {
                 }
             )
         )
+        _rackManager = StateObject(wrappedValue: AudioPluginRackManager.shared)
         self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
@@ -111,6 +146,13 @@ struct MumboApp: App {
                     }
                 )
                 .onAppear {
+                    #if os(macOS) && DEBUG
+                    if let captureContext {
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        captureContext.startCaptureIfNeeded()
+                        return
+                    }
+                    #endif
                     appDelegate.bind(store: store, notificationPresenter: notificationPresenter)
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     bindNotificationsIfNeeded()
