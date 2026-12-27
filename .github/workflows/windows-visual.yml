@@ -26,7 +26,9 @@ jobs:
         shell: pwsh
         run: |
           $app = Start-Process .\review\Mumbo.Windows.exe -PassThru
-          if (!$app.WaitForExit(90000)) { $app.Kill(); throw "Capture timed out" }
+          $finished = $app.WaitForExit(150000)
+          Get-Content review/frames/first-entry.txt -ErrorAction SilentlyContinue
+          if (!$finished) { $app.Kill(); throw "Capture timed out" }
           if ($app.ExitCode -ne 0) {
             Get-Content review/frames/error.txt, "$env:LOCALAPPDATA/Mumbo/logs/crash.log" -ErrorAction SilentlyContinue
             Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue |

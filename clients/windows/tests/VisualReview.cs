@@ -222,6 +222,8 @@ public sealed partial class MainWindow
             await Task.Delay(700);
             await Frame("image-text");
 
+            await CheckFirstChannelEntry(light, dark);
+
             var prefs = new PreferencesView { RequestedTheme = ElementTheme.Dark };
             Content = prefs;
             AppWindow.Resize(new global::Windows.Graphics.SizeInt32(916, 680));
@@ -329,6 +331,83 @@ public sealed partial class MainWindow
             if (ByName(child, name) is { } found) return found;
         }
         return null;
+    }
+
+    // First entry into a channel with history: preview, join, then history plus the join notice, at the
+    // display scales that Windows offers. The report survives a crash or a hang of the UI thread.
+    private async Task CheckFirstChannelEntry(string photo, string otherPhoto)
+    {
+        string report = Path.Combine(ReviewDir, "first-entry.txt");
+        const string channel = "history";
+        DateTimeOffset start = DateTimeOffset.Now.AddHours(-3);
+        ChatMessage[] history = [.. Enumerable.Range(0, 100).Select(i => new ChatMessage(
+            $"p{i}", channel, $"person{i % 4}", $"Person {i % 4}", i % 7 == 0 ? "" : $"Message {i} " + new string('x', i % 50), start.AddMinutes(i),
+            AttachmentIds: i % 14 == 0 ? [photo, otherPhoto] : i % 7 == 0 ? [photo] : null))];
+        ChatMessage[] joined = [.. history, new ChatMessage("join", channel, "system", "System", "Joined #history.", DateTimeOffset.Now, IsSystem: true)];
+
+        string step = "start";
+        long worst = 0;
+        using var stop = new CancellationTokenSource();
+        var watchdog = new Thread(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                using var beat = new ManualResetEventSlim();
+                long sent = Environment.TickCount64;
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.High, beat.Set);
+                if (!beat.Wait(15000))
+                {
+                    File.AppendAllText(report, $"{step}: UI thread stuck for 15 s\n");
+                    Environment.Exit(3);
+                }
+
+                worst = Math.Max(worst, Environment.TickCount64 - sent);
+                Thread.Sleep(5);
+            }
+        }) { IsBackground = true };
+        watchdog.Start();
+
+        foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f })
+        {
+            using var island = new Microsoft.UI.Xaml.Hosting.DesktopWindowXamlSource();
+            island.Initialize(AppWindow.Id);
+            island.SiteBridge.OverrideScale = scale;
+            island.SiteBridge.MoveAndResize(new global::Windows.Graphics.RectInt32(0, 0, (int)(700 * scale), (int)(600 * scale)));
+            island.SiteBridge.Show();
+            var pane = new MessagesPane { LocalIdentity = "guest", RequestedTheme = ElementTheme.Dark };
+            pane.LoadAttachmentBytesAsync = MessagesPane.LoadAttachmentBytesAsync;
+            island.Content = pane;
+            await Task.Delay(400);
+
+            async Task Step(string name, Action action)
+            {
+                step = $"scale {scale} (actual {pane.XamlRoot.RasterizationScale}), {name}";
+                File.AppendAllText(report, step + " ...\n");
+                worst = 0;
+                action();
+                await Task.Delay(1200);
+                var avatars = new List<double>();
+                CollectAvatarSizes((DependencyObject)pane.FindName("MessagesListPanel"), avatars);
+                File.AppendAllText(report, $"  longest UI pause {worst} ms, avatar size {(avatars.Count == 0 ? 0 : avatars.Min()):0.##}-{(avatars.Count == 0 ? 0 : avatars.Max()):0.##}\n");
+            }
+
+            await Step("preview", () => { pane.SetConnected(false); pane.SetMessages(history, "guest"); });
+            await Step("join", () => { pane.SetConnected(true); pane.SetMessages(joined, "guest"); });
+            pane.CancelPendingLoads();
+            island.Content = null;
+        }
+
+        stop.Cancel();
+    }
+
+    private static void CollectAvatarSizes(DependencyObject root, List<double> sizes)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); ++i)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is Border { Child: TextBlock { Text: "P" } } avatar) sizes.Add(avatar.ActualHeight);
+            CollectAvatarSizes(child, sizes);
+        }
     }
 
     private static void Invoke(Button button) =>
