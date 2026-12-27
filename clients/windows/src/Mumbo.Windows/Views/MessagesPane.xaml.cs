@@ -203,6 +203,7 @@ public sealed partial class MessagesPane : UserControl
     private readonly Dictionary<string, ChatMessage> _messageById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Border> _highlightTargetsByMessageId = new(StringComparer.Ordinal);
     private readonly List<RenderedMessageEntry> _renderedEntries = new();
+    private UIElement? _activeSelectionTextElement;
     private ChatMessage? _editingMessage;
     private bool _isImeComposing;
     private string? _highlightedMessageId;
@@ -233,6 +234,7 @@ public sealed partial class MessagesPane : UserControl
         public ContentControl? ReceiptHost { get; set; }
         public TextBlock? DeliveryCaptionTextBlock { get; set; }
         public Border? HighlightBorder { get; set; }
+        public UIElement? TextElement { get; set; }
     }
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
@@ -1146,6 +1148,7 @@ public sealed partial class MessagesPane : UserControl
         _hoveredPhotoStacks.Clear();
         _draggingPhotoStacks.Clear();
         _swipeTimestampTransforms.Clear();
+        _activeSelectionTextElement = null;
         _renderedEntries.Clear();
         _lastRenderedSnapshots = [];
         _timelineSwipeOffsetX = 0.0;
@@ -1568,6 +1571,11 @@ public sealed partial class MessagesPane : UserControl
             _swipeTimestampTransforms.Remove(entry.SwipeTimestampTransform);
         }
 
+        if (entry.TextElement is not null && ReferenceEquals(_activeSelectionTextElement, entry.TextElement))
+        {
+            _activeSelectionTextElement = null;
+        }
+
         if (entry.PhotoStack is PhotoStackControl stack)
         {
             bool hadFocus = _focusedPhotoStacks.Count > 0;
@@ -1762,9 +1770,12 @@ public sealed partial class MessagesPane : UserControl
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
 
+        UIElement? bubbleTextElement = null;
+        string? GetRowSelectedText() => GetSelectedText(bubbleTextElement);
+
         if (isSent)
         {
-            contentStack.ContextFlyout = BuildMessageContextMenu(message);
+            contentStack.ContextFlyout = BuildMessageContextMenu(message, GetRowSelectedText);
         }
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
@@ -1839,7 +1850,7 @@ public sealed partial class MessagesPane : UserControl
             {
                 // Bubbleless emoji-only rendering: zero fill, border, tail, ThemeShadow, or shaders.
                 double emojiFontSize = EmojiOnlyMessageClassifier.GetFontSize(emojiKind);
-                bubbleElement = new TextBlock
+                var emojiText = new TextBlock
                 {
                     Text = EmojiOnlyMessageClassifier.NormalizeForDisplay(message.Body),
                     FontSize = emojiFontSize,
@@ -1848,12 +1859,16 @@ public sealed partial class MessagesPane : UserControl
                     TextAlignment = isLocal ? TextAlignment.Right : TextAlignment.Left,
                     HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                     IsTextSelectionEnabled = true,
+                    SelectionFlyout = null,
                     IsColorFontEnabled = true,
                     Margin = tailOnRight
                         ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
                         : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
                 };
-                AutomationProperties.SetName(bubbleElement, message.Body);
+                AutomationProperties.SetName(emojiText, message.Body);
+                AttachMessageSelectionGuards(emojiText);
+                bubbleTextElement = emojiText;
+                bubbleElement = emojiText;
             }
             else
             {
@@ -1862,6 +1877,9 @@ public sealed partial class MessagesPane : UserControl
                 bool isMentionHighlighted = !isLocal
                     && !isFailed
                     && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
+                MenuFlyout? textContextFlyout = isSent
+                    ? BuildMessageContextMenu(message, GetRowSelectedText)
+                    : null;
 
                 bubbleElement = CreateBubbleElement(
                     message.Body,
@@ -1870,9 +1888,12 @@ public sealed partial class MessagesPane : UserControl
                     tailOnRight,
                     isLocal,
                     isFailed,
+                    out UIElement textElement,
                     isMentionHighlighted: isMentionHighlighted,
                     mentionIdentities: message.MentionIdentities,
-                    mentionAll: !IsDirectConversation && message.MentionAll);
+                    mentionAll: !IsDirectConversation && message.MentionAll,
+                    textContextFlyout: textContextFlyout);
+                bubbleTextElement = textElement;
                 if (isLocal && !showTail)
                 {
                     bubbleElement.Shadow = new ThemeShadow();
@@ -1881,9 +1902,10 @@ public sealed partial class MessagesPane : UserControl
             }
             if (isSent)
             {
-                bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
+                bubbleElement.ContextFlyout = BuildMessageContextMenu(message, GetRowSelectedText);
             }
 
+            entry.TextElement = bubbleTextElement;
             contentStack.Children.Add(bubbleElement);
         }
 
@@ -2175,11 +2197,13 @@ public sealed partial class MessagesPane : UserControl
         bool tailOnRight,
         bool isLocal,
         bool isFailed,
+        out UIElement textElement,
         bool isFriend = false,
         bool isPrivateMessage = false,
         bool isMentionHighlighted = false,
         IReadOnlyList<string>? mentionIdentities = null,
-        bool mentionAll = false)
+        bool mentionAll = false,
+        MenuFlyout? textContextFlyout = null)
     {
         (Brush bubbleBg, SolidColorBrush bubbleBorder) = isMentionHighlighted
             ? ((Brush)_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
@@ -2194,7 +2218,9 @@ public sealed partial class MessagesPane : UserControl
             linkBrush,
             isOutgoingBlue: useWhiteText,
             mentionIdentities: mentionIdentities,
-            mentionAll: mentionAll);
+            mentionAll: mentionAll,
+            textContextFlyout: textContextFlyout);
+        textElement = textContent;
 
         if (isMentionHighlighted)
         {
@@ -2298,7 +2324,8 @@ public sealed partial class MessagesPane : UserControl
         SolidColorBrush linkBrush,
         bool isOutgoingBlue = false,
         IReadOnlyList<string>? mentionIdentities = null,
-        bool mentionAll = false)
+        bool mentionAll = false,
+        MenuFlyout? textContextFlyout = null)
     {
         bool hasUrls = HttpUrlRegex.IsMatch(body);
         IReadOnlyList<MentionSegment> mentionSegments = MentionTokenizer.Tokenize(body, mentionIdentities, mentionAll);
@@ -2306,14 +2333,18 @@ public sealed partial class MessagesPane : UserControl
 
         if (!hasUrls && !hasMentions)
         {
-            return new TextBlock
+            var plain = new TextBlock
             {
                 Text = body,
                 FontSize = 14,
                 Foreground = fgBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
+                SelectionFlyout = null,
+                ContextFlyout = textContextFlyout,
             };
+            AttachMessageSelectionGuards(plain);
+            return plain;
         }
 
         var rich = new RichTextBlock
@@ -2322,7 +2353,10 @@ public sealed partial class MessagesPane : UserControl
             Foreground = fgBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
+            SelectionFlyout = null,
+            ContextFlyout = textContextFlyout,
         };
+        AttachMessageSelectionGuards(rich);
         var paragraph = new Paragraph();
 
         foreach (MentionSegment segment in mentionSegments)
@@ -2648,20 +2682,58 @@ public sealed partial class MessagesPane : UserControl
         SyncOpenInspectorIfPresent();
     }
 
-    private MenuFlyout BuildMessageContextMenu(ChatMessage message)
+    private MenuFlyout BuildMessageContextMenu(
+        ChatMessage message,
+        Func<string?>? getSelectedText = null)
     {
         var menu = new MenuFlyout();
 
-        if (!message.IsSystem && message.DeletedAt is null && !string.IsNullOrEmpty(message.Body))
+        bool canEverCopy = MessageCopyActionPolicy.Resolve(
+            message,
+            selectedText: null,
+            isChinese: IsChineseUiCulture()).Kind != MessageCopyActionKind.None;
+
+        MenuFlyoutItem? copyItem = null;
+        MenuFlyoutSeparator? copySeparator = null;
+        MessageCopyAction? openedCopyAction = null;
+
+        if (canEverCopy)
         {
-            string rawBody = message.Body;
-            var copyItem = new MenuFlyoutItem
+            MessageCopyAction initialAction = MessageCopyActionPolicy.Resolve(
+                message,
+                selectedText: null,
+                isChinese: IsChineseUiCulture());
+            copyItem = new MenuFlyoutItem
             {
-                Text = LocalizeUi("Copy", "复制"),
+                Text = initialAction.Label,
                 Icon = new FontIcon { Glyph = "\uE8C8" },
             };
-            copyItem.Click += (_, _) => CopyTextToClipboard(rawBody);
+            copyItem.Click += (_, _) =>
+            {
+                // Always re-read live selection on click; if dismissing the MenuFlyout
+                // cleared SelectedText while clicking "Copy Selected Text", retain the
+                // exact action resolved during Opening for this popup cycle.
+                string? liveSelection = getSelectedText?.Invoke();
+                bool isChinese = IsChineseUiCulture();
+                MessageCopyAction action = openedCopyAction switch
+                {
+                    { Kind: MessageCopyActionKind.CopySelectedText } opened =>
+                        !string.IsNullOrEmpty(liveSelection)
+                            ? MessageCopyActionPolicy.Resolve(message, liveSelection, isChinese)
+                            : opened,
+                    { Kind: MessageCopyActionKind.CopyMessage } opened => opened,
+                    _ => MessageCopyActionPolicy.Resolve(message, liveSelection, isChinese),
+                };
+                openedCopyAction = null;
+                if (action.Kind != MessageCopyActionKind.None)
+                {
+                    CopyTextToClipboard(action.Text);
+                }
+            };
             menu.Items.Add(copyItem);
+
+            copySeparator = new MenuFlyoutSeparator();
+            menu.Items.Add(copySeparator);
         }
 
         bool isOwnEditable = !message.IsSystem
@@ -2691,7 +2763,103 @@ public sealed partial class MessagesPane : UserControl
             OpenReaderInspector(message, anchor);
         };
         menu.Items.Add(item);
+
+        if (copyItem is not null && copySeparator is not null)
+        {
+            menu.Opening += (_, _) =>
+            {
+                string? liveSelection = getSelectedText?.Invoke();
+                MessageCopyAction action = MessageCopyActionPolicy.Resolve(
+                    message,
+                    liveSelection,
+                    IsChineseUiCulture());
+                openedCopyAction = action;
+                if (action.Kind == MessageCopyActionKind.None)
+                {
+                    copyItem.Visibility = Visibility.Collapsed;
+                    copySeparator.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    copyItem.Text = action.Label;
+                    copyItem.Visibility = Visibility.Visible;
+                    copySeparator.Visibility = menu.Items.Count > 2
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+                }
+            };
+        }
+
         return menu;
+    }
+
+    private static string? GetSelectedText(UIElement? textElement) => textElement switch
+    {
+        TextBlock tb => string.IsNullOrEmpty(tb.SelectedText) ? null : tb.SelectedText,
+        RichTextBlock rtb => string.IsNullOrEmpty(rtb.SelectedText) ? null : rtb.SelectedText,
+        _ => null,
+    };
+
+    private void AttachMessageSelectionGuards(UIElement textElement)
+    {
+        if (textElement is TextBlock tb)
+        {
+            tb.SelectionChanged += (_, _) => HandleMessageTextSelectionChanged(tb);
+            tb.PointerPressed += MessageText_PointerPressed;
+        }
+        else if (textElement is RichTextBlock rtb)
+        {
+            rtb.SelectionChanged += (_, _) => HandleMessageTextSelectionChanged(rtb);
+            rtb.PointerPressed += MessageText_PointerPressed;
+        }
+    }
+
+    private void HandleMessageTextSelectionChanged(UIElement source)
+    {
+        string? selected = GetSelectedText(source);
+        if (!string.IsNullOrEmpty(selected))
+        {
+            UIElement? previous = _activeSelectionTextElement;
+            _activeSelectionTextElement = source;
+            if (previous is not null && !ReferenceEquals(previous, source))
+            {
+                ClearTextSelection(previous);
+            }
+        }
+        else if (ReferenceEquals(_activeSelectionTextElement, source))
+        {
+            _activeSelectionTextElement = null;
+        }
+    }
+
+    private static void ClearTextSelection(UIElement element)
+    {
+        try
+        {
+            if (element is TextBlock { IsLoaded: true, ContentStart: { } tbStart } tb)
+            {
+                tb.Select(tbStart, tbStart);
+            }
+            else if (element is RichTextBlock { IsLoaded: true, ContentStart: { } rtbStart } rtb)
+            {
+                rtb.Select(rtbStart, rtbStart);
+            }
+        }
+        catch
+        {
+            // Element may already be detached or unloaded during channel switches/reflow.
+        }
+    }
+
+    private static void MessageText_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        // Stop secondary-button pointer routing from disturbing selection or bubbling to
+        // BlankArea_PointerPressed while allowing high-level ContextRequested/ContextFlyout.
+        if (sender is UIElement element
+            && e.GetCurrentPoint(element).Properties.IsRightButtonPressed)
+        {
+            e.Handled = true;
+        }
     }
 
     private static void CopyTextToClipboard(string text)
@@ -4961,10 +5129,11 @@ public sealed partial class MessagesPane : UserControl
         _highlightedMessageId = null;
     }
 
+    private static bool IsChineseUiCulture() =>
+        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
     private static string LocalizeUi(string en, string zhHans) =>
-        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-            ? zhHans
-            : en;
+        IsChineseUiCulture() ? zhHans : en;
 
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
