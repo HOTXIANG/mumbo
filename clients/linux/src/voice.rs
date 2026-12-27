@@ -1041,7 +1041,7 @@ impl VoiceTransport for MockVoiceTransport {
         if !self.switch_coordinator.advance(
             generation,
             ChannelSwitchPhase::ConnectingMedia,
-            0.55,
+            crate::state::SWITCH_PROGRESS_CONNECTING,
             same_server,
         ) {
             return Ok(false);
@@ -1061,7 +1061,7 @@ impl VoiceTransport for MockVoiceTransport {
         self.switch_coordinator.advance(
             generation,
             ChannelSwitchPhase::Finalizing,
-            0.90,
+            crate::state::SWITCH_PROGRESS_FINALIZING,
             same_server,
         );
         self.switch_coordinator.complete(generation, same_server);

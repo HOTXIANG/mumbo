@@ -68,25 +68,26 @@ use crate::chat_presentation::{
     dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
     filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
     format_time_separator_label, format_typing_summary_localized, format_unread_badge,
-    is_message_mentioning_user, max_bubble_width_for_hover, mention_all_subtitle,
-    mention_badge_a11y_label, next_typing_expiry_delay_ms, partition_image_filenames,
-    paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
-    resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, stable_text_hash, tokenize_message_mentions, typing_dot_offset,
-    typing_dot_opacity, BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey,
-    ChannelTreePatchOp, ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState,
-    MentionToken, MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey,
-    PasteDecision, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch,
+    hover_max_width_chars, is_locked_to_bottom, is_message_mentioning_user, max_bubble_width,
+    mention_all_subtitle, mention_badge_a11y_label, next_typing_expiry_delay_ms,
+    partition_image_filenames, paste_rejection_message, plan_channel_tree_patch,
+    plan_timeline_diff, resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom,
+    should_show_send_button, should_show_time_separator, stable_text_hash,
+    tokenize_message_mentions, typing_dot_offset, typing_dot_opacity, BubblePosition,
+    ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp, ChannelTreeSnapshotKey,
+    ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
+    ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision, TimelineDiffOp,
+    TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch, TimelineWindow,
     TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags,
-    DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
-    DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT,
-    DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT,
-    HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH,
-    MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING, MENTION_POPOVER_MAX_HEIGHT,
-    PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
-    SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
-    TYPING_MAX_VISIBLE_MINI_AVATARS, TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE,
-    TYPING_MINI_AVATAR_STEP,
+    AUTO_FOLD_IDLE_DELAY_MS, AUTO_FOLD_MESSAGE_WINDOW, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH,
+    DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE,
+    DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH,
+    DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
+    MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
+    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX,
+    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH,
+    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING, TYPING_MAX_VISIBLE_MINI_AVATARS,
+    TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE, TYPING_MINI_AVATAR_STEP,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -104,7 +105,8 @@ use crate::live_stage_view::{
     LIVE_STAGE_CSS,
 };
 use crate::photo_stack::{
-    build_media_group, clear_corner_tail_cache, widget_bounds_in_window, PhotoStackOptions,
+    build_media_group, clear_corner_tail_cache, clear_remembered_image_dimensions,
+    widget_bounds_in_window, PhotoStackOptions,
 };
 use crate::read_receipts::{
     etags_match, format_dm_receipt_label, format_read_timestamp_utc_hhmm,
@@ -125,10 +127,11 @@ use crate::state::{
     should_show_message_header, system_default_display_label, AppearanceMode, AudioMeterSnapshot,
     ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
     ParticipantSpeakingState, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
-    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
-    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, VadDetectionMode, VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS,
+    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
+use crate::toast_banner::ToastBanner;
 use crate::voice::{
     default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
     ReconnectPolicy, TransmitMode,
@@ -159,21 +162,6 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(255, 255, 255, 0.80);
     border: 1px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 3px 8px rgba(0, 0, 0, 0.10);
-}
-
-.mumbo-logo-glow {
-    border-radius: 24px;
-    padding: 18px;
-}
-.mumbo-dark .mumbo-logo-glow {
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.14), 0 6px 14px rgba(0, 0, 0, 0.22);
-}
-.mumbo-light .mumbo-logo-glow {
-    background-color: rgba(140, 128, 255, 0.12);
-    border: 1px solid rgba(140, 128, 255, 0.24);
-    box-shadow: 0 0 16px rgba(140, 128, 255, 0.18), 0 6px 14px rgba(0, 0, 0, 0.12);
 }
 
 .mumbo-fav-row {
@@ -738,7 +726,7 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #ff3b30;
+    background-color: #d70015;
     color: #ffffff;
 }
 .mumbo-plus-badge {
@@ -1036,10 +1024,19 @@ const NEOMUMBLE_CSS: &str = r#"
     background-image: linear-gradient(180deg, rgba(245, 245, 247, 0.0) 0%, rgba(245, 245, 247, 0.90) 65%);
 }
 .mumbo-composer-capsule {
-    border-radius: 22px;
+    border-radius: 18px;
     padding: 0;
 }
-.mumbo-composer-icon-btn {
+.mumbo-dark .mumbo-composer-capsule:focus-within,
+.mumbo-light .mumbo-composer-capsule:focus-within {
+    border-color: rgba(10, 132, 255, 0.55);
+    box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.55);
+}
+.mumbo-composer-divider {
+    margin: 0 12px;
+}
+.mumbo-composer-icon-btn,
+.mumbo-composer-icon-btn > button {
     min-width: 34px;
     min-height: 34px;
     border-radius: 999px;
@@ -1057,31 +1054,18 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #1c1c1e;
 }
 .mumbo-composer-field {
-    border-radius: 20px;
-    min-height: 36px;
-    padding: 2px 4px 2px 14px;
-    box-shadow: none;
+    min-height: 34px;
 }
 .mumbo-composer-input {
     background-color: transparent;
     background-image: none;
     border: none;
     box-shadow: none;
+    outline: none;
     padding: 4px 0;
 }
-.mumbo-dark .mumbo-composer-field {
-    background-color: rgba(255, 255, 255, 0.09);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #f5f5f7;
-}
-.mumbo-light .mumbo-composer-field {
-    background-color: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
-    color: #1c1c1e;
-}
-.mumbo-composer-field:focus-within {
-    border: 1.5px solid rgba(10, 132, 255, 0.55);
+.mumbo-composer-input:focus-within {
+    outline: none;
 }
 .mumbo-composer-send-btn {
     min-width: 28px;
@@ -1156,6 +1140,32 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
     background-color: rgba(255, 59, 48, 0.85);
     color: #ffffff;
+}
+.mumbo-toast {
+    border-radius: 24px;
+    padding: 10px 16px;
+    font-weight: 500;
+}
+.mumbo-dark .mumbo-toast {
+    background-color: rgba(44, 44, 46, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.30);
+}
+.mumbo-light .mumbo-toast {
+    background-color: rgba(255, 255, 255, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+.mumbo-toast-info { color: #0a84ff; }
+.mumbo-toast-success { color: #28a745; }
+.mumbo-toast-warning { color: #ff9f0a; }
+.mumbo-toast-error { color: #ff3b30; }
+.mumbo-show-earlier {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 999px;
+}
+window.mumbo-gallery-window {
+    background: none;
 }
 .mumbo-gallery-backdrop {
     background-color: #000000;
@@ -1874,7 +1884,7 @@ struct PreferencesWidgets {
 #[derive(Clone)]
 struct Widgets {
     window: adw::ApplicationWindow,
-    toast_overlay: adw::ToastOverlay,
+    toast_banner: ToastBanner,
     sidebar_title: adw::WindowTitle,
     sidebar_stack: gtk::Stack,
     content_title: adw::WindowTitle,
@@ -1914,8 +1924,7 @@ struct Widgets {
     typing_dots_area: gtk::DrawingArea,
     typing_caption_label: gtk::Label,
     pending_attachments_box: gtk::Box,
-    pending_attachments_scroll: gtk::ScrolledWindow,
-    pending_attachments_fade: gtk::Overlay,
+    pending_attachments_section: gtk::Box,
     composer_capsule: gtk::Box,
     composer_plus_badge: gtk::Label,
     composer_plus_streams_item: gtk::Button,
@@ -1997,6 +2006,8 @@ struct ChannelTreeWidgetCache {
 }
 
 struct TimelineRowHandles {
+    /// Time separator or system pill mounted directly in `messages_box`.
+    leading: Option<gtk::Widget>,
     group: Option<gtk::Box>,
     bubble_row: Option<gtk::Widget>,
     media_group: Option<gtk::Widget>,
@@ -2056,6 +2067,14 @@ struct UiContext {
     pending_snapshot: RefCell<Option<SessionSnapshot>>,
     channel_tree_cache: RefCell<Option<ChannelTreeWidgetCache>>,
     timeline_cache: RefCell<TimelineWidgetCache>,
+    timeline_window: RefCell<TimelineWindow>,
+    /// Set while `Show earlier messages` waits for layout to restore the scroll anchor.
+    showing_earlier: Cell<bool>,
+    show_earlier_button: RefCell<Option<gtk::Button>>,
+    auto_fold_source: RefCell<Option<glib::SourceId>>,
+    jumping_to_bottom: Cell<bool>,
+    switch_stage: Arc<SwitchStageSignal>,
+    switch_ticker_generation: Cell<Option<u64>>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
     last_cache_channel_id: RefCell<Option<String>>,
@@ -2217,13 +2236,6 @@ pub fn build_main_window(app: &adw::Application) {
     sidebar_header.set_title_widget(Some(&sidebar_title));
 
     // Disconnected sidebar: Welcome + Favourite Servers + Connect form + Recent.
-    let logo_icon = gtk::Image::from_icon_name("audio-headphones-symbolic");
-    logo_icon.set_pixel_size(56);
-    let logo_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    logo_wrap.set_halign(gtk::Align::Center);
-    logo_wrap.add_css_class("mumbo-logo-glow");
-    logo_wrap.append(&logo_icon);
-
     let welcome_heading = gtk::Label::new(Some("Join a Server"));
     welcome_heading.add_css_class("title-3");
     let welcome_sub = gtk::Label::new(Some("Choose a favourite server or connect directly"));
@@ -2279,7 +2291,6 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_sidebar.set_margin_end(14);
     welcome_sidebar.set_margin_top(14);
     welcome_sidebar.set_margin_bottom(14);
-    welcome_sidebar.append(&logo_wrap);
     welcome_sidebar.append(&welcome_heading);
     welcome_sidebar.append(&welcome_sub);
     welcome_sidebar.append(&fav_heading);
@@ -2658,6 +2669,7 @@ pub fn build_main_window(app: &adw::Application) {
     scroll_to_bottom_btn
         .set_size_request(SCROLL_TO_BOTTOM_BUTTON_SIZE, SCROLL_TO_BOTTOM_BUTTON_SIZE);
     scroll_to_bottom_btn.set_margin_top(4);
+    scroll_to_bottom_btn.set_margin_start(4);
     scroll_to_bottom_btn.set_margin_end(4);
     scroll_to_bottom_btn.set_tooltip_text(Some("Scroll to latest message"));
     scroll_to_bottom_btn
@@ -2671,10 +2683,9 @@ pub fn build_main_window(app: &adw::Application) {
     scroll_to_bottom_badge.set_visible(false);
 
     let scroll_to_bottom_wrap = gtk::Overlay::new();
-    scroll_to_bottom_wrap.set_halign(gtk::Align::End);
+    scroll_to_bottom_wrap.set_halign(gtk::Align::Center);
     scroll_to_bottom_wrap.set_valign(gtk::Align::End);
-    scroll_to_bottom_wrap.set_margin_end(14);
-    scroll_to_bottom_wrap.set_margin_bottom(14);
+    scroll_to_bottom_wrap.set_margin_bottom(12);
     scroll_to_bottom_wrap.set_child(Some(&scroll_to_bottom_btn));
     scroll_to_bottom_wrap.add_overlay(&scroll_to_bottom_badge);
     scroll_to_bottom_wrap.set_clip_overlay(&scroll_to_bottom_badge, false);
@@ -2715,16 +2726,15 @@ pub fn build_main_window(app: &adw::Application) {
     typing_container.set_visible(false);
     typing_container.append(&typing_capsule);
 
-    let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     pending_attachments_box.add_css_class("mumbo-pending-strip");
-    pending_attachments_box.set_margin_start(14);
-    pending_attachments_box.set_margin_end(14);
+    pending_attachments_box.set_margin_start(10);
+    pending_attachments_box.set_margin_end(10);
 
     let pending_attachments_scroll = gtk::ScrolledWindow::new();
     pending_attachments_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     pending_attachments_scroll.set_min_content_height(68);
     pending_attachments_scroll.set_child(Some(&pending_attachments_box));
-    pending_attachments_scroll.set_visible(false);
     let pending_box_fade_ref = pending_attachments_box.downgrade();
     let pending_attachments_fade = wrap_with_scroll_edge_fade(
         &pending_attachments_scroll,
@@ -2735,7 +2745,15 @@ pub fn build_main_window(app: &adw::Application) {
                 .is_some_and(|b| b.first_child().is_some())
         }),
     );
-    pending_attachments_fade.set_visible(false);
+    let pending_divider = gtk::Separator::new(gtk::Orientation::Horizontal);
+    pending_divider.add_css_class("mumbo-composer-divider");
+
+    // Thumbnails and divider expand the composer capsule together.
+    let pending_attachments_section = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    pending_attachments_section.set_margin_top(6);
+    pending_attachments_section.append(&pending_attachments_fade);
+    pending_attachments_section.append(&pending_divider);
+    pending_attachments_section.set_visible(false);
 
     let plus_go_live_item = make_overflow_menu_button("Go Live…", false);
     let plus_send_image_item = make_overflow_menu_button("Send Image", false);
@@ -2762,7 +2780,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_plus_button.set_tooltip_text(Some("Attachments & live actions"));
     composer_plus_button.add_css_class("flat");
     composer_plus_button.add_css_class("mumbo-composer-icon-btn");
-    composer_plus_button.set_size_request(34, 34);
+    composer_plus_button.set_size_request(36, 36);
     composer_plus_button.set_valign(gtk::Align::Center);
     composer_plus_button.set_popover(Some(&plus_popover));
 
@@ -2774,7 +2792,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_plus_badge.set_visible(false);
 
     let composer_plus_overlay = gtk::Overlay::new();
-    composer_plus_overlay.set_valign(gtk::Align::Center);
+    composer_plus_overlay.set_valign(gtk::Align::End);
     composer_plus_overlay.set_child(Some(&composer_plus_button));
     composer_plus_overlay.add_overlay(&composer_plus_badge);
     composer_plus_overlay.set_clip_overlay(&composer_plus_badge, false);
@@ -2790,28 +2808,37 @@ pub fn build_main_window(app: &adw::Application) {
     message_send_button.add_css_class("mumbo-composer-send-btn");
     message_send_button.set_size_request(28, 28);
     message_send_button.set_valign(gtk::Align::Center);
+    // 3px plus the capsule's 1px border keeps the button concentric (4px inset).
+    message_send_button.set_margin_top(3);
+    message_send_button.set_margin_bottom(3);
+    message_send_button.set_margin_end(3);
     message_send_button.set_visible(false);
 
-    let composer_field = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let composer_field = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer_field.add_css_class("mumbo-composer-field");
     composer_field.set_hexpand(true);
-    composer_field.set_valign(gtk::Align::Center);
+    composer_field.set_margin_start(14);
     composer_field.append(&message_entry);
     composer_field.append(&message_send_button);
 
-    let composer_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let composer_capsule = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_capsule.add_css_class("mumbo-composer-capsule");
-    composer_capsule.append(&composer_plus_overlay);
+    composer_capsule.append(&pending_attachments_section);
     composer_capsule.append(&composer_field);
     let composer_capsule_glass = MumboGlassSurface::new(
         &composer_capsule,
         COMPOSER_CAPSULE_CORNER_RADIUS,
         TIER1_BLUR_RADIUS_PX,
     );
-    composer_capsule_glass.set_margin_start(14);
-    composer_capsule_glass.set_margin_end(14);
-    composer_capsule_glass.set_margin_top(10);
-    composer_capsule_glass.set_margin_bottom(10);
+    composer_capsule_glass.set_hexpand(true);
+
+    let composer_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    composer_row.set_margin_start(14);
+    composer_row.set_margin_end(14);
+    composer_row.set_margin_top(10);
+    composer_row.set_margin_bottom(10);
+    composer_row.append(&composer_plus_overlay);
+    composer_row.append(&composer_capsule_glass);
 
     let mention_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let mention_scroll = gtk::ScrolledWindow::new();
@@ -2880,8 +2907,7 @@ pub fn build_main_window(app: &adw::Application) {
     let composer_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_dock.add_css_class("mumbo-composer-dock");
     composer_dock.append(&mention_popover_card);
-    composer_dock.append(&pending_attachments_fade);
-    composer_dock.append(&composer_capsule_glass);
+    composer_dock.append(&composer_row);
 
     let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
     let voice_banner_label = gtk::Label::new(Some(
@@ -2926,15 +2952,14 @@ pub fn build_main_window(app: &adw::Application) {
         .max_sidebar_width(400.0)
         .build();
 
-    let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&split_view));
+    let toast_banner = ToastBanner::new(&split_view);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Mumbo")
         .default_width(1100)
         .default_height(820)
-        .content(&toast_overlay)
+        .content(toast_banner.widget())
         .build();
     window.set_size_request(480, 400);
     window.add_css_class("mumbo-window");
@@ -2943,7 +2968,7 @@ pub fn build_main_window(app: &adw::Application) {
 
     let widgets = Widgets {
         window: window.clone(),
-        toast_overlay,
+        toast_banner: toast_banner.clone(),
         sidebar_title,
         sidebar_stack,
         content_title,
@@ -2983,8 +3008,7 @@ pub fn build_main_window(app: &adw::Application) {
         typing_dots_area,
         typing_caption_label,
         pending_attachments_box,
-        pending_attachments_scroll,
-        pending_attachments_fade,
+        pending_attachments_section,
         composer_capsule,
         composer_plus_badge,
         composer_plus_streams_item,
@@ -3069,6 +3093,13 @@ pub fn build_main_window(app: &adw::Application) {
         pending_snapshot: RefCell::new(None),
         channel_tree_cache: RefCell::new(None),
         timeline_cache: RefCell::new(TimelineWidgetCache::default()),
+        timeline_window: RefCell::new(TimelineWindow::default()),
+        showing_earlier: Cell::new(false),
+        show_earlier_button: RefCell::new(None),
+        auto_fold_source: RefCell::new(None),
+        jumping_to_bottom: Cell::new(false),
+        switch_stage: Arc::new(SwitchStageSignal::default()),
+        switch_ticker_generation: Cell::new(None),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
         last_cache_channel_id: RefCell::new(None),
@@ -3097,6 +3128,7 @@ pub fn build_main_window(app: &adw::Application) {
             audio_pill_glass,
             composer_capsule_glass,
             mention_glass,
+            toast_banner.glass_surface().clone(),
         ]),
         prefs_window: RefCell::new(None),
     });
@@ -3242,6 +3274,7 @@ pub fn build_main_window(app: &adw::Application) {
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
         ctx_close.attachment_cache.clear_for_disconnect();
         ctx_close.texture_cache.clear_for_disconnect();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
@@ -3547,25 +3580,29 @@ pub fn build_main_window(app: &adw::Application) {
     // Floating glass scroll-to-bottom button visibility & click handler.
     {
         let adj = ctx.widgets.messages_scroll.vadjustment();
-        let wrap_val = ctx.widgets.scroll_to_bottom_wrap.downgrade();
-        adj.connect_value_changed(move |a| {
-            if let Some(w) = wrap_val.upgrade() {
-                w.set_visible(should_show_scroll_to_bottom(
-                    a.upper(),
-                    a.value(),
-                    a.page_size(),
-                ));
-            }
+        let ctx_val = Rc::clone(&ctx);
+        // Viewport height and bottom lock before the latest adjustment change.
+        let resting = Rc::new(Cell::new((0.0_f64, false)));
+        let resting_val = Rc::clone(&resting);
+        adj.connect_value_changed(move |adj| {
+            let locked = is_locked_to_bottom(adj.upper(), adj.value(), adj.page_size());
+            resting_val.set((resting_val.get().0, locked));
+            sync_timeline_scroll_position(&ctx_val);
         });
-        let wrap_chg = ctx.widgets.scroll_to_bottom_wrap.downgrade();
-        adj.connect_changed(move |a| {
-            if let Some(w) = wrap_chg.upgrade() {
-                w.set_visible(should_show_scroll_to_bottom(
-                    a.upper(),
-                    a.value(),
-                    a.page_size(),
-                ));
+        let ctx_chg = Rc::clone(&ctx);
+        adj.connect_changed(move |adj| {
+            let (last_page_size, was_locked) = resting.get();
+            let page_size = adj.page_size();
+            // Keep the newest message in view when the composer grows over it.
+            if was_locked && page_size < last_page_size {
+                let adj = adj.clone();
+                glib::idle_add_local_once(move || adj.set_value(adj.upper() - adj.page_size()));
+                resting.set((page_size, true));
+            } else {
+                let locked = is_locked_to_bottom(adj.upper(), adj.value(), page_size);
+                resting.set((page_size, locked));
             }
+            sync_timeline_scroll_position(&ctx_chg);
         });
         let ctx_stb = Rc::clone(&ctx);
         ctx.widgets.scroll_to_bottom_btn.connect_clicked(move |_| {
@@ -3748,6 +3785,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
     // 0ms optimistic UI feedback before HTTP join token fetch begins.
     apply_snapshot(ctx, snapshot);
 
+    let stage_signal = Arc::clone(&ctx.switch_stage);
     spawn_background_task(ctx, move |session, tx| {
         let (client, bookmark) = match session.lock() {
             Ok(g) => {
@@ -3791,6 +3829,9 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
             let prep = prep_handle.join().ok().flatten();
             (tok, tok_ms, prep)
         });
+        if token_res.is_ok() {
+            stage_signal.advance(gen, SwitchStage::TokenReceived);
+        }
         let (ready_update, should_enable_tx) = match session.lock() {
             Ok(mut guard) => {
                 if guard.connection_epoch() != epoch || !guard.is_switch_generation_current(gen) {
@@ -3798,7 +3839,9 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                 }
                 match token_res {
                     Ok((token, server_timing)) => {
+                        stage_signal.advance(gen, SwitchStage::TransportReady);
                         guard.record_server_timing(server_timing, token_mint_ms);
+                        stage_signal.advance(gen, SwitchStage::ConnectingMedia);
                         match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
                             Ok(true) => (
                                 UiUpdate {
@@ -4049,11 +4092,10 @@ fn wire_signals(
         } else {
             "Not connected to a server.".to_string()
         };
-        let widget = adw::Toast::builder()
-            .title(&summary)
-            .use_markup(false)
-            .build();
-        ctx_info.widgets.toast_overlay.add_toast(widget);
+        ctx_info
+            .widgets
+            .toast_banner
+            .show(&summary, ToastSeverity::Info);
     });
 
     // Save bookmark button.
@@ -6229,8 +6271,7 @@ fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
         } else {
             format!("{}: {}", toast.title, toast.message)
         };
-        let widget = adw::Toast::builder().title(&text).use_markup(false).build();
-        ctx.widgets.toast_overlay.add_toast(widget);
+        ctx.widgets.toast_banner.show(&text, toast.severity);
     }
 }
 
@@ -6590,6 +6631,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.last_sse_scope_gen.set(0);
         ctx.attachment_cache.clear_for_disconnect();
         ctx.texture_cache.clear_for_disconnect();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
         ctx.timeline_cache.borrow_mut().keys.clear();
@@ -6633,7 +6675,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             .set_subtitle(&format!("@{} · {online_text}", dm_target.identity));
         ctx.widgets
             .message_entry
-            .set_placeholder_text(Some(&format!("Message {}…", dm_target.display_name)));
+            .set_placeholder_text(Some(&format!("Message {}", dm_target.display_name)));
 
         ctx.widgets.dm_thread_header.set_visible(true);
         ctx.widgets
@@ -6691,7 +6733,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             ctx.widgets.content_title.set_subtitle(&channel.room_name);
             ctx.widgets
                 .message_entry
-                .set_placeholder_text(Some(&format!("Message #{}…", channel.name)));
+                .set_placeholder_text(Some(&format!("Message #{}", channel.name)));
             let live_count = snapshot.channel_live_count(&channel.id);
             let streams_label = if live_count > 0 {
                 format!("Streams ({live_count})")
@@ -6765,6 +6807,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.photo_stack_interaction_lock.set(false);
         ctx.attachment_cache.clear_for_server_switch();
         ctx.texture_cache.clear_for_server_switch();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
         ctx.timeline_cache.borrow_mut().keys.clear();
@@ -6957,9 +7000,81 @@ fn build_bookmark_row(
     row
 }
 
+/// Glides the switch progress bar through its milestones for one switch generation.
+///
+/// Runs on the frame clock and reads only [`SwitchStageSignal`], because the join
+/// worker holds the session lock for the whole media handshake.
+fn start_switch_progress_ticker(ctx: &Rc<UiContext>, generation: u64, initial: f32) {
+    if ctx.switch_ticker_generation.replace(Some(generation)) == Some(generation) {
+        return;
+    }
+    const EASE_TIME_CONSTANT_SECS: f64 = 0.12;
+    let shown = Cell::new(f64::from(initial.clamp(0.0, 1.0)));
+    show_switch_progress(ctx, SwitchStage::Requested, shown.get());
+    let stage = Cell::new(SwitchStage::Requested);
+    let stage_since: Cell<Option<i64>> = Cell::new(None);
+    let last_frame: Cell<Option<i64>> = Cell::new(None);
+    let last_pct = Cell::new(u32::MAX);
+    let ctx_tick = Rc::clone(ctx);
+    ctx.widgets
+        .switch_progress_bar
+        .add_tick_callback(move |_, clock| {
+            if ctx_tick.switch_ticker_generation.get() != Some(generation) {
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let current = ctx_tick.switch_stage.stage(generation);
+            if stage.replace(current) != current || stage_since.get().is_none() {
+                stage_since.set(Some(now));
+            }
+            let elapsed_us = now - stage_since.get().unwrap_or(now);
+            let target = f64::from(current.progress(elapsed_us.max(0) as u64 / 1_000));
+            let dt_us = now - last_frame.replace(Some(now)).unwrap_or(now);
+            let blend = if animations_enabled() {
+                1.0 - (-(dt_us.max(0) as f64 / 1_000_000.0) / EASE_TIME_CONSTANT_SECS).exp()
+            } else {
+                1.0
+            };
+            // Never move backwards, even if a later snapshot reports less.
+            shown.set(shown.get() + (target - shown.get()).max(0.0) * blend);
+            let pct = (shown.get() * 100.0).round() as u32;
+            if last_pct.replace(pct) != pct {
+                show_switch_progress(&ctx_tick, current, shown.get());
+            }
+            glib::ControlFlow::Continue
+        });
+}
+
+fn show_switch_progress(ctx: &Rc<UiContext>, stage: SwitchStage, fraction: f64) {
+    let w = &ctx.widgets;
+    let pct = (fraction * 100.0).round() as u32;
+    w.switch_progress_bar.set_fraction(fraction);
+    w.switch_progress_bar.update_property(&[
+        gtk::accessible::Property::Label("Channel switch progress"),
+        gtk::accessible::Property::Description(&format!("{pct} percent")),
+    ]);
+    w.switch_status_pct_label.set_text(&format!("{pct}%"));
+    w.switch_status_phase_label
+        .set_text(if stage == SwitchStage::ConnectingMedia {
+            "Connecting…"
+        } else {
+            "Preparing…"
+        });
+}
+
 fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
     let status = &snapshot.switch_status;
     let w = &ctx.widgets;
+    if !snapshot.is_connected
+        || !matches!(
+            status.phase,
+            ChannelSwitchPhase::RequestingToken
+                | ChannelSwitchPhase::ConnectingMedia
+                | ChannelSwitchPhase::Finalizing
+        )
+    {
+        ctx.switch_ticker_generation.set(None);
+    }
     if !snapshot.is_connected {
         w.switch_progress_bar.set_visible(false);
         w.switch_status_pill.set_visible(false);
@@ -7006,13 +7121,8 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
             };
             w.switch_progress_bar
                 .remove_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar
-                .set_fraction(f64::from(status.progress.clamp(0.0, 1.0)));
             w.switch_progress_bar.set_visible(true);
-            w.switch_progress_bar.update_property(&[
-                gtk::accessible::Property::Label("Channel switch progress"),
-                gtk::accessible::Property::Description(&format!("{pct} percent")),
-            ]);
+            start_switch_progress_ticker(ctx, status.switch_generation, status.progress);
 
             w.switch_status_pill
                 .remove_css_class("mumbo-switch-pill-failed");
@@ -7035,9 +7145,7 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
             w.switch_status_label
                 .add_css_class("mumbo-switch-pill-name");
             w.switch_status_label.set_text(target_name);
-            w.switch_status_phase_label.set_text(phase_text);
             w.switch_status_phase_label.set_visible(true);
-            w.switch_status_pct_label.set_text(&format!("{pct}%"));
             w.switch_status_pct_label.set_visible(true);
 
             let a11y = format!("{phase_text} to {target_name} ({pct}%)");
@@ -7589,11 +7697,10 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                     };
                     apply_snapshot(&ctx_w, snap);
                     if need_join_notice {
-                        let toast = adw::Toast::builder()
-                            .title("Join voice in this channel to watch the live stream.")
-                            .use_markup(false)
-                            .build();
-                        ctx_w.widgets.toast_overlay.add_toast(toast);
+                        ctx_w.widgets.toast_banner.show(
+                            "Join voice in this channel to watch the live stream.",
+                            ToastSeverity::Info,
+                        );
                     }
                 });
                 menu_box.append(&watch_item);
@@ -7714,11 +7821,10 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 }
                 Err(reject) => {
                     if reject != crate::state::MoveRejectReason::SameChannel {
-                        let toast = adw::Toast::builder()
-                            .title(reject.user_message())
-                            .use_markup(false)
-                            .build();
-                        ctx_drop.widgets.toast_overlay.add_toast(toast);
+                        ctx_drop
+                            .widgets
+                            .toast_banner
+                            .show(reject.user_message(), ToastSeverity::Warning);
                     }
                     false
                 }
@@ -8430,9 +8536,9 @@ fn build_timeline_render_keys(
         let shows_tail = if msg.is_system {
             false
         } else if !msg.body.is_empty() {
-            position.effective_shows_tail(!valid_ids.is_empty())
+            position.shows_text_tail()
         } else {
-            valid_ids.len() == 1 && position.shows_tail()
+            valid_ids.len() == 1 && position.shows_image_tail(true)
         };
         let (
             delivery_caption,
@@ -8635,9 +8741,10 @@ fn build_message_media_group(
         },
     );
     let show_single_image_tail =
-        valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
+        valid_ids.len() == 1 && position.shows_image_tail(msg.body.is_empty());
     let is_multi_stack = valid_ids.len() >= 2;
     let lock_slot = Rc::clone(&ctx.photo_stack_interaction_lock);
+    let ctx_height = Rc::clone(ctx);
     let media_group = build_media_group(
         &ctx.widgets.window,
         PhotoStackOptions {
@@ -8660,6 +8767,9 @@ fn build_message_media_group(
             attachment_retention_seconds: retention_seconds,
             on_drag_active: Some(Rc::new(move |active| {
                 lock_slot.set(active);
+            })),
+            on_height_change: Some(Rc::new(move |card, delta| {
+                compensate_media_height_change(&ctx_height, card, delta);
             })),
         },
         on_open,
@@ -8850,6 +8960,7 @@ fn build_timeline_row(
         pill.set_wrap(true);
         ctx.widgets.messages_box.append(&pill);
         return TimelineRowHandles {
+            leading: Some(pill.upcast()),
             group: None,
             bubble_row: None,
             media_group: None,
@@ -8857,6 +8968,7 @@ fn build_timeline_row(
         };
     }
 
+    let mut leading = None;
     if key.structural.show_time_separator {
         let sep_text = format_time_separator_label(&msg.timestamp_label);
         if !sep_text.is_empty() {
@@ -8864,6 +8976,7 @@ fn build_timeline_row(
             sep.add_css_class("mumbo-time-separator");
             sep.set_halign(gtk::Align::Center);
             ctx.widgets.messages_box.append(&sep);
+            leading = Some(sep.upcast());
         }
     }
 
@@ -8984,6 +9097,25 @@ fn build_timeline_row(
     }
 
     let valid_ids = key.structural.attachment_ids.clone();
+    // Attachments sit above the text bubble, which then owns the tail.
+    let media_group: Option<gtk::Widget> = if !valid_ids.is_empty() {
+        let mg = build_message_media_group(
+            ctx,
+            snapshot,
+            msg,
+            valid_ids,
+            key.position,
+            is_rtl,
+            reduced_motion,
+            is_new_msg,
+            locale,
+        );
+        group.append(&mg);
+        Some(mg)
+    } else {
+        None
+    };
+
     let bubble_row: Option<gtk::Widget> = if !msg.body.is_empty() {
         let row = build_message_bubble_row(
             ctx,
@@ -9007,24 +9139,6 @@ fn build_timeline_row(
         None
     };
 
-    let media_group: Option<gtk::Widget> = if !valid_ids.is_empty() {
-        let mg = build_message_media_group(
-            ctx,
-            snapshot,
-            msg,
-            valid_ids,
-            key.position,
-            is_rtl,
-            reduced_motion,
-            is_new_msg,
-            locale,
-        );
-        group.append(&mg);
-        Some(mg)
-    } else {
-        None
-    };
-
     let footer = build_message_footer(
         ctx,
         snapshot,
@@ -9042,11 +9156,22 @@ fn build_timeline_row(
 
     ctx.widgets.messages_box.append(&group);
     TimelineRowHandles {
+        leading,
         group: Some(group),
         bubble_row,
         media_group,
         footer,
     }
+}
+
+/// Messages of the open conversation, without those of ignored senders.
+fn visible_timeline(snapshot: &SessionSnapshot) -> Vec<ChannelMessage> {
+    snapshot
+        .current_timeline_messages()
+        .iter()
+        .filter(|m| m.is_system || m.is_local || !snapshot.is_ignored(&m.sender_identity))
+        .cloned()
+        .collect()
 }
 
 fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
@@ -9083,18 +9208,23 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let is_dm_view = snapshot.active_direct_target.is_some();
     let locale = ctx.reader_locale;
 
-    let timeline: Vec<ChannelMessage> = snapshot
-        .current_timeline_messages()
-        .iter()
-        .filter(|m| m.is_system || m.is_local || !snapshot.is_ignored(&m.sender_identity))
-        .cloned()
-        .collect();
+    let timeline = visible_timeline(snapshot);
+    if channel_changed {
+        ctx.timeline_window.borrow_mut().reset();
+        cancel_auto_fold(ctx);
+    }
+    // Rows before `window_start` stay folded; the cache only covers mounted rows.
+    let window_start = {
+        let ids: Vec<u64> = timeline.iter().map(|m| m.id).collect();
+        ctx.timeline_window.borrow_mut().start_index(&ids)
+    };
 
     let mut need_eager_download = false;
     if timeline.is_empty() {
         while let Some(child) = ctx.widgets.messages_box.first_child() {
             ctx.widgets.messages_box.remove(&child);
         }
+        ctx.show_earlier_button.borrow_mut().take();
         ctx.active_photo_stack_widgets.borrow_mut().clear();
         ctx.timeline_cache.borrow_mut().keys.clear();
         ctx.timeline_cache.borrow_mut().rows.clear();
@@ -9171,7 +9301,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     .as_deref()
                     .is_some_and(|peer| snapshot.is_direct_message_read_by_peer(peer, m))
         });
-        let next_keys = build_timeline_render_keys(
+        // Keys need the full timeline for grouping, then only the window is mounted.
+        let mut next_keys = build_timeline_render_keys(
             snapshot,
             &timeline,
             &positions,
@@ -9181,6 +9312,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             latest_read_dm_outgoing_idx,
             locale,
         );
+        next_keys.drain(..window_start);
         let diff_op = if channel_changed {
             TimelineDiffOp::Reset
         } else {
@@ -9201,7 +9333,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
                 // Patch tail-neighbor bubble corners (preserving multi-image Photo Stacks alive).
                 for idx in updated_tail_indices {
-                    let (Some(msg), Some(key)) = (timeline.get(idx), next_keys.get(idx)) else {
+                    let (Some(msg), Some(key)) =
+                        (timeline.get(window_start + idx), next_keys.get(idx))
+                    else {
                         continue;
                     };
                     let (group_opt, old_bubble_opt, old_media_opt) = {
@@ -9264,7 +9398,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
                 // Patch receipt/watermark/delivery footers strictly in place.
                 for idx in updated_receipt_indices {
-                    let Some(msg) = timeline.get(idx) else {
+                    let Some(msg) = timeline.get(window_start + idx) else {
                         continue;
                     };
                     let (group_opt, old_footer_opt) = {
@@ -9284,7 +9418,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         ctx,
                         snapshot,
                         &timeline,
-                        idx,
+                        window_start + idx,
                         msg,
                         &watermarks,
                         latest_read_outgoing_idx,
@@ -9300,10 +9434,10 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 }
 
                 // Append newly arrived message groups without removing existing rows.
-                if appended_start < timeline.len() {
+                if appended_start < next_keys.len() {
                     need_eager_download = true;
-                    let mut new_rows = Vec::with_capacity(timeline.len() - appended_start);
-                    for (idx, (msg, key)) in timeline
+                    let mut new_rows = Vec::with_capacity(next_keys.len() - appended_start);
+                    for (idx, (msg, key)) in timeline[window_start..]
                         .iter()
                         .zip(next_keys.iter())
                         .enumerate()
@@ -9314,7 +9448,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                             ctx,
                             snapshot,
                             &timeline,
-                            idx,
+                            window_start + idx,
                             msg,
                             key,
                             &watermarks,
@@ -9332,6 +9466,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 ctx.timeline_cache.borrow_mut().keys = next_keys;
             }
             TimelineDiffOp::Reset => {
+                ctx.show_earlier_button.borrow_mut().take();
                 while let Some(child) = ctx.widgets.messages_box.first_child() {
                     ctx.widgets.messages_box.remove(&child);
                 }
@@ -9340,14 +9475,19 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 ctx.timeline_cache.borrow_mut().rows.clear();
                 need_eager_download = true;
 
-                let mut rows = Vec::with_capacity(timeline.len());
-                for (idx, (msg, key)) in timeline.iter().zip(next_keys.iter()).enumerate() {
+                sync_show_earlier_button(ctx, window_start);
+                let mut rows = Vec::with_capacity(next_keys.len());
+                for (idx, (msg, key)) in timeline[window_start..]
+                    .iter()
+                    .zip(next_keys.iter())
+                    .enumerate()
+                {
                     let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
                     rows.push(build_timeline_row(
                         ctx,
                         snapshot,
                         &timeline,
-                        idx,
+                        window_start + idx,
                         msg,
                         key,
                         &watermarks,
@@ -9372,7 +9512,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         if need_eager_download {
             let mut eager_ids: Vec<String> = Vec::new();
             let mut eager_seen: HashSet<String> = HashSet::new();
-            for msg in timeline.iter().rev() {
+            for msg in timeline[window_start..].iter().rev() {
                 for att_id in &msg.attachment_ids {
                     if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
                         eager_ids.push(att_id.clone());
@@ -9497,8 +9637,7 @@ fn compute_pending_signature(items: &[PendingAttachmentItem]) -> String {
 
 fn show_attachment_toast(ctx: &Rc<UiContext>, title: &str, message: &str) {
     let text = format!("{title}: {message}");
-    let widget = adw::Toast::builder().title(&text).use_markup(false).build();
-    ctx.widgets.toast_overlay.add_toast(widget);
+    ctx.widgets.toast_banner.show(&text, ToastSeverity::Warning);
 }
 
 fn build_message_bubble_row(
@@ -9555,7 +9694,7 @@ fn build_message_bubble_row(
     bubble.set_xalign(0.0);
     let viewport_w = ctx.widgets.messages_scroll.width();
     if viewport_w > 120 {
-        let max_px = max_bubble_width_for_hover(viewport_w);
+        let max_px = max_bubble_width(viewport_w);
         bubble.set_max_width_chars((max_px / 7).max(16));
     }
 
@@ -9658,11 +9797,15 @@ fn build_message_bubble_row(
     let hover_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let timer_enter = Rc::clone(&hover_timer);
     let row_enter = row.downgrade();
+    // Text wraps at 90% while the timestamp shows; the resting cap comes back on leave.
+    let resting_chars = bubble.max_width_chars();
+    let bubble_enter = bubble.downgrade();
     motion.connect_enter(move |_, _, _| {
         if let Some(prev) = timer_enter.borrow_mut().take() {
             prev.remove();
         }
         let row_fire = row_enter.clone();
+        let bubble_fire = bubble_enter.clone();
         let timer_slot = Rc::clone(&timer_enter);
         let id = glib::timeout_add_local_once(
             Duration::from_millis(HOVER_TIMESTAMP_DWELL_MS),
@@ -9671,18 +9814,25 @@ fn build_message_bubble_row(
                 if let Some(r) = row_fire.upgrade() {
                     r.add_css_class("mumbo-msg-row-hovered");
                 }
+                if let Some(b) = bubble_fire.upgrade().filter(|_| resting_chars > 0) {
+                    b.set_max_width_chars(hover_max_width_chars(resting_chars));
+                }
             },
         );
         *timer_enter.borrow_mut() = Some(id);
     });
     let timer_leave = Rc::clone(&hover_timer);
     let row_leave = row.downgrade();
+    let bubble_leave = bubble.downgrade();
     motion.connect_leave(move |_| {
         if let Some(prev) = timer_leave.borrow_mut().take() {
             prev.remove();
         }
         if let Some(r) = row_leave.upgrade() {
             r.remove_css_class("mumbo-msg-row-hovered");
+        }
+        if let Some(b) = bubble_leave.upgrade() {
+            b.set_max_width_chars(resting_chars);
         }
     });
     row.add_controller(motion);
@@ -9821,39 +9971,203 @@ fn install_blank_area_blur<W: IsA<gtk::Widget>>(widget: &W, window: &adw::Applic
     widget.add_controller(click);
 }
 
-fn scroll_messages_to_bottom(ctx: &Rc<UiContext>) {
+/// Updates the jump button and the auto-fold timer for the current scroll position.
+fn sync_timeline_scroll_position(ctx: &Rc<UiContext>) {
     let adj = ctx.widgets.messages_scroll.vadjustment();
-    let target = (adj.upper() - adj.page_size()).max(0.0);
-    if !animations_enabled() {
-        adj.set_value(target);
+    let (upper, value, page_size) = (adj.upper(), adj.value(), adj.page_size());
+    ctx.widgets.scroll_to_bottom_wrap.set_visible(
+        !ctx.jumping_to_bottom.get() && should_show_scroll_to_bottom(upper, value, page_size),
+    );
+    if is_locked_to_bottom(upper, value, page_size) {
+        schedule_auto_fold(ctx);
+    } else {
+        cancel_auto_fold(ctx);
+    }
+}
+
+fn cancel_auto_fold(ctx: &Rc<UiContext>) {
+    if let Some(source) = ctx.auto_fold_source.borrow_mut().take() {
+        source.remove();
+    }
+}
+
+/// Folds older mounted messages once the timeline has rested at the bottom.
+fn schedule_auto_fold(ctx: &Rc<UiContext>) {
+    if ctx.auto_fold_source.borrow().is_some()
+        || ctx.timeline_cache.borrow().rows.len() <= AUTO_FOLD_MESSAGE_WINDOW
+    {
         return;
     }
-    let start_val = adj.value();
-    if (target - start_val).abs() < 1.0 {
-        adj.set_value(target);
-        return;
-    }
-    let start_time: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
-    let scroll_for_tick = ctx.widgets.messages_scroll.clone();
-    scroll_for_tick.add_tick_callback(move |_, clock| {
-        let now = clock.frame_time();
-        let st = match start_time.get() {
-            Some(t) => t,
-            None => {
-                start_time.set(Some(now));
-                now
+    let ctx_fire = Rc::clone(ctx);
+    let source =
+        glib::timeout_add_local_once(Duration::from_millis(AUTO_FOLD_IDLE_DELAY_MS), move || {
+            ctx_fire.auto_fold_source.borrow_mut().take();
+            if is_gallery_open() {
+                schedule_auto_fold(&ctx_fire);
+            } else {
+                fold_older_messages(&ctx_fire);
             }
+        });
+    *ctx.auto_fold_source.borrow_mut() = Some(source);
+}
+
+fn is_gallery_open() -> bool {
+    gtk::Window::list_toplevels()
+        .iter()
+        .any(|w| w.has_css_class("mumbo-gallery-window") && w.is_visible())
+}
+
+/// Unmounts rows above the newest window in place, keeping the remaining widgets.
+fn fold_older_messages(ctx: &Rc<UiContext>) {
+    let ids: Vec<u64> = visible_timeline(&ctx.latest_snapshot.borrow())
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let dropped = {
+        let mut cache = ctx.timeline_cache.borrow_mut();
+        let start = TimelineWindow::folded_start(ids.len());
+        // Only fold rows that are really the ones above the new window.
+        let Some(count) = cache
+            .keys
+            .iter()
+            .position(|k| Some(&k.structural.id) == ids.get(start))
+        else {
+            return;
         };
-        let t = ((now - st) as f64 / 280_000.0).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let cur_target = (adj.upper() - adj.page_size()).max(0.0);
-        adj.set_value(start_val + (cur_target - start_val) * eased);
-        if t >= 1.0 {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
+        ctx.timeline_window.borrow_mut().fold(&ids);
+        cache.keys.drain(..count);
+        cache.rows.drain(..count).collect::<Vec<_>>()
+    };
+    let messages_box = &ctx.widgets.messages_box;
+    for row in dropped {
+        if let Some(leading) = row.leading {
+            messages_box.remove(&leading);
         }
+        if let Some(group) = row.group {
+            messages_box.remove(&group);
+        }
+    }
+    sync_show_earlier_button(ctx, TimelineWindow::folded_start(ids.len()));
+}
+
+/// Shows, updates, or removes the `Show earlier messages (N)` button.
+fn sync_show_earlier_button(ctx: &Rc<UiContext>, hidden_count: usize) {
+    let messages_box = &ctx.widgets.messages_box;
+    let existing = ctx.show_earlier_button.borrow_mut().take();
+    if hidden_count == 0 {
+        if let Some(button) = existing.filter(|b| b.parent().is_some()) {
+            messages_box.remove(&button);
+        }
+        return;
+    }
+    let button = existing.unwrap_or_else(|| {
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        button.add_css_class("mumbo-show-earlier");
+        button.set_halign(gtk::Align::Center);
+        let ctx_click = Rc::clone(ctx);
+        button.connect_clicked(move |_| show_earlier_messages(&ctx_click));
+        button
     });
+    button.set_label(&format!("Show earlier messages ({hidden_count})"));
+    if button.parent().is_none() {
+        messages_box.prepend(&button);
+    }
+    *ctx.show_earlier_button.borrow_mut() = Some(button);
+}
+
+/// Mounts one more window of history without moving what the user is reading.
+fn show_earlier_messages(ctx: &Rc<UiContext>) {
+    // A second click before layout would anchor against stale scroll metrics.
+    if ctx.showing_earlier.replace(true) {
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let ids: Vec<u64> = visible_timeline(&snapshot).iter().map(|m| m.id).collect();
+    ctx.timeline_window.borrow_mut().show_earlier(&ids);
+    cancel_auto_fold(ctx);
+
+    let adj = ctx.widgets.messages_scroll.vadjustment();
+    let from_bottom = adj.upper() - adj.value();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
+    rebuild_messages(ctx, &snapshot);
+    let ctx_done = Rc::clone(ctx);
+    after_next_layout(&ctx.widgets.messages_scroll, move || {
+        ctx_done.showing_earlier.set(false);
+        adj.set_value(adj.upper() - from_bottom);
+    });
+}
+
+/// Runs `action` once the pending layout pass has produced new adjustments.
+fn after_next_layout<F: FnOnce() + 'static>(widget: &gtk::ScrolledWindow, action: F) {
+    let action = Cell::new(Some(action));
+    let frames = Cell::new(0);
+    // Tick callbacks run before layout, so the second one sees the new sizes.
+    widget.add_tick_callback(move |_, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(action) = action.take() {
+            action();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Keeps the viewport still when an image above it turns out taller or shorter
+/// than reserved, and keeps following the newest message when resting there.
+fn compensate_media_height_change(ctx: &Rc<UiContext>, card: &gtk::Widget, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let scroll = &ctx.widgets.messages_scroll;
+    let adj = scroll.vadjustment();
+    let is_above_viewport = card
+        .compute_bounds(scroll)
+        .is_some_and(|b| b.height() > 0.0 && b.y() + b.height() <= 0.0);
+    if is_locked_to_bottom(adj.upper(), adj.value(), adj.page_size()) {
+        after_next_layout(scroll, move || {
+            adj.set_value(adj.upper() - adj.page_size());
+        });
+    } else if is_above_viewport {
+        after_next_layout(scroll, move || {
+            adj.set_value(adj.value() + f64::from(delta));
+        });
+    }
+}
+
+fn scroll_messages_to_bottom(ctx: &Rc<UiContext>) {
+    // Hide the button right away instead of when the animation arrives.
+    ctx.jumping_to_bottom.set(true);
+    ctx.widgets.scroll_to_bottom_wrap.set_visible(false);
+    let adj = ctx.widgets.messages_scroll.vadjustment();
+    let start_val = adj.value();
+    let animate = animations_enabled();
+    let start_time: Cell<Option<i64>> = Cell::new(None);
+    let ctx_tick = Rc::clone(ctx);
+    ctx.widgets
+        .messages_scroll
+        .add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            let started = start_time.get().unwrap_or(now);
+            start_time.set(Some(started));
+            let t = if animate {
+                ((now - started) as f64 / 280_000.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let target = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value(start_val + (target - start_val) * eased);
+            if t >= 1.0 {
+                ctx_tick.jumping_to_bottom.set(false);
+                sync_timeline_scroll_position(&ctx_tick);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
 }
 
 fn current_typing_target(snapshot: &SessionSnapshot) -> Option<TypingTarget> {
@@ -10139,13 +10453,11 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
     }
 
     if items.is_empty() {
-        ctx.widgets.pending_attachments_scroll.set_visible(false);
-        ctx.widgets.pending_attachments_fade.set_visible(false);
+        ctx.widgets.pending_attachments_section.set_visible(false);
         return;
     }
 
-    ctx.widgets.pending_attachments_scroll.set_visible(true);
-    ctx.widgets.pending_attachments_fade.set_visible(true);
+    ctx.widgets.pending_attachments_section.set_visible(true);
     let (srv_url, local_id) = {
         let snap = ctx.latest_snapshot.borrow();
         (
@@ -10300,9 +10612,11 @@ fn sync_send_button_visibility(ctx: &Rc<UiContext>) {
         .lock()
         .map(|g| g.pending_attachments().len())
         .unwrap_or(0);
+    let can_send = should_show_send_button(text.as_str(), pending_count);
+    ctx.widgets.message_send_button.set_visible(can_send);
     ctx.widgets
-        .message_send_button
-        .set_visible(should_show_send_button(text.as_str(), pending_count));
+        .message_entry
+        .set_margin_end(if can_send { 0 } else { 14 });
 }
 
 fn open_generic_file_dialog(ctx: &Rc<UiContext>) {
