@@ -53,11 +53,11 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
 
 ## AI-Native & MCP Debugging
 
-- Mumbo implements native MCP (`2025-03-26`, JSON-RPC 2.0) on both the Go control plane (`protocol/mcp.yaml`, `/mcp`, `--mcp-stdio`, `cmd/mumbo-mcp`; 44 tools / 9 resources / 5 prompts, gated by `MUMBO_MCP_ADMIN_TOOLS` and `MUMBO_MCP_DEBUG_TOOLS`) and clients (`core/crates/mumbo-core`, `clients/apple`, `clients/web`, `clients/linux`, `clients/windows`, `clients/android/core-mcp`; 19 canonical tools / 7 resources / 2 prompts + optional Apple DAW rack tools).
-- Keep `protocol/mcp.yaml`, `protocol/openapi.yaml`, `server/internal/mcp`, `core/crates/mumbo-core/src/mcp.rs`, `clients/apple/Sources/MumboCore`, and `clients/web/src/mcp.ts` synchronized when changing MCP tools, resources, or prompts.
+- Mumbo implements native MCP (`2025-03-26`, JSON-RPC 2.0) on both the Go control plane (`protocol/mcp.yaml`, `/mcp`, `--mcp-stdio`, `cmd/mumbo-mcp`; 103 tools [28 core + 73 admin + 2 debug] / 13 resources [5 base + 8 admin] / 7 prompts; `MUMBO_MCP_ADMIN_TOOLS` defaults to `false`, fail-closed since `#178`, and `MUMBO_MCP_DEBUG_TOOLS` defaults to `true` in dev) and clients (`core/crates/mumbo-core`, `clients/apple`, `clients/web`, `clients/linux`, `clients/windows`, `clients/android/core-mcp`; 35 canonical v2 tools [+4 optional connected / Apple DAW rack tools] / 12 resources / 2 prompts).
+- Keep `protocol/mcp.yaml`, `protocol/openapi.yaml`, `server/internal/mcp`, `core/crates/mumbo-core/src/mcp.rs`, `clients/apple/Sources/MumboCore`, `clients/web/src/mcp.ts`, and `clients/android/core-mcp` synchronized when changing MCP tools, resources, or prompts.
 - Keep all MCP layers zero-new-dependency (stdlib / existing deps only).
 - In stdio MCP modes, keep `stdout` strictly JSON-RPC 2.0 and route all logs to `stderr`.
-- Never expose `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, `MUMBO_ADMIN_BOOTSTRAP_TOKEN`, S3 credentials, Ingress stream keys, or raw minted JWTs in event ring buffers, audit logs, or redacted config outputs.
+- Never expose `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, `MUMBO_ADMIN_BOOTSTRAP_TOKEN`, S3 credentials, Ingress/WHIP stream keys, raw minted JWTs, plaintext invite codes, DM message bodies, search queries, or old bio text in event ring buffers, audit logs, or redacted config outputs.
 - Client debug bridges must bind strictly to loopback (`127.0.0.1` / `localhost` / `::1`) and remain debug-only (`MumboApp` uses port `8081`, configurable via `MUMBO_APPLE_MCP_PORT`, opt-out `MUMBO_APPLE_MCP_DISABLED=1`).
 - See `docs/AI_NATIVE.md` and `.mcp.json` for agent connection details.
 
