@@ -210,6 +210,9 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -218,6 +221,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -238,6 +244,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -275,6 +282,8 @@ import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.MentionCandidate
 import com.mumbo.feature.channels.MentionToken
 import com.mumbo.feature.channels.MentionsAndDmPolicy
+import com.mumbo.feature.channels.MessageCopyActionKind
+import com.mumbo.feature.channels.MessageCopyActionPolicy
 import com.mumbo.feature.channels.MessageDeliveryState
 import com.mumbo.feature.channels.MessageReader
 import com.mumbo.feature.channels.PendingAttachment
@@ -3001,10 +3010,27 @@ private fun ChatBubbleGroupItem(
     val palette = rememberNeoMumblePalette()
     val context = LocalContext.current
     val density = LocalDensity.current
+    val defaultTextToolbar = LocalTextToolbar.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
     var showSenderMenu by remember(message.id) { mutableStateOf(false) }
-    var showOwnMessageMenu by remember(message.id) { mutableStateOf(false) }
+    var showUnifiedMessageMenu by remember(message.id) { mutableStateOf(false) }
+    var unifiedMenuOffset by remember(message.id) { mutableStateOf(DpOffset.Zero) }
+    var bubbleRootOrigin by remember(message.id) { mutableStateOf<Offset?>(null) }
+    var moreButtonRootOrigin by remember(message.id) { mutableStateOf<Offset?>(null) }
+    val selectionToolbarBridge = remember(message.id, message.body, defaultTextToolbar) {
+        BubbleSelectionToolbarBridge(defaultTextToolbar)
+    }
+    DisposableEffect(selectionToolbarBridge) {
+        onDispose {
+            selectionToolbarBridge.clear()
+        }
+    }
+    val currentMessageBody by rememberUpdatedState(message.body)
+    val currentMessageDeletedAt by rememberUpdatedState(message.deletedAt)
+    val currentCanEdit by rememberUpdatedState(canEdit)
+    val currentOnEdit by rememberUpdatedState(onEdit)
+    val currentOnInspectReaders by rememberUpdatedState(onInspectReaders)
     val isEdited = !message.editedAt.isNullOrBlank()
     var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
     val currentOnBubbleBoundsChanged by rememberUpdatedState(onBubbleBoundsChanged)
@@ -3458,34 +3484,145 @@ private fun ChatBubbleGroupItem(
             }
 
             if (message.body.isNotBlank()) {
+                val isDeleted = !message.deletedAt.isNullOrBlank()
+                val baseCopyAction = remember(message.body, message.deletedAt, isChinese) {
+                    MessageCopyActionPolicy.resolve(
+                        body = message.body,
+                        deletedAt = message.deletedAt,
+                        selectedText = null,
+                        isChinese = isChinese,
+                    )
+                }
+                val hasCopyAction = baseCopyAction.kind != MessageCopyActionKind.NONE
+                val hasEditAction = canEdit && onEdit != null
+                val hasInspectReadersAction = canInspectReaders && onInspectReaders != null
+                val hasUnifiedBubbleAction = hasCopyAction || hasEditAction || hasInspectReadersAction
+                val canOpenSecondaryMenu = MessageCopyActionPolicy.shouldOpenUnifiedMenuOnSecondaryPress(
+                    isSecondaryPressed = true,
+                    isDeleted = isDeleted,
+                    isSystem = message.isSystem,
+                    hasCopyOrOtherAction = hasUnifiedBubbleAction,
+                )
+                val openUnifiedMessageMenu: (DpOffset) -> Unit = { offset ->
+                    unifiedMenuOffset = offset
+                    selectionToolbarBridge.setSuppressed(true)
+                    showUnifiedMessageMenu = true
+                }
+                val dismissUnifiedMessageMenu: () -> Unit = {
+                    showUnifiedMessageMenu = false
+                    selectionToolbarBridge.setSuppressed(false)
+                }
+                val copyFromLiveSelection: () -> Unit = {
+                    // Read live selection and message eligibility BEFORE dismissing/resetting toolbar
+                    // state so we never copy a stale selection captured when the menu opened.
+                    val liveCopyCallback = selectionToolbarBridge.currentCopyCallback()
+                    val liveBody = currentMessageBody
+                    val liveDeletedAt = currentMessageDeletedAt
+                    val liveBaseAction = MessageCopyActionPolicy.resolve(
+                        body = liveBody,
+                        deletedAt = liveDeletedAt,
+                        selectedText = null,
+                        isChinese = isChinese,
+                    )
+                    dismissUnifiedMessageMenu()
+                    if (liveBaseAction.kind != MessageCopyActionKind.NONE) {
+                        if (liveCopyCallback != null) {
+                            liveCopyCallback()
+                        } else {
+                            copyMessageBodyToClipboard(context, liveBaseAction.text)
+                        }
+                    }
+                }
+                val handleSecondaryPress: (Offset) -> Unit = { pointerPosInBubble ->
+                    val liveDeleted = !currentMessageDeletedAt.isNullOrBlank()
+                    val liveBaseCopy = MessageCopyActionPolicy.resolve(
+                        body = currentMessageBody,
+                        deletedAt = currentMessageDeletedAt,
+                        selectedText = null,
+                        isChinese = isChinese,
+                    )
+                    val liveHasAction = liveBaseCopy.kind != MessageCopyActionKind.NONE ||
+                        (currentCanEdit && currentOnEdit != null) ||
+                        (canInspectReaders && currentOnInspectReaders != null)
+                    if (MessageCopyActionPolicy.shouldOpenUnifiedMenuOnSecondaryPress(
+                            isSecondaryPressed = true,
+                            isDeleted = liveDeleted,
+                            isSystem = message.isSystem,
+                            hasCopyOrOtherAction = liveHasAction,
+                        )
+                    ) {
+                        val bOrigin = bubbleRootOrigin
+                        val mOrigin = moreButtonRootOrigin
+                        val computedOffset = if (bOrigin != null && mOrigin != null) {
+                            val dxPx = (bOrigin.x + pointerPosInBubble.x) - mOrigin.x
+                            val dyPx = (bOrigin.y + pointerPosInBubble.y) - mOrigin.y
+                            with(density) {
+                                DpOffset(
+                                    x = dxPx.toDp(),
+                                    y = (dyPx - 28.dp.toPx()).toDp(),
+                                )
+                            }
+                        } else {
+                            DpOffset.Zero
+                        }
+                        openUnifiedMessageMenu(computedOffset)
+                    }
+                }
+                val currentHandleSecondaryPress by rememberUpdatedState(handleSecondaryPress)
+                LaunchedEffect(hasUnifiedBubbleAction) {
+                    if (!hasUnifiedBubbleAction && showUnifiedMessageMenu) {
+                        dismissUnifiedMessageMenu()
+                    }
+                }
+                val hasSelection = selectionToolbarBridge.hasActiveSelection
+                val copyItemLabel = if (hasSelection) {
+                    MessageCopyActionPolicy.copySelectedTextLabel(isChinese)
+                } else {
+                    baseCopyAction.label
+                }
                 val bubbleCustomActions = remember(
-                    canInspectReaders,
-                    canEdit,
+                    hasCopyAction,
+                    copyItemLabel,
+                    hasEditAction,
+                    hasInspectReadersAction,
                     isChinese,
-                    message.body,
-                    onInspectReaders,
-                    onEdit,
+                    selectionToolbarBridge,
                     onToggleTimestampReveal,
                 ) {
                     buildList {
-                        add(
-                            CustomAccessibilityAction(if (isChinese) "复制" else "Copy") {
-                                copyMessageBodyToClipboard(context, message.body)
-                                true
-                            },
-                        )
-                        if (canEdit && onEdit != null) {
+                        if (hasCopyAction) {
                             add(
-                                CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
-                                    onEdit()
+                                CustomAccessibilityAction(copyItemLabel) {
+                                    val liveCopyCallback = selectionToolbarBridge.currentCopyCallback()
+                                    val liveAction = MessageCopyActionPolicy.resolve(
+                                        body = currentMessageBody,
+                                        deletedAt = currentMessageDeletedAt,
+                                        selectedText = null,
+                                        isChinese = isChinese,
+                                    )
+                                    if (liveAction.kind != MessageCopyActionKind.NONE) {
+                                        if (liveCopyCallback != null) {
+                                            liveCopyCallback()
+                                        } else {
+                                            copyMessageBodyToClipboard(context, liveAction.text)
+                                        }
+                                    }
                                     true
                                 },
                             )
                         }
-                        if (canInspectReaders) {
+                        if (hasEditAction) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
+                                    currentOnEdit?.invoke()
+                                    true
+                                },
+                            )
+                        }
+                        if (hasInspectReadersAction) {
                             add(
                                 CustomAccessibilityAction(if (isChinese) "查看已读人员" else "Read by…") {
-                                    onInspectReaders?.invoke()
+                                    currentOnInspectReaders?.invoke()
                                     true
                                 },
                             )
@@ -3498,41 +3635,41 @@ private fun ChatBubbleGroupItem(
                         )
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(
-                        top = if (message.attachmentIds.isNotEmpty()) 4.dp else 0.dp,
-                    ),
-                ) {
-                    if (canEdit && onEdit != null && message.isLocal) {
-                        Box {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .clickable { showOwnMessageMenu = true }
-                                    .semantics {
-                                        contentDescription = if (isChinese) "消息操作" else "Message actions"
-                                    },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreHoriz,
-                                    contentDescription = null,
-                                    tint = palette.labelTertiary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showOwnMessageMenu,
-                                onDismissRequest = { showOwnMessageMenu = false },
-                                containerColor = palette.secondaryBackground,
-                            ) {
+                val renderUnifiedActionsControl: @Composable () -> Unit = {
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        moreButtonRootOrigin = coords.positionInRoot()
+                                    }
+                                }
+                                .clip(CircleShape)
+                                .clickable { openUnifiedMessageMenu(DpOffset.Zero) }
+                                .semantics {
+                                    contentDescription = if (isChinese) "消息操作" else "Message actions"
+                                },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreHoriz,
+                                contentDescription = null,
+                                tint = palette.labelTertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showUnifiedMessageMenu,
+                            onDismissRequest = dismissUnifiedMessageMenu,
+                            offset = unifiedMenuOffset,
+                            containerColor = palette.secondaryBackground,
+                        ) {
+                            if (hasCopyAction) {
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = if (isChinese) "复制" else "Copy",
+                                            text = copyItemLabel,
                                             color = palette.labelPrimary,
                                         )
                                     },
@@ -3543,11 +3680,10 @@ private fun ChatBubbleGroupItem(
                                             tint = palette.labelSecondary,
                                         )
                                     },
-                                    onClick = {
-                                        showOwnMessageMenu = false
-                                        copyMessageBodyToClipboard(context, message.body)
-                                    },
+                                    onClick = copyFromLiveSelection,
                                 )
+                            }
+                            if (hasEditAction) {
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -3563,12 +3699,47 @@ private fun ChatBubbleGroupItem(
                                         )
                                     },
                                     onClick = {
-                                        showOwnMessageMenu = false
-                                        onEdit()
+                                        dismissUnifiedMessageMenu()
+                                        currentOnEdit?.invoke()
+                                    },
+                                )
+                            }
+                            if (hasInspectReadersAction) {
+                                if (hasCopyAction || hasEditAction) {
+                                    HorizontalDivider(color = palette.glassBorder)
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "查看已读人员" else "Read by…",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.MarkChatRead,
+                                            contentDescription = null,
+                                            tint = palette.labelSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        dismissUnifiedMessageMenu()
+                                        currentOnInspectReaders?.invoke()
                                     },
                                 )
                             }
                         }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(
+                        top = if (message.attachmentIds.isNotEmpty()) 4.dp else 0.dp,
+                    ),
+                ) {
+                    if (hasUnifiedBubbleAction && message.isLocal) {
+                        renderUnifiedActionsControl()
                     }
                     if (isEmojiOnly) {
                         val displayEmoji = remember(message.body) {
@@ -3586,14 +3757,21 @@ private fun ChatBubbleGroupItem(
                         }
                         Box(
                             modifier = Modifier
+                                .weight(1f, fill = false)
                                 .onGloballyPositioned { coords ->
                                     if (coords.isAttached) {
+                                        bubbleRootOrigin = coords.positionInRoot()
                                         currentOnBubbleBoundsChanged(coords.boundsInRoot())
                                     }
                                 }
                                 .semantics {
                                     customActions = bubbleCustomActions
                                 }
+                                .secondaryClickBubbleMenu(
+                                    key = message.id,
+                                    enabled = canOpenSecondaryMenu,
+                                    onSecondaryPress = { pos -> currentHandleSecondaryPress(pos) },
+                                )
                                 .pointerInput(message.id, onToggleTimestampReveal) {
                                     // Preserve tap-to-reveal timestamps and SelectionContainer long-press
                                     // without adding any bubble fill, border, shadow, tail, or shader.
@@ -3608,29 +3786,38 @@ private fun ChatBubbleGroupItem(
                                     bottom = EmojiOnlyMessageStyle.VerticalSpacing,
                                 ),
                         ) {
-                            SelectionContainer {
-                                Text(
-                                    text = displayEmoji,
-                                    fontSize = emojiFontSize,
-                                    lineHeight = emojiLineHeight,
-                                    onTextLayout = { bodyTextLayout = it },
-                                    modifier = Modifier.semantics {
-                                        contentDescription = message.body
-                                    },
-                                )
+                            CompositionLocalProvider(LocalTextToolbar provides selectionToolbarBridge) {
+                                SelectionContainer {
+                                    Text(
+                                        text = displayEmoji,
+                                        fontSize = emojiFontSize,
+                                        lineHeight = emojiLineHeight,
+                                        onTextLayout = { bodyTextLayout = it },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = message.body
+                                        },
+                                    )
+                                }
                             }
                         }
                     } else {
                         Box(
                             modifier = bubbleModifier
+                                .weight(1f, fill = false)
                                 .onGloballyPositioned { coords ->
                                     if (coords.isAttached) {
+                                        bubbleRootOrigin = coords.positionInRoot()
                                         currentOnBubbleBoundsChanged(coords.boundsInRoot())
                                     }
                                 }
                                 .semantics {
                                     customActions = bubbleCustomActions
                                 }
+                                .secondaryClickBubbleMenu(
+                                    key = message.id,
+                                    enabled = canOpenSecondaryMenu,
+                                    onSecondaryPress = { pos -> currentHandleSecondaryPress(pos) },
+                                )
                                 .pointerInput(
                                     message.id,
                                     formattedBody,
@@ -3696,16 +3883,21 @@ private fun ChatBubbleGroupItem(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                 }
-                                SelectionContainer {
-                                    Text(
-                                        text = formattedBody,
-                                        color = textColor,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        onTextLayout = { bodyTextLayout = it },
-                                    )
+                                CompositionLocalProvider(LocalTextToolbar provides selectionToolbarBridge) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = formattedBody,
+                                            color = textColor,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            onTextLayout = { bodyTextLayout = it },
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+                    if (hasUnifiedBubbleAction && !message.isLocal) {
+                        renderUnifiedActionsControl()
                     }
                 }
             }
@@ -3951,6 +4143,123 @@ private fun ChatBubbleGroupItem(
                         end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 6.dp else 6.dp,
                     ),
                 )
+            }
+        }
+    }
+}
+
+private class BubbleSelectionToolbarBridge(
+    private val delegate: TextToolbar,
+) : TextToolbar {
+    private var activeCopyCallback by mutableStateOf<(() -> Unit)?>(null)
+    private var suppressDelegateToolbar: Boolean = false
+    private var forwardedToDelegate: Boolean = false
+
+    val hasActiveSelection: Boolean
+        get() = activeCopyCallback != null
+
+    fun currentCopyCallback(): (() -> Unit)? = activeCopyCallback
+
+    fun setSuppressed(suppressed: Boolean) {
+        suppressDelegateToolbar = suppressed
+        if (suppressed) {
+            forwardedToDelegate = false
+            delegate.hide()
+        }
+    }
+
+    fun clear() {
+        activeCopyCallback = null
+        if (forwardedToDelegate) {
+            forwardedToDelegate = false
+            delegate.hide()
+        }
+    }
+
+    override val status: TextToolbarStatus
+        get() = when {
+            forwardedToDelegate -> delegate.status
+            activeCopyCallback != null -> TextToolbarStatus.Shown
+            else -> TextToolbarStatus.Hidden
+        }
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+        onAutofillRequested: (() -> Unit)?,
+    ) {
+        activeCopyCallback = onCopyRequested
+        if (!suppressDelegateToolbar) {
+            forwardedToDelegate = true
+            delegate.showMenu(
+                rect = rect,
+                onCopyRequested = onCopyRequested,
+                onPasteRequested = onPasteRequested,
+                onCutRequested = onCutRequested,
+                onSelectAllRequested = onSelectAllRequested,
+                onAutofillRequested = onAutofillRequested,
+            )
+        }
+    }
+
+    override fun hide() {
+        activeCopyCallback = null
+        if (forwardedToDelegate) {
+            forwardedToDelegate = false
+            delegate.hide()
+        }
+    }
+}
+
+private fun Modifier.secondaryClickBubbleMenu(
+    key: Any?,
+    enabled: Boolean,
+    onSecondaryPress: (positionInBubble: Offset) -> Unit,
+): Modifier = pointerInput(key, enabled) {
+    if (!enabled) return@pointerInput
+    awaitPointerEventScope {
+        var suppressSecondaryGesture = false
+        while (true) {
+            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+            when (event.type) {
+                PointerEventType.Press -> {
+                    if (event.buttons.isSecondaryPressed) {
+                        suppressSecondaryGesture = true
+                        val position = event.changes.firstOrNull()?.position ?: Offset.Zero
+                        event.changes.forEach { it.consume() }
+                        onSecondaryPress(position)
+                    } else {
+                        suppressSecondaryGesture = false
+                    }
+                }
+
+                PointerEventType.Move -> {
+                    if (suppressSecondaryGesture) {
+                        if (event.buttons.isSecondaryPressed) {
+                            event.changes.forEach { it.consume() }
+                        } else {
+                            suppressSecondaryGesture = false
+                        }
+                    }
+                }
+
+                PointerEventType.Release -> {
+                    if (suppressSecondaryGesture) {
+                        event.changes.forEach { it.consume() }
+                        if (!event.buttons.isSecondaryPressed) {
+                            suppressSecondaryGesture = false
+                        }
+                    }
+                }
+
+                PointerEventType.Exit -> {
+                    suppressSecondaryGesture = false
+                }
+
+                else -> Unit
             }
         }
     }
