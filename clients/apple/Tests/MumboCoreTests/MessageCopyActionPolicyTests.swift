@@ -99,4 +99,14 @@ struct MessageCopyActionPolicyTests {
         #expect(MumboMessageCopyAction.selectedSubstring(in: sample, utf16Range: NSRange(location: 4, length: 1)) == nil)
         #expect(MumboMessageCopyAction.selectedSubstring(in: "", utf16Range: NSRange(location: 0, length: 1)) == nil)
     }
+
+    @Test("Re-resolving tracks live selection extension and replacement without stale payloads")
+    func liveSelectionExtensionAndReplacement() {
+        let message = makeMessage(body: "foo bar baz")
+        #expect(MumboMessageCopyAction.resolve(for: message, selectedText: nil) == .copyFullMessage("foo bar baz"))
+        #expect(MumboMessageCopyAction.resolve(for: message, selectedText: "foo") == .copySelectedText("foo"))
+        #expect(MumboMessageCopyAction.resolve(for: message, selectedText: "foo bar") == .copySelectedText("foo bar"))
+        #expect(MumboMessageCopyAction.resolve(for: message, selectedText: "baz") == .copySelectedText("baz"))
+        #expect(MumboMessageCopyAction.resolve(for: message, selectedText: "") == .copyFullMessage("foo bar baz"))
+    }
 }

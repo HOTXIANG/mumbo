@@ -155,7 +155,7 @@ final class MumboMessageSelectionRegistry {
     }
 
     func textViewDidChangeSelection(_ textView: MumboMessageNSTextView, for messageID: UUID?) {
-        guard let messageID else { return }
+        guard let messageID, textViews[messageID]?.value === textView else { return }
         updateSelectionPresence(for: messageID, hasSelection: textView.selectedRange().length > 0)
     }
 
@@ -516,6 +516,9 @@ struct MumboSelectableMessageTextView: NSViewRepresentable {
             if let oldID = coordinator.messageID {
                 selectionRegistry.unregister(textView: nsView, for: oldID)
             }
+            if nsView.selectedRange().length > 0 {
+                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+            }
             coordinator.messageID = resolvedID
         }
         if let resolvedID {
@@ -861,7 +864,15 @@ struct MumboUnifiedBubbleContextMenuModifier: ViewModifier {
                 let copyAction = descriptor.resolveCopyAction(selectedText: selectedText)
                 if let key = copyAction.localizationKey, let payload = copyAction.payload {
                     Button {
+                        #if os(macOS)
+                        let liveSelectedText = MumboMessageSelectionRegistry.shared.selectedText(for: descriptor.messageID)
+                        let liveAction = descriptor.resolveCopyAction(selectedText: liveSelectedText)
+                        if let livePayload = liveAction.payload {
+                            descriptor.onCopy(livePayload)
+                        }
+                        #else
                         descriptor.onCopy(payload)
+                        #endif
                     } label: {
                         Label(MumboBubbleContextMenuLabels.localized(key), systemImage: "doc.on.doc")
                     }
