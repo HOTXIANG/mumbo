@@ -818,8 +818,9 @@ object ReadReceiptPolicy {
             }
             if (matchIndex >= 0) {
                 val prev = result[matchIndex]
-                // Prefer authoritative server record (positive seq / SENT state / non-empty id).
-                val merged = if (candidate.seq > 0L || prev.seq <= 0L) {
+                // Prefer authoritative server record, and on equal id/seq prefer newer editedAt or newly set deletedAt.
+                val shouldReplace = shouldIncomingReplaceExisting(prev, candidate)
+                val merged = if (shouldReplace) {
                     candidate.copy(
                         isLocal = prev.isLocal || candidate.isLocal,
                         clientMsgId = candidate.clientMsgId.ifBlank { prev.clientMsgId },
@@ -853,6 +854,52 @@ object ReadReceiptPolicy {
                 { it.id },
             ),
         )
+    }
+
+    private fun shouldIncomingReplaceExisting(
+        prev: ChannelChatMessage,
+        candidate: ChannelChatMessage,
+    ): Boolean {
+        if (prev.seq <= 0L && candidate.seq > 0L) return true
+        if (prev.seq > 0L && candidate.seq <= 0L) return false
+        if (prev.seq <= 0L && candidate.seq <= 0L) return true
+
+        val prevDeleted = !prev.deletedAt.isNullOrBlank()
+        val candDeleted = !candidate.deletedAt.isNullOrBlank()
+        if (candDeleted && !prevDeleted) return true
+        if (prevDeleted && !candDeleted) return false
+
+        val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() }
+        val candEdited = candidate.editedAt?.trim()?.takeIf { it.isNotEmpty() }
+        if (candEdited != null && prevEdited == null) return true
+        if (candEdited == null && prevEdited != null) return false
+        if (candEdited != null && prevEdited != null) {
+            val cmp = compareIsoTimestamps(candEdited, prevEdited)
+            if (cmp > 0) return true
+            if (cmp < 0) return false
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Compares two ISO-8601 UTC timestamps including optional fractional milliseconds without
+     * requiring `java.time` (`minSdk = 24`).
+     */
+    internal fun compareIsoTimestamps(a: String, b: String): Int {
+        val aBase = parseIsoTimestampMillis(a)
+        val bBase = parseIsoTimestampMillis(b)
+        if (aBase != bBase) return aBase.compareTo(bBase)
+        val aFrac = extractIsoSubSecondMicros(a)
+        val bFrac = extractIsoSubSecondMicros(b)
+        return aFrac.compareTo(bFrac)
+    }
+
+    private fun extractIsoSubSecondMicros(raw: String): Long {
+        val match = Regex("\\.(\\d+)(?=Z|[+-]\\d{2}:?\\d{2}$)").find(raw.trim()) ?: return 0L
+        val digits = match.groupValues[1]
+        val normalized = if (digits.length >= 6) digits.substring(0, 6) else digits.padEnd(6, '0')
+        return normalized.toLongOrNull() ?: 0L
     }
 
     /**

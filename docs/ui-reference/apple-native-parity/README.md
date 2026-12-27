@@ -8,10 +8,26 @@
 > - [`docs/ui-reference/read-receipts-who-read/README.md`](../read-receipts-who-read/README.md) (who-read watermark stacks & Reader Inspector)
 > - [`docs/ui-reference/mentions-and-direct-messages/README.md`](../mentions-and-direct-messages/README.md) (`@user`/`@all` mentions & dedicated 1:1 DM inbox)
 >
+> - [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md) (Apple `#625` HDR / Live Photo / expired-media Light/Dark screenshots & contrast ratios)
+>
 > **Status & screenshot note:**
-> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` on `origin/main` (`8b48e61`), which includes `#549` (`3b584a7`, native Liquid Glass soft scroll-edge blur) and `#610` / PR `#612` (`e8f9d29`, incorporating the `e5d0147` polish baseline).
-> - Follow-up Light/Dark screenshots for the `#612` polish delta and `#590`–`#594` (Live Photo inline playback & HDR fallback) are **not yet archived** in this repository. Until follow-up captures land, use [`imessage-chat-v2`](../imessage-chat-v2/README.md) and [`neomumble-chrome-v3`](../neomumble-chrome-v3/README.md) as the existing visual baselines (no placeholder or fabricated PNG paths).
-> - Issues **`#590`–`#594`** remain **open** target parity requirements (Live Photo inline hover/long-press playback & SDR fallback when HDR is unsupported); no unmerged Apple Swift file paths are cited here.
+> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` and `clients/apple/Sources/MumboCore/` on `origin/main` (`e872654`), which includes `#549` (`3b584a7`, native Liquid Glass soft scroll-edge blur), `#610` / PR `#612` (`e8f9d29`, macOS polish delta), and `#712` (`e93749b`).
+> - Light/Dark macOS screenshots for the **`#612` polish delta** are now archived under [`screenshots/`](screenshots/) (see Section 0 below).
+> - Issues **`#591`–`#594`** remain **open** non-Apple target parity requirements (Live Photo inline hover/long-press playback & SDR fallback when HDR is unsupported); the Apple benchmark (`#590` / PR `#625`) is archived in [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md).
+
+---
+
+## 0. Archived `#612` macOS Polish Screenshots (Light & Dark Synthetic Captures)
+
+Captured directly from real `MumboUI` views (`WelcomeView`, `MumboWorkspaceView`, `ChannelTreeView`, `MessagesView`) on macOS `27.3.1` (`26C91`, Apple Swift 6.4.4, native Liquid Glass active) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) with **100% synthetic data** (zero real credentials, zero private hostnames, zero PII). Titled windows show full-color red/yellow/green traffic lights, vibrant accent selections, and real WindowServer Liquid Glass compositing (`macos-612-quicklook` uses a focused `640×428` pt Liquid Glass preview window matching `MacQuickLookPanelController` geometry with synthetic artwork behind a deterministic gradient backdrop). Losslessly optimized 2× PNGs are stored under `docs/ui-reference/apple-native-parity/screenshots/`.
+
+| View / State (`#612` Delta) | Light Mode | Dark Mode | Logical Size (pt) / PNG (px) |
+| --- | :---: | :---: | :---: |
+| **Welcome / Disconnected split hub** (`WelcomeView`): sidebar-first navigation (`Servers`, `Saved`, `Setup` with `7×7 pt` indigo dot), compact identity & Settings footer, no oversized hero logo, no redundant window title, synthetic RFC 2606 bookmarks (`https://demo.example.org`, `https://lab.example.org`) | ![Welcome Split Hub Light](screenshots/macos-612-welcome-light.png) | ![Welcome Split Hub Dark](screenshots/macos-612-welcome-dark.png) | `880 × 580` pt (`1760 × 1160` px) |
+| **Connected channel chat** (`ChannelTreeView` + `MessagesView` + concentric toolbar pill): `#Studio-Lobby` active with contrast-safe self accent (`#0070B8` Light / cyan Dark), `#Design-Sync` red `12` badge, `#Music-Lounge` `2/8` cap pill, `Maya` DM unread `2` badge, image-above-text stacking (`showsImageTail = false`, `showsTextTail = true`), standalone image with bottom-corner-color-sampled tail, `18 pt` composer capsule with `+` button, unclipped trailing scrollbar, and concentric `Deafen \| Mute \| Leave` Liquid Glass toolbar pill | ![Connected Chat Light](screenshots/macos-612-chat-light.png) | ![Connected Chat Dark](screenshots/macos-612-chat-dark.png) | `920 × 680` pt (`1840 × 1360` px) |
+| **Quick Look 100%-scale preview panel** (matching `MacQuickLookPanelController` / `QLPreviewPanel` geometry): `studio-sunset-synth.png` (`1280×800` px → `640×400` pt logical content inside `640×428` pt Liquid Glass preview chrome, clamped to `360×280` .. `78%` visible viewport) | ![Quick Look Preview Light](screenshots/macos-612-quicklook-light.png) | ![Quick Look Preview Dark](screenshots/macos-612-quicklook-dark.png) | `640 × 428` pt (`1280 × 856` px) |
+
+> **Synthetic fixture note:** All users (`Alex`, `Maya`, `Sam`, `Pat`, `Lin`), channels (`#Studio-Lobby`, `#Design-Sync`, `#Music-Lounge`, `#AFK`), bookmarks (`Studio Demo`, `Voice Lab`, `https://demo.example.org`, `https://lab.example.org`), messages, and procedural CoreGraphics PNG artwork are 100% synthetic. No personal clipboard contents were read or modified during capture.
 
 ---
 
@@ -41,7 +57,7 @@ Source: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboMacToolbarLay
 | `buttonSlotWidth` | **`36 pt`** | `pillRadius * 2` |
 | `buttonCenterSpacing` | **`36 pt`** | `pillRadius * 2` |
 | Primary item order | **`Deafen \| Mute \| Leave`** | `Leave` visible only when `isVoiceActive == true` |
-| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS (`15 pt` `.semibold` on compact iOS/iPadOS); zero filled red capsule background |
+| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS, iOS and iPadOS; zero filled red capsule background |
 
 ### 1.3 Sidebar Pull-to-Reveal Search & Scrollbar Suppression (`MumboRootView.swift`, `ChannelTreeView.swift`)
 
@@ -58,27 +74,51 @@ Sources: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`SidebarSearchStat
 | Desktop wheel accumulator idle reset | **`0.18 s`** | Cleared on direction reversal, gesture end/cancel, or idle timeout |
 | Scrollbar suppression | `MacChannelScrollBarSuppressor` + `.scrollIndicators(.hidden)` + `.scrollBounceBehavior(.always, axes: .vertical)` | Prevents legacy scrollbars from flashing or compressing channel rows during animation |
 
-### 1.4 Chat Layout, Composer, Sender Header & Auto-Fold (`MessagesView.swift`)
+### 1.4 Chat Layout, Expandable Composer, Sender Header & Auto-Fold (`MessagesView.swift`)
 
-Source: `clients/apple/Sources/MumboUI/MessagesView.swift` (`MumboChatStyle`, `MumboChatHeaderMetrics`)
+Source: `clients/apple/Sources/MumboUI/MessagesView.swift` (`MumboChatStyle`, `MumboChatHeaderMetrics`, `MumboComposerLayout`, `composerArea`, `scrollToBottomButton`, `scheduleAutoFoldIfNeeded`)
 
 | Token | Verified Value | Supersedes Earlier Draft? |
 | --- | :---: | --- |
 | `MumboChatStyle.bubbleCornerRadius` | **`18 pt`** | Matches v2 |
 | `MumboChatStyle.composerFieldCornerRadius` | **`18 pt`** | **Yes** — supersedes v2 draft `20 pt` |
-| `MumboChatStyle.composerButtonSize` | **`36 pt`** | Updated by `#612` |
-| `MumboChatStyle.composerPlusButtonSize` | **`36 pt`** | **Yes** — supersedes v2 draft `34 pt` |
-| `MumboChatStyle.composerEmbeddedSendButtonSize` | **`28 pt`** | Matches v2 |
-| `MumboChatStyle.composerSendButtonInset` | **`4 pt`** | Matches v2 |
+| `MumboChatStyle.composerOuterCornerRadius` | **`24 pt`** | Matches v2 |
+| `MumboChatStyle.composerButtonSize` | **`36 pt`** | Updated by `#612` (collapsed outer height) |
+| `MumboChatStyle.composerPlusButtonSize` | **`36 pt`** | **Yes** — supersedes v2 draft `34 pt` (full `36×36 pt` hit target) |
+| `MumboChatStyle.composerEmbeddedSendButtonSize` | **`28 pt`** | Matches v2 (`arrow.up`, `13 pt` `.bold`, white) |
+| `MumboChatStyle.composerSendButtonInset` | **`4 pt`** | Concentric equal inset (`4 + 28 + 4 = 36 pt`) |
+| `MumboChatStyle.pendingAttachmentCornerRadius` | **`12 pt`** | Inside expandable composer above hairline divider |
+| `MumboChatStyle.pendingImageMaxWidth` / `pendingImageMaxHeight` | **`84 pt` / `58 pt`** | Mirrors `MumboImageAspectSizer` |
 | `MumboChatStyle.headerVerticalPadding` | **`5 pt`** | Updated by `#612` |
-| `MumboChatStyle.scrollToBottomRevealThreshold` | **`120.0 pt`** | Floating scroll-to-bottom button reveal threshold |
+| `MumboChatStyle.bottomLockThreshold` | **`24.0 pt`** | Locks timeline to bottom & triggers auto-fold timer |
+| `MumboChatStyle.scrollToBottomRevealThreshold` | **`120.0 pt`** | Floating scroll-to-bottom reveal threshold |
 | `MumboChatStyle.autoFoldMessageWindow` | **`50`** | Active message window size before auto-folding |
-| `MumboChatStyle.autoFoldIdleDelaySeconds` | **`15.0 s`** | Idle delay before folding older timeline history |
+| `MumboChatStyle.autoFoldIdleDelaySeconds` | **`15.0 s`** | Idle dwell delay before folding older history |
+| `IMessageBubbleMetrics.scrollToBottomButtonSize` | **`36 pt`** | Centered floating circular glass button (`IMessageBubbleShape.swift:34`) |
 | `MumboChatHeaderMetrics.defaultAvatarInset` | **`3.0 pt`** | `@ScaledMetric(relativeTo: .callout)` |
 | `MumboChatHeaderMetrics.defaultCapsuleHeight` | **`30.0 pt`** | **Yes** — supersedes v3 draft `24.0 pt` (`@ScaledMetric(relativeTo: .callout)`) |
 | `MumboChatHeaderMetrics.defaultTrailingPadding` | **`12.0 pt`** | **Yes** — supersedes v3 draft `10.0 pt` |
 
 Concentric sender pill invariant: `H = max(contentHeight, 2 * p + 12)`, `R = H / 2`, `D = H - 2 * p`, `r = R - p`, avatar center `(R, R)`.
+
+**Expandable Liquid Glass Composer Capsule (`#612` Contract #2, `MessagesView.swift:2243-2360, 2855-2859`):**
+- Pending attachment thumbnails render **inside** the expandable `18 pt` continuous glass composer capsule inside a horizontal `ScrollView` with `.mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: !attachmentQueue.items.isEmpty)`, separated from the text input row by a horizontal `Divider().padding(.horizontal, 12)`.
+- Outer collapsed minimum height is `36 pt`; the standalone left `+` button keeps a full `36 × 36 pt` circular hit target (`ChatCircularGlassButtonModifier()`).
+- The embedded circular `28 × 28 pt` send button (`arrow.up`, `13 pt` `.bold`, white) sits at an exact concentric `4 pt` inset on top, bottom, and trailing edges (`4 + 28 + 4 = 36 pt`), hidden whenever `!canSubmit` (`MumboComposerLayout.showsEmbeddedSendButton(canSubmit:)`) with `.spring(response: 0.24, dampingFraction: 0.80)` (or opacity fade under Reduce Motion).
+- Attachment strip expand/collapse animates with `.spring(response: 0.28, dampingFraction: 0.84)` (or `.easeOut(duration: 0.14)` under Reduce Motion).
+- Clean placeholder copy **without** newline hints (`MessagesView.swift:2855-2859`): `"Message #<channel.name>"` (channel), `"Message <pm.displayName>"` (DM), `"Join channel to send messages…"` (not joined).
+
+**Bottom-Centered Floating Scroll-to-Bottom Button (`#612` Contract #3, `MessagesView.swift:501-528, 1038-1056, 1643-1667`):**
+- Positioned via `.overlay(alignment: .bottom)` with `.padding(.bottom, 12)` — **horizontally centered** above the composer (explicitly **NOT** bottom-right).
+- Renders a `36 × 36 pt` circular glass button (`ChatCircularGlassButtonModifier()`) containing `arrow.down` (`14 pt`, `.semibold`).
+- Appears whenever `!visibleMessages.isEmpty && !isLatestMessageVisible`, where `latestVisible = visibleMessages.isEmpty || (distanceFromBottom < 32 + 120.0)` (`latestHeight = 32 pt`, `scrollToBottomRevealThreshold = 120.0 pt`, `bottomLockThreshold = 24.0 pt`).
+- Hides **immediately** upon tapping (clearing `hasUnseenBelow = false`, `unseenCount = 0`, setting `isLockedToBottom = true`, `isScrolledUpFarEnough = false`, `isLatestMessageVisible = true`, scrolling to `bottomAnchorID`, reporting read cursor, and scheduling auto-fold) or when scrolling back inside the bottom margin.
+- Unread badge overlay (`.topTrailing`, `.offset(x: 5, y: -5)`): `10 pt` bold monospaced/tabular white digits, `minWidth/minHeight = 18 pt`, horizontal padding `0 pt` (`< 10`) / `5 pt` (`>= 10`), capped at `99+`. Apple uses SwiftUI semantic `Color.red`; cross-platform hex tokens use **`#D70015`** Light (`5.38:1` vs `#FFFFFF`) and contrast-verified red Dark (`#C62828` Android / `#D70015` Windows & Web; `>= 4.5:1` vs `#FFFFFF`).
+
+**Timeline Height Stability & Delayed Auto-Fold (`#612` Contract #6, `AttachmentPrefetchCache.swift:1824-1878`, `IMessagePhotoStackView.swift:1250-1272`, `MessagesView.swift:475-499, 775-815`):**
+- `MumboAttachmentDimensionCache` (bounded LRU, `defaultMaxEntries = 512`, kept on iOS memory warnings, cleared on session change) preserves known/measured attachment pixel dimensions across off-screen scrolling so upward scrolling never teleports or jitters the scrollbar thumb. Precedence order: `attachmentsByID` metadata → `prefetchCache.cachedOriginalPixelSize` → `MumboAttachmentDimensionCache.shared.size` → decoded image `pixelSize`.
+- On macOS, `MessagesView` preserves a bounded non-lazy `VStack` (`MessagesView.swift:796`) for a fixed-length, unclipped trailing scrollbar (iOS/iPadOS uses `LazyVStack` for ProMotion 120 Hz recycling).
+- After settling at the bottom (`isLockedToBottom == true && !isQuickLookOpen`) with expanded history (`visibleWindowLimit > 50 && filteredMessages.count > 50`), waits `15.0 s` (`autoFoldIdleDelaySeconds`) before folding `visibleWindowLimit` back to `50` (`autoFoldMessageWindow`). Canceled immediately when scrolling up or switching channels/DMs.
 
 ### 1.5 Bubble Shape & Single-Image Tail (`IMessageBubbleShape.swift`, `IMessagePhotoStackView.swift`, `MessagesView.swift`)
 
@@ -90,10 +130,11 @@ Sources: `clients/apple/Sources/MumboUI/IMessageBubbleShape.swift`, `clients/app
 | Tailless shape path | `Path(roundedRect:cornerRadius:style:.continuous)` | Native continuous superellipse (squircle) |
 | `continuousCornerMaxReach` | **`1.5286649466`** | Smoothly blended `1.0 → 1.5286649466` when straight-edge space tightens (with tail) |
 | `tailWidth` / `tailHeight` | **`7 pt` / `11 pt`** | Mirrors automatically in RTL |
-| Single-image tail condition | `message.body.isEmpty && position.showsTail` | Verified at `MessagesView.swift:1542` (`showsImageTail`) |
+| **Image-above-text stacking** (`#612` Contract #1) | `showsTextTail = position.showsTail`; `showsImageTail = message.body.isEmpty && position.showsTail` | When a message has both `attachmentIDs` and non-empty `body`, `IMessagePhotoStackView` renders **above** `RestrictedMessageBodyView` (`MessagesView.swift:1691-1692, 1783-1875`) |
+| **Single-image uncropped aspect ratio** | `defaultMaxWidth = 280 pt`, `defaultMaxHeight = 240 pt` | `MumboImageAspectSizer` (`ImageAttachmentSupport.swift:759-760`); never crops aspect ratio |
 | `IMessagePhotoStackMetrics.singleImageCornerRadius` | **`16 pt`** | Frameless single-image continuous corner radius (stack cards use `18 pt`) |
 | `IMessagePhotoStackMetrics.singleImageInnerStrokeWidth` | **`0.75 pt`** | Opacity `0.08` Light / `0.14` Dark |
-| `MumboImageCornerColorSampler` | **`min(16, width) × min(16, height)`** | Crops bottom-corner patch (respecting RTL side), splits into top/bottom halves for vertical tail gradient fill; fallback `[secondary.opacity(0.28), secondary.opacity(0.38)]` |
+| `MumboImageCornerColorSampler` | **`min(16, width) × min(16, height)`** | Crops bottom-corner patch (respecting RTL side), splits into top/bottom halves for vertical tail gradient fill; bounded LRU (`defaultMaxEntries = 256`); fallback `[secondary.opacity(0.28), secondary.opacity(0.38)]` |
 
 ### 1.6 Photo Stack & Context Menu (`IMessagePhotoStackView.swift`)
 
@@ -106,12 +147,12 @@ Source: `clients/apple/Sources/MumboUI/IMessagePhotoStackView.swift` (`IMessageP
 | Stack/grid metrics | `stackCornerRadius = 18 pt`, `gridCornerRadius = 12 pt`, `gridSpacing = 6 pt`, `stackCardMaxWidth = 248 pt`, `stackCardMaxHeight = 212 pt` | Layer scales `[1.0, 0.96, 0.92, 0.88]` |
 | Hover chevrons & badge | `chevron.left` / `chevron.right`, `1 / N` capsule | Hover triggers prefetch & shows chevrons |
 | Keyboard cycling | `.onKeyPress(.leftArrow)`, `.onKeyPress(.rightArrow)`, `.onKeyPress(.space)` | Space opens Quick Look (respecting eager-cache gate) |
-| Desktop wheel/trackpad cycling | *Target parity requirement* | Not separately wired inside `IMessagePhotoStackView.swift` on `8b48e61`; non-Apple desktop/web implementations should support horizontal wheel/trackpad flipping alongside drag, chevrons, and arrows |
+| Desktop wheel/trackpad cycling | *Target parity requirement* | Not separately wired inside `IMessagePhotoStackView.swift` on `e872654`; non-Apple desktop/web implementations should support horizontal wheel/trackpad flipping alongside drag, chevrons, and arrows |
 | Context menu entries | `Copy Image`, `Open in Quick Look`, `Show as Grid` / `Show as Stack` | Identical order across single image, stack, and grid tiles |
 
-### 1.7 Spacebar Quick Look (`NativeQuickLookPresenter.swift`)
+### 1.7 Spacebar Quick Look, 100%-Scale Sizing & Origin-Matched Zoom (`#612` Contract #7)
 
-Source: `clients/apple/Sources/MumboUI/NativeQuickLookPresenter.swift` (`MacQuickLookPanelController`, `MumboQuickLookStateMachine`)
+Sources: `clients/apple/Sources/MumboUI/NativeQuickLookPresenter.swift` (`MacQuickLookPanelController`, `MumboQuickLookStateMachine`), `clients/apple/Sources/MumboUI/IMessagePhotoStackView.swift:584, 625, 1135`
 
 | Token / Rule | Verified Value | Notes |
 | --- | :---: | --- |
@@ -119,10 +160,10 @@ Source: `clients/apple/Sources/MumboUI/NativeQuickLookPresenter.swift` (`MacQuic
 | `maxPanelScreenFraction` | **`0.78`** | Upper clamp (`floor(visibleScreen * 0.78)` per axis) |
 | `defaultTransitionMaxLogicalSize` | **`960 × 720`** | Transition preview clamp |
 | `maxTransitionPixelDimension` | **`2048`** px | Prevents excessive transition bitmap allocation |
-| Proportional 100%-scale fit | `fitScale = min(1.0, min(maxW / logicalW, maxH / logicalH))` | `logical = pixel / backingScale`; unknown pixel size falls back to `min(640, maxW) × min(480, maxH)` |
-| Exact-thumbnail zoom rect | `fittedContentRect` / `fittedScreenRect` | Aspect-fitted inside container frame |
-| Zero-flicker close | `orderOutPanel()` (`orderOut(nil)`) before teardown | Panel ordered out / animated back before releasing source frame references |
-| Keyboard contract | `Space` open/close toggle (never hijacks focused text input), `Esc` close, `←`/`→` sibling navigation | Guarded by monotonic `requestGeneration` |
+| Proportional 100%-scale fit | `fitScale = min(1.0, min(maxW / logicalW, maxH / logicalH))` | `logical = pixel / backingScale`; `target = ceil(logical * fitScale)` clamped to `minPanelContentSize..max`; unknown pixel size falls back to `min(640, maxW) × min(480, maxH)` |
+| Origin-matched zoom rect | `sourceFrameOnScreenFor` & `transitionImageFor` (`NativeQuickLookPresenter.swift:1617-1675`) | Uses `entry.rect` directly when `entry.fillsBounds`, otherwise aspect-fitted `fittedScreenRect` inside container frame so open/close zooms smoothly from/back to the clicked thumbnail with zero blank flash or misalignment |
+| Zero-flicker close | `orderOutPanel()` (`orderOut(nil)`, line `1495`) before teardown | Panel ordered out / animated back while `frameStore` and delegates stay live (line `1522`), preventing white/black flash |
+| Keyboard & context menu | `Space` open/close toggle (never hijacks focused text input), `Esc` close, `←`/`→` sibling navigation; right-click/long-press **`Copy Image`** (`doc.on.doc`, copies original cached bytes / `TIFF` fallback) | Guarded by monotonic `requestGeneration` |
 
 ### 1.8 Timestamp Swipe vs. Full-Bubble Text Selection (`MessagesView.swift`, `ImageAttachmentSupport.swift`)
 
@@ -148,13 +189,66 @@ Sources: `clients/apple/Sources/MumboUI/ChannelTreeView.swift`, `clients/apple/S
 | Clickable sender pill → inspector | `resolvedParticipant(for:)` (`MessagesView.swift:1281`) opens `UserProfileInspectorPopover` anchored to the header pill |
 | `Color.mumboSelfAccent(for:)` | **Dark:** `Color.cyan`; **Light:** `Color(red: 0.0, green: 0.44, blue: 0.72)` (`#0070B8`). Defined at `PlatformTypes.swift:54`; used in `ChannelTreeView.swift:1260` and `UserProfileSupport.swift:675`. |
 
-### 1.10 Live Photo Inline Playback & HDR Fallback (Target Parity: `#590`–`#594`)
+### 1.10 Live Photo Inline Playback & HDR Fallback (Apple `#625` / Target Parity: `#591`–`#594`)
 
-> **Status:** Open cross-platform contract requirements (`#590` Apple, `#591` Windows, `#592`–`#593` Linux/Web, `#594` Android). No unmerged Swift file paths are asserted here.
+> **Status:** Apple benchmark (`#590` / PR `#625`) is archived in [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md). Cross-platform replication remains open (`#591` Windows, `#592`–`#593` Linux/Web, `#594` Android).
 
 - **Inline playback trigger:** Hover (desktop/web) or long-press (touch) plays Live Photo companion video inline with subtle badge indicator and audio/motion respect for reduced-motion preferences.
 - **HDR fallback:** Render HDR gain-map / wide-gamut imagery where display & decoder support it; gracefully fall back to SDR tone-mapped rendering when HDR is unsupported without broken highlights or missing images.
 - **Expired media UX:** Render a clear expired-media placeholder when retention removes the underlying asset.
+
+### 1.11 Sidebar-First Welcome / Disconnected Hub & Native Settings (`#612` Contract #4)
+
+Sources: `clients/apple/Sources/MumboUI/WelcomeView.swift:4-30, 89-120, 186-363, 389-440`, `clients/apple/Sources/MumboUI/MumboRootView.swift:736-770`, `clients/apple/Sources/MumboApp/MumboApp.swift:144-154`
+
+| Token / Rule | Verified Value | Notes |
+| --- | :---: | --- |
+| Oversized hero logo & window title | **Removed** (`.navigationTitle("")`) | Eliminates wasted vertical chrome and redundant title text |
+| Persistent split navigation | Single `macPersistentSplitView` (`NavigationSplitView`) in `MumboRootView.swift:739` | Shared across connected and disconnected states so logout never destroys/recreates `NSSplitViewController` or `NSToolbar` (zero layout collapse) |
+| Sidebar column width | `min: 220, ideal: 260, max: 360` (`macPersistentSplitView`); standalone `WelcomeView`: `min: 210, ideal: 240, max: 290` | `.listStyle(.sidebar)` + `.mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)` |
+| Sidebar sections | `Servers` (`Favourites`, `Quick Connect`, `Recent`), `Saved` (bookmarks when non-empty), `Setup` (`Microphone & Audio`) | Uncompleted VAD onboarding shows a **`7 × 7 pt`** `.indigo` status dot |
+| Sidebar footer | `padding: 12 h / 9 v` | Shows keychain-locked warning or signed-in identity (`person.crop.circle.fill` + name + type label), logout button (when signed in), and `gearshape` Preferences button |
+| Detail layout | `maxWidth: 720`, `padding: 28 h / 24 v` | Centered inside `ScrollView` with `.mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)` and `Color.secondarySystemBackground` |
+| Dedicated Settings window/screen | `Settings { PreferencesView(...) }` (`MumboApp.swift:144`) | Opened via `@Environment(\.openSettings)` — native dedicated Settings window/screen (no broken modal wrapper) |
+
+### 1.12 Multi-Stage Smooth Channel Switch Progress (`#612` Contract #5)
+
+Sources: `clients/apple/Sources/MumboCore/ChannelSwitchTransition.swift:4-44`, `clients/apple/Sources/MumboCore/MumboSessionStore.swift:2885-3115`
+
+| Stage | Progress | Phase / Status Label | Notes |
+| --- | :---: | --- | --- |
+| `begin(...)` | **`0.15`** | `.requestingToken` (`"Preparing…"`) | 0 ms optimistic UI feedback before first async suspension |
+| Token received | **`0.28`** | `.requestingToken` | `MumboSessionStore.swift:2949` |
+| Pre-media handoff | **`0.40`** | `.requestingToken` | After loopback teardown & disconnect checks (`line 2987`) |
+| Enter media connect | **`0.50`** | `.connectingMedia` (`"Connecting…"`) | Before LiveKit room switch (`line 3014`) |
+| Timed intermediate milestones | **`0.57 → 0.64 → 0.70 → 0.76 → 0.81 → 0.85 → 0.88 → 0.90 → 0.92 → 0.93`** | `.connectingMedia` | Stepped every **`110 ms`** (`110_000_000 ns`, `line 3022`) so progress advances smoothly instead of stalling flat at `55%` |
+| Media connected | **`0.96`** | `.finalizing` (`"Finalizing…"`) | `line 3067` |
+| `complete(...)` | **`1.0` → `.idle`** | Complete | Monotonic per `generation`; progress never regresses |
+
+Phase `defaultProgress` fallback values (`ChannelSwitchTransition.swift:11-18`): `.requestingToken = 0.15`, `.connectingMedia = 0.55`, `.finalizing = 0.90`.
+
+### 1.13 Glass Toast Banner (`ToastView.swift`)
+
+Source: `clients/apple/Sources/MumboUI/ToastView.swift`
+
+| Token | Verified Value | Notes |
+| --- | :---: | --- |
+| Shape / corner radius | `Capsule()` (`cornerRadius = 24`) | `ToastGlassCapsuleModifier`: `.glassEffect(.regular.interactive(), in: Capsule())` on OS 26+, `.regularMaterial` + `1 pt` `primary@0.08` border fallback |
+| Max banner width | **`620 pt`** (macOS / iPad), `.infinity` (compact iPhone) | Outer padding `16 h / 8 top`; inner padding `16 h / 10 v`, icon `16 pt` `.semibold`, spacing `10 pt` |
+| Shadow | Light: `black@0.14 r=14 y=4`; Dark: `black@0.30 r=14 y=4` | Fallback uses `black@0.14 r=12 y=4` |
+
+### 1.14 iOS / iPadOS Adaptation (`#702`)
+
+Sources: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboAdaptiveWorkspaceLayout`, `adaptiveSplitView`), `WelcomeView.swift`, `MessagesView.swift` (`MessageHoverTimestampPolicy`), `AttachmentPrefetchCache.swift` (`MumboPhotoStackPresentationCache`), `NativeQuickLookPresenter.swift`
+
+| Surface | Regular width (iPad) | Compact width (iPhone, narrow iPad window) |
+| --- | --- | --- |
+| Workspace | One `NavigationSplitView` stays mounted across login and logout; sidebar `min: 240, ideal: 280, max: 400` | Single-column Welcome screen until connected, then the collapsed split view |
+| `Deafen \| Mute \| Leave` pill (section 1.2 geometry) | On the detail column, next to the More menu | On the channel list, next to the More menu |
+| Pill material | `.glassEffect(.regular.interactive(), in: Capsule())` on iOS 26+; `.regularMaterial` + `1 pt` `primary@0.08` border on iOS 17–25 | Same |
+| Hover timestamp | Trackpad / mouse: `80 ms` dwell, `90%` bubble width | Swipe-to-reveal only (touch never hovers) |
+| Row heights | Dimension cache plus the last Stack / Grid mode and active photo of each stack (LRU `128`) survive `LazyVStack` recycling | Same |
+| Quick Look | `QLPreviewController` is presented directly, so its zoom starts from and returns to the thumbnail | Same |
 
 ---
 
@@ -165,15 +259,22 @@ Every row below is **mandatory** across all end-user clients under [`docs/UI_DES
 | Capability | Canonical Token / Spec | Apple (Benchmark) | Windows (WinUI 3) | Linux (GTK4/libadwaita) | Web (TypeScript) | Android (Jetpack Compose) | Allowed OS Exception? |
 | --- | --- | --- | --- | --- | --- | --- | :---: |
 | **Interactive Photo Stack & Single-Image Tail** | `minDistance = 6`, lock `\|dx\| >= \|dy\|*0.9`, commit `48`, `stackCornerRadius = 18`, `singleImageCornerRadius = 16`, `min(16, w)×min(16, h)` corner-sampled tail gradient, `1 / N` badge, `Stack ↔ Grid`, `Copy Image` / `Open in Quick Look` / `Show as Grid` / `Show as Stack` | `IMessagePhotoStackView` + `IMessageBubbleShape` + `MumboImageCornerColorSampler` (desktop wheel/trackpad cycling pending as parity target) | WinUI 3 `Canvas`/Composition `SpriteVisual` clipped path + `ManipulationDelta` + `PointerWheelChanged` + `MenuFlyout` + pixel corner sampling via `SoftwareBitmap` | `GtkOverlay` + Cairo/GSK rounded-tail path + `GtkGestureDrag` + `GtkEventControllerScroll` + `GtkPopoverMenu` + `GdkPixbuf` corner sampling | CSS/SVG clip-path & continuous corner mask + Pointer Events + `wheel` listener + `<canvas>` corner sampling + custom context menu | Compose `graphicsLayer` + custom `Shape` + `pointerInput` drag lock + `DropdownMenu` + `Bitmap` corner sampling | **No** |
-| **Spacebar Quick Look Preview** | `Space` toggle (input-safe), `Esc` close, `←`/`→` siblings, `360 × 280` min .. `78%` viewport (`0.78`), 100%-scale proportional fit, exact-thumbnail zoom & order-out before teardown | `MacQuickLookPanelController` (`QLPreviewPanel`) / iOS `QLPreviewController` + `MumboQuickLookStateMachine` | Custom frameless overlay window / `Popup` with Composition keyframe zoom transition, `PreviewKeyDown`, DPI-aware `78%` clamp, hide before resource release | Custom `GtkWindow` / `GtkOverlay` modal + `AdwSpringAnimation` zoom from allocated widget bounds + `GtkEventControllerKey` | Portal modal dialog + Web Animations API / FLIP thumbnail transform + `keydown` listener + `ResizeObserver` `78vw`/`78vh` clamp | Full-screen translucent `Dialog` / overlay + Compose `Animatable` bounds morph + hardware keyboard `onPreviewKeyEvent` (tablets/DeX) | **No** |
+| **Spacebar Quick Look Preview** (`#612` #7) | `Space` toggle (input-safe), `Esc` close, `←`/`→` siblings, `360 × 280` min .. `78%` viewport (`0.78`), 100%-scale proportional fit, origin-matched zoom & order-out before teardown, `Copy Image` | `MacQuickLookPanelController` (`QLPreviewPanel`) / iOS `QLPreviewController` + `MumboQuickLookStateMachine` | Custom frameless overlay window / `Popup` with Composition keyframe zoom transition, `PreviewKeyDown`, DPI-aware `78%` clamp, hide before resource release, `Copy Image` | Custom `GtkWindow` / `GtkOverlay` modal + `AdwSpringAnimation` zoom from allocated widget bounds + `GtkEventControllerKey`, `Copy Image` | Portal modal dialog + Web Animations API / FLIP thumbnail transform + `keydown` listener + `ResizeObserver` `78vw`/`78vh` clamp, `Copy Image` | Full-screen translucent `Dialog` / overlay + Compose `Animatable` bounds morph + hardware keyboard `onPreviewKeyEvent` (tablets/DeX), `Copy Image` | **No** |
 | **Liquid Glass Soft Scroll-Edge Blur/Fade** | `MumboScrollEdgeStyle.soft` parity across vertical chat/sidebar/sheets & horizontal strips; `hasContent` empty-state gating | `View.mumboScrollEdgeEffect` (native `scrollEdgeEffectStyle(.soft)` on OS 26+, unmodified container on OS 14–18) | WinUI 3 `ScrollViewer` + `CompositionEffectBrush` / Acrylic edge blur + alpha gradient mask gated by item count | `GtkOverlay` over `GtkScrolledWindow` with CSS `backdrop-filter` / `linear-gradient` fade masks + `pointer-events: none` gated by content | CSS `backdrop-filter: blur(...)` + `mask-image: linear-gradient(...)` overlays on scroll containers gated by `hasContent` | Compose `RenderEffect` / translucent edge fade `Box` layered over `LazyColumn`/`LazyRow`, gated by list emptiness | **No** |
-| **Live Photo Inline Playback & HDR Fallback** (`#590`–`#594`) | Hover (desktop/web) or long-press (touch) inline playback; SDR tone-mapped fallback when HDR unsupported; expired-media placeholder | Open target (`#590`) | Open target (`#591`): `MediaPlayerElement` inline layer + DXGI HDR detection with SDR tone-map fallback | Open target (`#592`): `GtkVideo`/`GStreamer` inline playback + SDR fallback | Open target (`#593`): muted inline `<video>` on hover/press + HDR capability check (`dynamic-range: high`) with SDR fallback | Open target (`#594`): inline ExoPlayer/Media3 surface on long-press + Ultra HDR with SDR fallback | **No** |
+| **Live Photo Inline Playback & HDR Fallback** (`#590`–`#594`) | Hover (desktop/web) or long-press (touch) inline playback; SDR tone-mapped fallback when HDR unsupported; expired-media placeholder | Archived (`#625`): [`hdr-and-live-photos`](../hdr-and-live-photos/README.md) | Open target (`#591`): `MediaPlayerElement` inline layer + DXGI HDR detection with SDR tone-map fallback | Open target (`#592`): `GtkVideo`/`GStreamer` inline playback + SDR fallback | Open target (`#593`): muted inline `<video>` on hover/press + HDR capability check (`dynamic-range: high`) with SDR fallback | Open target (`#594`): inline ExoPlayer/Media3 surface on long-press + Ultra HDR with SDR fallback | **No** |
 | **Pull-to-Reveal Sidebar Search & Suppressed Scrollers** | Reveal `28 pt`, dismiss `18 pt`, cooldown `0.28 s`, desktop wheel `+24`/`-18` & `0.18 s` reset, hidden/overlay scrollers | `SidebarSearchState` + `SidebarSearchPullCooldown` + `ChannelSidebarScrollPullOverlay` + `MacChannelScrollBarSuppressor` | `ScrollViewer` `VerticalScrollBarVisibility="Hidden"` + `PointerWheelChanged` accumulator + `0.28 s` cooldown + animated collapsible `TextBox` pill | `GtkScrolledWindow` overlay/hidden scrollbar (`GTK_POLICY_EXTERNAL`) + `GtkEventControllerScroll` accumulator + `GtkRevealer` (`0.28 s` cooldown) | `overflow-y: auto` with hidden scrollbar styling + `wheel` delta accumulator + `0.28 s` cooldown + CSS spring/transition capsule | `LazyColumn` `nestedScroll` connection (`28dp`/`18dp`, `280ms` cooldown) + overlay/no permanent scrollbar + `AnimatedVisibility` pill | **No** |
 | **Concentric 3-Button Toolbar Pill** | `pillHeight = 36`, `pillRadius = 18`, `buttonSlotWidth = 36`, `Deafen \| Mute \| Leave`, icon-only red `phone.down.fill` hangup | `MumboMacToolbarLayout` (`MumboRootView.swift`) | WinUI 3 pill `Border` (`CornerRadius="18"`, `Height="36"`) + Acrylic/layered brush + 3 `36px` icon slots | `GtkBox` linked pill CSS (`border-radius: 18px`, `min-height: 36px`) + translucent glass styling + 3 `36px` slots | Flex capsule (`height: 36px`, `border-radius: 18px`, `backdrop-filter`) + 3 `36px` icon buttons | Compose `Row` (`height = 36.dp`, `CircleShape`, translucent glass surface) + 3 `36.dp` icon slots | **No** *(window min/max/close stays OS-native)* |
 | **Start-Point-Latched Timestamp Swipe vs. Text Selection** | Latch `activeDragSwipeAllowed` at start; gate on `!draggingStack && !hoveredStack && !hoveredBubble`; max `56 pt`; full-bubble selectable text & links | `ChatTimelineInteractionStore` + `TrackpadHorizontalSwipeOverlay` + `MacSelectableLinkTextView` | `RichTextBlock` (`IsTextSelectionEnabled="True"`) + `PointerPressed` start-point latch + `ManipulationDelta` / horizontal wheel | `GtkLabel` selectable + `GtkLink` + `GtkGestureDrag` start-point latch checking hovered stack/bubble flags | Native text selection + Pointer Events `pointerdown` latch checking hit target outside stack/bubble + horizontal `wheel` | `SelectionContainer` + `pointerInput` start-point latch inside `LazyColumn` gated on Photo Stack & bubble hit bounds | **No** |
 | **Red Circular Unread Badges & Instant Selection** | `Color.red` capsule, `minWidth/minHeight = 18`, `paddingX = 0` (`< 10`) / `5` (`>= 10`), cap `99+`; `0 ms` select + `[0.25, 0.60]s` macOS / `0.35s` other double-click join | `ChannelTreeView.swift` | Red pill `Border` (`MinWidth/Height="18"`) + immediate `PointerPressed` selection + `DoubleTapped` join | Red pill `GtkLabel` CSS (`min-width/height: 18px`, `border-radius: 999px`) + single-click select + `n_press == 2` join | Red badge `<span>` (`min-width/height: 18px`, `tabular-nums`) + instant `click` select + `dblclick` join | Red `Box` (`defaultMinSize(18.dp)`, `CircleShape`) + instant `clickable` select + `combinedClickable(onDoubleClick)` join | **No** |
 | **Clickable Sender Pill → Profile Inspector** | `H = 30 pt` default concentric pill (`p = 3 pt`, trailing `12 pt`), opens profile popover/sheet | `MumboChatHeaderMetrics` + `resolvedParticipant(for:)` + `UserProfileInspectorPopover` | Concentric `Grid` pill button opening `Flyout` (`300px` wide) / compact drawer | Concentric `GtkButton` pill opening `GtkPopover` (`300px` wide) | Concentric `<button>` pill opening anchored popover / mobile sheet | Concentric `Surface` pill opening `ModalBottomSheet` (compact) or anchored `Popup` (tablet) | **No** |
 | **Light/Dark Contrast-Safe Self-ID Accent** | Dark: cyan; Light: `#0070B8` (`rgb(0.0, 0.44, 0.72)`) | `Color.mumboSelfAccent(for:)` (`PlatformTypes.swift`, `ChannelTreeView.swift`, `UserProfileSupport.swift`) | `ResourceDictionary` `ThemeDictionaries` (`Dark`: Cyan, `Light`: `#0070B8`) | CSS `@media (prefers-color-scheme)` / libadwaita dark toggle (`Dark`: cyan, `Light`: `#0070B8`) | CSS custom property `--mumbo-self-accent` (`dark`: cyan, `light`: `#0070B8`) | Material/Compose theme token (`isSystemInDarkTheme()` → `Color.Cyan` vs `Color(0xFF0070B8)`) | **No** |
+| **Image-Above-Text Stacking & Tail Rules** (`#612` #1) | Attachments render above body text; `showsTextTail = position.showsTail`, `showsImageTail = body.isEmpty && position.showsTail` | `MessagesView.swift:1691-1692, 1783-1875` | `StackPanel` with image before text bubble; suppress image tail when caption non-empty | `GtkBox` vertical with image above text bubble; tail gated by `body.is_empty()` | Flex column with image above text bubble; CSS tail class gated by empty text | Compose `Column` with image above text bubble; tail gated by `body.isEmpty` | **No** |
+| **Expandable Liquid Glass Composer Capsule** (`#612` #2) | `18 pt` continuous radius, pending attachment + hairline divider inside capsule, `36 pt` min height, `36×36 pt` `+`, `28×28 pt` send at `4 pt` inset, clean placeholder (no newline hint) | `MessagesView.swift:2243-2360, 2855-2859` | Expandable `Border` (`CornerRadius="18"`, `LiquidGlassBrush`) + `MenuFlyout` `+` + embedded `28px` send | Expandable CSS capsule (`18px` radius, GTK4 blur chrome) + `Divider` + `36px` `+` + `28px` send | Expandable glass capsule (`18px` radius) + hairline `<hr>` + `36px` `+` + `28px` send | Expandable `Surface` (`18.dp`, G2 corners) + `HorizontalDivider` + `36.dp` `+` + `28.dp` send | **No** |
+| **Bottom-Centered Scroll-to-Bottom Button** (`#612` #3) | Horizontally centered `36×36 pt` circular glass button (`12 pt` above composer, NOT bottom-right), `120 pt` reveal / `24 pt` lock, red badge (`#D70015` Light / contrast-verified Dark, `>= 18 pt`, `99+`) | `MessagesView.swift:501-528, 1038-1056, 1643-1667` | Centered `Grid` overlay (`36px` circle, `Margin="0,0,0,12"`) + `#D70015` badge | Centered `GtkOverlay` (`valign=END`, `halign=CENTER`, `36px`) + red badge | Centered `position: absolute; left: 50%; transform: translateX(-50%)` + `--unread-badge-bg` | Centered `Box(Alignment.BottomCenter)` (`36.dp`, `padding(bottom = 12.dp)`) + `#D70015`/`#C62828` badge | **No** |
+| **Sidebar-First Welcome Hub & Native Settings** (`#612` #4) | No oversized hero logo, persistent split view across login/logout, `220..360` sidebar (`7 pt` indigo dot), dedicated Settings window/screen | `WelcomeView.swift`, `MumboRootView.swift:739`, `MumboApp.swift:144` | Persistent `NavigationView` / `SplitView` + dedicated Settings window | Persistent `AdwNavigationSplitView` + dedicated `AdwPreferencesWindow` | Persistent 2-column layout + dedicated Settings view/route | Persistent tablet split / compact stack + dedicated Settings screen | **No** |
+| **Multi-Stage Channel Switch Progress** (`#612` #5) | `0.15` → `0.28` → `0.40` → `0.50` → `[0.57..0.93]` (`110 ms` steps) → `0.96` → `1.0` monotonic | `ChannelSwitchTransition.swift`, `MumboSessionStore.swift:2885-3115` | Same monotonic stepped milestones during connect handshake | Same monotonic stepped milestones during connect handshake | Same monotonic stepped milestones during connect handshake | Same monotonic stepped milestones during connect handshake | **No** |
+| **Timeline Height Stability & Auto-Fold** (`#612` #6) | Bounded LRU image dimension cache (`512` entries), unclipped trailing scrollbar, `50`-msg window auto-fold after `15.0 s` bottom dwell | `MumboAttachmentDimensionCache`, `MessagesView.swift:475-499, 796` | Dimension cache preserving aspect placeholders + `50`-msg / `15 s` dwell fold | Dimension cache preserving allocated height + `50`-msg / `15 s` dwell fold | Dimension cache / `aspect-ratio` reserve + `50`-msg / `15 s` dwell fold | Dimension cache / `Modifier.aspectRatio` reserve + `50`-msg / `15 s` dwell fold | **No** |
+| **Bubbleless Emoji-Only Messages** (`#834`) | `1` emoji = `56 pt` (`.singleLarge`), `2–3` emoji = `40 pt` (`.multiMedium`), `0` / `>= 4` / mixed = standard bubble; `2 pt` vertical padding, `7 pt` tail-width alignment inset; eligibility `kind != .systemEvent && !isDeleted && attachmentIDs.isEmpty && deliveryState != .failed` (Channel & DM); 32-vector Unicode grapheme rules (rejects ASCII digits/`#`/`*`, VS15 `U+FE0E`, lone RI); raw `Copy` preservation; dynamic edit transitions; zero per-row shaders/blur | `EmojiOnlyMessageClassifier.swift`, `MessagesView.swift`, [`imessage-chat-v2`](../imessage-chat-v2/README.md#8-bubbleless-emoji-only-chat-messages-apple-first-benchmark-834) | Native grapheme classifier (ICU/`StringInfo`) + bubbleless `56`/`40` `TextBlock` + raw `Copy` + zero row shaders | Native grapheme classifier (Unicode/ICU) + bubbleless `56`/`40` `GtkLabel` + raw `Copy` + zero row blur | `Intl.Segmenter` grapheme classifier + bubbleless `56px`/`40px` text + raw `Copy` + zero row `backdrop-filter` | `BreakIterator`/ICU grapheme classifier + bubbleless `56sp`/`40sp` `Text` + raw `Copy` + zero row shaders | **No** |
 
 ---
 

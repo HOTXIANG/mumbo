@@ -11,10 +11,13 @@ import OSLog
 @MainActor
 public protocol AudioEngineAlwaysPreparedDriver: AnyObject {
     var isRecordingAlwaysPreparedMode: Bool { get }
+    var isPlatformVoiceProcessingAllowed: Bool { get }
     func setRecordingAlwaysPreparedMode(
         _ enabled: Bool,
         audioProcessingOptions: AudioProcessingOptions?
     ) async throws
+    func setPlatformVoiceProcessingAllowed(_ allowed: Bool) async throws
+    func readAudioProcessingBackendStatus() -> AudioProcessingBackendStatus?
 }
 
 /// Live driver backed by `LiveKit.AudioManager.shared`.
@@ -30,6 +33,10 @@ public final class LiveKitAudioEngineAlwaysPreparedDriver: AudioEngineAlwaysPrep
         AudioManager.shared.isRecordingAlwaysPreparedMode
     }
 
+    public var isPlatformVoiceProcessingAllowed: Bool {
+        AudioManager.shared.isPlatformVoiceProcessingAllowed
+    }
+
     public func setRecordingAlwaysPreparedMode(
         _ enabled: Bool,
         audioProcessingOptions: AudioProcessingOptions?
@@ -38,6 +45,37 @@ public final class LiveKitAudioEngineAlwaysPreparedDriver: AudioEngineAlwaysPrep
             enabled,
             audioProcessingOptions: audioProcessingOptions
         )
+    }
+
+    public func setPlatformVoiceProcessingAllowed(_ allowed: Bool) async throws {
+        try await Self.performSetPlatformVoiceProcessingAllowedOffMainActor(allowed)
+    }
+
+    public func readAudioProcessingBackendStatus() -> AudioProcessingBackendStatus? {
+        let manager = AudioManager.shared
+        let processing = manager.audioProcessingState
+        let platform = manager.platformVoiceProcessingState
+        return AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: manager.isPlatformVoiceProcessingAllowed,
+            echoCancellation: Self.mapImplementation(processing.echoCancellation.effective),
+            noiseSuppression: Self.mapImplementation(processing.noiseSuppression.effective),
+            autoGainControl: Self.mapImplementation(processing.autoGainControl.effective),
+            highpassFilter: Self.mapImplementation(processing.highpassFilter.effective),
+            isPlatformVPIOActive: platform.voiceProcessingEnabled.isActive,
+            isPlatformVPIOBypassed: platform.voiceProcessingBypassed.isActive
+        )
+    }
+
+    private static func mapImplementation(
+        _ implementation: AudioProcessingImplementation
+    ) -> AudioProcessingBackendImplementation {
+        switch implementation {
+        case .unknown: .unknown
+        case .disabled: .disabled
+        case .software: .software
+        case .platform: .platform
+        case .softwareAndPlatform: .softwareAndPlatform
+        }
     }
 
     private nonisolated static func performSetRecordingAlwaysPreparedModeOffMainActor(
@@ -49,6 +87,14 @@ public final class LiveKitAudioEngineAlwaysPreparedDriver: AudioEngineAlwaysPrep
                 enabled,
                 audioProcessingOptions: audioProcessingOptions
             )
+        }.value
+    }
+
+    private nonisolated static func performSetPlatformVoiceProcessingAllowedOffMainActor(
+        _ allowed: Bool
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try AudioManager.shared.setPlatformVoiceProcessingAllowed(allowed)
         }.value
     }
 }
@@ -199,6 +245,8 @@ public final class AudioEngineLifecycleCoordinator {
     public private(set) var isAlwaysPreparedEnabled: Bool = false
     public private(set) var preparedProcessingConfig: AudioProcessingConfig?
     public private(set) var lastPreparedOptions: AudioProcessingOptions?
+    public private(set) var lastPlatformVoiceProcessingAllowed: Bool?
+    public private(set) var platformPolicyUpdateCount: Int = 0
     public private(set) var activeGeneration: UInt64 = 0
     public private(set) var enableCount: Int = 0
     public private(set) var disableCount: Int = 0
@@ -267,15 +315,30 @@ public final class AudioEngineLifecycleCoordinator {
         }
 
         let targetOptions = LiveKitAudioProfileMapper.makeAudioProcessingOptions(from: config)
+        let targetAllowPlatformVPIO = !config.preferNonDuckingVoiceMode
+        let policyChanged = (lastPlatformVoiceProcessingAllowed != targetAllowPlatformVPIO)
         let wasAlreadyPrepared = isAlwaysPreparedEnabled
         let driverCurrentlyPrepared = driver.isRecordingAlwaysPreparedMode
         desiredEnabled = true
         intentSequence &+= 1
         let capturedIntent = intentSequence
 
-        if wasAlreadyPrepared && driverCurrentlyPrepared && lastPreparedOptions == targetOptions {
+        if !policyChanged && wasAlreadyPrepared && driverCurrentlyPrepared && lastPreparedOptions == targetOptions {
             preparedProcessingConfig = config
             return .reused
+        }
+
+        if policyChanged {
+            let appliedPolicy = await applyPlatformVoiceProcessingPolicy(
+                generation: generation,
+                allowPlatformVoiceProcessing: targetAllowPlatformVPIO
+            )
+            guard generation == activeGeneration else {
+                return .skippedStaleGeneration
+            }
+            if !appliedPolicy {
+                emitWarning("mumbo.audio.platformVPIO action=continue_after_policy_error allowed=\(targetAllowPlatformVPIO)")
+            }
         }
 
         // Track a warm-switch restart only when we had already prepared (reconfiguration or
@@ -343,6 +406,7 @@ public final class AudioEngineLifecycleCoordinator {
         guard needsDriverCall else {
             preparedProcessingConfig = nil
             lastPreparedOptions = nil
+            lastPlatformVoiceProcessingAllowed = nil
             return .unchangedDisabled
         }
 
@@ -362,8 +426,46 @@ public final class AudioEngineLifecycleCoordinator {
         isAlwaysPreparedEnabled = driver.isRecordingAlwaysPreparedMode
         preparedProcessingConfig = nil
         lastPreparedOptions = nil
+        lastPlatformVoiceProcessingAllowed = nil
         disableCount += 1
         return .disabled
+    }
+
+    /// Updates LiveKit's app-level platform VPIO policy strictly while an active generation owns the session.
+    /// Skips redundant driver calls when the policy is unchanged.
+    @discardableResult
+    public func applyPlatformVoiceProcessingPolicy(
+        generation: UInt64,
+        allowPlatformVoiceProcessing: Bool
+    ) async -> Bool {
+        guard generation == activeGeneration else {
+            return false
+        }
+        if lastPlatformVoiceProcessingAllowed == allowPlatformVoiceProcessing {
+            return true
+        }
+        do {
+            try await driver.setPlatformVoiceProcessingAllowed(allowPlatformVoiceProcessing)
+            guard generation == activeGeneration else {
+                return false
+            }
+            lastPlatformVoiceProcessingAllowed = allowPlatformVoiceProcessing
+            platformPolicyUpdateCount += 1
+            return true
+        } catch {
+            let sanitized = Self.sanitizeErrorDescription(error)
+            lastErrorDescription = sanitized
+            emitWarning(
+                "mumbo.audio.platformVPIO action=policy_error allowed=\(allowPlatformVoiceProcessing) error=\(sanitized)"
+            )
+            return false
+        }
+    }
+
+    /// Reads back the live resolved audio processing backend state from the driver.
+    /// Callers MUST invoke this only while connected to an active voice session.
+    public func readAudioProcessingBackendStatus() -> AudioProcessingBackendStatus? {
+        driver.readAudioProcessingBackendStatus()
     }
 
     /// Convenience alias for exiting/superseded `connect()` paths so stale attempts

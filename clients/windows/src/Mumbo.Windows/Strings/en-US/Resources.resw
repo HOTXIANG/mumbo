@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="UpdateSectionTitle" xml:space="preserve"><value>Updates</value></data>
+  <data name="UpdateStatusLabel" xml:space="preserve"><value>Status</value></data>
+  <data name="UpdateNeverChecked" xml:space="preserve"><value>Never checked</value></data>
+  <data name="UpdateLastCheckedPrefix" xml:space="preserve"><value>Last checked</value></data>
+  <data name="UpdateReadyToCheck" xml:space="preserve"><value>Automatic checks enabled or ready to check manually.</value></data>
+  <data name="UpdateChecking" xml:space="preserve"><value>Checking for updates…</value></data>
+  <data name="UpdateUpToDate" xml:space="preserve"><value>Mumbo is up to date</value></data>
+  <data name="UpdateAvailable" xml:space="preserve"><value>Update available</value></data>
+  <data name="UpdateRequired" xml:space="preserve"><value>Required update available</value></data>
+  <data name="UpdateRequiredBadge" xml:space="preserve"><value>Required</value></data>
+  <data name="UpdateDownloading" xml:space="preserve"><value>Downloading update…</value></data>
+  <data name="UpdateVerifying" xml:space="preserve"><value>Verifying SHA-256 checksum…</value></data>
+  <data name="UpdateReadyToInstall" xml:space="preserve"><value>Update ready to install</value></data>
+  <data name="UpdateReadyPausedForCall" xml:space="preserve"><value>Update ready (paused for active call)</value></data>
+  <data name="UpdateFallbackReady" xml:space="preserve"><value>Verified ZIP saved — install folder is read-only</value></data>
+  <data name="UpdateFailed" xml:space="preserve"><value>Update failed</value></data>
+  <data name="UpdateChannelLabel" xml:space="preserve"><value>Update Channel</value></data>
+  <data name="UpdateChannelStable" xml:space="preserve"><value>Stable</value></data>
+  <data name="UpdateChannelPreview" xml:space="preserve"><value>Preview</value></data>
+  <data name="UpdateCheckButton" xml:space="preserve"><value>Check for Updates…</value></data>
+  <data name="UpdateCheckingButton" xml:space="preserve"><value>Checking…</value></data>
+  <data name="UpdateDownloadButton" xml:space="preserve"><value>Download Update</value></data>
+  <data name="UpdateDownloadInstallButton" xml:space="preserve"><value>Download &amp; Install</value></data>
+  <data name="UpdateRestartButton" xml:space="preserve"><value>Restart to Update</value></data>
+  <data name="UpdateRestartAfterCallButton" xml:space="preserve"><value>Install After Call</value></data>
+  <data name="UpdateRestartInterruptButton" xml:space="preserve"><value>Restart &amp; Interrupt Call</value></data>
+  <data name="UpdateSkipVersionButton" xml:space="preserve"><value>Skip This Version</value></data>
+  <data name="UpdateOpenDownloadFolderButton" xml:space="preserve"><value>Open Download Folder</value></data>
+  <data name="UpdateOpenReleaseNotesButton" xml:space="preserve"><value>Open Release Notes</value></data>
+  <data name="UpdateAutoCheckToggle" xml:space="preserve"><value>Automatically check for updates</value></data>
+  <data name="UpdateCustomMirrorLabel" xml:space="preserve"><value>Custom Manifest or Mirror URL (Optional HTTPS)</value></data>
+  <data name="UpdateCustomMirrorPlaceholder" xml:space="preserve"><value>https://mirror.example.invalid/mumbo/update-manifest.json</value></data>
+  <data name="UpdateApplyButton" xml:space="preserve"><value>Apply</value></data>
+  <data name="UpdateResetButton" xml:space="preserve"><value>Reset</value></data>
+  <data name="UpdateClearButton" xml:space="preserve"><value>Clear</value></data>
+  <data name="UpdateSkippedVersionPrefix" xml:space="preserve"><value>Skipped version</value></data>
+  <data name="UpdateReleaseNotesHeader" xml:space="preserve"><value>Release Notes</value></data>
+  <data name="UpdateActiveCallBanner" xml:space="preserve"><value>Voice call in progress — update will not restart automatically.</value></data>
+  <data name="UpdateReadOnlyFallbackBanner" xml:space="preserve"><value>This install directory is read-only. Your verified update ZIP was saved to a writable folder without requiring administrator elevation.</value></data>
+  <data name="UpdateCustomMirrorError" xml:space="preserve"><value>Manifest URL must start with https:// and contain no embedded credentials or whitespace.</value></data>
+  <data name="UpdateSha256VerifiedPrefix" xml:space="preserve"><value>SHA-256 verified</value></data>
+</root>

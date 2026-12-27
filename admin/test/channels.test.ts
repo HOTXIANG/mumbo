@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { CSRF_HEADER_NAME, HttpOpsAPIClient, OpsAPIError } from "../src/api/client.ts";
 import { MockOpsAPIClient } from "../src/api/mock.ts";
-import type { Channel } from "../src/api/types.ts";
+import type { Channel, MediaNode } from "../src/api/types.ts";
 import {
   buildChannelUpdatePatch,
   canEditChannels,
@@ -12,6 +12,8 @@ import {
   deriveChannelsFromRooms,
   filterChannelTree,
   formatAPIErrorMessage,
+  isSplitNodeChannel,
+  resolveEffectiveNodeIds,
   sortChannelsDeterministically,
 } from "../src/features/channels/channelModel.ts";
 import { t } from "../src/i18n/messages.ts";
@@ -330,4 +332,142 @@ test("deriveChannelsFromRooms provides fallback mapping when /api/v1/channels is
   );
   assert.match(t("en", "channels.fallbackNotice"), /Editing is disabled/i);
   assert.match(t("zh", "channels.fallbackNotice"), /已禁用编辑/);
+});
+
+test("channelModel computes voice/stream node patches and split-node routing accurately", () => {
+  const nodes: MediaNode[] = [
+    {
+      id: "default",
+      name: "Default",
+      ws_url: "wss://default.example.invalid",
+      has_api_key: true,
+      has_api_secret: true,
+      capabilities: ["voice", "stream"],
+      enabled: true,
+      is_default: true,
+      priority: 100,
+      max_rooms: 0,
+      health_status: "healthy",
+      health_latency_ms: 10,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "edge-voice-eu",
+      name: "EU Voice",
+      ws_url: "wss://eu.example.invalid",
+      has_api_key: true,
+      has_api_secret: true,
+      capabilities: ["voice"],
+      enabled: true,
+      is_default: false,
+      priority: 80,
+      max_rooms: 0,
+      health_status: "healthy",
+      health_latency_ms: 20,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "dual-apac",
+      name: "APAC Dual",
+      ws_url: "wss://apac.example.invalid",
+      has_api_key: true,
+      has_api_secret: true,
+      capabilities: ["voice", "stream"],
+      enabled: true,
+      is_default: false,
+      priority: 70,
+      max_rooms: 0,
+      health_status: "healthy",
+      health_latency_ms: 30,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "stream-gpu-us",
+      name: "Stream GPU",
+      ws_url: "wss://stream.example.invalid",
+      has_api_key: true,
+      has_api_secret: true,
+      capabilities: ["stream"],
+      enabled: true,
+      is_default: false,
+      priority: 90,
+      max_rooms: 0,
+      health_status: "healthy",
+      health_latency_ms: 40,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+  ];
+
+  const base: Channel = {
+    id: "ch-1",
+    parent_id: "root",
+    name: "General",
+    description: "",
+    position: 0,
+    max_users: 0,
+    room_name: "mumbo-ch-1",
+    created_at: "2026-12-01T00:00:00Z",
+  };
+
+  // Unbound -> default/default (unsplit)
+  assert.deepEqual(resolveEffectiveNodeIds(base, nodes), {
+    voiceNodeId: "default",
+    streamNodeId: "default",
+    isSplit: false,
+    liveRoomName: "mumbo-live-ch-1",
+  });
+  assert.equal(isSplitNodeChannel(base, nodes), false);
+
+  // Sharded voice on dual-capable node keeps stream unsplit on that node
+  const dualChannel: Channel = { ...base, voice_node_id: "dual-apac" };
+  assert.equal(isSplitNodeChannel(dualChannel, nodes), false);
+  assert.equal(resolveEffectiveNodeIds(dualChannel, nodes).streamNodeId, "dual-apac");
+
+  // Voice-only node falls back stream to default -> split
+  const voiceOnlyCh: Channel = { ...base, voice_node_id: "edge-voice-eu" };
+  assert.deepEqual(resolveEffectiveNodeIds(voiceOnlyCh, nodes), {
+    voiceNodeId: "edge-voice-eu",
+    streamNodeId: "default",
+    isSplit: true,
+    liveRoomName: "mumbo-live-ch-1",
+  });
+
+  // Explicit split channel
+  const splitCh: Channel = {
+    ...base,
+    voice_node_id: "default",
+    stream_node_id: "stream-gpu-us",
+  };
+  assert.equal(isSplitNodeChannel(splitCh, nodes), true);
+
+  // Patch emits node diffs when allowed, skips when disallowed (moderator mode)
+  const patchAllowed = buildChannelUpdatePatch(base, {
+    ...createChannelEditDraft(base),
+    voiceNodeId: "edge-voice-eu",
+    streamNodeId: "stream-gpu-us",
+  });
+  assert.deepEqual(patchAllowed, {
+    ok: true,
+    patch: { voice_node_id: "edge-voice-eu", stream_node_id: "stream-gpu-us" },
+    changedFields: ["voice_node_id", "stream_node_id"],
+  });
+
+  const patchDisallowed = buildChannelUpdatePatch(
+    base,
+    {
+      ...createChannelEditDraft(base),
+      description: "Edited by moderator",
+      voiceNodeId: "edge-voice-eu",
+    },
+    { allowNodeBindings: false },
+  );
+  assert.deepEqual(patchDisallowed, {
+    ok: true,
+    patch: { description: "Edited by moderator" },
+    changedFields: ["description"],
+  });
 });

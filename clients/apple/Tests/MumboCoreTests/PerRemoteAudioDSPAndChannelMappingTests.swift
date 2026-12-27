@@ -127,6 +127,185 @@ final class PerRemoteAudioDSPAndChannelMappingTests: XCTestCase {
         XCTAssertEqual(MumboAECERLEHarness.computeClippingRatio(samples: clipInput), 0.5, accuracy: 0.0001)
     }
 
+    func testResidualEchoSuppressorAchievesGateERLEWithNoHowlingAndPreservesDoubleTalk() {
+        let blockSize = 480
+        let totalBlocks = 20
+        let totalSamples = blockSize * totalBlocks
+
+        // Broadband speech-like pseudo-random excitation so lag estimation & FIR identification are realistic.
+        var lfsr: UInt32 = 0xACE1
+        func nextWhiteSample() -> Float {
+            let bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1
+            lfsr = (lfsr >> 1) | (bit << 15)
+            return (Float(lfsr & 0xFFFF) / 32_768.0) - 1.0
+        }
+
+        let farEnd: [Float] = (0..<totalSamples).map { i in
+            let envelope = 0.55 + 0.35 * sinf(2.0 * Float.pi * 3.0 * Float(i) / 48_000.0)
+            return envelope * 0.45 * nextWhiteSample()
+        }
+        let echo = MumboAECERLEHarness.simulateEchoPath(farEnd: farEnd, delaySamples: 120, attenuation: 0.45)
+
+        let suppressor = MumboResidualEchoSuppressor()
+        var residualOutput = echo
+
+        // Phase 1: Pure echo-path cancellation block-by-block.
+        for block in 0..<totalBlocks {
+            let start = block * blockSize
+            let end = start + blockSize
+            var farBlock = Array(farEnd[start..<end])
+            var micBlock = Array(residualOutput[start..<end])
+
+            farBlock.withUnsafeBufferPointer { farPtr in
+                micBlock.withUnsafeMutableBufferPointer { micPtr in
+                    var chPtr = micPtr.baseAddress!
+                    withUnsafePointer(to: &chPtr) { chList in
+                        suppressor.processInPlace(
+                            channels: chList,
+                            channelCount: 1,
+                            frameCount: blockSize,
+                            farEndMono: farPtr.baseAddress,
+                            farEndFrameCount: blockSize,
+                            sampleScale: 1.0,
+                            farEndSampleScale: 1.0
+                        )
+                    }
+                }
+            }
+            residualOutput.replaceSubrange(start..<end, with: micBlock)
+        }
+
+        // Measure steady-state ERLE on second half after adaptive filter convergence.
+        let steadyStart = totalSamples / 2
+        let steadyEcho = Array(echo[steadyStart..<totalSamples])
+        let steadyResidual = Array(residualOutput[steadyStart..<totalSamples])
+        let measuredERLE = MumboAECERLEHarness.computeERLEdB(echoSignal: steadyEcho, residualSignal: steadyResidual)
+        let clipRatio = MumboAECERLEHarness.computeClippingRatio(samples: residualOutput)
+        let howling = MumboAECERLEHarness.detectHowling(samples: residualOutput, blockSize: blockSize)
+
+        XCTAssertGreaterThanOrEqual(measuredERLE, MumboCustomAudioIOGate.requiredMinimumERLEdB)
+        XCTAssertLessThanOrEqual(clipRatio, MumboCustomAudioIOGate.maxAllowedDoubleTalkClipRatio)
+        XCTAssertFalse(howling)
+
+        let telemetry = suppressor.telemetrySnapshot()
+        XCTAssertTrue(telemetry.farEndReferenceActive)
+        XCTAssertTrue(telemetry.residualFallbackActive)
+        XCTAssertGreaterThanOrEqual(telemetry.erleDB, MumboCustomAudioIOGate.requiredMinimumERLEdB)
+        XCTAssertLessThanOrEqual(telemetry.doubleTalkClipRatio, MumboCustomAudioIOGate.maxAllowedDoubleTalkClipRatio)
+        XCTAssertFalse(telemetry.howlingDetected)
+        XCTAssertFalse(telemetry.hardwareDeviceVerified)
+        XCTAssertTrue(telemetry.isSyntheticOrPostAPM)
+
+        // Gate check: synthetic telemetry MUST NEVER unlock default custom renderer.
+        let latency = MumboLatencySummary(
+            sampleCount: 100,
+            minUs: 20,
+            meanUs: 45,
+            p50Us: 42,
+            p95Us: 60,
+            p99Us: 75,
+            maxUs: 120
+        )
+        let report = MumboAECERLEHarness.makeReport(
+            label: "synthetic-residual-aec",
+            telemetry: telemetry,
+            latency: latency
+        )
+        let verdict = MumboCustomAudioIOGate.evaluate(report: report)
+        XCTAssertFalse(verdict.allowDefaultCustomRenderer)
+        XCTAssertFalse(MumboCustomAudioIOGate.defaultCustomRendererEnabled)
+
+        // Phase 2: Simulated double-talk (simultaneous near-end speech + far-end echo).
+        let doubleTalkBlocks = 10
+        let dtSamples = blockSize * doubleTalkBlocks
+        let dtFar: [Float] = (0..<dtSamples).map { i in
+            0.35 * sinf(2.0 * Float.pi * 520.0 * Float(i) / 48_000.0) + 0.15 * nextWhiteSample()
+        }
+        let dtEcho = MumboAECERLEHarness.simulateEchoPath(farEnd: dtFar, delaySamples: 120, attenuation: 0.35)
+        let nearEnd: [Float] = (0..<dtSamples).map { i in
+            0.50 * sinf(2.0 * Float.pi * 1_100.0 * Float(i) / 48_000.0)
+        }
+        var dtOutput = (0..<dtSamples).map { dtEcho[$0] + nearEnd[$0] }
+
+        for block in 0..<doubleTalkBlocks {
+            let start = block * blockSize
+            let end = start + blockSize
+            var farBlock = Array(dtFar[start..<end])
+            var micBlock = Array(dtOutput[start..<end])
+
+            farBlock.withUnsafeBufferPointer { farPtr in
+                micBlock.withUnsafeMutableBufferPointer { micPtr in
+                    var chPtr = micPtr.baseAddress!
+                    withUnsafePointer(to: &chPtr) { chList in
+                        suppressor.processInPlace(
+                            channels: chList,
+                            channelCount: 1,
+                            frameCount: blockSize,
+                            farEndMono: farPtr.baseAddress,
+                            farEndFrameCount: blockSize,
+                            sampleScale: 1.0,
+                            farEndSampleScale: 1.0
+                        )
+                    }
+                }
+            }
+            dtOutput.replaceSubrange(start..<end, with: micBlock)
+        }
+
+        let dtClipRatio = MumboAECERLEHarness.computeClippingRatio(samples: dtOutput)
+        let dtHowling = MumboAECERLEHarness.detectHowling(samples: dtOutput, blockSize: blockSize)
+        XCTAssertLessThanOrEqual(dtClipRatio, MumboCustomAudioIOGate.maxAllowedDoubleTalkClipRatio)
+        XCTAssertFalse(dtHowling)
+
+        // Confirm near-end speech energy is meaningfully preserved during double-talk.
+        let nearEndRMS = sqrt(nearEnd.reduce(0.0) { $0 + Double($1 * $1) } / Double(dtSamples))
+        let dtOutRMS = sqrt(dtOutput.reduce(0.0) { $0 + Double($1 * $1) } / Double(dtSamples))
+        XCTAssertGreaterThan(dtOutRMS, nearEndRMS * 0.5)
+    }
+
+    func testVoiceEnhancementRuntimeStateDecodesLegacyJSONWithoutAECTelemetry() throws {
+        let legacyJSON = """
+        {
+          "configuredTier": "studio_ai",
+          "activeTier": "standard",
+          "fallbackReason": "rtf_budget_exceeded",
+          "rtfEstimate": 0.72,
+          "isBypassedForHiRes": false,
+          "activeFallbackTier": "standard",
+          "statusMessage": "Legacy payload"
+        }
+        """
+        let decoded = try JSONDecoder().decode(VoiceEnhancementRuntimeState.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.configuredTier, .studioAI)
+        XCTAssertEqual(decoded.activeTier, .standard)
+        XCTAssertEqual(decoded.fallbackReason, .rtfBudgetExceeded)
+        XCTAssertNil(decoded.aecTelemetry)
+        XCTAssertTrue(decoded.isDegraded)
+
+        let telemetry = VoiceEnhancementAECTelemetry(
+            erleDB: 22.5,
+            doubleTalkClipRatio: 0.001,
+            howlingDetected: false,
+            residualFallbackActive: true,
+            farEndReferenceActive: true,
+            hardwareDeviceVerified: false
+        )
+        let roundTripped = try JSONDecoder().decode(
+            VoiceEnhancementRuntimeState.self,
+            from: JSONEncoder().encode(
+                VoiceEnhancementRuntimeState(
+                    configuredTier: .standard,
+                    activeTier: .standard,
+                    fallbackReason: .residualEchoFallback,
+                    aecTelemetry: telemetry
+                )
+            )
+        )
+        XCTAssertEqual(roundTripped.aecTelemetry, telemetry)
+        XCTAssertEqual(roundTripped.fallbackReason, .residualEchoFallback)
+        XCTAssertFalse(roundTripped.isDegraded)
+    }
+
     // MARK: - Multichannel Input Channel Mapping & Clamping
 
     func testChannelMappingClampsOnDeviceChannelCountDrop() {

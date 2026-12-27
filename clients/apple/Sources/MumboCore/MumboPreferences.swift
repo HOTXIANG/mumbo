@@ -377,6 +377,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
     public var chatMention: Bool
     public var serverDisconnected: Bool
     public var mutedOrDeafenedByAdmin: Bool
+    public var hideMessageText: Bool
 
     enum CodingKeys: String, CodingKey {
         case userJoinedChannel
@@ -388,6 +389,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         case chatMention
         case serverDisconnected
         case mutedOrDeafenedByAdmin
+        case hideMessageText
     }
 
     public init(
@@ -399,7 +401,8 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         directMessage: Bool = true,
         chatMention: Bool = true,
         serverDisconnected: Bool = true,
-        mutedOrDeafenedByAdmin: Bool = true
+        mutedOrDeafenedByAdmin: Bool = true,
+        hideMessageText: Bool = false
     ) {
         self.userJoinedChannel = userJoinedChannel
         self.userLeftChannel = userLeftChannel
@@ -410,6 +413,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         self.chatMention = chatMention
         self.serverDisconnected = serverDisconnected
         self.mutedOrDeafenedByAdmin = mutedOrDeafenedByAdmin
+        self.hideMessageText = hideMessageText
     }
 
     public init(from decoder: Decoder) throws {
@@ -423,7 +427,8 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
             directMessage: try container.decode(Bool.self, forKey: .directMessage),
             chatMention: try container.decodeIfPresent(Bool.self, forKey: .chatMention) ?? true,
             serverDisconnected: try container.decode(Bool.self, forKey: .serverDisconnected),
-            mutedOrDeafenedByAdmin: try container.decode(Bool.self, forKey: .mutedOrDeafenedByAdmin)
+            mutedOrDeafenedByAdmin: try container.decode(Bool.self, forKey: .mutedOrDeafenedByAdmin),
+            hideMessageText: try container.decodeIfPresent(Bool.self, forKey: .hideMessageText) ?? false
         )
     }
 
@@ -472,6 +477,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
+        static let nonDuckingVoiceModeEnabled = "mumbo.prefs.nonDuckingVoiceModeEnabled"
         static let voiceEnhancementTier = "mumbo.prefs.voiceEnhancementTier.v1"
         static let voiceModelMirrorURL = "mumbo.prefs.voiceModelMirrorURL.v1"
         static let autoGainControlEnabled = "mumbo.prefs.autoGainControlEnabled"
@@ -496,6 +502,11 @@ public final class MumboPreferencesStore: ObservableObject {
         static let forceRelayEnabled = "mumbo.prefs.forceRelayEnabled"
         static let autoWatchLiveStreams = "mumbo.prefs.autoWatchLiveStreams"
         static let defaultScreenSharePreset = "mumbo.prefs.defaultScreenSharePreset"
+        static let autoCheckForUpdatesEnabled = "mumbo.prefs.autoCheckForUpdatesEnabled.v1"
+        static let updateChannel = "mumbo.prefs.updateChannel.v1"
+        static let customUpdateManifestURL = "mumbo.prefs.customUpdateManifestURL.v1"
+        static let skippedUpdateVersion = "mumbo.prefs.skippedUpdateVersion.v1"
+        static let lastUpdateCheckTimestamp = "mumbo.prefs.lastUpdateCheckTimestamp.v1"
     }
 
     private let userDefaults: UserDefaults
@@ -665,6 +676,12 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(voiceProcessingEnabled, forKey: Keys.voiceProcessingEnabled) }
     }
 
+    /// When enabled, prefers non-ducking desktop voice mode (in-app WebRTC software AEC3/NS/HPF)
+    /// and disallows Apple system VPIO. Defaults to `true` on macOS, `false` on iOS/iPadOS.
+    @Published public var nonDuckingVoiceModeEnabled: Bool {
+        didSet { userDefaults.set(nonDuckingVoiceModeEnabled, forKey: Keys.nonDuckingVoiceModeEnabled) }
+    }
+
     /// Persisted 5-tier on-device voice enhancement preference (ADR 0006, default `.standard`).
     /// Never stores biometric voiceprint vectors.
     @Published public var voiceEnhancementTier: VoiceEnhancementTier {
@@ -715,7 +732,8 @@ public final class MumboPreferencesStore: ObservableObject {
             targetBitrateBps: audioBitrateBps,
             hiResAudioEnabled: hiResAudioEnabled,
             voiceProcessingEnabled: voiceProcessingEnabled,
-            voiceEnhancementTier: voiceEnhancementTier
+            voiceEnhancementTier: voiceEnhancementTier,
+            preferNonDuckingVoiceMode: nonDuckingVoiceModeEnabled
         )
     }
 
@@ -847,6 +865,65 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(defaultScreenSharePreset.rawValue, forKey: Keys.defaultScreenSharePreset) }
     }
 
+    /// Enables deferred background update checks on launch (default `true`).
+    @Published public var autoCheckForUpdatesEnabled: Bool {
+        didSet { userDefaults.set(autoCheckForUpdatesEnabled, forKey: Keys.autoCheckForUpdatesEnabled) }
+    }
+
+    /// Release channel for in-app update checks (`stable` default, `preview` opt-in).
+    @Published public var updateChannel: UpdateChannel {
+        didSet { userDefaults.set(updateChannel.rawValue, forKey: Keys.updateChannel) }
+    }
+
+    /// Optional custom HTTPS manifest URL or mirror base URL for in-app update checks.
+    /// Empty string uses the official GitHub Releases feed for `updateChannel`.
+    @Published public var customUpdateManifestURL: String {
+        didSet {
+            let trimmed = customUpdateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != customUpdateManifestURL {
+                customUpdateManifestURL = trimmed
+                return
+            }
+            if trimmed.isEmpty {
+                userDefaults.removeObject(forKey: Keys.customUpdateManifestURL)
+            } else {
+                userDefaults.set(trimmed, forKey: Keys.customUpdateManifestURL)
+            }
+        }
+    }
+
+    /// Optional SemVer string skipped by the user for automatic background update prompts.
+    @Published public var skippedUpdateVersion: String? {
+        didSet {
+            let trimmed = skippedUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+            if normalized != skippedUpdateVersion {
+                skippedUpdateVersion = normalized
+                return
+            }
+            if let normalized {
+                userDefaults.set(normalized, forKey: Keys.skippedUpdateVersion)
+            } else {
+                userDefaults.removeObject(forKey: Keys.skippedUpdateVersion)
+            }
+        }
+    }
+
+    /// Unix timestamp of the last successful update manifest check.
+    @Published public var lastUpdateCheckTimestamp: TimeInterval? {
+        didSet {
+            guard let ts = lastUpdateCheckTimestamp, ts.isFinite, ts > 0 else {
+                if lastUpdateCheckTimestamp != nil {
+                    lastUpdateCheckTimestamp = nil
+                    return
+                }
+                userDefaults.removeObject(forKey: Keys.lastUpdateCheckTimestamp)
+                return
+            }
+            userDefaults.set(ts, forKey: Keys.lastUpdateCheckTimestamp)
+        }
+    }
+
     /// Derived transport connection options honoring persisted `autoReconnectEnabled` and `forceRelayEnabled`.
     public var voiceConnectionOptions: VoiceConnectionOptions {
         VoiceConnectionOptions(
@@ -964,6 +1041,8 @@ public final class MumboPreferencesStore: ObservableObject {
         self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
+        self.nonDuckingVoiceModeEnabled = userDefaults.object(forKey: Keys.nonDuckingVoiceModeEnabled) as? Bool
+            ?? UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
         self.voiceEnhancementTier = userDefaults.string(forKey: Keys.voiceEnhancementTier)
             .flatMap(VoiceEnhancementTier.init(rawValue:)) ?? .standard
         self.voiceModelMirrorURL = (userDefaults.string(forKey: Keys.voiceModelMirrorURL) ?? "")
@@ -1016,6 +1095,24 @@ public final class MumboPreferencesStore: ObservableObject {
         self.autoWatchLiveStreams = userDefaults.object(forKey: Keys.autoWatchLiveStreams) as? Bool ?? false
         self.defaultScreenSharePreset = userDefaults.string(forKey: Keys.defaultScreenSharePreset)
             .flatMap(ScreenShareQualityPreset.init(rawValue:)) ?? .p1080_60
+
+        self.autoCheckForUpdatesEnabled = userDefaults.object(forKey: Keys.autoCheckForUpdatesEnabled) as? Bool ?? true
+        self.updateChannel = userDefaults.string(forKey: Keys.updateChannel)
+            .flatMap(UpdateChannel.init(rawValue:)) ?? .stable
+        self.customUpdateManifestURL = (userDefaults.string(forKey: Keys.customUpdateManifestURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedSkippedVersion = userDefaults.string(forKey: Keys.skippedUpdateVersion)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.skippedUpdateVersion = (savedSkippedVersion?.isEmpty == false) ? savedSkippedVersion : nil
+        let savedCheckTimestamp: TimeInterval? = {
+            guard let num = userDefaults.object(forKey: Keys.lastUpdateCheckTimestamp) as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                return nil
+            }
+            let ts = num.doubleValue
+            return (ts.isFinite && ts > 0) ? ts : nil
+        }()
+        self.lastUpdateCheckTimestamp = savedCheckTimestamp
 
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
             from: userDefaults,

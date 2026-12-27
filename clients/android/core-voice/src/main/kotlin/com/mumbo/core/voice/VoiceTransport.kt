@@ -5,6 +5,7 @@ import android.content.Intent
 import android.view.View
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.JoinTokenResponse
+import com.mumbo.core.network.LiveStreamTokenResponse
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +49,14 @@ interface VoiceTransport {
      * inside Preferences). Implementations must never publish captured PCM to LiveKit SFU.
      */
     fun setLocalInputMonitorEnabled(enabled: Boolean) {}
+    val activeVoiceServerUrl: String?
+        get() = null
+    val activeStreamServerUrl: String?
+        get() = null
+    val isStreamSplitActive: Boolean
+        get() = state.value.splitStreamState.isActive
+    suspend fun connectSplitStreamRoom(liveToken: LiveStreamTokenResponse) {}
+    suspend fun disconnectSplitStreamRoom() {}
     fun release() {}
 }
 
@@ -98,8 +107,82 @@ class FakeVoiceTransport(
     var localInputMonitorEnabled: Boolean = false
         private set
     var failNextStartScreenShareWith: Throwable? = null
+    var connectSplitStreamCallCount: Int = 0
+        private set
+    var disconnectSplitStreamCallCount: Int = 0
+        private set
+    var lastSplitLiveToken: LiveStreamTokenResponse? = null
+        private set
+    var failNextSplitConnectWith: Throwable? = null
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null
+
+    override val activeVoiceServerUrl: String?
+        get() = lastJoinToken?.url
+
+    override val activeStreamServerUrl: String?
+        get() = lastSplitLiveToken?.url
+
+    override val isStreamSplitActive: Boolean
+        get() = _state.value.splitStreamState.isActive
+
+    override suspend fun connectSplitStreamRoom(liveToken: LiveStreamTokenResponse) {
+        connectSplitStreamCallCount += 1
+        failNextSplitConnectWith?.let { err ->
+            failNextSplitConnectWith = null
+            val safeMsg = SplitStreamRoomState.sanitizeError(err.message, liveToken.token)
+            lastSplitLiveToken = null
+            _state.update {
+                it.copy(
+                    splitStreamState = SplitStreamRoomState(
+                        status = SplitStreamStatus.FAILED,
+                        streamNodeId = liveToken.streamNodeId,
+                        streamNodeRegion = liveToken.streamNodeRegion,
+                        liveRoomName = liveToken.roomName,
+                        errorMessage = safeMsg,
+                    ),
+                )
+            }
+            throw err
+        }
+        lastSplitLiveToken = liveToken
+        _state.update {
+            it.copy(
+                splitStreamState = SplitStreamRoomState(
+                    status = SplitStreamStatus.CONNECTED,
+                    streamNodeId = liveToken.streamNodeId,
+                    streamNodeRegion = liveToken.streamNodeRegion,
+                    liveRoomName = liveToken.roomName,
+                ),
+            )
+        }
+    }
+
+    override suspend fun disconnectSplitStreamRoom() {
+        disconnectSplitStreamCallCount += 1
+        lastSplitLiveToken = null
+        _state.update {
+            it.copy(splitStreamState = SplitStreamRoomState.DISCONNECTED)
+        }
+    }
+
+    fun simulateSplitStreamDisconnected(errorMessage: String?) {
+        val prev = _state.value.splitStreamState
+        lastSplitLiveToken = null
+        val safeMsg = SplitStreamRoomState.sanitizeError(errorMessage)
+        _state.update {
+            it.copy(
+                isScreenSharing = false,
+                splitStreamState = SplitStreamRoomState(
+                    status = if (errorMessage.isNullOrBlank()) SplitStreamStatus.DISCONNECTED else SplitStreamStatus.FAILED,
+                    streamNodeId = prev.streamNodeId,
+                    streamNodeRegion = prev.streamNodeRegion,
+                    liveRoomName = prev.liveRoomName,
+                    errorMessage = if (errorMessage.isNullOrBlank()) null else safeMsg,
+                ),
+            )
+        }
+    }
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
         connectCallCount += 1
@@ -184,6 +267,7 @@ class FakeVoiceTransport(
         val nextGen = currentSwitchGeneration
         lastJoinToken = null
         lastConnectedOrigin = null
+        lastSplitLiveToken = null
         currentE2EEConfig?.zeroize()
         currentE2EEConfig = null
         currentE2EEKeyIndex = 0
@@ -202,6 +286,7 @@ class FakeVoiceTransport(
                 videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
+                splitStreamState = SplitStreamRoomState.DISCONNECTED,
                 localInputMonitorLevel = 0f,
                 localInputMonitorDbfs = -60f,
             )

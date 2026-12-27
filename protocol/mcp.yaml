@@ -18,7 +18,7 @@ transports:
 security:
   server:
     origin_policy: Allow absent Origin or loopback origins (localhost, 127.0.0.1, ::1) by default.
-    auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
+    auth: Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN. Without a configured token only direct requests from the same machine are served.
     redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, raw minted JWTs, or loopback publisher_token/subscriber_token values in event logs, audit logs, or MCP outputs. Exclude ephemeral mumbo-loopback-* rooms from public channel/presence summaries, SSE presence_updated events, active_users counts, and event ring buffers.
     debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
     admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to false, fail-closed; set true explicitly in local dev or trusted admin setups).
@@ -167,6 +167,33 @@ server:
             minimum: 1
             maximum: 100
             default: 50
+    - name: search_channel_messages
+      description: Search non-deleted public messages in a single channel using escaped, case-insensitive literal substring matching (newest-first). Never exposes private direct messages or logs query text.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, q]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          q:
+            type: string
+            minLength: 1
+            maxLength: 100
+          from:
+            type: string
+            maxLength: 128
+          has:
+            type: string
+            enum: [image]
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
     - name: send_channel_message
       description: Post a validated, sanitized message to a public channel with client_msg_id UUID idempotency. Direct messages are forbidden via this tool.
       input_schema:
@@ -199,6 +226,87 @@ server:
           reply_to_id:
             type: string
             maxLength: 128
+    - name: update_channel_message
+      description: Edit a public channel or tree broadcast message's body, format, or mentions without changing seq, unread counts, or attachment references. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, body]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          body:
+            type: string
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+          mention_identities:
+            type: array
+            maxItems: 50
+            items:
+              type: string
+          mention_all:
+            type: boolean
+    - name: delete_channel_message
+      description: Delete a public channel or tree broadcast message by leaving a tombstone (preserving id and seq) and scrubbing body, mentions, and attachment references. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+    - name: add_channel_reaction
+      description: Add a single Unicode emoji reaction to a public channel or tree broadcast message (max 20 distinct emoji per message). Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, identity, emoji]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: remove_channel_reaction
+      description: Remove a user's emoji reaction from a public channel or tree broadcast message. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, identity, emoji]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
     - name: list_presence
       description: Inspect active LiveKit rooms and participants reconciled from webhooks.
       input_schema:
@@ -236,10 +344,6 @@ server:
             type: object
             additionalProperties:
               type: string
-          attributes:
-            type: object
-            additionalProperties:
-              type: string
     - name: delete_agent_dispatch
       description: Cancel and delete an explicit LiveKit Agent dispatch from a channel.
       input_schema:
@@ -256,10 +360,13 @@ server:
             maxLength: 128
     - name: update_channel
       admin_only: true
-      description: Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, or E2EE setting.
+      description: Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, voice/stream media node bindings, or E2EE setting.
       input_schema:
         type: object
         required: [id]
+        properties:
+          voice_node_id: { type: string }
+          stream_node_id: { type: string }
     - name: mint_privileged_token
       admin_only: true
       description: Mint a fine-grained LiveKit join token with explicit VideoGrant overrides (rejects agent/recorder on E2EE channels).
@@ -439,6 +546,909 @@ server:
                 inherit_to_children: { type: boolean }
                 allow: { type: array, items: { type: string } }
                 deny: { type: array, items: { type: string } }
+    - name: list_media_nodes
+      admin_only: true
+      description: List registered distributed Media Nodes with redacted credentials, capabilities, health snapshots, and bound channel counts. Never exposes api_secret or raw api_key.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: broadcast_tree_message
+      description: Broadcast a validated, sanitized message to a channel and all of its descendants with client_msg_id UUID idempotency.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, client_msg_id, sender_identity, body]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          client_msg_id:
+            type: string
+            minLength: 36
+            maxLength: 36
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          sender_display_name:
+            type: string
+            maxLength: 128
+          body:
+            type: string
+            minLength: 1
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+            default: plain
+          reply_to_id:
+            type: string
+            maxLength: 128
+          mention_identities:
+            type: array
+            maxItems: 50
+            items:
+              type: string
+          mention_all:
+            type: boolean
+    - name: get_channel_read_cursor
+      description: Get a participant's persisted read cursor and unread count for a public channel.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: set_channel_read_cursor
+      description: Persist a participant's monotonic read cursor for a public channel and broadcast read_cursor_updated when it advances.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity, last_read_message_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          last_read_message_id:
+            type: string
+            minLength: 1
+    - name: list_channel_read_cursors
+      description: List all persisted participant read cursors for a public channel sorted by updated_at DESC, identity ASC.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: set_channel_typing
+      description: Set or clear an ephemeral typing indicator for a participant in a public channel.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          is_typing:
+            type: boolean
+            default: true
+    - name: get_public_status
+      description: Return sanitized public status probe metadata equivalent to GET /api/v1/status.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: list_direct_conversations
+      admin_only: true
+      description: "Admin-only: list direct-message conversation summaries for an identity sorted by recency."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: list_direct_messages
+      admin_only: true
+      description: "Admin-only: list paginated direct-message history between two identities (newest-first)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: search_direct_messages
+      admin_only: true
+      description: "Admin-only: search non-deleted direct messages between two identities using literal substring matching (newest-first). Never logs query text."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, q]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          q:
+            type: string
+            minLength: 1
+            maxLength: 100
+          from:
+            type: string
+            maxLength: 128
+          has:
+            type: string
+            enum: [image]
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: send_direct_message
+      admin_only: true
+      description: "Admin-only: send a validated, sanitized 1:1 direct message with client_msg_id UUID idempotency. Never logs message body."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [client_msg_id, sender_identity, recipient_identity, body]
+        properties:
+          client_msg_id:
+            type: string
+            minLength: 36
+            maxLength: 36
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          sender_display_name:
+            type: string
+            maxLength: 128
+          recipient_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          body:
+            type: string
+            minLength: 1
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+            default: plain
+          reply_to_id:
+            type: string
+            maxLength: 128
+    - name: update_direct_message
+      admin_only: true
+      description: "Admin-only: edit a 1:1 direct message's body or format without changing seq or unread counts. Never logs message body."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, body]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          body:
+            type: string
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+    - name: delete_direct_message
+      admin_only: true
+      description: "Admin-only: delete a 1:1 direct message by leaving a tombstone and scrubbing body, mentions, and attachment references."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+    - name: add_direct_reaction
+      admin_only: true
+      description: "Admin-only: add a single Unicode emoji reaction to a 1:1 direct message (max 20 distinct emoji per message)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, identity, emoji]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: remove_direct_reaction
+      admin_only: true
+      description: "Admin-only: remove a user's emoji reaction from a 1:1 direct message."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity_a, identity_b, message_id, identity, emoji]
+        properties:
+          identity_a:
+            type: string
+            minLength: 1
+            maxLength: 128
+          identity_b:
+            type: string
+            minLength: 1
+            maxLength: 128
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: get_direct_read_cursor
+      admin_only: true
+      description: "Admin-only: get a participant's DM read cursor, incoming unread count, and peer read receipt."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity, peer_identity]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: set_direct_read_cursor
+      admin_only: true
+      description: "Admin-only: persist a participant's monotonic DM read cursor and return updated cursor and peer read receipt."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity, peer_identity, last_read_message_id]
+        properties:
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          last_read_message_id:
+            type: string
+            minLength: 1
+    - name: set_direct_typing
+      admin_only: true
+      description: "Admin-only: set or clear an ephemeral 1:1 DM typing indicator between two participants."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [sender_identity, peer_identity]
+        properties:
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          peer_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          is_typing:
+            type: boolean
+            default: true
+    - name: get_user_profile
+      description: Return a user's public profile metadata (display name, bio, avatar metadata). Never returns raw avatar bytes.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+    - name: get_auth_status
+      description: Return instance authentication policy status without exposing passphrase hashes, access tokens, or refresh tokens.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: list_roles
+      admin_only: true
+      description: "Admin-only: list all hierarchical server RBAC roles (built-in and custom)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: get_role
+      admin_only: true
+      description: "Admin-only: get a single server RBAC role by ID."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: create_role
+      admin_only: true
+      description: "Admin-only: create a custom hierarchical server RBAC role (rank 1..99)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id, name, rank]
+        properties:
+          id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          name:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description:
+            type: string
+            maxLength: 256
+          rank:
+            type: integer
+            minimum: 1
+            maximum: 99
+          allow:
+            type: array
+            items:
+              type: string
+          deny:
+            type: array
+            items:
+              type: string
+    - name: update_role
+      admin_only: true
+      description: "Admin-only: update an existing server RBAC role with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          name:
+            type: string
+            maxLength: 64
+          description:
+            type: string
+            maxLength: 256
+          rank:
+            type: integer
+            minimum: 1
+            maximum: 99
+          allow:
+            type: array
+            items:
+              type: string
+          deny:
+            type: array
+            items:
+              type: string
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_role
+      admin_only: true
+      description: "Admin-only: delete a custom server RBAC role (built-in system roles are protected)."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [role_id]
+        properties:
+          role_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: get_channel_role_overrides
+      admin_only: true
+      description: "Admin-only: inspect explicit and inherited per-channel RBAC role overrides."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: set_channel_role_overrides
+      admin_only: true
+      description: "Admin-only: replace per-channel RBAC role overrides with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, overrides]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          inherit_parent:
+            type: boolean
+            default: true
+          expected_version:
+            type: integer
+            minimum: 0
+          overrides:
+            type: array
+            maxItems: 128
+            items:
+              type: object
+              additionalProperties: false
+              required: [role_id]
+              properties:
+                role_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                inherit_to_children:
+                  type: boolean
+                allow:
+                  type: array
+                  items:
+                    type: string
+                deny:
+                  type: array
+                  items:
+                    type: string
+    - name: list_users
+      admin_only: true
+      description: "Admin-only: list registered users with optional search, role, status, and pagination filters. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          search:
+            type: string
+            maxLength: 128
+          role:
+            type: string
+            maxLength: 64
+          status:
+            type: string
+            enum: [active, deactivated]
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          offset:
+            type: integer
+            minimum: 0
+            default: 0
+    - name: get_user
+      admin_only: true
+      description: "Admin-only: get a registered user record by user ID. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: create_user
+      admin_only: true
+      description: "Admin-only: create a registered user directory entry with optional role assignments."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity]
+        properties:
+          id:
+            type: string
+            maxLength: 64
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          roles:
+            type: array
+            maxItems: 32
+            items:
+              type: string
+    - name: update_user
+      admin_only: true
+      description: "Admin-only: update a registered user's display name, roles, or status. Invokes SessionRevoker on deactivation when wired."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          display_name:
+            type: string
+            maxLength: 128
+          roles:
+            type: array
+            maxItems: 32
+            items:
+              type: string
+          status:
+            type: string
+            enum: [active, deactivated]
+          reason:
+            type: string
+            maxLength: 512
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_user
+      admin_only: true
+      description: "Admin-only: delete a registered user and invoke SessionRevoker when wired. Never returns password hashes or session tokens."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 64
+          reason:
+            type: string
+            maxLength: 512
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: update_user_profile
+      admin_only: true
+      description: "Admin-only: update a user's display name or bio metadata. Never logs bio content."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          bio:
+            type: string
+            maxLength: 2048
+    - name: delete_user_avatar
+      admin_only: true
+      description: "Admin-only: delete a user's stored avatar image and clear avatar metadata."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          reason:
+            type: string
+            maxLength: 512
+    - name: reset_user_bio
+      admin_only: true
+      description: "Admin-only: reset a target user's bio with a redacted audit entry. Never logs old bio text."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [user_id]
+        properties:
+          user_id:
+            type: string
+            minLength: 1
+            maxLength: 128
+          reason:
+            type: string
+            maxLength: 512
+    - name: list_invites
+      admin_only: true
+      description: "Admin-only: list public invite code metadata with optional include_revoked and channel_id filters. Never exposes plaintext codes or hashes."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          include_revoked:
+            type: boolean
+            default: true
+          channel_id:
+            type: string
+    - name: get_invite
+      admin_only: true
+      description: "Admin-only: get public metadata for a single invite code by ID. Never exposes plaintext codes or hashes."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+    - name: create_invite
+      admin_only: true
+      description: "Admin-only: create a global or channel-scoped invite code. The plaintext code is returned ONLY in this direct response and is never written to event logs, audit logs, or mumbo://server/invites."
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          label:
+            type: string
+            maxLength: 128
+          note:
+            type: string
+            maxLength: 512
+          max_uses:
+            type: integer
+            minimum: 0
+          expires_at:
+            type: string
+            description: Optional RFC3339 expiration timestamp.
+          channel_id:
+            type: string
+            description: Optional target channel ID for a channel-scoped invite.
+    - name: update_invite
+      admin_only: true
+      description: "Admin-only: update invite code metadata with optional optimistic locking."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          label:
+            type: string
+            maxLength: 128
+          note:
+            type: string
+            maxLength: 512
+          max_uses:
+            type: integer
+            minimum: 0
+          expires_at:
+            type: string
+            description: Optional RFC3339 expiration timestamp.
+          clear_expires_at:
+            type: boolean
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: revoke_invite
+      admin_only: true
+      description: "Admin-only: revoke an invite code immediately so it can no longer be consumed."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: delete_invite
+      admin_only: true
+      description: "Admin-only: permanently delete an invite code record."
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [invite_id]
+        properties:
+          invite_id:
+            type: string
+            minLength: 1
+          expected_version:
+            type: integer
+            minimum: 0
+    - name: refresh_join_token
+      description: Refresh a signed LiveKit room join JWT for an active channel session, enforcing ban, allowlist, previous_token, ACL, capacity, and channel-password checks. Never logs passwords or minted JWTs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          metadata:
+            type: string
+            maxLength: 2048
+          password:
+            type: string
+            maxLength: 128
+          previous_token:
+            type: string
+            maxLength: 4096
+          attributes:
+            type: object
+            additionalProperties:
+              type: string
+    - name: get_channel_live
+      description: Return sanitized active live streams metadata for a channel. Strictly omits WHIP stream keys, private ingest URLs, and URL credentials.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: list_live_sessions
+      admin_only: true
+      description: List all active live/WHIP sessions across channels with optional channel_id or room_name filter. Strictly omits WHIP stream keys and private ingest URLs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          channel_id:
+            type: string
+          room_name:
+            type: string
+    - name: get_participant_stats
+      admin_only: true
+      description: Fetch live RTC track and permission stats for a single participant in a LiveKit room. Omits IP addresses and tokens.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [room_name, identity]
+        properties:
+          room_name:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+    - name: get_attachment_stats
+      admin_only: true
+      description: Return aggregate, privacy-safe attachment storage statistics. Never exposes S3 credentials, object keys, filesystem paths, or DM identities.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: delete_attachment
+      admin_only: true
+      description: Delete an attachment by ID for moderation takedown with privacy-safe audit logging (omits DM participant identities and message references).
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id]
+        properties:
+          id:
+            type: string
+            minLength: 1
+          reason:
+            type: string
+            maxLength: 256
+    - name: get_retention_policy
+      admin_only: true
+      description: Return the effective message and attachment retention TTLs, bounds, cleanup intervals, and last sweep summary.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: update_retention_policy
+      admin_only: true
+      description: Update persisted message and/or attachment retention TTLs (within configured bounds) and propagate changes to active stores and sweep coordinator.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          message_retention_seconds:
+            type: integer
+            minimum: 3600
+          attachment_retention_seconds:
+            type: integer
+            minimum: 3600
+    - name: run_retention_sweep
+      admin_only: true
+      description: Trigger an immediate retention sweep across expired messages and orphan/expired attachments, recording aggregate audit counts only.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
@@ -506,6 +1516,26 @@ server:
       mime_type: application/json
       admin_only: true
       description: Current allowlist mode/entries and active bans.
+    - uri: mumbo://server/rbac
+      name: RBAC Roles & Overrides
+      mime_type: application/json
+      admin_only: true
+      description: Server RBAC roles and per-channel role permission overrides.
+    - uri: mumbo://server/users
+      name: Registered Users
+      mime_type: application/json
+      admin_only: true
+      description: Redacted registered user directory without password hashes or session tokens.
+    - uri: mumbo://server/invites
+      name: Invite Metadata
+      mime_type: application/json
+      admin_only: true
+      description: Public invite metadata without plaintext invite codes or hashes.
+    - uri: mumbo://server/retention
+      name: Retention & Attachments
+      mime_type: application/json
+      admin_only: true
+      description: Effective retention policy, last sweep summary, and redacted attachment storage statistics.
 
   prompts:
     - name: debug_channel_join
@@ -532,17 +1562,26 @@ server:
     - name: e2e_full_feature_verification
       description: Run a complete AI-agent verification pass across channels, policy, tokens, rooms, E2EE fail-closed rules, diagnostics, and redaction.
       arguments: []
+    - name: e2e_messaging_and_dm_verification
+      description: Guided end-to-end verification across tree broadcast messaging, read cursors, typing indicators, public status, and admin-gated 1:1 DM lifecycle.
+      arguments: []
+    - name: audit_rbac_and_invites
+      description: Audit RBAC roles, channel role overrides, registered users, auth mode, invite metadata, and redaction invariants.
+      arguments: []
 
 client:
   name: mumbo-client-debug-bridge
   description: |
-    Canonical debug bridge shared across Rust core (desktop FFI/CLI), Apple (Swift),
-    Web (TypeScript), and planned Android/Linux/Windows integrations.
+    Canonical v2 debug bridge shared across Rust core (desktop FFI/CLI, Linux, Windows),
+    Apple (Swift), Web (TypeScript), and Android (Kotlin core-mcp).
     Channel tree ordering & cycle policy: siblings are sorted by (position, lower(name), id);
     channels with parent_id=null or missing parent_id become roots, and cyclic graphs
     (including self-parenting) are not silently dropped — unvisited cycle members are
     deterministically promoted as fallback roots in (position, lower(name), id) order
     without duplicating IDs.
+    Channel presentation & enterability: computed from has_password and my_permissions.enter
+    (restricted + has children => category_folder, restricted + no children => restricted_channel,
+    has_password => password_channel, else channel); client_connect rejects non-enterable channels.
     Event timestamp format: client debug events use RFC3339 / ISO-8601 UTC strings
     under the "timestamp" field (matching the Go server event stream).
   default_ports:
@@ -551,7 +1590,7 @@ client:
     android_debug_http: 8083
   tools:
     - name: client_get_state
-      description: Return a snapshot of platform, server URL, connection state, selected channel, identity, mute/deafen flags, and counts.
+      description: Return a snapshot of platform, server URL, connection state, selected channel, identity, mute/deafen flags, counts, and v2 fields (dm_count, total_unread_count, total_unread_mention_count, loopback_mode, stage_layout_mode, voice_ai_tier).
       input_schema:
         type: object
         additionalProperties: false
@@ -635,7 +1674,7 @@ client:
             maximum: 256
             default: 50
     - name: client_sync_channels
-      description: Replace the client's cached channel list for offline UI and tree debugging.
+      description: Replace the client's cached channel list for offline UI and tree debugging, including optional has_password and my_permissions used to compute presentation_kind and is_enterable.
       input_schema:
         type: object
         additionalProperties: false
@@ -655,6 +1694,20 @@ client:
                 max_users: { type: integer }
                 room_name: { type: string }
                 created_at: { type: string }
+                has_password: { type: boolean }
+                my_permissions:
+                  type: ["object", "null"]
+                  properties:
+                    enter: { type: boolean }
+                    speak: { type: boolean }
+                    traverse: { type: boolean }
+                    text_message: { type: boolean }
+                    screen_share: { type: boolean }
+                    screen_share_audio: { type: boolean }
+                    camera: { type: boolean }
+                    create_invite: { type: boolean }
+                    manage_messages: { type: boolean }
+                    write_acl: { type: boolean }
     - name: client_simulate_participant
       description: Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.
       input_schema:
@@ -702,7 +1755,7 @@ client:
           transmitting:
             type: boolean
     - name: client_send_chat
-      description: Send a text chat message over mumbo.text.chat or legacy transport mode.
+      description: Send a text chat message over mumbo.text.chat or legacy transport mode, returning additive v2 fields (scope, reply_to_id, attachment_ids, reactions, edited_at_ms, deleted) and updating unread/mention counters for non-selected channels when sender differs from current identity.
       input_schema:
         type: object
         additionalProperties: false
@@ -715,8 +1768,16 @@ client:
             type: string
             enum: [text_stream, legacy]
             default: text_stream
+          reply_to_id: { type: ["string", "null"] }
+          attachment_ids:
+            type: array
+            items: { type: string }
+          mention_all: { type: boolean }
+          mention_identities:
+            type: array
+            items: { type: string }
     - name: client_list_chat
-      description: List cached chat messages optionally filtered by channel_id and limit.
+      description: List cached chat messages optionally filtered by channel_id and limit, including additive v2 fields (scope, reply_to_id, attachment_ids, reactions, edited_at_ms, deleted).
       input_schema:
         type: object
         additionalProperties: false
@@ -809,6 +1870,197 @@ client:
             maximum: 256
             default: 50
             description: Maximum number of most-recent matching log entries to return (clamped to 1..256).
+    - name: client_send_dm
+      description: Send a cached 1:1 direct message to peer_identity without logging message text or peer identity in events or diagnostics logs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [peer_identity, text]
+        properties:
+          peer_identity: { type: string, minLength: 1 }
+          text: { type: string, minLength: 1 }
+          sender: { type: string }
+          reply_to_id: { type: ["string", "null"] }
+          attachment_ids:
+            type: array
+            items: { type: string }
+    - name: client_list_dms
+      description: List direct message conversation summaries or cached messages for a specific peer_identity (limit clamped 1..200, default 50).
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          peer_identity: { type: string }
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+    - name: client_edit_message
+      description: Edit a non-deleted cached channel or direct message without logging message text in events.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [scope, message_id, text]
+        properties:
+          scope:
+            type: string
+            enum: [channel, direct]
+          message_id:
+            type: ["string", "integer"]
+          text: { type: string, minLength: 1 }
+          channel_id: { type: string }
+          peer_identity: { type: string }
+    - name: client_delete_message
+      description: Idempotently tombstone a cached channel or direct message, clearing text and attachments.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [scope, message_id]
+        properties:
+          scope:
+            type: string
+            enum: [channel, direct]
+          message_id:
+            type: ["string", "integer"]
+          channel_id: { type: string }
+          peer_identity: { type: string }
+    - name: client_toggle_reaction
+      description: Idempotently add or remove an emoji reaction on a non-deleted cached channel or direct message.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [scope, message_id, emoji, action]
+        properties:
+          scope:
+            type: string
+            enum: [channel, direct]
+          message_id:
+            type: ["string", "integer"]
+          emoji: { type: string, minLength: 1 }
+          action:
+            type: string
+            enum: [add, remove]
+          actor: { type: string }
+          channel_id: { type: string }
+          peer_identity: { type: string }
+    - name: client_set_typing
+      description: Set or clear typing indicator state for a channel or direct message target.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [scope, target_id, is_typing]
+        properties:
+          scope:
+            type: string
+            enum: [channel, direct]
+          target_id: { type: string, minLength: 1 }
+          is_typing: { type: boolean }
+          identity: { type: string }
+    - name: client_mark_read
+      description: Monotonically advance the read cursor for a channel or direct conversation and update unread/mention counters.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [scope, target_id, last_read_message_id]
+        properties:
+          scope:
+            type: string
+            enum: [channel, direct]
+          target_id: { type: string, minLength: 1 }
+          last_read_message_id:
+            type: ["string", "integer"]
+    - name: client_set_social_relation
+      description: Upsert local friend, ignore, alias, and note social preferences for an identity.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [identity]
+        properties:
+          identity: { type: string, minLength: 1 }
+          is_friend: { type: boolean }
+          is_ignored: { type: boolean }
+          note: { type: ["string", "null"] }
+          alias: { type: ["string", "null"] }
+    - name: client_set_channel_preference
+      description: Update local pinned/hidden channel preferences and show_hidden_channels flag.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          channel_id: { type: string }
+          pinned: { type: boolean }
+          hidden: { type: boolean }
+          show_hidden_channels: { type: boolean }
+    - name: client_get_voice_ai
+      description: Return the current client Voice AI configuration snapshot.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: client_set_voice_ai
+      description: Update client Voice AI tier, BVC level, AEC mode, RNNoise, priority ducking (duck_factor clamped 0.0..1.0), and TTS settings.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          tier:
+            type: string
+            enum: [off, standard, enhanced, ultra]
+          bvc_level:
+            type: string
+            enum: [off, low, medium, high]
+          aec_mode:
+            type: string
+            enum: [software_aec3, system, off]
+          rnnoise_enabled: { type: boolean }
+          priority_ducking_enabled: { type: boolean }
+          duck_factor: { type: number, minimum: 0.0, maximum: 1.0 }
+          tts_enabled: { type: boolean }
+    - name: client_set_loopback
+      description: Configure local or server loopback mode and gain (clamped 0.0..2.0).
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [mode]
+        properties:
+          mode:
+            type: string
+            enum: [off, local, server]
+          gain: { type: number, minimum: 0.0, maximum: 2.0 }
+    - name: client_set_live_stage
+      description: Update Live Stage layout mode, focused stream, and simulated streams. Never stores or returns WHIP stream keys or ingest URLs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          layout_mode:
+            type: string
+            enum: [hidden, grid, spotlight]
+          focused_stream_id: { type: ["string", "null"] }
+          simulate_stream:
+            type: ["object", "null"]
+            additionalProperties: false
+            required: [action, id]
+            properties:
+              action:
+                type: string
+                enum: [upsert, remove]
+              id: { type: string, minLength: 1 }
+              participant_identity: { type: string }
+              source:
+                type: string
+                enum: [screen_share, whip]
+              title: { type: string }
+              status:
+                type: string
+                enum: [live, pending, ended]
+    - name: client_get_unread_summary
+      description: Return aggregated unread and @mention counts across channels and direct messages.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
 
   optional_connected_tools:
     - name: client_refresh_from_server
@@ -849,6 +2101,22 @@ client:
       name: Client Audio Health
       mime_type: application/json
       description: Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples.
+    - uri: mumbo-client://direct-messages
+      name: Client Direct Messages
+      mime_type: application/json
+      description: Cached 1:1 direct message conversations, messages by peer, active DM typers, and total DM count.
+    - uri: mumbo-client://social
+      name: Client Social Preferences
+      mime_type: application/json
+      description: Local friend/ignore/alias/note relations and pinned/hidden channel preferences.
+    - uri: mumbo-client://voice-ai
+      name: Client Voice AI & Loopback
+      mime_type: application/json
+      description: Voice AI configuration snapshot and loopback diagnostic status.
+    - uri: mumbo-client://live-stage
+      name: Client Live Stage
+      mime_type: application/json
+      description: Sanitized Live Stage layout and stream metadata strictly excluding WHIP stream keys and ingest URLs.
 
   prompts:
     - name: diagnose_client_session

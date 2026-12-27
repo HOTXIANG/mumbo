@@ -376,6 +376,11 @@ public struct MumboWorkspaceView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     #endif
+    #if os(macOS)
+    #if DEBUG
+    @State private var captureGoLiveInitialTab: GoLiveTab = .quickShare
+    #endif
+    #endif
     private let onWindowReopened: (() -> Void)?
     private let videoViewProvider: any LiveVideoViewProviding
 
@@ -413,7 +418,7 @@ public struct MumboWorkspaceView: View {
         store.transmitMode == .ptt && store.activeChannelID != nil
     }
 
-    public var body: some View {
+    private var workspaceStack: some View {
         ZStack(alignment: .top) {
             #if os(macOS)
             macPersistentSplitView
@@ -464,6 +469,43 @@ public struct MumboWorkspaceView: View {
         .onAppear {
             store.bindPreferences(preferences)
         }
+        .modifier(
+            NotificationDestinationModifier(
+                destination: store.pendingNotificationDestination,
+                isConnected: store.isConnectedToServer,
+                onHandle: handlePendingNotificationDestination
+            )
+        )
+        #if os(macOS) && DEBUG
+        .modifier(
+            MumboUIReferenceCaptureHookModifier(
+                onSetGoLiveTab: { captureGoLiveInitialTab = $0 },
+                onSelectChannel: { selectedChannelID = $0 }
+            )
+        )
+        #endif
+    }
+
+    @ViewBuilder
+    private func makeGoLiveSheet(for channel: MumboChannel) -> some View {
+        #if os(macOS) && DEBUG
+        GoLiveSheetView(
+            store: store,
+            preferences: preferences,
+            channel: channel,
+            initialTab: captureGoLiveInitialTab
+        )
+        #else
+        GoLiveSheetView(
+            store: store,
+            preferences: preferences,
+            channel: channel
+        )
+        #endif
+    }
+
+    public var body: some View {
+        workspaceStack
         .modifier(
             WorkspaceSearchLifecycleModifier(
                 isConnected: store.isConnectedToServer,
@@ -546,11 +588,7 @@ public struct MumboWorkspaceView: View {
             store.dismissGoLiveSheet()
         }) {
             if let channel = store.channels.first(where: { $0.id == store.activeChannelID }) ?? selectedChannel {
-                GoLiveSheetView(
-                    store: store,
-                    preferences: preferences,
-                    channel: channel
-                )
+                makeGoLiveSheet(for: channel)
             }
         }
         .sheet(isPresented: $showingConnectionStats) {
@@ -670,6 +708,8 @@ public struct MumboWorkspaceView: View {
                 initialTab: channelEditInitialTab,
                 availableRoles: store.rbacRoles,
                 canEditRoleACL: store.canManageChannelACL,
+                availableMediaNodes: store.adminMediaNodes,
+                canEditMediaNodes: store.isAdminAuthenticated,
                 onLoadRoleOverrides: store.isAdminAuthenticated ? { channelID in
                     if store.rbacRoles.isEmpty {
                         await store.refreshRoles()
@@ -681,6 +721,11 @@ public struct MumboWorkspaceView: View {
                 } : nil
             ) { id, request in
                 await store.updateChannel(id: id, request: request)
+            }
+            .task {
+                if store.isAdminAuthenticated && store.adminMediaNodes.isEmpty {
+                    await store.refreshMediaNodes()
+                }
             }
         }
         .sheet(item: $channelForInfo) { channel in
@@ -804,7 +849,7 @@ public struct MumboWorkspaceView: View {
                 }
             }
             .navigationTitle("")
-            .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 292, max: 360)
         } detail: {
             Group {
                 if store.isConnectedToServer {
@@ -1206,6 +1251,33 @@ public struct MumboWorkspaceView: View {
         }
     }
     #endif
+
+    private func handlePendingNotificationDestination() {
+        guard store.isConnectedToServer,
+              let destination = store.consumePendingNotificationDestination() else {
+            return
+        }
+        switch destination {
+        case let .channel(channelID):
+            guard store.channels.contains(where: { $0.id == channelID }) else { return }
+            store.stopOutboundTyping()
+            directMessageTarget = nil
+            store.setFocusedDirectPeer(nil)
+            selectedChannelID = channelID
+            activePage = .channels
+            store.setFocusedChannel(channelID)
+            Task {
+                await store.loadChannelHistory(channelID: channelID)
+                await store.refreshChannelReadCursors(channelID: channelID)
+            }
+        case let .directMessage(peerIdentity, displayName):
+            if selectedChannelID == nil {
+                selectedChannelID = store.activeChannelID ?? store.channels.first?.id
+            }
+            activePage = .channels
+            openDirectMessage(identity: peerIdentity, displayName: displayName)
+        }
+    }
 
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1741,7 +1813,10 @@ public struct MumboWorkspaceView: View {
                         ChannelSwitchProgressBar(transition: store.channelSwitchTransition)
                     }
                 }
-                if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) {
+                let splitBadgeLabel: String? = (isJoined ? store.splitStreamState.badgeLabel : nil)
+                    ?? store.channelLiveMetaByChannel[channel.id]?.splitBadgeLabel
+                let splitError: String? = isJoined ? store.splitStreamError : nil
+                if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) || (splitError != nil) {
                     LiveStageView(
                         channelName: channel.name,
                         liveStreams: channelLiveStreams,
@@ -1757,6 +1832,8 @@ public struct MumboWorkspaceView: View {
                             store.videoQoSSnapshot(for: trackID)
                         },
                         canGoLive: isJoined && (store.channelMediaACL.allowScreenShare || !channel.isE2EEEnabled),
+                        splitNodeBadgeLabel: splitBadgeLabel,
+                        splitStreamErrorMessage: splitError,
                         onWatchTrack: { trackID in
                             Task { await store.watchLiveTrack(trackID: trackID) }
                         },
@@ -1777,6 +1854,9 @@ public struct MumboWorkspaceView: View {
                         },
                         onOpenGoLive: {
                             store.isGoLiveSheetPresented = true
+                        },
+                        onRetrySplitStream: {
+                            Task { await store.retrySplitStreamConnection() }
                         }
                     )
                 }
@@ -1964,6 +2044,75 @@ public struct MumboWorkspaceView: View {
                     },
                     onCleanupGalleryPreviews: {
                         store.cleanupAttachmentPreviews()
+                    },
+                    canManageMessages: channel.myPermissions?.manageMessages ?? false,
+                    onEditMessage: { message, newBody, mentionIdentities, mentionAll in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.editDirectMessage(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID,
+                                body: newBody,
+                                format: message.format,
+                                mentionIdentities: mentionIdentities
+                            )
+                        }
+                        return await store.editChannelMessage(
+                            messageID: messageID,
+                            channelID: message.channelID,
+                            body: newBody,
+                            format: message.format,
+                            mentionIdentities: mentionIdentities,
+                            mentionAll: mentionAll
+                        )
+                    },
+                    onDeleteMessage: { message in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.deleteDirectMessage(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID
+                            )
+                        }
+                        return await store.deleteChannelMessage(
+                            messageID: messageID,
+                            channelID: message.channelID
+                        )
+                    },
+                    onToggleReaction: { message, emoji in
+                        guard let messageID = message.serverMessageID else { return false }
+                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                            return await store.toggleDirectReaction(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID,
+                                emoji: emoji
+                            )
+                        }
+                        return await store.toggleChannelReaction(
+                            messageID: messageID,
+                            channelID: message.channelID,
+                            emoji: emoji
+                        )
+                    },
+                    onSendMessageWithReply: { text, attachmentIDs, mentionIdentities, mentionAll, replyToID in
+                        await store.sendChatMessage(
+                            text,
+                            channelID: channel.id,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities,
+                            mentionAll: mentionAll,
+                            replyToID: replyToID
+                        )
+                    },
+                    onSendDirectMessageWithReply: { target, text, attachmentIDs, mentionIdentities, replyToID in
+                        await store.sendDirectMessage(
+                            to: target.identity,
+                            displayName: target.displayName,
+                            body: text,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities,
+                            replyToID: replyToID
+                        )
                     }
                 )
                 .task(id: channel.id) {
@@ -2078,6 +2227,27 @@ public struct MumboConnectionBadge: View {
     }
 }
 
+private struct NotificationDestinationModifier: ViewModifier {
+    let destination: MumboNotificationDestination?
+    let isConnected: Bool
+    let onHandle: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                onHandle()
+            }
+            .onChange(of: destination) { _, _ in
+                onHandle()
+            }
+            .onChange(of: isConnected) { _, connected in
+                if connected {
+                    onHandle()
+                }
+            }
+    }
+}
+
 private struct MumboMenuBarActionModifier: ViewModifier {
     let onOpenConnectionStats: () -> Void
     let onOpenAdminAuth: () -> Void
@@ -2112,6 +2282,32 @@ private struct MumboMenuBarActionModifier: ViewModifier {
 public extension Notification.Name {
     static let mumboOpenGoLive = Notification.Name("com.mumbo.openGoLive")
 }
+
+#if os(macOS) && DEBUG
+private struct MumboUIReferenceCaptureHookModifier: ViewModifier {
+    let onSetGoLiveTab: (GoLiveTab) -> Void
+    let onSelectChannel: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetGoLiveTab)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let raw = notification.object as? String,
+                      let tab = GoLiveTab(rawValue: raw) else {
+                    return
+                }
+                onSetGoLiveTab(tab)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSelectChannel)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let channelID = notification.object as? String else {
+                    return
+                }
+                onSelectChannel(channelID)
+            }
+    }
+}
+#endif
 
 /// Shared formatting and accessibility metadata for the single canonical sidebar RTT badge.
 enum SidebarLatencyPresentation {

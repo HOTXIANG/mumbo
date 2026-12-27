@@ -403,8 +403,18 @@ public sealed class MentionsAndDirectMessagesTests
     public void DesignTokens_MeetWcagAaContrast()
     {
         var white = ((byte)0xFF, (byte)0xFF, (byte)0xFF);
+        var dmBadgeRgb = (DirectMessageUiTokens.UnreadBadgeFill.R, DirectMessageUiTokens.UnreadBadgeFill.G, DirectMessageUiTokens.UnreadBadgeFill.B);
+        Assert.Equal(((byte)0xFF, (byte)0xD7, (byte)0x00, (byte)0x15), DirectMessageUiTokens.UnreadBadgeFill);
+        Assert.Equal(MumboAccentPalette.UnreadBadgeRedLight, dmBadgeRgb);
+        Assert.Equal(MumboAccentPalette.UnreadBadgeRedDark, dmBadgeRgb);
+
         Assert.True(WcagContrastHelper.ComputeContrastRatio(white, (MentionUiTokens.BadgeFill.R, MentionUiTokens.BadgeFill.G, MentionUiTokens.BadgeFill.B)) >= 4.5);
-        Assert.True(WcagContrastHelper.ComputeContrastRatio(white, (DirectMessageUiTokens.UnreadBadgeFill.R, DirectMessageUiTokens.UnreadBadgeFill.G, DirectMessageUiTokens.UnreadBadgeFill.B)) >= 4.5);
+        Assert.True(WcagContrastHelper.ComputeContrastRatio(white, dmBadgeRgb) >= 4.5);
+        Assert.Equal((0.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(1));
+        Assert.Equal((0.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(9));
+        Assert.Equal((5.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(10));
+        Assert.Equal((5.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(100));
+
         Assert.True(WcagContrastHelper.ComputeContrastRatio(
             (DirectMessageUiTokens.BackCapsuleFgLight.R, DirectMessageUiTokens.BackCapsuleFgLight.G, DirectMessageUiTokens.BackCapsuleFgLight.B),
             (DirectMessageUiTokens.BackCapsuleBgLight.R, DirectMessageUiTokens.BackCapsuleBgLight.G, DirectMessageUiTokens.BackCapsuleBgLight.B)) >= 4.5);

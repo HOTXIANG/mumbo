@@ -101,6 +101,14 @@ export interface SendChannelMessageRequest {
   mention_all?: boolean;
 }
 
+/** Mirrors `UpdateMessageRequest` in protocol/openapi.yaml 1:1. */
+export interface UpdateMessageRequest {
+  body: string;
+  format?: "plain" | "markdown";
+  mention_identities?: string[];
+  mention_all?: boolean;
+}
+
 /** Mirrors `Message` in protocol/openapi.yaml 1:1. */
 export interface ChannelMessageDTO {
   id: string;
@@ -119,6 +127,8 @@ export interface ChannelMessageDTO {
   mention_identities?: string[];
   mention_all?: boolean;
   created_at: string;
+  edited_at?: string;
+  deleted_at?: string;
 }
 
 /** Mirrors `MessageMutationResponse` in protocol/openapi.yaml 1:1. */

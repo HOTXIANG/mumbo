@@ -81,8 +81,9 @@ func newRateLimitTestServer(
 		t.Fatalf("NewMinter: %v", err)
 	}
 	eventLog := events.NewLog(events.DefaultLogCapacity)
-	allOpts := append([]Option{WithEventLog(eventLog)}, opts...)
-	return NewHandlerWithOptions(cfg, store, minter, minter, nil, allOpts...), eventLog
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	allOpts := append(append(ownerOpts, WithEventLog(eventLog)), opts...)
+	return withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, allOpts...), ownerAuth), eventLog
 }
 
 func doJSONWithAddr(

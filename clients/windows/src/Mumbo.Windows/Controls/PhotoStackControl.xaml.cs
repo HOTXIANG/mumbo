@@ -17,7 +17,8 @@ public sealed record PhotoStackGalleryEventArgs(
     IReadOnlyList<string> AttachmentIds,
     int InitialIndex,
     global::Windows.Foundation.Rect? OriginBounds,
-    Control OriginElement);
+    Control OriginElement,
+    bool OriginFillsBounds = false);
 
 /// <summary>
 /// Replicates Apple's <c>IMessagePhotoStackView</c> (<c>docs/ui-reference/imessage-chat/</c>):
@@ -32,6 +33,7 @@ public sealed partial class PhotoStackControl : UserControl
 {
     private sealed record GridTileOverlayRefs(
         Button TileButton,
+        Border TileBorder,
         Border DownloadingBadge,
         ProgressRing DownloadingRing,
         Button RetryButton,
@@ -65,6 +67,9 @@ public sealed partial class PhotoStackControl : UserControl
     private Func<string, CancellationToken, Task<string?>>? _loadLiveVideoFileAsync;
     private Func<bool, bool>? _shouldMuteLivePhotoByDefault;
     private Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
+    private QuickLookFrameStore? _frameStore;
+    private Func<QuickLookSourceRect?>? _viewportProvider;
+    private FrameworkElement? _topCardElement;
     private CancellationTokenSource? _liveVideoCts;
     private global::Windows.Media.Playback.MediaPlayer? _liveMediaPlayer;
     private global::Windows.Media.Core.MediaSource? _liveMediaSource;
@@ -155,6 +160,24 @@ public sealed partial class PhotoStackControl : UserControl
 
     /// <summary>Gets whether the control is displaying the 2-column Grid layout.</summary>
     public bool IsGridMode => _isGridMode;
+
+    /// <summary>
+    /// Attaches an owner-scoped <see cref="QuickLookFrameStore"/> and optional scroll-viewport
+    /// provider so every single image, stack card, and grid tile tracks its own live clipped bounds.
+    /// </summary>
+    public void AttachQuickLookFrameStore(
+        QuickLookFrameStore? frameStore,
+        Func<QuickLookSourceRect?>? viewportProvider = null)
+    {
+        if (_frameStore is not null && !ReferenceEquals(_frameStore, frameStore))
+        {
+            _frameStore.UnregisterOwner(this);
+        }
+
+        _frameStore = frameStore;
+        _viewportProvider = viewportProvider;
+        RegisterQuickLookFrameResolvers();
+    }
 
     /// <summary>Binds attachment IDs, loader callbacks, animation preference, and optional <c>.original</c> / Live Photo providers.</summary>
     public void Configure(
@@ -367,6 +390,8 @@ public sealed partial class PhotoStackControl : UserControl
     public void CancelPendingLoads()
     {
         _isDisposed = true;
+        _frameStore?.UnregisterOwner(this);
+        _topCardElement = null;
         StopLiveVideoPlayback();
         // Single-owner CTS disposal: only cancel here; LoadThumbnailAsync disposes in its finally.
         foreach (CancellationTokenSource cts in _activeLoads)
@@ -557,6 +582,7 @@ public sealed partial class PhotoStackControl : UserControl
         if (isExpired)
         {
             ApplySingleExpiredVisual();
+            RegisterQuickLookFrameResolvers();
             return;
         }
 
@@ -571,6 +597,7 @@ public sealed partial class PhotoStackControl : UserControl
             SingleLoadingRing.Visibility = Visibility.Collapsed;
             SingleFailurePanel.Visibility = Visibility.Collapsed;
             UpdateSingleImageTail(attachmentId);
+            RegisterQuickLookFrameResolvers();
             return;
         }
 
@@ -581,6 +608,7 @@ public sealed partial class PhotoStackControl : UserControl
             SingleLoadingRing.Visibility = Visibility.Collapsed;
             SingleFailurePanel.Visibility = Visibility.Visible;
             SingleImageTailPath.Visibility = Visibility.Collapsed;
+            RegisterQuickLookFrameResolvers();
             return;
         }
 
@@ -588,6 +616,7 @@ public sealed partial class PhotoStackControl : UserControl
         SingleFailurePanel.Visibility = Visibility.Collapsed;
         SingleLoadingRing.IsActive = true;
         SingleLoadingRing.Visibility = Visibility.Visible;
+        RegisterQuickLookFrameResolvers();
 
         _ = LoadThumbnailAsync(attachmentId, bitmap =>
         {
@@ -860,12 +889,14 @@ public sealed partial class PhotoStackControl : UserControl
         _topCardRotate = null;
         _topShadowTranslate = null;
         _topShadowRotate = null;
+        _topCardElement = null;
         _stackTopLiveVideoElement = null;
 
         StackDeckCanvas.Children.Clear();
         int count = _attachmentIds.Count;
         if (count == 0)
         {
+            RegisterQuickLookFrameResolvers();
             return;
         }
 
@@ -1003,6 +1034,10 @@ public sealed partial class PhotoStackControl : UserControl
             };
 
             StackDeckCanvas.Children.Add(cardBorder);
+            if (depth == 0)
+            {
+                _topCardElement = cardBorder;
+            }
 
             bool cardExpired = _expiredIds.Contains(attachmentId) || GetOriginalState(attachmentId).IsExpired;
             if (cardExpired)
@@ -1048,6 +1083,8 @@ public sealed partial class PhotoStackControl : UserControl
                 });
             }
         }
+
+        RegisterQuickLookFrameResolvers();
     }
 
     private void RenderGridMode()
@@ -1363,6 +1400,7 @@ public sealed partial class PhotoStackControl : UserControl
 
             var tileRefs = new GridTileOverlayRefs(
                 tileButton,
+                tileBorder,
                 tileDownloadingBadge,
                 tileDownloadingRing,
                 tileRetryButton,
@@ -1428,6 +1466,111 @@ public sealed partial class PhotoStackControl : UserControl
                     }
                 });
             }
+        }
+
+        RegisterQuickLookFrameResolvers();
+    }
+
+    private void RegisterQuickLookFrameResolvers()
+    {
+        QuickLookFrameStore? store = _frameStore;
+        if (store is null)
+        {
+            return;
+        }
+
+        store.UnregisterOwner(this);
+        if (_isDisposed || _attachmentIds.Count == 0)
+        {
+            return;
+        }
+
+        if (_attachmentIds.Count == 1)
+        {
+            string attachmentId = _attachmentIds[0];
+            if (!_expiredIds.Contains(attachmentId))
+            {
+                store.SetPrimaryResolver(
+                    attachmentId,
+                    owner: this,
+                    fillsBounds: false,
+                    resolver: () => ResolveLiveSourceRect(SingleImageBorder));
+            }
+
+            return;
+        }
+
+        if (_isGridMode)
+        {
+            foreach (KeyValuePair<string, GridTileOverlayRefs> pair in _gridTileOverlays)
+            {
+                if (_expiredIds.Contains(pair.Key))
+                {
+                    continue;
+                }
+
+                Border tileBorder = pair.Value.TileBorder;
+                store.SetPrimaryResolver(
+                    pair.Key,
+                    owner: this,
+                    fillsBounds: true,
+                    resolver: () => ResolveLiveSourceRect(tileBorder));
+            }
+
+            return;
+        }
+
+        if (CurrentAttachmentId is string topId && !_expiredIds.Contains(topId))
+        {
+            UIElement target = _topCardElement ?? (UIElement)StackDeckCanvas;
+            Func<QuickLookSourceRect?> stackResolver = () => ResolveLiveSourceRect(target);
+            store.SetPrimaryResolver(topId, owner: this, fillsBounds: true, resolver: stackResolver);
+            foreach (string id in _attachmentIds)
+            {
+                if (!string.Equals(id, topId, StringComparison.Ordinal) && !_expiredIds.Contains(id))
+                {
+                    store.SetFallbackResolver(id, owner: this, fillsBounds: true, resolver: stackResolver);
+                }
+            }
+        }
+    }
+
+    private QuickLookSourceRect? ResolveLiveSourceRect(UIElement element)
+    {
+        try
+        {
+            if (_isDisposed || element.XamlRoot is null)
+            {
+                return null;
+            }
+
+            if (element.ActualSize.X <= 0 || element.ActualSize.Y <= 0)
+            {
+                return QuickLookSourceRect.Empty;
+            }
+
+            GeneralTransform transform = element.TransformToVisual(null);
+            global::Windows.Foundation.Rect transformed = transform.TransformBounds(
+                new global::Windows.Foundation.Rect(0, 0, element.ActualSize.X, element.ActualSize.Y));
+            var rawRect = new QuickLookSourceRect(
+                transformed.X,
+                transformed.Y,
+                transformed.Width,
+                transformed.Height);
+
+            var windowBounds = new QuickLookSourceRect(
+                0.0,
+                0.0,
+                element.XamlRoot.Size.Width,
+                element.XamlRoot.Size.Height);
+            QuickLookSourceRect visibleViewport = _viewportProvider?.Invoke() is { IsValid: true } scrollViewport
+                ? QuickLookSourceRect.ClipToViewport(scrollViewport, windowBounds)
+                : windowBounds;
+            return QuickLookSourceRect.ClipToViewport(rawRect, visibleViewport);
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -1678,34 +1821,33 @@ public sealed partial class PhotoStackControl : UserControl
 
             case QuickLookOpenGateDecision.Allowed:
                 StopLiveVideoPlayback();
-                global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originBoundsElement ?? originControl);
+                bool fillsBounds = _attachmentIds.Count >= 2;
+                UIElement boundsTarget = originBoundsElement
+                    ?? (_isGridMode && _gridTileOverlays.TryGetValue(activeId, out GridTileOverlayRefs? tileRef)
+                        ? (UIElement)tileRef.TileBorder
+                        : originControl);
+                global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(boundsTarget);
                 GalleryRequested?.Invoke(
                     this,
-                    new PhotoStackGalleryEventArgs(_attachmentIds.ToArray(), safeIndex, bounds, originControl));
+                    new PhotoStackGalleryEventArgs(
+                        _attachmentIds.ToArray(),
+                        safeIndex,
+                        bounds,
+                        originControl,
+                        fillsBounds));
                 break;
         }
     }
 
-    private static global::Windows.Foundation.Rect? TryComputeOriginBounds(UIElement element)
+    private global::Windows.Foundation.Rect? TryComputeOriginBounds(UIElement element)
     {
-        try
+        QuickLookSourceRect? live = ResolveLiveSourceRect(element);
+        if (live is { IsValid: true } rect)
         {
-            if (element.XamlRoot is null || element.ActualSize.X <= 0 || element.ActualSize.Y <= 0)
-            {
-                return null;
-            }
+            return new global::Windows.Foundation.Rect(rect.X, rect.Y, rect.Width, rect.Height);
+        }
 
-            GeneralTransform transform = element.TransformToVisual(null);
-            return transform.TransformBounds(new global::Windows.Foundation.Rect(
-                0,
-                0,
-                element.ActualSize.X,
-                element.ActualSize.Y));
-        }
-        catch
-        {
-            return null;
-        }
+        return null;
     }
 
     private void SingleImageButton_Click(object sender, RoutedEventArgs e) =>

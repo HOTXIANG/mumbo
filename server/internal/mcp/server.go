@@ -12,30 +12,61 @@ import (
 	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
 	"github.com/mumbo-org/mumbo/server/internal/audit"
+	"github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/nodes"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
+	"github.com/mumbo-org/mumbo/server/internal/profile"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
+	"github.com/mumbo-org/mumbo/server/internal/users"
 )
 
 // Dependencies wires optional live control-plane backends into mcp.Server
 // without introducing import cycles with server/internal/api.
 type Dependencies struct {
-	Rooms            livekit.RoomManager
-	Egress           livekit.EgressManager
-	Ingress          livekit.IngressManager
-	Agents           livekit.AgentDispatcher
-	Policy           policy.Store
-	ACL              acl.Store
-	Audit            audit.Store
-	Health           observability.HealthChecker
-	PresenceTracker  *presence.Tracker
-	Messages         message.MessageStore
-	OnMessageCreated func(msg message.Message)
-	WebhookDiag      func() any
-	StartedAt        time.Time
+	Rooms                     livekit.RoomManager
+	Egress                    livekit.EgressManager
+	Ingress                   livekit.IngressManager
+	Agents                    livekit.AgentDispatcher
+	Nodes                     *nodes.Registry
+	Policy                    policy.Store
+	ACL                       acl.Store
+	Audit                     audit.Store
+	Health                    observability.HealthChecker
+	PresenceTracker           *presence.Tracker
+	Messages                  message.MessageStore
+	RBAC                      rbac.Store
+	Users                     users.Store
+	SessionRevoker            users.SessionRevoker
+	Profiles                  profile.ProfileStore
+	Avatars                   profile.AvatarStorage
+	Attachments               attachments.Store
+	Retention                 retention.Store
+	RetentionCoord            *retention.Coordinator
+	ListChannelLive           func(channelID string) any
+	ListAllLive               func() any
+	Auth                      *auth.Service
+	OnMessageCreated          func(msg message.Message)
+	OnMessageUpdated          func(msg message.Message)
+	OnMessageDeleted          func(msg message.Message)
+	OnMessageReactionsUpdated func(msg message.Message, emoji string, count int, actor, action string)
+	OnReadCursorUpdated       func(channelID, identity, lastReadID string)
+	OnDirectMessageCreated    func(msg message.Message)
+	OnDirectMessageUpdated    func(msg message.Message)
+	OnDirectMessageDeleted    func(msg message.Message)
+	OnDirectReactionsUpdated  func(msg message.Message, emoji string, count int, actor, action string)
+	SetChannelTyping          func(channelID, identity string, isTyping bool) (*time.Time, bool, error)
+	SetDirectTyping           func(senderIdentity, peerIdentity string, isTyping bool) (*time.Time, bool, error)
+	AuthMode                  string
+	AllowAnonymous            bool
+	WebhookDiag               func() any
+	StartedAt                 time.Time
 }
 
 // ToolHandler executes a registered MCP tool.

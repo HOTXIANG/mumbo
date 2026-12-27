@@ -107,9 +107,11 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushPillBgLight = BrushFromArgb(0x16, 0, 0, 0);
     private SolidColorBrush BrushPillBg => ActualTheme == ElementTheme.Light ? BrushPillBgLight : BrushPillBgDark;
     private static readonly SolidColorBrush BrushPillBgDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
-    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
-    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
+    // Unread badge colors: Light & Dark #D70015 (5.38:1 vs #FFFFFF) match MumboAccentPalette.UnreadBadgeRedLight / UnreadBadgeRedDark.
+    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(
+        0xFF, MumboAccentPalette.UnreadBadgeRedLight.R, MumboAccentPalette.UnreadBadgeRedLight.G, MumboAccentPalette.UnreadBadgeRedLight.B);
+    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(
+        0xFF, MumboAccentPalette.UnreadBadgeRedDark.R, MumboAccentPalette.UnreadBadgeRedDark.G, MumboAccentPalette.UnreadBadgeRedDark.B);
     private static readonly SolidColorBrush BrushMentionBadgeBg = BrushFromArgb(
         MentionUiTokens.BadgeFill.A, MentionUiTokens.BadgeFill.R, MentionUiTokens.BadgeFill.G, MentionUiTokens.BadgeFill.B);
     private static readonly SolidColorBrush BrushDmUnreadBg = BrushFromArgb(
@@ -125,7 +127,8 @@ public sealed partial class ChannelTreePane : UserControl
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
 
-    private readonly ChannelTapTracker _channelTaps = new();
+    private string? _lastChannelTapId;
+    private long _lastChannelTapTimeMs;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDoubleClickTime();
@@ -794,6 +797,9 @@ public sealed partial class ChannelTreePane : UserControl
             .Append(ch.AllowScreenShare ? '1' : '0')
             .Append(ch.AllowVideo ? '1' : '0')
             .Append(ch.MyPermissions?.Move == true ? '1' : '0')
+            .Append(ch.MyPermissions?.Enter == false ? '0' : '1')
+            .Append(ch.HasPassword ? '1' : '0')
+            .Append((int)node.PresentationKind)
             .Append(collapsed ? '1' : '0').Append(';');
 
         foreach (ParticipantState p in GetParticipants(ch.Id))
@@ -1120,12 +1126,13 @@ public sealed partial class ChannelTreePane : UserControl
 
         if (!_isDirectSectionExpanded && totalUnread > 0)
         {
+            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(totalUnread);
             var collapsedBadge = new Border
             {
-                Padding = new Thickness(6, 1, 6, 1),
-                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
-                MinHeight = DirectMessageUiTokens.BadgeHeight,
-                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Padding = new Thickness(padX, 0, padX, 0),
+                MinWidth = minSize,
+                MinHeight = minSize,
+                CornerRadius = new CornerRadius(minSize * 0.5),
                 Background = BrushDmUnreadBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -1259,12 +1266,13 @@ public sealed partial class ChannelTreePane : UserControl
         });
         if (!isIgnored && conv.UnreadCount > 0)
         {
+            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(conv.UnreadCount);
             var badge = new Border
             {
-                Padding = new Thickness(5, 1, 5, 1),
-                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
-                MinHeight = DirectMessageUiTokens.BadgeHeight,
-                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Padding = new Thickness(padX, 0, padX, 0),
+                MinWidth = minSize,
+                MinHeight = minSize,
+                CornerRadius = new CornerRadius(minSize * 0.5),
                 Background = BrushDmUnreadBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -1568,7 +1576,7 @@ public sealed partial class ChannelTreePane : UserControl
         int unreadCount = GetUnreadCount(channel.Id);
         int mentionCount = GetMentionUnreadCount(channel.Id);
         bool canDelete = _canDeleteChannel?.Invoke(channel.Id) ?? (channel.ParentId is not null);
-        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(channel.MyPermissions?.Enter == false ? 0 : 1)}{(channel.HasPassword ? 1 : 0)}{(int)node.PresentationKind}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
 
         ChannelNode capturedNode = node;
         int capturedDepth = depth;
@@ -1665,6 +1673,8 @@ public sealed partial class ChannelTreePane : UserControl
     private Border BuildChannelRow(ChannelNode node, int depth, int participantCount, bool isCollapsed)
     {
         Channel channel = node.Channel;
+        ChannelPresentationKind presentationKind = node.PresentationKind;
+        ChannelRowPresentation presentation = ChannelRowPresentation.Resolve(presentationKind, isCollapsed);
         bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
         bool isSelected = string.Equals(channel.Id, SelectedChannelId, StringComparison.Ordinal);
         bool isSwitching = !string.IsNullOrEmpty(SwitchingChannelId)
@@ -1673,20 +1683,21 @@ public sealed partial class ChannelTreePane : UserControl
             && sp.IsInFlight();
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
-        SolidColorBrush normalBg = isActive
+        SolidColorBrush normalBg = (isActive || isSelected)
             ? BrushSelectedChannelBg
             : (isSwitching
                 ? BrushSwitchingChannelBg
-                : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg));
-        SolidColorBrush normalBorder = isActive
+                : (presentation.UsesRowSurfaceWhenUnselected ? BrushIdleRowBg : BrushTransparent));
+        SolidColorBrush normalBorder = (isActive || isSelected)
             ? BrushSelectedChannelBorder
             : (isSwitching
                 ? BrushSwitchingChannelBorder
-                : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder));
+                : (presentation.UsesRowSurfaceWhenUnselected ? BrushIdleRowBorder : BrushTransparent));
         var normalThickness = new Thickness(1);
 
         var card = new Border
         {
+            Margin = new Thickness(0, presentation.TopMargin, 0, 0),
             Padding = new Thickness(10 + leftIndent, 3, 8, 3),
             IsTabStop = true,
             UseSystemFocusVisuals = true,
@@ -1695,6 +1706,7 @@ public sealed partial class ChannelTreePane : UserControl
             Background = normalBg,
             BorderBrush = normalBorder,
             BorderThickness = normalThickness,
+            Opacity = presentation.GetEffectiveOpacity(),
             AllowDrop = true,
         };
 
@@ -1810,7 +1822,8 @@ public sealed partial class ChannelTreePane : UserControl
                 {
                     Glyph = isCollapsed ? "\uE76C" : "\uE70D",
                     FontSize = 9,
-                    Foreground = isActive ? BrushGreen : BrushIndigo,
+                    Foreground = isActive ? BrushGreen : (presentationKind.IsCategoryFolder() ? BrushMuted : BrushIndigo),
+                    Opacity = presentationKind.IsCategoryFolder() ? 0.85 : 1.0,
                 },
             };
             AutomationProperties.SetName(
@@ -1818,6 +1831,7 @@ public sealed partial class ChannelTreePane : UserControl
                 isCollapsed ? $"Expand {channel.Name}" : $"Collapse {channel.Name}");
 
             string channelId = channel.Id;
+            chevronBtn.Tapped += (_, e) => e.Handled = true;
             chevronBtn.Click += (_, _) =>
             {
                 if (!_collapsedChannelIds.Remove(channelId))
@@ -1837,27 +1851,59 @@ public sealed partial class ChannelTreePane : UserControl
             grid.Children.Add(spacer);
         }
 
-        // Column 1: Channel '#' glyph (16px width)
-        var hashText = new TextBlock
+        // Column 1: Leading glyph ('#' for enterable channels, folder for category, blocked for restricted leaf)
+        if (presentation.UsesHashGlyph)
         {
-            Text = "#",
-            Width = 14,
-            TextAlignment = TextAlignment.Center,
-            FontSize = 15,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        Grid.SetColumn(hashText, 1);
-        grid.Children.Add(hashText);
+            var hashText = new TextBlock
+            {
+                Text = presentation.LeadingGlyph,
+                Width = 14,
+                TextAlignment = TextAlignment.Center,
+                FontSize = presentation.LeadingIconFontSize,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(hashText, 1);
+            grid.Children.Add(hashText);
+        }
+        else
+        {
+            var leadingIcon = new FontIcon
+            {
+                Glyph = presentation.LeadingGlyph,
+                Width = 14,
+                FontSize = presentation.LeadingIconFontSize,
+                Opacity = presentation.LeadingIconOpacity,
+                Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            if (!string.IsNullOrEmpty(presentation.LeadingIconAccessibilityLabel))
+            {
+                AutomationProperties.SetName(leadingIcon, presentation.LeadingIconAccessibilityLabel);
+            }
+
+            if (!string.IsNullOrEmpty(presentation.LeadingIconToolTip))
+            {
+                ToolTipService.SetToolTip(leadingIcon, presentation.LeadingIconToolTip);
+            }
+
+            Grid.SetColumn(leadingIcon, 1);
+            grid.Children.Add(leadingIcon);
+        }
 
         // Column 2: Channel name (desktop body)
         var nameText = new TextBlock
         {
             Text = channel.Name,
-            FontSize = 14,
-            FontWeight = (isActive || isSwitching) ? FontWeights.SemiBold : FontWeights.Medium,
-            Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushPrimaryText),
+            FontSize = presentation.TitleFontSize,
+            FontWeight = (isActive || isSwitching || presentation.UsesSemiBoldTitle)
+                ? FontWeights.SemiBold
+                : (presentation.UsesRegularTitle ? FontWeights.Normal : FontWeights.Medium),
+            Foreground = isActive
+                ? BrushGreen
+                : (isSwitching ? BrushBlue : (presentation.UsesSecondaryTitle ? BrushMuted : BrushPrimaryText)),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -1942,6 +1988,20 @@ public sealed partial class ChannelTreePane : UserControl
             AutomationProperties.SetName(liveBadge, a11yLive);
             ToolTipService.SetToolTip(liveBadge, a11yLive);
             badges.Children.Add(liveBadge);
+        }
+
+        if (presentation.ShowsTrailingPasswordBadge)
+        {
+            var passwordIcon = new FontIcon
+            {
+                Glyph = "\uE72E",
+                FontSize = 10,
+                Foreground = BrushOrange,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            AutomationProperties.SetName(passwordIcon, "Password required");
+            ToolTipService.SetToolTip(passwordIcon, "Password required to join");
+            badges.Children.Add(passwordIcon);
         }
 
         if (channel.E2eeEnabled)
@@ -2068,36 +2128,74 @@ public sealed partial class ChannelTreePane : UserControl
         grid.Children.Add(badges);
 
         card.Child = grid;
-        card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount);
+        card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount, presentation);
         card.KeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Enter && ReferenceEquals(e.OriginalSource, card))
             {
-                ChannelJoinRequested?.Invoke(this, channel);
+                if (presentationKind.IsCategoryFolder())
+                {
+                    if (!_collapsedChannelIds.Remove(channel.Id))
+                    {
+                        _collapsedChannelIds.Add(channel.Id);
+                    }
+
+                    RebuildOrUpdateInPlace(forceRebuild: true);
+                }
+                else if (presentationKind.ShowsJoinAction())
+                {
+                    ChannelJoinRequested?.Invoke(this, channel);
+                }
+
                 e.Handled = true;
             }
         };
         card.Tapped += (_, _) =>
         {
-            if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
-            {
-                SelectedChannelId = channel.Id;
-                RebuildOrUpdateInPlace(forceRebuild: true);
-            }
+            ChannelRowTapDecision decision = ChannelRowPresentation.ResolveTap(
+                presentationKind,
+                channel.Id,
+                _lastChannelTapId,
+                _lastChannelTapTimeMs,
+                Environment.TickCount64,
+                GetDoubleClickTime());
+            _lastChannelTapId = decision.NextLastTapChannelId;
+            _lastChannelTapTimeMs = decision.NextLastTapTimestampMs;
 
-            ChannelSelected?.Invoke(this, channel);
-            // Selecting can rebuild this card before the second tap arrives.
-            if (_channelTaps.ShouldJoin(channel.Id, Environment.TickCount64, GetDoubleClickTime()))
+            switch (decision.Action)
             {
-                ChannelJoinRequested?.Invoke(this, channel);
+                case ChannelRowTapAction.ToggleCollapse:
+                    if (!_collapsedChannelIds.Remove(channel.Id))
+                    {
+                        _collapsedChannelIds.Add(channel.Id);
+                    }
+
+                    RebuildOrUpdateInPlace(forceRebuild: true);
+                    break;
+                case ChannelRowTapAction.Select:
+                    if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
+                    {
+                        SelectedChannelId = channel.Id;
+                        RebuildOrUpdateInPlace(forceRebuild: true);
+                    }
+
+                    ChannelSelected?.Invoke(this, channel);
+                    break;
+                case ChannelRowTapAction.SelectAndJoin:
+                    if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
+                    {
+                        SelectedChannelId = channel.Id;
+                        RebuildOrUpdateInPlace(forceRebuild: true);
+                    }
+
+                    ChannelSelected?.Invoke(this, channel);
+                    ChannelJoinRequested?.Invoke(this, channel);
+                    break;
             }
         };
 
-        string tooltip = string.IsNullOrWhiteSpace(channel.Description)
-            ? channel.Name
-            : $"{channel.Name}\n{channel.Description}";
-        ToolTipService.SetToolTip(card, $"{tooltip}\nDouble-click or press Enter to join");
-        AutomationProperties.SetName(card, $"Channel {channel.Name}");
+        ToolTipService.SetToolTip(card, presentation.FormatRowToolTip(channel.Name, channel.Description, isCollapsed));
+        AutomationProperties.SetName(card, presentation.FormatRowAccessibilityName(channel.Name));
 
         return card;
     }
@@ -2108,18 +2206,25 @@ public sealed partial class ChannelTreePane : UserControl
     private int GetUnreadCount(string channelId) =>
         _unreadCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
 
-    private MenuFlyout BuildChannelContextFlyout(Channel channel, bool isActive, int liveCount)
+    private MenuFlyout BuildChannelContextFlyout(
+        Channel channel,
+        bool isActive,
+        int liveCount,
+        ChannelRowPresentation presentation)
     {
         var flyout = new MenuFlyout();
         AttachFlyoutLifecycle(flyout);
 
-        var joinItem = new MenuFlyoutItem
+        if (presentation.ShowsJoinMenuAction)
         {
-            Text = isActive ? "Rejoin Channel" : "Join",
-            Icon = new FontIcon { Glyph = "\uE717" },
-        };
-        joinItem.Click += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
-        flyout.Items.Add(joinItem);
+            var joinItem = new MenuFlyoutItem
+            {
+                Text = isActive ? "Rejoin Channel" : "Join",
+                Icon = new FontIcon { Glyph = "\uE717" },
+            };
+            joinItem.Click += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
+            flyout.Items.Add(joinItem);
+        }
 
         if (isActive)
         {

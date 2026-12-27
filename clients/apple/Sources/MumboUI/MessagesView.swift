@@ -86,6 +86,9 @@ public enum MumboChatStyle {
     public static let composerPlusButtonSize: CGFloat = 36
     public static let composerEmbeddedSendButtonSize: CGFloat = 28
     public static let composerSendButtonInset: CGFloat = 4
+    public static let singleEmojiFontSize: CGFloat = 56
+    public static let multiEmojiFontSize: CGFloat = 40
+    public static let emojiOnlyVerticalPadding: CGFloat = 2
 }
 
 /// Pure geometry helper guaranteeing the circular sender avatar is strictly concentric
@@ -299,6 +302,12 @@ public struct MessagesView: View {
     public let retentionPolicy: MumboRetentionPolicy?
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onCleanupGalleryPreviews: (() -> Void)?
+    public let canManageMessages: Bool
+    public let onEditMessage: ((MumboChatMessage, String, [String], Bool) async -> Bool)?
+    public let onDeleteMessage: ((MumboChatMessage) async -> Bool)?
+    public let onToggleReaction: ((MumboChatMessage, String) async -> Bool)?
+    public let onSendMessageWithReply: ((String, [String], [String], Bool, String?) async -> Bool)?
+    public let onSendDirectMessageWithReply: ((DirectMessageTarget, String, [String], [String], String?) async -> Bool)?
 
     @State private var draftText: String = ""
     @State private var isSending: Bool = false
@@ -347,6 +356,13 @@ public struct MessagesView: View {
     @State private var isDropTargeted: Bool = false
     @State private var isComposerFocused: Bool = false
     @State private var suppressTypingOnNextDraftChange: Bool = false
+    @State private var replyingToMessage: MumboChatMessage?
+    @State private var editingMessage: MumboChatMessage?
+    @State private var pendingDeleteMessage: MumboChatMessage?
+    @State private var reactionPickerMessageID: UUID?
+    @State private var highlightedMessageID: UUID?
+    @State private var pendingScrollToMessageID: UUID?
+    @State private var highlightClearTask: Task<Void, Never>?
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
     @State private var timelineMemoizer = MumboMessageTimelineMemoizer()
     @Environment(\.colorScheme) private var colorScheme
@@ -425,7 +441,13 @@ public struct MessagesView: View {
         isChannelE2EE: Bool = false,
         retentionPolicy: MumboRetentionPolicy? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
-        onCleanupGalleryPreviews: (() -> Void)? = nil
+        onCleanupGalleryPreviews: (() -> Void)? = nil,
+        canManageMessages: Bool = false,
+        onEditMessage: ((MumboChatMessage, String, [String], Bool) async -> Bool)? = nil,
+        onDeleteMessage: ((MumboChatMessage) async -> Bool)? = nil,
+        onToggleReaction: ((MumboChatMessage, String) async -> Bool)? = nil,
+        onSendMessageWithReply: ((String, [String], [String], Bool, String?) async -> Bool)? = nil,
+        onSendDirectMessageWithReply: ((DirectMessageTarget, String, [String], [String], String?) async -> Bool)? = nil
     ) {
         self.channel = channel
         self.messages = messages
@@ -487,6 +509,12 @@ public struct MessagesView: View {
         self.retentionPolicy = retentionPolicy
         self.onLoadUserAvatar = onLoadUserAvatar
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
+        self.canManageMessages = canManageMessages
+        self.onEditMessage = onEditMessage
+        self.onDeleteMessage = onDeleteMessage
+        self.onToggleReaction = onToggleReaction
+        self.onSendMessageWithReply = onSendMessageWithReply
+        self.onSendDirectMessageWithReply = onSendDirectMessageWithReply
         #if os(macOS)
         self._macQuickLookController = StateObject(
             wrappedValue: MacQuickLookPanelController(prefetchCache: prefetchCache)
@@ -978,6 +1006,7 @@ public struct MessagesView: View {
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
                         resetMentionAutocompleteState()
+                        clearMessageActionState()
                         cancelAutoFold()
                         hoverDelayTask?.cancel()
                         hoverDelayTask = nil
@@ -998,6 +1027,7 @@ public struct MessagesView: View {
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
                         resetMentionAutocompleteState()
+                        clearMessageActionState()
                         cancelAutoFold()
                         hoverDelayTask?.cancel()
                         hoverDelayTask = nil
@@ -1011,6 +1041,39 @@ public struct MessagesView: View {
                         isScrolledUpFarEnough = false
                         isLatestMessageVisible = true
                         reportLatestReadIfVisible()
+                    }
+                    .onChange(of: pendingScrollToMessageID) { _, targetID in
+                        guard let targetID else { return }
+                        pendingScrollToMessageID = nil
+                        if let idx = filteredMessages.firstIndex(where: { $0.id == targetID }) {
+                            let needed = filteredMessages.count - idx + 2
+                            if needed > visibleWindowLimit {
+                                visibleWindowLimit = needed
+                            }
+                        }
+                        if reduceMotion {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(targetID, anchor: .center)
+                            }
+                        }
+                        highlightedMessageID = targetID
+                        highlightClearTask?.cancel()
+                        let clearDelayNs = UInt64(MumboMessageActionsStyle.highlightDurationSeconds * 1_000_000_000)
+                        highlightClearTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: clearDelayNs)
+                            guard !Task.isCancelled else { return }
+                            if highlightedMessageID == targetID {
+                                if reduceMotion {
+                                    highlightedMessageID = nil
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.25)) {
+                                        highlightedMessageID = nil
+                                    }
+                                }
+                            }
+                        }
                     }
                     .onChange(of: isJoined) { wasJoined, nowJoined in
                         if !wasJoined && nowJoined {
@@ -1167,6 +1230,55 @@ public struct MessagesView: View {
                 isMacQuickLookOpen = open
             }
         }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferencePresentQuickLook)) { notification in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                  let info = notification.userInfo,
+                  let attachmentID = info["attachmentID"] as? String,
+                  let pngData = info["pngData"] as? Data else {
+                return
+            }
+            let width = info["width"] as? Int ?? 960
+            let height = info["height"] as? Int ?? 600
+            let metadata = MumboAttachment(
+                id: attachmentID,
+                mimeType: "image/png",
+                width: width,
+                height: height,
+                sizeBytes: Int64(pngData.count),
+                url: "/api/v1/attachments/\(attachmentID)",
+                thumbURL: "/api/v1/attachments/\(attachmentID)?variant=thumb",
+                createdAt: "2026-12-27T05:00:00Z"
+            )
+            macQuickLookController.present(
+                attachmentIDs: [attachmentID],
+                initialIndex: 0,
+                metadataByID: [attachmentID: metadata],
+                requireCachedOriginal: false,
+                loadData: { _, _ in pngData }
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetMessageComposerMode)) { notification in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                  let mode = notification.object as? String else {
+                return
+            }
+            switch mode {
+            case "reply":
+                editingMessage = nil
+                replyingToMessage = visibleMessages.first(where: { !$0.isDeleted })
+            case "edit":
+                replyingToMessage = nil
+                editingMessage = visibleMessages.last(where: { $0.senderID == localIdentity && !$0.isDeleted })
+                    ?? visibleMessages.first(where: { !$0.isDeleted })
+            case "clear":
+                replyingToMessage = nil
+                editingMessage = nil
+            default:
+                break
+            }
+        }
+        #endif
         #endif
         .onChange(of: channel.id) { _, newChannelID in
             let removedIDs = attachmentQueue.scopeToChannel(newChannelID)
@@ -1273,11 +1385,57 @@ public struct MessagesView: View {
         #endif
         .onChange(of: sessionScopeGeneration) { _, _ in
             timelineMemoizer.clearAll()
+            clearMessageActionState()
+        }
+        .confirmationDialog(
+            String(localized: "Delete Message?"),
+            isPresented: Binding(
+                get: { pendingDeleteMessage != nil },
+                set: { presented in
+                    if !presented { pendingDeleteMessage = nil }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "Delete"), role: .destructive) {
+                guard let target = pendingDeleteMessage else { return }
+                pendingDeleteMessage = nil
+                guard let onDeleteMessage else { return }
+                Task {
+                    let ok = await onDeleteMessage(target)
+                    if !ok {
+                        uploadNotice = String(localized: "Could not delete message. Please try again.")
+                    }
+                }
+            }
+            Button(String(localized: "Cancel"), role: .cancel) {
+                pendingDeleteMessage = nil
+            }
+        } message: {
+            Text(String(localized: "This message will be removed for everyone in this conversation."))
+        }
+        .onKeyPress(.escape) {
+            if reactionPickerMessageID != nil {
+                reactionPickerMessageID = nil
+                return .handled
+            }
+            if editingMessage != nil {
+                cancelEditing()
+                isComposerFocused = true
+                return .handled
+            }
+            if replyingToMessage != nil {
+                replyingToMessage = nil
+                return .handled
+            }
+            return .ignored
         }
         .onDisappear {
             emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
             hoveredMessageID = nil
             timelineMemoizer.clearAll()
             interactionStore.resetForConversationChange()
@@ -1843,7 +2001,39 @@ public struct MessagesView: View {
                 }
 
                 VStack(alignment: isOutgoingSide ? .trailing : .leading, spacing: 4) {
-                    if !message.attachmentIDs.isEmpty {
+                    if !message.isDeleted, let replyToID = message.replyToID, !replyToID.isEmpty {
+                        let quoteResolution = MumboQuoteResolution.resolve(
+                            replyToID: replyToID,
+                            in: messages
+                        )
+                        MumboQuotedReplyHeaderView(
+                            resolution: quoteResolution,
+                            isOutgoing: isOutgoingSide,
+                            onTap: {
+                                switch quoteResolution {
+                                case let .found(original):
+                                    pendingScrollToMessageID = original.id
+                                case .deleted:
+                                    uploadNotice = String(localized: "Original message was deleted")
+                                case .unavailable:
+                                    uploadNotice = String(localized: "Original message unavailable")
+                                }
+                            }
+                        )
+                        .padding(
+                            side == .trailing ? .trailing : .leading,
+                            IMessageBubbleMetrics.tailWidth
+                        )
+                    }
+
+                    if message.isDeleted {
+                        MumboDeletedMessageBubbleView()
+                            .padding(
+                                side == .trailing ? .trailing : .leading,
+                                IMessageBubbleMetrics.tailWidth
+                            )
+                    } else {
+                        if !message.attachmentIDs.isEmpty {
                         IMessagePhotoStackView(
                             attachmentIDs: message.attachmentIDs,
                             attachmentsByID: attachmentsByID,
@@ -1901,78 +2091,122 @@ public struct MessagesView: View {
                     }
 
                     if !message.body.isEmpty {
-                        RestrictedMessageBodyView(
-                            text: message.body,
-                            isMarkdown: message.format == .markdown,
-                            isOutgoing: usesOutgoingAccentText,
-                            horizontalPadding: MumboChatStyle.bubbleHorizontalPadding,
-                            verticalPadding: MumboChatStyle.bubbleVerticalPadding,
-                            maxWidth: effectiveMaxBubbleWidth,
-                            mentionIdentities: message.mentionIdentities,
-                            mentionAll: message.mentionAll,
-                            localIdentity: localIdentity,
-                            mentionDisplayNames: mentionNamesByID,
-                            isDirectMessage: isPM,
-                            onTapMention: { tappedID in
-                                openMentionProfile(
-                                    identity: tappedID,
-                                    messageID: message.id,
-                                    historySenderNames: historySenderNames
+                        let emojiDisplayMode = EmojiOnlyMessageClassifier.classify(message: message)
+                        if emojiDisplayMode != .standard {
+                            let emojiFontSize: CGFloat = emojiDisplayMode == .singleLarge
+                                ? MumboChatStyle.singleEmojiFontSize
+                                : MumboChatStyle.multiEmojiFontSize
+                            Text(EmojiOnlyMessageClassifier.normalizedDisplayText(for: message.body))
+                                .font(.system(size: emojiFontSize))
+                                .padding(.vertical, MumboChatStyle.emojiOnlyVerticalPadding)
+                                .accessibilityLabel(Text(message.body))
+                                #if os(macOS)
+                                .onHover { hovering in
+                                    interactionStore.setBubbleHovered(message.id, hovering)
+                                }
+                                #endif
+                                .padding(
+                                    side == .trailing ? .trailing : .leading,
+                                    IMessageBubbleMetrics.tailWidth
                                 )
-                            }
-                        )
-                        #if os(iOS)
-                        .modifier(MaxWidthCapModifier(maxWidth: isHoveredWithTimestamp ? hoverMaxBubbleWidth : nil))
-                        #endif
-                        .padding(
-                            .leading,
-                            (mentionHighlight.isHighlighted && side == .leading) ? 6 : 0
-                        )
-                        .modifier(
-                            ChatBubbleGlassModifier(
-                                style: bubbleStyle,
-                                position: position,
-                                side: side,
-                                showsTail: showsTextTail,
-                                layoutDirection: layoutDirection
+                        } else {
+                            RestrictedMessageBodyView(
+                                text: message.body,
+                                isMarkdown: message.format == .markdown,
+                                isOutgoing: usesOutgoingAccentText,
+                                horizontalPadding: MumboChatStyle.bubbleHorizontalPadding,
+                                verticalPadding: MumboChatStyle.bubbleVerticalPadding,
+                                maxWidth: effectiveMaxBubbleWidth,
+                                mentionIdentities: message.mentionIdentities,
+                                mentionAll: message.mentionAll,
+                                localIdentity: localIdentity,
+                                mentionDisplayNames: mentionNamesByID,
+                                isDirectMessage: isPM,
+                                onTapMention: { tappedID in
+                                    openMentionProfile(
+                                        identity: tappedID,
+                                        messageID: message.id,
+                                        historySenderNames: historySenderNames
+                                    )
+                                }
                             )
-                        )
-                        .popover(
-                            isPresented: mentionProfilePopoverBinding(for: message.id),
-                            attachmentAnchor: .rect(.bounds),
-                            arrowEdge: .bottom
-                        ) {
-                            if let targetParticipant = inspectedMentionParticipant {
-                                UserProfileInspectorPopover(
-                                    participant: targetParticipant,
-                                    serverKey: avatarServerKey,
-                                    identity: effectiveAvatarLocalIdentity,
-                                    sessionScopeGeneration: sessionScopeGeneration,
-                                    avatarVersionKey: avatarVersionsByID[targetParticipant.id],
-                                    onLoadProfile: onLoadUserProfile,
-                                    onLoadAvatar: onLoadUserAvatar,
-                                    onSendDirectMessage: (targetParticipant.isSelf || onStartDirectMessage == nil) ? nil : {
-                                        let dmTarget = DirectMessageTarget(
-                                            identity: targetParticipant.id,
-                                            displayName: targetParticipant.displayName
-                                        )
-                                        inspectedMentionParticipant = nil
-                                        inspectedMentionMessageID = nil
-                                        onStartDirectMessage?(dmTarget)
-                                    },
-                                    onResetUserBio: onResetUserBio
+                            #if os(iOS)
+                            .modifier(MaxWidthCapModifier(maxWidth: isHoveredWithTimestamp ? hoverMaxBubbleWidth : nil))
+                            #endif
+                            .padding(
+                                .leading,
+                                (mentionHighlight.isHighlighted && side == .leading) ? 6 : 0
+                            )
+                            .modifier(
+                                ChatBubbleGlassModifier(
+                                    style: bubbleStyle,
+                                    position: position,
+                                    side: side,
+                                    showsTail: showsTextTail,
+                                    layoutDirection: layoutDirection
                                 )
+                            )
+                            .popover(
+                                isPresented: mentionProfilePopoverBinding(for: message.id),
+                                attachmentAnchor: .rect(.bounds),
+                                arrowEdge: .bottom
+                            ) {
+                                if let targetParticipant = inspectedMentionParticipant {
+                                    UserProfileInspectorPopover(
+                                        participant: targetParticipant,
+                                        serverKey: avatarServerKey,
+                                        identity: effectiveAvatarLocalIdentity,
+                                        sessionScopeGeneration: sessionScopeGeneration,
+                                        avatarVersionKey: avatarVersionsByID[targetParticipant.id],
+                                        onLoadProfile: onLoadUserProfile,
+                                        onLoadAvatar: onLoadUserAvatar,
+                                        onSendDirectMessage: (targetParticipant.isSelf || onStartDirectMessage == nil) ? nil : {
+                                            let dmTarget = DirectMessageTarget(
+                                                identity: targetParticipant.id,
+                                                displayName: targetParticipant.displayName
+                                            )
+                                            inspectedMentionParticipant = nil
+                                            inspectedMentionMessageID = nil
+                                            onStartDirectMessage?(dmTarget)
+                                        },
+                                        onResetUserBio: onResetUserBio
+                                    )
+                                }
                             }
+                            #if os(macOS)
+                            .onHover { hovering in
+                                interactionStore.setBubbleHovered(message.id, hovering)
+                            }
+                            #endif
+                            .padding(
+                                side == .trailing ? .trailing : .leading,
+                                IMessageBubbleMetrics.tailWidth
+                            )
                         }
-                        #if os(macOS)
-                        .onHover { hovering in
-                            interactionStore.setBubbleHovered(message.id, hovering)
-                        }
-                        #endif
+                    }
+
+                    if !message.reactions.isEmpty {
+                        MumboReactionPillsView(
+                            reactions: message.reactions,
+                            alignment: isOutgoingSide ? .trailing : .leading,
+                            onToggle: { emoji in
+                                guard let onToggleReaction else { return }
+                                Task {
+                                    let ok = await onToggleReaction(message, emoji)
+                                    if !ok {
+                                        uploadNotice = String(localized: "Could not update reaction. Please try again.")
+                                    }
+                                }
+                            },
+                            onAddReaction: (onToggleReaction != nil && message.serverMessageID != nil) ? {
+                                reactionPickerMessageID = message.id
+                            } : nil
+                        )
                         .padding(
                             side == .trailing ? .trailing : .leading,
                             IMessageBubbleMetrics.tailWidth
                         )
+                    }
                     }
 
                     deliveryStatusRow(
@@ -1986,8 +2220,72 @@ public struct MessagesView: View {
                         IMessageBubbleMetrics.tailWidth
                     )
                 }
+                .overlay(
+                    RoundedRectangle(cornerRadius: MumboChatStyle.bubbleCornerRadius + 2, style: .continuous)
+                        .strokeBorder(
+                            Color.mumboSelfAccent(for: colorScheme).opacity(highlightedMessageID == message.id ? 0.72 : 0),
+                            lineWidth: 2
+                        )
+                        .padding(-2)
+                        .allowsHitTesting(false)
+                )
                 .contextMenu {
-                    if message.kind != .systemEvent && message.deliveryState == .sent {
+                    if message.kind != .systemEvent && !message.isDeleted && !message.body.isEmpty {
+                        Button {
+                            Self.copyMessageBodyToPasteboard(message.body)
+                        } label: {
+                            Label(String(localized: "Copy"), systemImage: "doc.on.doc")
+                        }
+                    }
+                    if message.kind != .systemEvent && message.deliveryState == .sent && !message.isDeleted {
+                        if let onToggleReaction, message.serverMessageID != nil {
+                            Menu {
+                                ForEach(MumboReactionPolicy.quickEmojis, id: \.self) { emoji in
+                                    Button(emoji) {
+                                        Task {
+                                            let ok = await onToggleReaction(message, emoji)
+                                            if !ok {
+                                                uploadNotice = String(localized: "Could not update reaction. Please try again.")
+                                            }
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    let targetID = message.id
+                                    DispatchQueue.main.async {
+                                        reactionPickerMessageID = targetID
+                                    }
+                                } label: {
+                                    Label(String(localized: "More Emoji…"), systemImage: "plus.circle")
+                                }
+                            } label: {
+                                Label(String(localized: "Add Reaction"), systemImage: "face.smiling")
+                            }
+                        }
+                        if message.serverMessageID != nil {
+                            Button {
+                                startReplying(to: message)
+                            } label: {
+                                Label(String(localized: "Reply"), systemImage: "arrowshape.turn.up.left")
+                            }
+                        }
+                        if onEditMessage != nil && message.senderID == localIdentity && message.serverMessageID != nil {
+                            Button {
+                                startEditing(message)
+                            } label: {
+                                Label(String(localized: "Edit"), systemImage: "pencil")
+                            }
+                        }
+                        if onDeleteMessage != nil && message.serverMessageID != nil
+                            && (message.senderID == localIdentity || (message.kind != .directMessage && canManageMessages)) {
+                            Button(role: .destructive) {
+                                pendingDeleteMessage = message
+                            } label: {
+                                Label(String(localized: "Delete"), systemImage: "trash")
+                            }
+                        }
+                        Divider()
                         Button {
                             let targetID = message.id
                             DispatchQueue.main.async {
@@ -1997,6 +2295,25 @@ public struct MessagesView: View {
                             Label(String(localized: "Read by…"), systemImage: "eye")
                         }
                     }
+                }
+                .popover(
+                    isPresented: reactionPickerBinding(for: message.id),
+                    attachmentAnchor: .rect(.bounds),
+                    arrowEdge: .top
+                ) {
+                    MumboQuickReactionPickerView(
+                        activeEmojis: Set(message.reactions.filter(\.reactedByMe).map(\.emoji)),
+                        onSelectEmoji: { emoji in
+                            reactionPickerMessageID = nil
+                            guard let onToggleReaction else { return }
+                            Task {
+                                let ok = await onToggleReaction(message, emoji)
+                                if !ok {
+                                    uploadNotice = String(localized: "Could not update reaction. Please try again.")
+                                }
+                            }
+                        }
+                    )
                 }
                 .popover(
                     isPresented: popoverInspectorBinding(for: message.id),
@@ -2077,6 +2394,16 @@ public struct MessagesView: View {
         }
     }
 
+    private static func copyMessageBodyToPasteboard(_ text: String) {
+        #if canImport(AppKit)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+    }
+
     @ViewBuilder
     private func deliveryStatusRow(
         for message: MumboChatMessage,
@@ -2086,8 +2413,15 @@ public struct MessagesView: View {
     ) -> some View {
         switch caption {
         case .none:
-            if !watermarkReaders.isEmpty {
-                watermarkAvatarButton(for: message, readers: watermarkReaders)
+            if message.isEdited || !watermarkReaders.isEmpty {
+                HStack(spacing: 6) {
+                    if message.isEdited {
+                        MumboEditedIndicatorView()
+                    }
+                    if !watermarkReaders.isEmpty {
+                        watermarkAvatarButton(for: message, readers: watermarkReaders)
+                    }
+                }
             }
         case .sending:
             HStack(spacing: 4) {
@@ -2099,6 +2433,9 @@ public struct MessagesView: View {
             }
         case .delivered:
             HStack(spacing: 6) {
+                if message.isEdited {
+                    MumboEditedIndicatorView()
+                }
                 if !watermarkReaders.isEmpty {
                     watermarkAvatarButton(for: message, readers: watermarkReaders)
                 }
@@ -2309,6 +2646,31 @@ public struct MessagesView: View {
                 )
             }
 
+            if let editing = editingMessage {
+                MumboComposerActionBannerView(
+                    mode: .edit(preview: MumboMessageActionsStyle.previewText(for: editing)),
+                    onCancel: { cancelEditing() }
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
+            } else if let replying = replyingToMessage {
+                MumboComposerActionBannerView(
+                    mode: .reply(
+                        senderName: replying.senderName,
+                        preview: MumboMessageActionsStyle.previewText(for: replying)
+                    ),
+                    onCancel: { replyingToMessage = nil }
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 composerPlusMenuButton
 
@@ -2345,11 +2707,13 @@ public struct MessagesView: View {
                             isFocused: $isComposerFocused,
                             isQuickLookOpen: isQuickLookOpen,
                             isMentionPopoverOpen: isMentionPopoverVisible,
+                            isEditingMessage: editingMessage != nil,
                             pendingCaretUTF16Offset: pendingCaretUTF16Offset,
                             maxLines: 5,
                             minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
                             accessibilityLabel: composerPlaceholder,
                             remainingCapacity: { attachmentQueue.remainingCapacity },
+                            canQuickEditLastMessage: { resolveQuickEditTarget() != nil },
                             onSubmit: { submit() },
                             onPasteImages: { images, totalCount in
                                 handlePastedImages(images, totalCount: totalCount)
@@ -2358,7 +2722,13 @@ public struct MessagesView: View {
                                 handlePastedImageURLs(urls, totalCount: totalCount)
                             },
                             onDismissFocus: {
-                                dismissComposerFocus()
+                                if editingMessage != nil {
+                                    cancelEditing()
+                                } else if replyingToMessage != nil {
+                                    replyingToMessage = nil
+                                } else {
+                                    dismissComposerFocus()
+                                }
                             },
                             onCaretChange: { offset in
                                 caretUTF16Offset = offset
@@ -2366,6 +2736,15 @@ public struct MessagesView: View {
                             },
                             onMentionKeyAction: { action in
                                 handleMentionKeyAction(action)
+                            },
+                            onQuickEditLastMessage: {
+                                guard let target = resolveQuickEditTarget() else { return }
+                                startEditing(target)
+                            },
+                            onCancelEdit: {
+                                if editingMessage != nil {
+                                    cancelEditing()
+                                }
                             },
                             onConsumePendingCaret: {
                                 pendingCaretUTF16Offset = nil
@@ -2934,11 +3313,79 @@ public struct MessagesView: View {
     }
 
     private var canSubmit: Bool {
-        attachmentQueue.canSubmit(
-            trimmedDraft: draftText.trimmingCharacters(in: .whitespacesAndNewlines),
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if editingMessage != nil {
+            return isJoined && !isSending && !trimmed.isEmpty
+        }
+        return attachmentQueue.canSubmit(
+            trimmedDraft: trimmed,
             isJoined: isJoined,
             isSending: isSending
         )
+    }
+
+    private func reactionPickerBinding(for messageID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { reactionPickerMessageID == messageID },
+            set: { isPresented in
+                if !isPresented && reactionPickerMessageID == messageID {
+                    reactionPickerMessageID = nil
+                }
+            }
+        )
+    }
+
+    private func startReplying(to message: MumboChatMessage) {
+        editingMessage = nil
+        replyingToMessage = message
+        isComposerFocused = true
+    }
+
+    private func resolveQuickEditTarget() -> MumboChatMessage? {
+        guard onEditMessage != nil,
+              isJoined,
+              !isSending,
+              editingMessage == nil,
+              replyingToMessage == nil,
+              attachmentQueue.items.isEmpty,
+              draftText.isEmpty else {
+            return nil
+        }
+        return MumboMessageQuickEditResolver.latestEditableMessage(
+            in: filteredMessages,
+            localIdentity: localIdentity
+        )
+    }
+
+    private func startEditing(_ message: MumboChatMessage) {
+        replyingToMessage = nil
+        editingMessage = message
+        suppressTypingOnNextDraftChange = true
+        draftText = message.body
+        caretUTF16Offset = message.body.utf16.count
+        pendingCaretUTF16Offset = message.body.utf16.count
+        isComposerFocused = true
+        pendingScrollToMessageID = message.id
+    }
+
+    private func cancelEditing() {
+        editingMessage = nil
+        suppressTypingOnNextDraftChange = true
+        draftText = ""
+        resetMentionAutocompleteState()
+        caretUTF16Offset = 0
+        pendingCaretUTF16Offset = 0
+    }
+
+    private func clearMessageActionState() {
+        replyingToMessage = nil
+        editingMessage = nil
+        pendingDeleteMessage = nil
+        reactionPickerMessageID = nil
+        highlightedMessageID = nil
+        pendingScrollToMessageID = nil
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
     }
 
     private var effectiveMentionCandidates: [MumboMentionCandidate] {
@@ -3047,7 +3494,7 @@ public struct MessagesView: View {
                 dismissedMentionToken = "@\(q.query)"
             }
             activeMentionQuery = nil
-        case .submit, .insertNewline, .passThrough, .dismissFocus:
+        case .submit, .insertNewline, .passThrough, .dismissFocus, .editLastMessage, .cancelEdit:
             break
         }
     }
@@ -3141,6 +3588,12 @@ public struct MessagesView: View {
     private func submit() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
+        if let targetEdit = editingMessage,
+           !MumboMessageQuickEditResolver.shouldSubmitEdit(draft: text, originalBody: targetEdit.body) {
+            emitTypingChanged(false)
+            cancelEditing()
+            return
+        }
         let isPM = (directMessageTarget != nil)
         let extracted = MumboMentionParser.extractMentions(
             from: text,
@@ -3153,6 +3606,35 @@ public struct MessagesView: View {
         let submitChannelID = channel.id
         let savedDraft = draftText
         let savedSelectedMentions = selectedMentionIdentities
+
+        if let targetEdit = editingMessage {
+            editingMessage = nil
+            suppressTypingOnNextDraftChange = true
+            draftText = ""
+            resetMentionAutocompleteState()
+            uploadNotice = nil
+            Task {
+                let updated: Bool
+                if let onEditMessage {
+                    updated = await onEditMessage(targetEdit, text, extracted.mentionIdentities, extracted.mentionAll)
+                } else {
+                    updated = false
+                }
+                if !updated && channel.id == submitChannelID {
+                    editingMessage = targetEdit
+                    suppressTypingOnNextDraftChange = true
+                    draftText = savedDraft
+                    selectedMentionIdentities = savedSelectedMentions
+                    uploadNotice = String(localized: "Could not edit message. Please try again.")
+                }
+                isSending = false
+            }
+            return
+        }
+
+        let savedReplyTo = replyingToMessage
+        let replyToID = savedReplyTo?.serverMessageID
+        replyingToMessage = nil
         let savedItems = attachmentQueue.takeReadyItems()
         let attachments = savedItems.compactMap { $0.status.uploadedAttachment?.id }
         draftText = ""
@@ -3162,13 +3644,17 @@ public struct MessagesView: View {
         Task {
             let sent: Bool
             if let pmTarget = directMessageTarget {
-                if let onSendDirectMessageWithMentions {
+                if let onSendDirectMessageWithReply {
+                    sent = await onSendDirectMessageWithReply(pmTarget, text, attachments, extracted.mentionIdentities, replyToID)
+                } else if let onSendDirectMessageWithMentions {
                     sent = await onSendDirectMessageWithMentions(pmTarget, text, attachments, extracted.mentionIdentities)
                 } else if let onSendDirectMessage {
                     sent = await onSendDirectMessage(pmTarget, text, attachments)
                 } else {
                     sent = false
                 }
+            } else if let onSendMessageWithReply {
+                sent = await onSendMessageWithReply(text, attachments, extracted.mentionIdentities, extracted.mentionAll, replyToID)
             } else if let onSendMessageWithMentions {
                 sent = await onSendMessageWithMentions(text, attachments, extracted.mentionIdentities, extracted.mentionAll)
             } else if let onSendMessageWithAttachments {
@@ -3182,6 +3668,7 @@ public struct MessagesView: View {
                 }
                 draftText = savedDraft
                 selectedMentionIdentities = savedSelectedMentions
+                replyingToMessage = savedReplyTo
                 attachmentQueue.restoreItems(savedItems)
             }
             isSending = false

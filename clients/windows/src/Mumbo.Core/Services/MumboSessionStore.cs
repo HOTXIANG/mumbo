@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
@@ -194,6 +196,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private string? _activeEventStreamToken;
     private ulong _sessionScopeGeneration;
     private ulong _eventSequenceApplied;
+    private long _chatMessagesRevision;
     private TimeSpan _readCursorDebounceDelay = TimeSpan.FromMilliseconds(350);
     private readonly Dictionary<string, List<ReadCursor>> _channelReadCursorsByChannel = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _channelUnreadCountsByChannel = new(StringComparer.Ordinal);
@@ -606,6 +609,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             lock (_stateSync)
             {
                 return new Dictionary<string, float>(_streamAudioOverrides, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Monotonic revision incremented whenever channel or direct messages are added, updated in place,
+    /// or rolled back so <c>MainWindow.UpdateMessagesPane()</c> refreshes edits even when count and
+    /// latest message ID are unchanged.
+    /// </summary>
+    public long ChatMessagesRevision
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _chatMessagesRevision;
             }
         }
     }
@@ -5930,6 +5949,97 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
                 break;
 
+            case "message_updated":
+            case "message_edited":
+                if (ev.Message is { } updatedMsgDto && IsPublicChannelMessage(updatedMsgDto))
+                {
+                    string targetChannelId = !string.IsNullOrWhiteSpace(updatedMsgDto.ChannelId)
+                        ? updatedMsgDto.ChannelId.Trim()
+                        : (ev.ChannelId?.Trim() ?? string.Empty);
+                    if (!string.IsNullOrWhiteSpace(targetChannelId))
+                    {
+                        ChatMessage incoming = MapMessageDtoToChatMessage(updatedMsgDto, targetChannelId);
+                        long expectedEpoch = ReadChatSessionEpoch();
+                        ulong expectedScopeGen = SessionScopeGeneration;
+                        DispatchStateUpdate(uiContext, () =>
+                        {
+                            bool changed = false;
+                            lock (_stateSync)
+                            {
+                                if (!_disposed
+                                    && _chatSessionEpoch == expectedEpoch
+                                    && _sessionScopeGeneration == expectedScopeGen)
+                                {
+                                    _eventSequenceApplied++;
+                                    changed = UpsertChatMessageUnderLock(incoming);
+                                }
+                            }
+
+                            if (changed)
+                            {
+                                OnPropertyChanged("ChatMessages");
+                            }
+                        });
+                    }
+                }
+
+                break;
+
+            case "direct_message_updated":
+            case "direct_message_edited":
+                if (ev.Message is { } updatedDmDto)
+                {
+                    long expectedEpoch = ReadChatSessionEpoch();
+                    ulong expectedScopeGen = SessionScopeGeneration;
+                    DispatchStateUpdate(uiContext, () =>
+                    {
+                        bool dmChanged = false;
+                        bool summaryChanged = false;
+                        lock (_stateSync)
+                        {
+                            if (!_disposed
+                                && _chatSessionEpoch == expectedEpoch
+                                && _sessionScopeGeneration == expectedScopeGen)
+                            {
+                                string? localId = _activeBookmark?.Identity;
+                                if (ReadReceiptPolicy.IsAuthorizedDirectMessageEvent(updatedDmDto, localId))
+                                {
+                                    string local = localId!.Trim();
+                                    string sender = updatedDmDto.SenderIdentity.Trim();
+                                    string recipient = updatedDmDto.RecipientIdentity!.Trim();
+                                    bool isSelf = string.Equals(sender, local, StringComparison.Ordinal);
+                                    string peerId = isSelf ? recipient : sender;
+
+                                    ChatMessage mapped = MapMessageDtoToChatMessage(updatedDmDto, peerId) with
+                                    {
+                                        MentionAll = false,
+                                        IsDirectMessage = true,
+                                    };
+
+                                    _eventSequenceApplied++;
+                                    dmChanged = UpsertDirectMessageUnderLock(peerId, mapped);
+                                    if (dmChanged)
+                                    {
+                                        summaryChanged = UpdateDirectConversationPreviewIfLatestUnderLock(peerId, mapped);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (summaryChanged)
+                        {
+                            OnPropertyChanged("DirectConversations");
+                        }
+
+                        if (dmChanged)
+                        {
+                            OnPropertyChanged("ChatMessages");
+                        }
+                    });
+                }
+
+                break;
+
             case "direct_message_created":
                 if (ev.Message is { } dmDto)
                 {
@@ -7273,6 +7383,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IReadOnlyList<string>? mentionIdentities = MentionTokenizer.NormalizeMentionIdentities(dto.MentionIdentities);
         bool mentionAll = !isDirect && dto.MentionAll;
 
+        DateTimeOffset? editedAt = DateTimeOffset.TryParse(
+            dto.EditedAt,
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.RoundtripKind,
+            out DateTimeOffset parsedEdited)
+            ? parsedEdited
+            : null;
+        DateTimeOffset? deletedAt = DateTimeOffset.TryParse(
+            dto.DeletedAt,
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.RoundtripKind,
+            out DateTimeOffset parsedDeleted)
+            ? parsedDeleted
+            : null;
+
         return new ChatMessage(
             Id: id,
             ChannelId: channelId,
@@ -7286,7 +7411,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             Seq: seq,
             MentionIdentities: mentionIdentities,
             MentionAll: mentionAll,
-            IsDirectMessage: isDirect);
+            IsDirectMessage: isDirect,
+            EditedAt: editedAt,
+            DeletedAt: deletedAt);
     }
 
     private bool IsChatSessionCurrentUnderLock(
@@ -7399,6 +7526,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             list.RemoveRange(0, list.Count - MaxChatMessagesPerChannel);
         }
 
+        if (changed)
+        {
+            _chatMessagesRevision++;
+        }
+
         return changed;
     }
 
@@ -7435,7 +7567,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             || a.SentAt != b.SentAt
             || a.IsSystem != b.IsSystem
             || !string.Equals(a.ClientMsgId, b.ClientMsgId, StringComparison.OrdinalIgnoreCase)
-            || a.Seq != b.Seq)
+            || a.Seq != b.Seq
+            || a.MentionAll != b.MentionAll
+            || a.IsDirectMessage != b.IsDirectMessage
+            || a.EditedAt != b.EditedAt
+            || a.DeletedAt != b.DeletedAt)
         {
             return false;
         }
@@ -7450,6 +7586,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         for (int i = 0; i < leftAtt.Count; i++)
         {
             if (!string.Equals(leftAtt[i], rightAtt[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        IReadOnlyList<string> leftMentions = a.MentionIdentities ?? [];
+        IReadOnlyList<string> rightMentions = b.MentionIdentities ?? [];
+        if (leftMentions.Count != rightMentions.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftMentions.Count; i++)
+        {
+            if (!string.Equals(leftMentions[i], rightMentions[i], StringComparison.Ordinal))
             {
                 return false;
             }
@@ -8041,7 +8192,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         bool isDirectCursor = string.Equals(ev.Type, "read_cursor_updated", StringComparison.Ordinal)
             && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
-        bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal);
+        bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal)
+            || string.Equals(ev.Type, "direct_message_updated", StringComparison.Ordinal)
+            || string.Equals(ev.Type, "direct_message_edited", StringComparison.Ordinal);
         bool isTypingUpdated = string.Equals(ev.Type, "typing_updated", StringComparison.Ordinal);
         return !isDirectCursor && !isDirectMessageEvent && !isTypingUpdated;
     }
@@ -10135,15 +10288,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 && string.Equals(existing.Id, message.Id, StringComparison.Ordinal);
             bool sameClientId = !string.IsNullOrEmpty(existing.ClientMsgId)
                 && !string.IsNullOrEmpty(message.ClientMsgId)
-                && string.Equals(existing.ClientMsgId, message.ClientMsgId, StringComparison.Ordinal);
+                && string.Equals(existing.ClientMsgId, message.ClientMsgId, StringComparison.OrdinalIgnoreCase);
             if (sameId || sameClientId)
             {
-                if (existing == message)
+                ChatMessage merged = MergeChatMessage(existing, message);
+                if (ChatMessagesEqual(existing, merged))
                 {
                     return false;
                 }
 
-                list[i] = message;
+                list[i] = merged;
+                _chatMessagesRevision++;
                 return true;
             }
         }
@@ -10161,7 +10316,535 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ? timeCmp
                 : string.Compare(lhs.Id, rhs.Id, StringComparison.Ordinal);
         });
+        _chatMessagesRevision++;
         return true;
+    }
+
+    private bool UpdateDirectConversationPreviewIfLatestUnderLock(string peerIdentity, ChatMessage updatedMessage)
+    {
+        int idx = _directConversations.FindIndex(c => string.Equals(c.PeerIdentity, peerIdentity, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        DirectConversation existing = _directConversations[idx];
+        if (!string.Equals(existing.LastMessageId, updatedMessage.Id, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string preview = DirectMessageFormatter.BuildServerPreview(updatedMessage.Body, updatedMessage.AttachmentIds?.Count ?? 0);
+        if (string.Equals(existing.LastMessagePreview, preview, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _directConversations[idx] = existing with { LastMessagePreview = preview };
+        _directConversationsMutationGeneration++;
+        return true;
+    }
+
+    private bool RestoreChatMessageSnapshotUnderLock(
+        string channelId,
+        ChatMessage optimisticSnapshot,
+        ChatMessage previousSnapshot)
+    {
+        if (!_chatMessagesByChannel.TryGetValue(channelId, out List<ChatMessage>? list))
+        {
+            return false;
+        }
+
+        int idx = list.FindIndex(m => string.Equals(m.Id, previousSnapshot.Id, StringComparison.Ordinal));
+        if (idx < 0 || !ChatMessagesEqual(list[idx], optimisticSnapshot))
+        {
+            return false;
+        }
+
+        list[idx] = previousSnapshot;
+        _chatMessagesRevision++;
+        return true;
+    }
+
+    private bool RestoreDirectMessageSnapshotUnderLock(
+        string peerIdentity,
+        ChatMessage optimisticSnapshot,
+        ChatMessage previousSnapshot)
+    {
+        if (!_directMessagesByPeer.TryGetValue(peerIdentity, out List<ChatMessage>? list))
+        {
+            return false;
+        }
+
+        int idx = list.FindIndex(m => string.Equals(m.Id, previousSnapshot.Id, StringComparison.Ordinal));
+        if (idx < 0 || !ChatMessagesEqual(list[idx], optimisticSnapshot))
+        {
+            return false;
+        }
+
+        list[idx] = previousSnapshot;
+        _chatMessagesRevision++;
+        return true;
+    }
+
+    private static string FormatEditErrorMessage(Exception ex, bool isDirect)
+    {
+        if (ex is MumboApiException apiEx)
+        {
+            if (apiEx.StatusCode == HttpStatusCode.Forbidden)
+            {
+                return "You can only edit your own messages.";
+            }
+
+            if (apiEx.StatusCode == HttpStatusCode.NotFound)
+            {
+                return "This message no longer exists.";
+            }
+
+            if (apiEx.StatusCode == HttpStatusCode.Conflict
+                || string.Equals(apiEx.ErrorCode, "message_deleted", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Deleted messages cannot be edited.";
+            }
+
+            if (apiEx.StatusCode == HttpStatusCode.RequestEntityTooLarge
+                || string.Equals(apiEx.ErrorCode, "message_too_large", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Message exceeds {AttachmentUploadLimits.MaxMessageBodyBytes} UTF-8 bytes.";
+            }
+
+            if (apiEx.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                return "Too many edit requests. Please wait a moment and try again.";
+            }
+        }
+
+        return isDirect ? "Please try again." : ex.Message;
+    }
+
+    /// <summary>
+    /// Edits an existing channel message authored by the local user
+    /// (<c>PATCH /api/v1/channels/{id}/messages/{messageId}</c>).
+    /// Performs an optimistic update (keeping previous <c>EditedAt</c> until server confirms),
+    /// skips unchanged edits with zero HTTP calls, and rolls back the exact previous snapshot on failure.
+    /// </summary>
+    public async Task<bool> EditChannelMessageAsync(
+        string channelId,
+        string messageId,
+        string body,
+        IReadOnlyList<string>? mentionIdentities = null,
+        bool? mentionAll = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        string trimmedChannelId = channelId.Trim();
+        string trimmedMessageId = messageId.Trim();
+        string trimmedBody = (body ?? string.Empty).Trim();
+
+        if (Encoding.UTF8.GetByteCount(trimmedBody) > AttachmentUploadLimits.MaxMessageBodyBytes)
+        {
+            PushToast(
+                "Message too large",
+                $"Message exceeds {AttachmentUploadLimits.MaxMessageBodyBytes} UTF-8 bytes.",
+                ToastSeverity.Error);
+            return false;
+        }
+
+        IReadOnlyList<string>? requestMentions = mentionIdentities is null
+            ? null
+            : (MentionTokenizer.NormalizeMentionIdentities(mentionIdentities) ?? Array.Empty<string>());
+
+        SessionScopeSnapshot scope;
+        string localIdentity;
+        long expectedEpoch;
+        long expectedChannelGeneration;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Edit failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            localIdentity = _activeBookmark?.Identity?.Trim() ?? string.Empty;
+            if (localIdentity.Length == 0)
+            {
+                return false;
+            }
+
+            if (!_chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (previousSnapshot.IsSystem
+                || previousSnapshot.DeletedAt is not null
+                || !ComposerQuickEditResolver.IsServerConfirmed(previousSnapshot)
+                || !string.Equals(previousSnapshot.SenderIdentity?.Trim(), localIdentity, StringComparison.Ordinal))
+            {
+                PushToast("Edit unavailable", "You can only edit your own messages.", ToastSeverity.Warning);
+                return false;
+            }
+
+            bool mentionsUnchanged = requestMentions is null
+                || ComposerQuickEditResolver.MentionsEqual(previousSnapshot.MentionIdentities, requestMentions);
+            bool mentionAllUnchanged = mentionAll is null || mentionAll.Value == previousSnapshot.MentionAll;
+            if (ComposerQuickEditResolver.IsNoOpEdit(previousSnapshot, trimmedBody)
+                && mentionsUnchanged
+                && mentionAllUnchanged)
+            {
+                return true;
+            }
+
+            if (trimmedBody.Length == 0 && (previousSnapshot.AttachmentIds is null || previousSnapshot.AttachmentIds.Count == 0))
+            {
+                PushToast("Cannot save empty edit", "Message text cannot be empty unless it has attachments.", ToastSeverity.Warning);
+                return false;
+            }
+
+            expectedEpoch = _chatSessionEpoch;
+            _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+
+            IReadOnlyList<string>? nextMentions = requestMentions is null
+                ? previousSnapshot.MentionIdentities
+                : (requestMentions.Count == 0 ? null : requestMentions);
+            bool nextMentionAll = mentionAll ?? previousSnapshot.MentionAll;
+            optimisticSnapshot = previousSnapshot with
+            {
+                Body = trimmedBody,
+                MentionIdentities = nextMentions,
+                MentionAll = nextMentionAll,
+            };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            var request = new UpdateMessageRequest(
+                Body: trimmedBody,
+                Format: "plain",
+                MentionIdentities: requestMentions,
+                MentionAll: mentionAll);
+
+            MessageMutationResponse response = await scope.Client!.UpdateChannelMessageAsync(
+                trimmedChannelId,
+                trimmedMessageId,
+                request,
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+
+            ChatMessage persisted = MapMessageDtoToChatMessage(
+                response.Message,
+                trimmedChannelId,
+                fallbackIdentity: localIdentity,
+                fallbackDisplayName: previousSnapshot.SenderDisplayName,
+                fallbackBody: trimmedBody,
+                fallbackAttachmentIds: previousSnapshot.AttachmentIds,
+                fallbackClientMsgId: previousSnapshot.ClientMsgId);
+
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && string.Equals(_activeBookmark?.Identity?.Trim(), localIdentity, StringComparison.Ordinal);
+                if (accepted)
+                {
+                    changed = UpsertChatMessageUnderLock(persisted);
+                }
+            }
+
+            if (!accepted)
+            {
+                return false;
+            }
+
+            if (changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            bool rolledBack;
+            lock (_stateSync)
+            {
+                rolledBack = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && RestoreChatMessageSnapshotUnderLock(trimmedChannelId, optimisticSnapshot, previousSnapshot);
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreChatMessageSnapshotUnderLock(trimmedChannelId, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent)
+            {
+                PushToast("Edit failed", FormatEditErrorMessage(ex, isDirect: false), ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Edits an existing 1:1 direct message authored by the local user
+    /// (<c>PATCH /api/v1/direct-messages/{identity}/messages/{messageId}</c>).
+    /// Never sends <c>mention_all: true</c>, skips unchanged edits with zero HTTP calls,
+    /// rolls back the exact previous snapshot on failure, and never logs DM content or peer identity.
+    /// </summary>
+    public async Task<bool> EditDirectMessageAsync(
+        string peerIdentity,
+        string messageId,
+        string body,
+        IReadOnlyList<string>? mentionIdentities = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        string trimmedMessageId = messageId.Trim();
+        string trimmedBody = (body ?? string.Empty).Trim();
+
+        if (Encoding.UTF8.GetByteCount(trimmedBody) > AttachmentUploadLimits.MaxMessageBodyBytes)
+        {
+            PushToast(
+                "Message too large",
+                $"Message exceeds {AttachmentUploadLimits.MaxMessageBodyBytes} UTF-8 bytes.",
+                ToastSeverity.Error);
+            return false;
+        }
+
+        IReadOnlyList<string>? requestMentions = mentionIdentities is null
+            ? null
+            : (MentionTokenizer.NormalizeMentionIdentities(mentionIdentities) ?? Array.Empty<string>());
+
+        SessionScopeSnapshot scope;
+        string localIdentity;
+        long expectedEpoch;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Direct message edit failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            localIdentity = _activeBookmark?.Identity?.Trim() ?? string.Empty;
+            if (localIdentity.Length == 0 || string.Equals(localIdentity, trimmedPeer, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (previousSnapshot.IsSystem
+                || previousSnapshot.DeletedAt is not null
+                || !ComposerQuickEditResolver.IsServerConfirmed(previousSnapshot)
+                || !string.Equals(previousSnapshot.SenderIdentity?.Trim(), localIdentity, StringComparison.Ordinal))
+            {
+                PushToast("Edit unavailable", "You can only edit your own messages.", ToastSeverity.Warning);
+                return false;
+            }
+
+            bool mentionsUnchanged = requestMentions is null
+                || ComposerQuickEditResolver.MentionsEqual(previousSnapshot.MentionIdentities, requestMentions);
+            if (ComposerQuickEditResolver.IsNoOpEdit(previousSnapshot, trimmedBody) && mentionsUnchanged)
+            {
+                return true;
+            }
+
+            if (trimmedBody.Length == 0 && (previousSnapshot.AttachmentIds is null || previousSnapshot.AttachmentIds.Count == 0))
+            {
+                PushToast("Cannot save empty edit", "Message text cannot be empty unless it has attachments.", ToastSeverity.Warning);
+                return false;
+            }
+
+            expectedEpoch = _chatSessionEpoch;
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+
+            IReadOnlyList<string>? nextMentions = requestMentions is null
+                ? previousSnapshot.MentionIdentities
+                : (requestMentions.Count == 0 ? null : requestMentions);
+            optimisticSnapshot = previousSnapshot with
+            {
+                Body = trimmedBody,
+                MentionIdentities = nextMentions,
+                MentionAll = false,
+                IsDirectMessage = true,
+            };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            var request = new UpdateMessageRequest(
+                Body: trimmedBody,
+                Format: "plain",
+                MentionIdentities: requestMentions,
+                MentionAll: null);
+
+            MessageMutationResponse response = await scope.Client!.UpdateDirectMessageAsync(
+                trimmedPeer,
+                trimmedMessageId,
+                request,
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+
+            ChatMessage persisted = MapMessageDtoToChatMessage(
+                response.Message,
+                trimmedPeer,
+                fallbackIdentity: localIdentity,
+                fallbackDisplayName: previousSnapshot.SenderDisplayName,
+                fallbackBody: trimmedBody,
+                fallbackAttachmentIds: previousSnapshot.AttachmentIds,
+                fallbackClientMsgId: previousSnapshot.ClientMsgId) with
+            {
+                MentionAll = false,
+                IsDirectMessage = true,
+            };
+
+            bool accepted;
+            bool changed = false;
+            bool summaryChanged = false;
+            lock (_stateSync)
+            {
+                accepted = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && string.Equals(_activeBookmark?.Identity?.Trim(), localIdentity, StringComparison.Ordinal);
+                if (accepted)
+                {
+                    changed = UpsertDirectMessageUnderLock(trimmedPeer, persisted);
+                    summaryChanged = UpdateDirectConversationPreviewIfLatestUnderLock(trimmedPeer, persisted);
+                }
+            }
+
+            if (!accepted)
+            {
+                return false;
+            }
+
+            if (summaryChanged)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("DirectConversations"));
+            }
+
+            if (changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            bool rolledBack;
+            lock (_stateSync)
+            {
+                rolledBack = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && RestoreDirectMessageSnapshotUnderLock(trimmedPeer, optimisticSnapshot, previousSnapshot);
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreDirectMessageSnapshotUnderLock(trimmedPeer, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent)
+            {
+                PushToast("Direct message edit failed", FormatEditErrorMessage(ex, isDirect: true), ToastSeverity.Error);
+            }
+
+            return false;
+        }
     }
 
     private void UpsertDirectConversationSummaryFromMessageUnderLock(

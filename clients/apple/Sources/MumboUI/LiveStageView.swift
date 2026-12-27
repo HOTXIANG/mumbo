@@ -35,13 +35,48 @@ public struct LiveStreamChannelBadge: View {
             Text(count > 1 ? "LIVE \(count)" : "LIVE")
                 .font(.system(size: 9, weight: .bold))
                 .tracking(0.3)
+                .lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(LiveStageVisualTokens.liveRedColor, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(count == 1 ? "1 live stream active" : "\(count) live streams active")
+    }
+}
+
+/// Compact static-chrome capsule badge indicating split Live-Stream node routing
+/// (e.g., `Stream · eu-west`). Uses flat tinted surfaces + hairline border to stay scroll-safe.
+public struct SplitNodeRoutingBadge: View {
+    public let label: String
+    public var isError: Bool
+
+    public init(label: String, isError: Bool = false) {
+        self.label = label
+        self.isError = isError
+    }
+
+    public var body: some View {
+        let tint: Color = isError ? .orange : .blue
+        HStack(spacing: 4) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "arrow.triangle.branch")
+                .font(.system(size: 9, weight: .semibold))
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(tint.opacity(0.14), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isError ? "\(label), connection issue" : "Split stream routing: \(label)")
     }
 }
 
@@ -61,6 +96,8 @@ public struct LiveStageView: View {
     public let videoViewProvider: any LiveVideoViewProviding
     public let qosSnapshotProvider: (String) -> VideoQoSSnapshot?
     public let canGoLive: Bool
+    public let splitNodeBadgeLabel: String?
+    public let splitStreamErrorMessage: String?
     public let onWatchTrack: (String) -> Void
     public let onStopWatchingTrack: (String) -> Void
     public let onFocusTrack: (String) -> Void
@@ -68,6 +105,7 @@ public struct LiveStageView: View {
     public let onToggleStreamMute: (String) -> Void
     public let onChangeLayoutMode: (LiveStageLayoutMode) -> Void
     public let onOpenGoLive: (() -> Void)?
+    public let onRetrySplitStream: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -89,13 +127,16 @@ public struct LiveStageView: View {
         videoViewProvider: (any LiveVideoViewProviding)? = nil,
         qosSnapshotProvider: @escaping (String) -> VideoQoSSnapshot? = { _ in nil },
         canGoLive: Bool = true,
+        splitNodeBadgeLabel: String? = nil,
+        splitStreamErrorMessage: String? = nil,
         onWatchTrack: @escaping (String) -> Void = { _ in },
         onStopWatchingTrack: @escaping (String) -> Void = { _ in },
         onFocusTrack: @escaping (String) -> Void = { _ in },
         onSetStreamVolume: @escaping (String, Double) -> Void = { _, _ in },
         onToggleStreamMute: @escaping (String) -> Void = { _ in },
         onChangeLayoutMode: @escaping (LiveStageLayoutMode) -> Void = { _ in },
-        onOpenGoLive: (() -> Void)? = nil
+        onOpenGoLive: (() -> Void)? = nil,
+        onRetrySplitStream: (() -> Void)? = nil
     ) {
         self.channelName = channelName
         self.liveStreams = liveStreams
@@ -110,6 +151,8 @@ public struct LiveStageView: View {
         self.videoViewProvider = videoViewProvider ?? OfflinePlaceholderVideoViewProvider()
         self.qosSnapshotProvider = qosSnapshotProvider
         self.canGoLive = canGoLive
+        self.splitNodeBadgeLabel = splitNodeBadgeLabel
+        self.splitStreamErrorMessage = splitStreamErrorMessage
         self.onWatchTrack = onWatchTrack
         self.onStopWatchingTrack = onStopWatchingTrack
         self.onFocusTrack = onFocusTrack
@@ -117,6 +160,7 @@ public struct LiveStageView: View {
         self.onToggleStreamMute = onToggleStreamMute
         self.onChangeLayoutMode = onChangeLayoutMode
         self.onOpenGoLive = onOpenGoLive
+        self.onRetrySplitStream = onRetrySplitStream
     }
 
     /// Unified display items merging LiveKit remote tracks with server-reported `LiveStream` metadata.
@@ -197,14 +241,23 @@ public struct LiveStageView: View {
 
     public var body: some View {
         let items = stageItems
-        if !items.isEmpty {
-            Group {
-                if layoutMode == .pip, let focused = activeFocusedItem {
-                    pipFloatingCard(item: focused)
-                } else if let focused = activeFocusedItem {
-                    activeStageContainer(focused: focused, allItems: items)
-                } else {
-                    onDemandWatchShelf(items: items)
+        let hasSplitError = (splitStreamErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        if !items.isEmpty || hasSplitError {
+            VStack(spacing: 8) {
+                if let errorText = splitStreamErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !errorText.isEmpty {
+                    splitStreamErrorBanner(message: errorText)
+                }
+                if !items.isEmpty {
+                    Group {
+                        if layoutMode == .pip, let focused = activeFocusedItem {
+                            pipFloatingCard(item: focused)
+                        } else if let focused = activeFocusedItem {
+                            activeStageContainer(focused: focused, allItems: items)
+                        } else {
+                            onDemandWatchShelf(items: items)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, LiveStageVisualTokens.outerPadding)
@@ -218,6 +271,15 @@ public struct LiveStageView: View {
                         .frame(minWidth: 960, minHeight: 560)
                 }
             }
+            #if DEBUG
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetLiveStageStatsHUD)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let enabled = notification.object as? Bool else {
+                    return
+                }
+                showStatsHUD = enabled
+            }
+            #endif
             #else
             .fullScreenCover(isPresented: $isFullscreenPresented) {
                 if let focused = activeFocusedItem {
@@ -226,6 +288,46 @@ public struct LiveStageView: View {
             }
             #endif
         }
+    }
+
+    private func splitStreamErrorBanner(message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Live-Stream node unavailable")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if let badge = splitNodeBadgeLabel {
+                        SplitNodeRoutingBadge(label: badge, isError: true)
+                    }
+                }
+                Text("Voice remains connected. \(message)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            if let onRetrySplitStream {
+                Button("Retry") {
+                    onRetrySplitStream()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+                .accessibilityLabel("Retry Live-Stream node connection")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: LiveStageVisualTokens.cardCornerRadius, style: .continuous))
+        .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10), in: RoundedRectangle(cornerRadius: LiveStageVisualTokens.cardCornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LiveStageVisualTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+        )
     }
 
     // MARK: - On-Demand Watch Cards (Default: zero auto-subscribe)
@@ -237,6 +339,9 @@ public struct LiveStageView: View {
                 Text("\(items.count) live in \(channelName)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
+                if let badge = splitNodeBadgeLabel {
+                    SplitNodeRoutingBadge(label: badge)
+                }
                 Spacer()
                 Text("On-demand · click Watch to subscribe")
                     .font(.caption2)
@@ -403,6 +508,14 @@ public struct LiveStageView: View {
                 Text(badge)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.78))
+            }
+            if let splitBadge = splitNodeBadgeLabel {
+                Text(splitBadge)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan.opacity(0.18), in: Capsule())
             }
         }
         .foregroundStyle(.white)

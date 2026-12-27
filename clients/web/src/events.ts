@@ -38,7 +38,9 @@ export type PublicEventType =
   | "channel_deleted"
   | "presence_updated"
   | "message_created"
+  | "message_updated"
   | "direct_message_created"
+  | "direct_message_updated"
   | "read_cursor_updated"
   | "typing_updated"
   | "live_stream_started"
@@ -51,7 +53,9 @@ export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "channel_deleted",
   "presence_updated",
   "message_created",
+  "message_updated",
   "direct_message_created",
+  "direct_message_updated",
   "read_cursor_updated",
   "typing_updated",
   "live_stream_started",
@@ -292,6 +296,12 @@ function sanitizeMessagePayload(raw: unknown): ChannelMessageDTO | null {
   // Never propagate mention_all on direct-message scopes.
   if (msg.scope !== "direct" && obj.mention_all === true) {
     msg.mention_all = true;
+  }
+  if (typeof obj.edited_at === "string" && obj.edited_at.trim().length > 0) {
+    msg.edited_at = obj.edited_at.trim();
+  }
+  if (typeof obj.deleted_at === "string" && obj.deleted_at.trim().length > 0) {
+    msg.deleted_at = obj.deleted_at.trim();
   }
   return msg;
 }
@@ -635,7 +645,11 @@ export function shouldAdvancePublicEventID(
   event: Pick<PublicEvent, "id" | "type" | "read_cursor">,
   sseId?: string | null,
 ): boolean {
-  if (event.type === "direct_message_created" || event.type === "typing_updated") {
+  if (
+    event.type === "direct_message_created" ||
+    event.type === "direct_message_updated" ||
+    event.type === "typing_updated"
+  ) {
     return false;
   }
   if (event.type === "read_cursor_updated" && event.read_cursor?.scope === "direct") {
@@ -684,20 +698,20 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
       event.live_stream = sanitized;
     }
   }
-  if (event.type === "message_created") {
+  if (event.type === "message_created" || event.type === "message_updated") {
     const sanitizedMsg = sanitizeMessagePayload(parsed.message);
     if (!sanitizedMsg) {
-      throw new Error("invalid message_created event payload");
+      throw new Error(`invalid ${event.type} event payload`);
     }
     event.message = sanitizedMsg;
     if (!event.channel_id && sanitizedMsg.channel_id) {
       event.channel_id = sanitizedMsg.channel_id;
     }
   }
-  if (event.type === "direct_message_created") {
+  if (event.type === "direct_message_created" || event.type === "direct_message_updated") {
     const sanitizedMsg = sanitizeMessagePayload(parsed.message);
     if (!sanitizedMsg || sanitizedMsg.scope !== "direct" || !sanitizedMsg.recipient_identity) {
-      throw new Error("invalid direct_message_created event payload");
+      throw new Error(`invalid ${event.type} event payload`);
     }
     // Enforce zero mention_all and ephemeral id: 0 on private DM events.
     delete sanitizedMsg.mention_all;
@@ -838,9 +852,25 @@ export class MumboEventStreamClient {
     });
   }
 
+  subscribeMessageUpdatedEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "message_updated") {
+        listener(event);
+      }
+    });
+  }
+
   subscribeDirectMessageEvents(listener: (event: PublicEvent) => void): () => void {
     return this.subscribe((event) => {
       if (event.type === "direct_message_created") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeDirectMessageUpdatedEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "direct_message_updated") {
         listener(event);
       }
     });
