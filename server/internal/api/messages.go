@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/acl"
 	"github.com/mumbo-org/mumbo/server/internal/adminauth"
@@ -384,6 +385,65 @@ func parseMessageListOptions(r *http.Request) (message.ListOptions, error) {
 	return opts, nil
 }
 
+// verifyDirectMessageSearchAccess mirrors verifyDirectMessageAccess while permitting
+// the "from" query parameter as a sender filter strictly restricted to the two
+// conversation participants ({authIdentity, peerIdentity}).
+func verifyDirectMessageSearchAccess(w http.ResponseWriter, r *http.Request, authIdentity, peerIdentity string) bool {
+	q := r.URL.Query()
+	if !verifyClaimedSenderMatches(
+		w,
+		authIdentity,
+		r.Header.Get("X-Mumbo-Identity"),
+		q.Get("sender_identity"),
+		q.Get("as"),
+		q.Get("participant"),
+		q.Get("identity"),
+	) {
+		return false
+	}
+	if from := strings.TrimSpace(q.Get("from")); from != "" && from != authIdentity && from != peerIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "access to third-party direct messages is forbidden")
+		return false
+	}
+	for _, key := range []string{"peer", "other", "with", "conversation_with", "recipient_identity"} {
+		if val := strings.TrimSpace(q.Get(key)); val != "" && val != peerIdentity && val != authIdentity {
+			writeError(w, http.StatusForbidden, "forbidden", "access to third-party direct messages is forbidden")
+			return false
+		}
+	}
+	if hdrPeer := strings.TrimSpace(r.Header.Get("X-Mumbo-Peer")); hdrPeer != "" && hdrPeer != peerIdentity && hdrPeer != authIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "access to third-party direct messages is forbidden")
+		return false
+	}
+	return true
+}
+
+func (s *Server) parseMessageSearchOptions(r *http.Request) (message.SearchOptions, string, string) {
+	listOpts, err := parseMessageListOptions(r)
+	if err != nil {
+		return message.SearchOptions{}, "invalid_limit", "limit must be an integer between 1 and 100"
+	}
+	query, err := message.NormalizeSearchQuery(r.URL.Query().Get("q"))
+	if err != nil {
+		return message.SearchOptions{}, "invalid_message", err.Error()
+	}
+	has, err := message.NormalizeSearchHas(r.URL.Query().Get("has"))
+	if err != nil {
+		return message.SearchOptions{}, "invalid_message", err.Error()
+	}
+	opts := message.SearchOptions{
+		Query:  query,
+		From:   strings.TrimSpace(r.URL.Query().Get("from")),
+		Has:    has,
+		Before: listOpts.Before,
+		Limit:  listOpts.Limit,
+	}
+	if resolved, retErr := s.resolveEffectiveRetention(r.Context()); retErr == nil && resolved.msgTTL > 0 {
+		opts.NotBefore = time.Now().UTC().Add(-resolved.msgTTL)
+	}
+	return opts, "", ""
+}
+
 func (s *Server) writeMessageError(w http.ResponseWriter, err error, op string) {
 	switch {
 	case errors.Is(err, message.ErrBodyTooLarge):
@@ -529,6 +589,54 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 		resp.ReadCursors = s.enrichReadCursors(r.Context(), cursors)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSearchChannelMessages(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	callerID, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
+	if !ok {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, callerID) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, callerID, tokenRoom), ch, false) {
+		return
+	}
+
+	opts, errCode, errMsg := s.parseMessageSearchOptions(r)
+	if errCode != "" {
+		writeError(w, http.StatusBadRequest, errCode, errMsg)
+		return
+	}
+
+	// Never log, emit metrics, or record audit entries containing search text opts.Query.
+	res, err := s.messages.SearchChannelMessages(ch.ID, opts)
+	if err != nil {
+		s.writeMessageError(w, err, "search channel messages")
+		return
+	}
+	if err := s.attachReactions(res.Messages, callerID); err != nil {
+		s.writeMessageError(w, err, "load channel message reactions")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, messageListResponse{
+		Messages:   res.Messages,
+		NextCursor: res.NextCursor,
+		HasMore:    res.HasMore,
+	})
 }
 
 func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Request) {
@@ -823,6 +931,49 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 		resp.PeerCursor = s.buildPeerReadReceipt(r.Context(), peerCur)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSearchDirectMessages(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageSearchAccess(w, r, authIdentity, peerIdentity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	opts, errCode, errMsg := s.parseMessageSearchOptions(r)
+	if errCode != "" {
+		writeError(w, http.StatusBadRequest, errCode, errMsg)
+		return
+	}
+
+	// Never log, emit metrics, or record audit entries containing search text,
+	// DM content, or peer identities.
+	res, err := s.messages.SearchDirectMessages(authIdentity, peerIdentity, opts)
+	if err != nil {
+		s.writeMessageError(w, err, "search direct messages")
+		return
+	}
+	if err := s.attachReactions(res.Messages, authIdentity); err != nil {
+		s.writeMessageError(w, err, "load direct message reactions")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, directMessageListResponse{
+		Messages:   res.Messages,
+		NextCursor: res.NextCursor,
+		HasMore:    res.HasMore,
+	})
 }
 
 func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Request) {

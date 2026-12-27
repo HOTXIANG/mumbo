@@ -167,6 +167,33 @@ server:
             minimum: 1
             maximum: 100
             default: 50
+    - name: search_channel_messages
+      description: Search non-deleted public messages in a single channel using escaped, case-insensitive literal substring matching (newest-first). Never exposes private direct messages or logs query text.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, q]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          q:
+            type: string
+            minLength: 1
+            maxLength: 100
+          from:
+            type: string
+            maxLength: 128
+          has:
+            type: string
+            enum: [image]
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
     - name: send_channel_message
       description: Post a validated, sanitized message to a public channel with client_msg_id UUID idempotency. Direct messages are forbidden via this tool.
       input_schema:

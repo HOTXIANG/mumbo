@@ -737,6 +737,235 @@ func (s *MessageStore) ListDirectMessages(identityA, identityB string, opts mess
 	return buildMsgListResult(matched, limit), nil
 }
 
+// escapeLikePattern wraps q with SQL LIKE wildcards while escaping literal '\', '%', and '_'.
+func escapeLikePattern(q string) string {
+	var b strings.Builder
+	b.Grow(len(q) + 8)
+	b.WriteByte('%')
+	for i := 0; i < len(q); i++ {
+		switch q[i] {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(q[i])
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+func (s *MessageStore) likeOperator() string {
+	if s.dialect == DialectPostgres {
+		return "ILIKE"
+	}
+	return "LIKE"
+}
+
+// SearchChannelMessages searches non-deleted, non-expired messages inside channelID
+// using escaped, case-insensitive substring matching ordered newest-first (descending Seq).
+func (s *MessageStore) SearchChannelMessages(channelID string, opts message.SearchOptions) (message.ListResult, error) {
+	cid, err := validateMsgIdentity("channel_id", channelID, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	queryText, err := message.NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	from, err := validateMsgIdentity("from", opts.From, false)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	has, err := message.NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	limit, err := normalizeMsgListLimit(opts.Limit)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	ctx := context.Background()
+	beforeSeq, hasBefore, err := s.resolveBeforeSeq(ctx, opts.Before, func(m message.Message) bool {
+		return (m.Scope == message.ScopeChannel || m.Scope == message.ScopeTree) && m.ChannelID == cid
+	})
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	query := `
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE scope IN ('channel', 'tree') AND channel_id = ? AND deleted_at IS NULL
+	`
+	args := []any{cid}
+	if hasBefore {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	if from != "" {
+		query += ` AND sender_identity = ?`
+		args = append(args, from)
+	}
+	if has == "image" {
+		query += ` AND attachment_ids_json <> '' AND attachment_ids_json <> '[]'`
+	}
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+	if hasNotBefore {
+		// Conservative whole-second prefix bound so RFC3339Nano timestamps with
+		// fractional seconds in the boundary second are never excluded prematurely;
+		// exact UTC comparison is enforced below while scanning rows.
+		lowerBound := notBefore.Truncate(time.Second).Format("2006-01-02T15:04:05")
+		query += ` AND created_at >= ?`
+		args = append(args, lowerBound)
+	}
+	query += ` AND body ` + s.likeOperator() + ` ? ESCAPE '\' ORDER BY seq DESC`
+	args = append(args, escapeLikePattern(queryText))
+	if !hasNotBefore {
+		query += ` LIMIT ?`
+		args = append(args, limit+1)
+	}
+
+	rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return message.ListResult{}, fmt.Errorf("search channel messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	matched := make([]message.Message, 0, min(limit+1, 64))
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return message.ListResult{}, err
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		matched = append(matched, m)
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+	if len(matched) < limit+1 {
+		if err := rows.Err(); err != nil {
+			return message.ListResult{}, fmt.Errorf("iterate channel search results: %w", err)
+		}
+	}
+	return buildMsgListResult(matched, limit), nil
+}
+
+// SearchDirectMessages searches non-deleted, non-expired messages inside the symmetric
+// conversation between identityA and identityB using escaped, case-insensitive substring
+// matching ordered newest-first (descending Seq).
+func (s *MessageStore) SearchDirectMessages(identityA, identityB string, opts message.SearchOptions) (message.ListResult, error) {
+	a, err := validateMsgIdentity("identity", identityA, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	b, err := validateMsgIdentity("peer_identity", identityB, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	queryText, err := message.NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	from, err := validateMsgIdentity("from", opts.From, false)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	has, err := message.NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	limit, err := normalizeMsgListLimit(opts.Limit)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	ctx := context.Background()
+	beforeSeq, hasBefore, err := s.resolveBeforeSeq(ctx, opts.Before, func(m message.Message) bool {
+		return m.Scope == message.ScopeDirect &&
+			((m.SenderIdentity == a && m.RecipientIdentity == b) ||
+				(m.SenderIdentity == b && m.RecipientIdentity == a))
+	})
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	if from != "" && from != a && from != b {
+		return buildMsgListResult(nil, limit), nil
+	}
+
+	query := `
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE scope = 'direct'
+		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
+		  AND deleted_at IS NULL
+	`
+	args := []any{a, b, b, a}
+	if hasBefore {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	if from != "" {
+		query += ` AND sender_identity = ?`
+		args = append(args, from)
+	}
+	if has == "image" {
+		query += ` AND attachment_ids_json <> '' AND attachment_ids_json <> '[]'`
+	}
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+	if hasNotBefore {
+		lowerBound := notBefore.Truncate(time.Second).Format("2006-01-02T15:04:05")
+		query += ` AND created_at >= ?`
+		args = append(args, lowerBound)
+	}
+	query += ` AND body ` + s.likeOperator() + ` ? ESCAPE '\' ORDER BY seq DESC`
+	args = append(args, escapeLikePattern(queryText))
+	if !hasNotBefore {
+		query += ` LIMIT ?`
+		args = append(args, limit+1)
+	}
+
+	rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return message.ListResult{}, fmt.Errorf("search direct messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	matched := make([]message.Message, 0, min(limit+1, 64))
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return message.ListResult{}, err
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		matched = append(matched, m)
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+	if len(matched) < limit+1 {
+		if err := rows.Err(); err != nil {
+			return message.ListResult{}, fmt.Errorf("iterate direct search results: %w", err)
+		}
+	}
+	return buildMsgListResult(matched, limit), nil
+}
+
 // SetReadCursor persists (identity, channelID) -> lastReadMessageID monotonically
 // and returns the cursor with recomputed UnreadCount.
 func (s *MessageStore) SetReadCursor(identity, channelID, lastReadMessageID string) (message.ReadCursor, error) {
