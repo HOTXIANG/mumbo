@@ -372,6 +372,8 @@ func TestGuestCannotUseAccountIdentityOrDirectMessages(t *testing.T) {
 		{"GET", "/" + aliceID + "/read-cursor", ""},
 		{"PUT", "/" + aliceID + "/read-cursor", `{"last_read_message_id":"x"}`},
 		{"POST", "/" + aliceID + "/typing", "{}"},
+		{"PATCH", "/" + aliceID + "/messages/x", `{"body":"x"}`},
+		{"DELETE", "/" + aliceID + "/messages/x", ""},
 	} {
 		rec := e.want(t, "guest "+r.method+r.path, r.method, "/api/v1/direct-messages"+r.path, guest, r.body, 403)
 		if !strings.Contains(rec.Body.String(), "account_required") {
@@ -385,5 +387,31 @@ func TestLoopbackTokenCannotReadContent(t *testing.T) {
 	token := mintBearerForTest(t, e.minter, "alice", livekit.LoopbackRoomPrefix+"abc")
 	for _, path := range []string{"/api/v1/channels/" + e.open.ID + "/messages", "/api/v1/direct-messages", "/api/v1/events"} {
 		e.want(t, path, "GET", path, token, "", 403)
+	}
+}
+
+func TestMessageEditDeleteRequiresChannelAccess(t *testing.T) {
+	e := newAccessEnv(t, auth.AuthModeOptional)
+	path := "/api/v1/channels/" + e.secret.ID + "/messages"
+	member := mintBearerForTest(t, e.minter, "alice", e.secret.RoomName())
+	outsider := mintBearerForTest(t, e.minter, "alice", e.open.RoomName())
+	rec := e.want(t, "send", "POST", path, member, msgBody(1, "hello"), 201)
+	var sent messageMutationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sent); err != nil {
+		t.Fatal(err)
+	}
+	msg := path + "/" + sent.Message.ID
+	e.want(t, "outsider edit", "PATCH", msg, outsider, `{"body":"x"}`, 403)
+	e.want(t, "outsider delete", "DELETE", msg, outsider, "", 403)
+	e.want(t, "member edit", "PATCH", msg, member, `{"body":"edited"}`, 200)
+	e.want(t, "member delete", "DELETE", msg, member, "", 200)
+}
+
+func TestDirectMessageEditAndDeleteEventsReachParticipants(t *testing.T) {
+	s := &Server{}
+	for _, evType := range []string{PublicEventDirectMessageCreated, PublicEventDirectMessageUpdated, PublicEventDirectMessageDeleted} {
+		if !s.canReceivePublicEvent(context.Background(), channelViewer{identity: "alice"}, PublicEvent{Type: evType}) {
+			t.Fatalf("%s was dropped", evType)
+		}
 	}
 }
