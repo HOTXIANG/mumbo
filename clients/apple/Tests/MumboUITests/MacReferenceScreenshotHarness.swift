@@ -72,6 +72,10 @@ enum SyntheticBackdropStyle: Equatable {
 }
 
 /// Options controlling window appearance, focus acquisition, backdrop, and output validation.
+///
+/// NOTE: Unit-test harness options only. Its default `.borderless` `styleMask` hosts detached
+/// subviews for offline tests and MUST NOT be used to generate canonical `docs/ui-reference/`
+/// baselines — use the real `MumboApp` capture mode via `scripts/capture-macos-ui-reference.sh`.
 struct MacReferenceCaptureOptions {
     var size: NSSize
     var scheme: ColorScheme
@@ -327,7 +331,11 @@ struct WindowServerScreencaptureBackend: CaptureBackend {
     }
 }
 
-/// Fail-closed macOS focused-window reference screenshot harness.
+/// Fail-closed macOS focused-window harness for **offline unit tests only**.
+///
+/// MUST NOT be used to generate canonical `docs/ui-reference/` baseline PNGs; canonical macOS
+/// baselines must be captured from real `MumboApp` production scenes via
+/// `scripts/capture-macos-ui-reference.sh` (`MUMBO_UI_REFERENCE_CAPTURE=1`).
 @MainActor
 final class MacReferenceScreenshotHarness {
     typealias FocusProbeFactory = @MainActor (FocusableReferenceWindow) -> any FocusProbe

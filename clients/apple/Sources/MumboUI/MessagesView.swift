@@ -1175,6 +1175,55 @@ public struct MessagesView: View {
                 isMacQuickLookOpen = open
             }
         }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferencePresentQuickLook)) { notification in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                  let info = notification.userInfo,
+                  let attachmentID = info["attachmentID"] as? String,
+                  let pngData = info["pngData"] as? Data else {
+                return
+            }
+            let width = info["width"] as? Int ?? 960
+            let height = info["height"] as? Int ?? 600
+            let metadata = MumboAttachment(
+                id: attachmentID,
+                mimeType: "image/png",
+                width: width,
+                height: height,
+                sizeBytes: Int64(pngData.count),
+                url: "/api/v1/attachments/\(attachmentID)",
+                thumbURL: "/api/v1/attachments/\(attachmentID)?variant=thumb",
+                createdAt: "2026-12-27T05:00:00Z"
+            )
+            macQuickLookController.present(
+                attachmentIDs: [attachmentID],
+                initialIndex: 0,
+                metadataByID: [attachmentID: metadata],
+                requireCachedOriginal: false,
+                loadData: { _, _ in pngData }
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetMessageComposerMode)) { notification in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                  let mode = notification.object as? String else {
+                return
+            }
+            switch mode {
+            case "reply":
+                editingMessage = nil
+                replyingToMessage = visibleMessages.first(where: { !$0.isDeleted })
+            case "edit":
+                replyingToMessage = nil
+                editingMessage = visibleMessages.last(where: { $0.senderID == localIdentity && !$0.isDeleted })
+                    ?? visibleMessages.first(where: { !$0.isDeleted })
+            case "clear":
+                replyingToMessage = nil
+                editingMessage = nil
+            default:
+                break
+            }
+        }
+        #endif
         #endif
         .onChange(of: channel.id) { _, newChannelID in
             let removedIDs = attachmentQueue.scopeToChannel(newChannelID)

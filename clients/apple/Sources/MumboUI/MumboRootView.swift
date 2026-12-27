@@ -323,6 +323,9 @@ public struct MumboWorkspaceView: View {
     @FocusState private var isSearchFocused: Bool
     #if os(macOS)
     @StateObject private var welcomeHubState = WelcomeHubState()
+    #if DEBUG
+    @State private var captureGoLiveInitialTab: GoLiveTab = .quickShare
+    #endif
     #endif
     private let onWindowReopened: (() -> Void)?
     private let videoViewProvider: any LiveVideoViewProviding
@@ -412,6 +415,32 @@ public struct MumboWorkspaceView: View {
                 onHandle: handlePendingNotificationDestination
             )
         )
+        #if os(macOS) && DEBUG
+        .modifier(
+            MumboUIReferenceCaptureHookModifier(
+                onSetGoLiveTab: { captureGoLiveInitialTab = $0 },
+                onSelectChannel: { selectedChannelID = $0 }
+            )
+        )
+        #endif
+    }
+
+    @ViewBuilder
+    private func makeGoLiveSheet(for channel: MumboChannel) -> some View {
+        #if os(macOS) && DEBUG
+        GoLiveSheetView(
+            store: store,
+            preferences: preferences,
+            channel: channel,
+            initialTab: captureGoLiveInitialTab
+        )
+        #else
+        GoLiveSheetView(
+            store: store,
+            preferences: preferences,
+            channel: channel
+        )
+        #endif
     }
 
     public var body: some View {
@@ -498,11 +527,7 @@ public struct MumboWorkspaceView: View {
             store.dismissGoLiveSheet()
         }) {
             if let channel = store.channels.first(where: { $0.id == store.activeChannelID }) ?? selectedChannel {
-                GoLiveSheetView(
-                    store: store,
-                    preferences: preferences,
-                    channel: channel
-                )
+                makeGoLiveSheet(for: channel)
             }
         }
         .sheet(isPresented: $showingConnectionStats) {
@@ -2130,6 +2155,32 @@ private struct MumboMenuBarActionModifier: ViewModifier {
 public extension Notification.Name {
     static let mumboOpenGoLive = Notification.Name("com.mumbo.openGoLive")
 }
+
+#if os(macOS) && DEBUG
+private struct MumboUIReferenceCaptureHookModifier: ViewModifier {
+    let onSetGoLiveTab: (GoLiveTab) -> Void
+    let onSelectChannel: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSetGoLiveTab)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let raw = notification.object as? String,
+                      let tab = GoLiveTab(rawValue: raw) else {
+                    return
+                }
+                onSetGoLiveTab(tab)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceSelectChannel)) { notification in
+                guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1",
+                      let channelID = notification.object as? String else {
+                    return
+                }
+                onSelectChannel(channelID)
+            }
+    }
+}
+#endif
 
 /// Shared formatting and accessibility metadata for the single canonical sidebar RTT badge.
 enum SidebarLatencyPresentation {
