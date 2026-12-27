@@ -719,7 +719,7 @@ fn is_valid_semver_identifiers(s: &str) -> bool {
     })
 }
 
-fn is_valid_rfc3339_datetime(ts: &str) -> bool {
+pub(crate) fn is_valid_rfc3339_datetime(ts: &str) -> bool {
     // Minimum: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
     if ts.len() < 20 || !ts.is_ascii() {
         return false;
