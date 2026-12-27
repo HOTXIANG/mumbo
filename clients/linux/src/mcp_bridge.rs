@@ -525,6 +525,8 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         }];
         session_snap.active_typers = vec![
             TypingUpdatedPayload {

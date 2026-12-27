@@ -551,6 +551,8 @@ pub struct ChannelMessage {
     pub attachment_ids: Vec<String>,
     pub mention_identities: Vec<String>,
     pub mention_all: bool,
+    pub edited_at: Option<String>,
+    pub deleted_at: Option<String>,
 }
 
 /// Returns `true` when advancing a read cursor from `(current_id, current_seq)` to
@@ -1729,8 +1731,8 @@ impl SessionSnapshot {
             mention_identities: msg.mention_identities.clone(),
             mention_all: !msg.is_direct && msg.mention_all,
             created_at: msg.timestamp_label.clone(),
-            edited_at: None,
-            deleted_at: None,
+            edited_at: msg.edited_at.clone(),
+            deleted_at: msg.deleted_at.clone(),
             reactions: Vec::new(),
         })
     }
@@ -2979,6 +2981,32 @@ impl MumboSessionState {
         sort_direct_conversations(&mut self.direct_conversations);
     }
 
+    fn refresh_direct_conversation_preview_if_latest(
+        &mut self,
+        peer_id: &str,
+        msg: &ChannelMessage,
+    ) {
+        let Some(ref sid) = msg.server_id else {
+            return;
+        };
+        let preview = if !msg.body.trim().is_empty() {
+            msg.body.trim().replace('\n', " ")
+        } else if !msg.attachment_ids.is_empty() {
+            "[Image]".to_string()
+        } else {
+            String::new()
+        };
+        if let Some(existing) = self
+            .direct_conversations
+            .iter_mut()
+            .find(|c| c.peer_identity == peer_id)
+        {
+            if !existing.last_message_id.is_empty() && existing.last_message_id == *sid {
+                existing.last_message_preview = preview;
+            }
+        }
+    }
+
     /// Upserts a direct message strictly into `direct_messages_by_peer[peer_identity]`,
     /// never touching `messages_by_channel`. Coerces `mention_all` to `false`.
     pub fn upsert_direct_message(
@@ -3027,9 +3055,11 @@ impl MumboSessionState {
                 existing.client_msg_id = Some(client_id.to_string());
                 updated = true;
             }
-            if seq.is_some() && existing.seq != seq {
-                existing.seq = seq;
-                updated = true;
+            if let Some(new_seq) = seq {
+                if existing.seq.is_none_or(|cur| new_seq > cur) {
+                    existing.seq = Some(new_seq);
+                    updated = true;
+                }
             }
             if existing.body != dto.body {
                 existing.body = dto.body.clone();
@@ -3043,13 +3073,21 @@ impl MumboSessionState {
                 existing.mention_identities = dto.mention_identities.clone();
                 updated = true;
             }
+            if existing.edited_at != dto.edited_at {
+                existing.edited_at = dto.edited_at.clone();
+                updated = true;
+            }
+            if existing.deleted_at != dto.deleted_at {
+                existing.deleted_at = dto.deleted_at.clone();
+                updated = true;
+            }
             existing.mention_all = false;
             if updated {
                 let cloned = existing.clone();
                 self.direct_conversations_mutation_generation = self
                     .direct_conversations_mutation_generation
                     .wrapping_add(1);
-                self.upsert_direct_conversation_from_message(peer, &cloned, &dto.created_at, false);
+                self.refresh_direct_conversation_preview_if_latest(peer, &cloned);
             }
             return updated;
         }
@@ -3073,6 +3111,8 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities: dto.mention_identities.clone(),
             mention_all: false,
+            edited_at: dto.edited_at.clone(),
+            deleted_at: dto.deleted_at.clone(),
         };
         if let Some(new_seq) = seq {
             let insert_at = messages
@@ -3162,6 +3202,8 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities,
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         };
         self.direct_messages_by_peer
             .entry(peer.to_string())
@@ -3751,9 +3793,11 @@ impl MumboSessionState {
                 existing.client_msg_id = Some(client_id.to_string());
                 updated = true;
             }
-            if seq.is_some() && existing.seq != seq {
-                existing.seq = seq;
-                updated = true;
+            if let Some(new_seq) = seq {
+                if existing.seq.is_none_or(|cur| new_seq > cur) {
+                    existing.seq = Some(new_seq);
+                    updated = true;
+                }
             }
             if existing.body != dto.body {
                 existing.body = dto.body.clone();
@@ -3773,6 +3817,14 @@ impl MumboSessionState {
             }
             if existing.mention_all != dto.mention_all {
                 existing.mention_all = dto.mention_all;
+                updated = true;
+            }
+            if existing.edited_at != dto.edited_at {
+                existing.edited_at = dto.edited_at.clone();
+                updated = true;
+            }
+            if existing.deleted_at != dto.deleted_at {
+                existing.deleted_at = dto.deleted_at.clone();
                 updated = true;
             }
             return updated;
@@ -3797,6 +3849,8 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities: dto.mention_identities.clone(),
             mention_all: dto.mention_all,
+            edited_at: dto.edited_at.clone(),
+            deleted_at: dto.deleted_at.clone(),
         };
         if let Some(new_seq) = seq {
             let insert_at = messages
@@ -4277,6 +4331,8 @@ impl MumboSessionState {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         });
     }
 
@@ -4376,12 +4432,148 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities,
             mention_all,
+            edited_at: None,
+            deleted_at: None,
         };
         self.messages_by_channel
             .entry(channel_id.to_string())
             .or_default()
             .push(msg.clone());
         Some(msg)
+    }
+
+    /// Optimistically edits an author-owned, non-system, non-deleted server message
+    /// in place and returns its exact previous snapshot for rollback on `PATCH` failure.
+    ///
+    /// Returns `None` if the target is missing, ineligible (not owned by the local
+    /// identity, system, deleted, or lacks a server message ID), empty without
+    /// attachments, or unchanged after trimming.
+    pub fn begin_local_edit(
+        &mut self,
+        is_direct: bool,
+        target_id: &str,
+        message_id: &str,
+        new_body: &str,
+        mention_identities: Option<Vec<String>>,
+        mention_all: Option<bool>,
+    ) -> Option<ChannelMessage> {
+        let target = target_id.trim();
+        let msg_id = message_id.trim();
+        if target.is_empty() || msg_id.is_empty() {
+            return None;
+        }
+        let local_id = self
+            .local_identity()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let trimmed_body = new_body.trim();
+        let next_mention_all = if is_direct { Some(false) } else { mention_all };
+
+        let list = if is_direct {
+            self.direct_messages_by_peer.get_mut(target)?
+        } else {
+            self.messages_by_channel.get_mut(target)?
+        };
+        let msg = list
+            .iter_mut()
+            .find(|m| m.server_id.as_deref() == Some(msg_id))?;
+        if msg.is_system
+            || msg.deleted_at.is_some()
+            || msg.sender_identity.trim() != local_id
+            || msg.server_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return None;
+        }
+        if trimmed_body.is_empty() && msg.attachment_ids.is_empty() {
+            return None;
+        }
+
+        let body_changed = msg.body.trim() != trimmed_body;
+        let mentions_changed = mention_identities
+            .as_ref()
+            .is_some_and(|next| next != &msg.mention_identities);
+        let mention_all_changed = next_mention_all.is_some_and(|next| next != msg.mention_all);
+        if !body_changed && !mentions_changed && !mention_all_changed {
+            return None;
+        }
+
+        let previous = msg.clone();
+        msg.body = trimmed_body.to_string();
+        if let Some(next_mentions) = mention_identities {
+            msg.mention_identities = next_mentions;
+        }
+        if is_direct {
+            msg.mention_all = false;
+        } else if let Some(next_all) = next_mention_all {
+            msg.mention_all = next_all;
+        }
+        let updated_clone = msg.clone();
+        if is_direct {
+            self.direct_conversations_mutation_generation = self
+                .direct_conversations_mutation_generation
+                .wrapping_add(1);
+            self.refresh_direct_conversation_preview_if_latest(target, &updated_clone);
+        }
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        Some(previous)
+    }
+
+    /// Applies the server-authoritative `PATCH` response for an edited message and
+    /// bumps `event_sequence_applied` so the timeline re-renders `(edited)` captions.
+    pub fn confirm_local_edit(
+        &mut self,
+        is_direct: bool,
+        target_id: &str,
+        dto: &MessageDto,
+    ) -> bool {
+        let changed = if is_direct {
+            self.upsert_direct_message(target_id, dto, false)
+        } else {
+            self.upsert_server_message(target_id, dto, false)
+        };
+        if changed {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Restores the exact snapshot captured by [`Self::begin_local_edit`] when a
+    /// `PATCH` edit request fails.
+    pub fn rollback_local_edit(&mut self, previous: ChannelMessage) -> bool {
+        let is_direct = previous.is_direct;
+        let peer_owned = previous.direct_peer.clone();
+        let target_key = if is_direct {
+            peer_owned.as_deref().unwrap_or("")
+        } else {
+            previous.channel_id.as_str()
+        };
+        if target_key.trim().is_empty() {
+            return false;
+        }
+        let list = if is_direct {
+            self.direct_messages_by_peer.get_mut(target_key)
+        } else {
+            self.messages_by_channel.get_mut(target_key)
+        };
+        let Some(list) = list else {
+            return false;
+        };
+        let Some(slot) = list.iter_mut().find(|m| {
+            (previous.server_id.is_some() && m.server_id == previous.server_id)
+                || m.id == previous.id
+        }) else {
+            return false;
+        };
+        *slot = previous.clone();
+        if is_direct {
+            self.direct_conversations_mutation_generation = self
+                .direct_conversations_mutation_generation
+                .wrapping_add(1);
+            self.refresh_direct_conversation_preview_if_latest(target_key, &previous);
+        }
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        true
     }
 
     /// Returns the active join JWT held strictly in memory (never logged/persisted).
@@ -5134,6 +5326,26 @@ impl MumboSessionState {
                 }
                 changed || cleared_typing
             }
+            DecodedSseEvent::MessageUpdated {
+                channel_id,
+                message,
+                ..
+            } => {
+                // Fail-closed timeline isolation: direct messages never enter public channels.
+                if message.scope == crate::attachments::MessageScope::Direct
+                    || message
+                        .recipient_identity
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+                {
+                    return false;
+                }
+                let changed = self.upsert_server_message(channel_id, message, false);
+                if changed {
+                    self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+                }
+                changed
+            }
             DecodedSseEvent::DirectMessageCreated { event } => {
                 // Fail-closed bidirectional participant isolation with zero logging.
                 let Some(local_id) = self.local_identity().map(str::to_string) else {
@@ -5169,6 +5381,40 @@ impl MumboSessionState {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
                 changed || cleared_typing
+            }
+            DecodedSseEvent::DirectMessageUpdated { event } => {
+                // Fail-closed bidirectional participant isolation with zero logging.
+                let Some(local_id) = self.local_identity().map(str::to_string) else {
+                    return false;
+                };
+                if event.message.scope != MessageScope::Direct {
+                    return false;
+                }
+                let sender = event.message.sender_identity.trim();
+                let Some(recipient) = event
+                    .message
+                    .recipient_identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if sender.is_empty() || (sender != local_id && recipient != local_id) {
+                    return false;
+                }
+                let peer_id = if sender == local_id {
+                    recipient
+                } else {
+                    sender
+                };
+                let mut dto = MessageDto::from_core_chat_message(&event.message);
+                dto.mention_all = false;
+                let changed = self.upsert_direct_message(peer_id, &dto, false);
+                if changed {
+                    self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+                }
+                changed
             }
             DecodedSseEvent::TypingUpdated { event } => {
                 self.apply_typing_event_at(event, now_epoch_ms())
@@ -8159,6 +8405,8 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-25T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 1,
@@ -8191,6 +8439,8 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-25T01:01:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 2,
@@ -8481,6 +8731,8 @@ mod tests {
                         mention_identities: Vec::new(),
                         mention_all: false,
                         created_at: "2026-12-26T09:00:00Z".to_string(),
+                        edited_at: None,
+                        deleted_at: None,
                     },
                     MessageDto {
                         id: "m2".to_string(),
@@ -8499,6 +8751,8 @@ mod tests {
                         mention_identities: Vec::new(),
                         mention_all: false,
                         created_at: "2026-12-26T09:01:00Z".to_string(),
+                        edited_at: None,
+                        deleted_at: None,
                     },
                 ],
                 next_cursor: None,
@@ -9813,6 +10067,8 @@ mod join_latency_tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-26T10:01:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         };
         assert!(!session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 5,
@@ -9954,6 +10210,8 @@ mod join_latency_tests {
             mention_identities: mentions.into_iter().map(str::to_string).collect(),
             mention_all: all,
             created_at: "2026-12-26T10:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         };
 
         // Self-mention does not increment badge or notify.
@@ -10244,6 +10502,8 @@ mod join_latency_tests {
                 mention_identities: Vec::new(),
                 mention_all: false,
                 created_at: "2026-12-26T08:59:00Z".to_string(),
+                edited_at: None,
+                deleted_at: None,
             },
             false,
         );
@@ -10308,6 +10568,8 @@ mod join_latency_tests {
                 mention_identities: Vec::new(),
                 mention_all: false,
                 created_at: "2026-12-26T09:00:01Z".to_string(),
+                edited_at: None,
+                deleted_at: None,
             },
         }));
         assert!(session
@@ -10725,5 +10987,481 @@ mod join_latency_tests {
         let expanded_view = visible_channel_entries(&flat, &collapsed, false);
         assert_eq!(expanded_view.len(), flat.len());
         assert!(!expanded_view[0].is_collapsed);
+    }
+}
+
+#[cfg(test)]
+mod message_edit_tests {
+    use super::*;
+    use crate::api::{
+        decode_sse_frame, should_advance_public_event_id, DecodedSseEvent, HttpRequest,
+        HttpResponse, MumboApiClient, SseEventReader, SseFrame, SseParser, UpdateMessageRequest,
+        MAX_MESSAGE_BODY_BYTES, SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS,
+        SSE_EVENT_DIRECT_MESSAGE_UPDATED, SSE_EVENT_MESSAGE_EDITED_ALIAS,
+        SSE_EVENT_MESSAGE_UPDATED,
+    };
+    use crate::attachments::{MessageDto, MessageFormat, MessageScope as WireMessageScope};
+    use crate::voice::MockVoiceTransport;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    struct EditMockTransport {
+        requests: Mutex<Vec<HttpRequest>>,
+        response: HttpResponse,
+    }
+
+    impl EditMockTransport {
+        fn new(response: HttpResponse) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                response,
+            }
+        }
+        fn take_requests(&self) -> Vec<HttpRequest> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    impl HttpTransport for EditMockTransport {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+            self.requests.lock().unwrap().push(request.clone());
+            Ok(self.response.clone())
+        }
+    }
+
+    fn connected_state(identity: &str) -> MumboSessionState {
+        let mut state = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        state.active_bookmark = Some(ServerBookmark {
+            id: "bm-1".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: identity.to_string(),
+            display_name: identity.to_string(),
+        });
+        state.is_connected = true;
+        state.selected_channel_id = Some("ch-1".to_string());
+        state
+    }
+
+    #[test]
+    fn message_dto_edit_roundtrip_preserves_edited_and_deleted_at() {
+        let dto = MessageDto {
+            id: "msg-1".to_string(),
+            seq: 42,
+            client_msg_id: "c-1".to_string(),
+            scope: WireMessageScope::Channel,
+            channel_id: Some("ch-1".to_string()),
+            sender_identity: "alice".to_string(),
+            sender_display_name: "Alice".to_string(),
+            recipient_identity: None,
+            body: "updated text".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: vec!["bob".to_string()],
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: Some("2026-12-27T01:05:00Z".to_string()),
+            deleted_at: Some("2026-12-27T01:10:00Z".to_string()),
+        };
+        let core = dto.to_core_chat_message();
+        assert_eq!(core.edited_at.as_deref(), Some("2026-12-27T01:05:00Z"));
+        assert_eq!(core.deleted_at.as_deref(), Some("2026-12-27T01:10:00Z"));
+        let back = MessageDto::from_core_chat_message(&core);
+        assert_eq!(back.edited_at, dto.edited_at);
+        assert_eq!(back.deleted_at, dto.deleted_at);
+        let json = serde_json::to_string(&back).unwrap();
+        assert!(json.contains("\"edited_at\":\"2026-12-27T01:05:00Z\""));
+        assert!(json.contains("\"deleted_at\":\"2026-12-27T01:10:00Z\""));
+    }
+
+    #[test]
+    fn api_update_channel_and_dm_enforce_contract_and_no_store() {
+        let resp_body = r#"{
+            "message": {
+                "id": "msg-9",
+                "seq": 9,
+                "client_msg_id": "c-9",
+                "scope": "channel",
+                "channel_id": "ch/1",
+                "sender_identity": "alice",
+                "sender_display_name": "Alice",
+                "body": "hello edited",
+                "format": "plain",
+                "attachment_ids": [],
+                "mention_identities": ["bob"],
+                "mention_all": false,
+                "created_at": "2026-12-27T01:00:00Z",
+                "edited_at": "2026-12-27T01:02:00Z"
+            },
+            "deduplicated": false
+        }"#;
+        let transport = Arc::new(EditMockTransport::new(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: resp_body.as_bytes().to_vec(),
+        }));
+        let client =
+            MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone()).unwrap();
+
+        let req = UpdateMessageRequest {
+            body: "hello edited".to_string(),
+            format: None,
+            mention_identities: Some(vec![]),
+            mention_all: None,
+        };
+        let encoded_req = serde_json::to_string(&req).unwrap();
+        assert!(encoded_req.contains("\"mention_identities\":[]"));
+        assert!(!encoded_req.contains("\"mention_all\""));
+        assert!(!encoded_req.contains("\"format\""));
+
+        let res = client
+            .update_channel_message("jwt-secret", "ch/1", "msg-9", &req)
+            .unwrap();
+        assert_eq!(
+            res.message.edited_at.as_deref(),
+            Some("2026-12-27T01:02:00Z")
+        );
+        let reqs = transport.take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "PATCH");
+        assert!(reqs[0]
+            .url
+            .ends_with("/api/v1/channels/ch%2F1/messages/msg-9"));
+
+        // DM rejects mention_all: Some(true) client-side before sending.
+        let bad_dm = UpdateMessageRequest {
+            body: "hi".to_string(),
+            format: None,
+            mention_identities: None,
+            mention_all: Some(true),
+        };
+        assert!(matches!(
+            client.update_direct_message("jwt-secret", "bob", "dm-1", &bad_dm),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(transport.take_requests().is_empty());
+
+        // Oversized UTF-8 body rejected client-side.
+        let too_big = UpdateMessageRequest {
+            body: "a".repeat(MAX_MESSAGE_BODY_BYTES + 1),
+            format: None,
+            mention_identities: None,
+            mention_all: None,
+        };
+        assert!(matches!(
+            client.update_channel_message("jwt-secret", "ch-1", "msg-1", &too_big),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client.update_direct_message("jwt-secret", "bob", "dm-1", &too_big),
+            Err(ApiError::InvalidArgument(_))
+        ));
+
+        // Valid DM sends Cache-Control: no-store and PATCH.
+        let dm_req = UpdateMessageRequest {
+            body: "updated dm".to_string(),
+            format: Some(MessageFormat::Plain),
+            mention_identities: None,
+            mention_all: None,
+        };
+        let _ = client
+            .update_direct_message("jwt-secret", "bob", "dm-1", &dm_req)
+            .unwrap();
+        let dm_reqs = transport.take_requests();
+        assert_eq!(dm_reqs.len(), 1);
+        assert_eq!(dm_reqs[0].method, "PATCH");
+        assert!(dm_reqs[0]
+            .url
+            .ends_with("/api/v1/direct-messages/bob/messages/dm-1"));
+        assert!(dm_reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v == "no-store"));
+    }
+
+    #[test]
+    fn sse_decode_and_cursor_guard_for_message_and_dm_edits() {
+        for ev_name in [SSE_EVENT_MESSAGE_UPDATED, SSE_EVENT_MESSAGE_EDITED_ALIAS] {
+            let frame = SseFrame {
+                id: Some("15".to_string()),
+                event: Some(ev_name.to_string()),
+                data: serde_json::json!({
+                    "id": 15,
+                    "type": ev_name,
+                    "channel_id": "ch-1",
+                    "message": {
+                        "id": "m-1",
+                        "seq": 2,
+                        "client_msg_id": "c-1",
+                        "scope": "channel",
+                        "channel_id": "ch-1",
+                        "sender_identity": "bob",
+                        "sender_display_name": "Bob",
+                        "body": "edited public",
+                        "format": "plain",
+                        "attachment_ids": [],
+                        "created_at": "2026-12-27T01:00:00Z",
+                        "edited_at": "2026-12-27T01:04:00Z"
+                    }
+                })
+                .to_string(),
+            };
+            let decoded = decode_sse_frame(&frame).expect("decode public edit");
+            assert!(should_advance_public_event_id(&decoded));
+            assert!(matches!(
+                decoded,
+                DecodedSseEvent::MessageUpdated { id: 15, .. }
+            ));
+        }
+
+        for ev_name in [
+            SSE_EVENT_DIRECT_MESSAGE_UPDATED,
+            SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS,
+        ] {
+            let raw = format!(
+                "id: 99\nevent: {ev_name}\ndata: {}\n\n",
+                serde_json::json!({
+                    "id": 99,
+                    "timestamp": "2026-12-27T01:04:00Z",
+                    "type": ev_name,
+                    "identity": "bob",
+                    "message": {
+                        "id": "dm-1",
+                        "seq": 3,
+                        "client_msg_id": "cdm-1",
+                        "scope": "direct",
+                        "sender_identity": "bob",
+                        "recipient_identity": "alice",
+                        "body": "secret edit",
+                        "format": "plain",
+                        "mention_all": true,
+                        "created_at": "2026-12-27T01:00:00Z",
+                        "edited_at": "2026-12-27T01:04:00Z"
+                    }
+                })
+            );
+            let mut parser = SseParser::new();
+            let frames = parser.push(raw.as_bytes()).unwrap();
+            assert_eq!(frames.len(), 1);
+            let decoded = decode_sse_frame(&frames[0]).expect("decode DM edit");
+            assert!(!should_advance_public_event_id(&decoded));
+            match &decoded {
+                DecodedSseEvent::DirectMessageUpdated { event } => {
+                    assert_eq!(event.id, 0);
+                    assert!(!event.message.mention_all);
+                    let dbg = format!("{event:?}");
+                    assert!(!dbg.contains("secret edit"));
+                    assert!(!dbg.contains("bob"));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+
+            // Ensure SseEventReader::enqueue_frame never advances Last-Event-ID.
+            let stream_bytes = format!(
+                "id: 42\nevent: {SSE_EVENT_MESSAGE_UPDATED}\ndata: {}\n\n{raw}",
+                serde_json::json!({
+                    "id": 42,
+                    "type": SSE_EVENT_MESSAGE_UPDATED,
+                    "channel_id": "ch-1",
+                    "message": {
+                        "id": "m-42",
+                        "seq": 4,
+                        "client_msg_id": "c-42",
+                        "scope": "channel",
+                        "channel_id": "ch-1",
+                        "sender_identity": "bob",
+                        "body": "ok",
+                        "format": "plain",
+                        "created_at": "2026-12-27T01:00:00Z"
+                    }
+                })
+            );
+            let mut reader =
+                SseEventReader::from_reader(Box::new(Cursor::new(stream_bytes.into_bytes())), None);
+            let _ = reader.next_event().unwrap();
+            assert_eq!(reader.last_event_id(), Some("42"));
+            let _ = reader.next_event().unwrap();
+            assert_eq!(reader.last_event_id(), Some("42"));
+        }
+    }
+
+    #[test]
+    fn state_edit_sse_isolation_preview_unread_and_optimistic_rollback() {
+        let mut state = connected_state("alice");
+        state.selected_channel_id = Some("other-ch".to_string());
+
+        let pub_dto = MessageDto {
+            id: "m-1".to_string(),
+            seq: 5,
+            client_msg_id: "c-1".to_string(),
+            scope: WireMessageScope::Channel,
+            channel_id: Some("ch-1".to_string()),
+            sender_identity: "alice".to_string(),
+            sender_display_name: "Alice".to_string(),
+            recipient_identity: None,
+            body: "orig public".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+        };
+        assert!(state.upsert_server_message("ch-1", &pub_dto, false));
+
+        // Optimistic edit + rollback restores exact snapshot.
+        let prev = state
+            .begin_local_edit(false, "ch-1", "m-1", "  draft edited  ", None, None)
+            .expect("optimistic edit succeeds");
+        assert_eq!(state.messages_by_channel["ch-1"][0].body, "draft edited");
+        assert!(state
+            .begin_local_edit(false, "ch-1", "m-1", "draft edited", None, None)
+            .is_none());
+        assert!(state.rollback_local_edit(prev));
+        assert_eq!(state.messages_by_channel["ch-1"][0].body, "orig public");
+
+        // Non-author cannot begin_local_edit.
+        let bob_dto = MessageDto {
+            id: "m-2".to_string(),
+            client_msg_id: "c-2".to_string(),
+            sender_identity: "bob".to_string(),
+            ..pub_dto.clone()
+        };
+        assert!(state.upsert_server_message("ch-1", &bob_dto, false));
+        assert!(state
+            .begin_local_edit(false, "ch-1", "m-2", "hacked", None, None)
+            .is_none());
+
+        // SSE MessageUpdated does not bump unread counts.
+        let unread_before = state
+            .channel_unread_counts
+            .get("ch-1")
+            .copied()
+            .unwrap_or(0);
+        let mut bob_edited = bob_dto;
+        bob_edited.body = "bob fixed".to_string();
+        bob_edited.edited_at = Some("2026-12-27T01:06:00Z".to_string());
+        bob_edited.seq = 0; // Must not downgrade existing seq 5.
+        assert!(state.apply_sse_event(&DecodedSseEvent::MessageUpdated {
+            id: 20,
+            channel_id: "ch-1".to_string(),
+            message: bob_edited,
+        }));
+        assert_eq!(
+            state
+                .channel_unread_counts
+                .get("ch-1")
+                .copied()
+                .unwrap_or(0),
+            unread_before
+        );
+        let m2 = state.messages_by_channel["ch-1"]
+            .iter()
+            .find(|m| m.server_id.as_deref() == Some("m-2"))
+            .unwrap();
+        assert_eq!(m2.body, "bob fixed");
+        assert_eq!(m2.seq, Some(5));
+        assert_eq!(m2.edited_at.as_deref(), Some("2026-12-27T01:06:00Z"));
+
+        // DM isolation & latest-only preview update on edit.
+        let dm1 = MessageDto {
+            id: "dm-1".to_string(),
+            seq: 1,
+            client_msg_id: "cdm-1".to_string(),
+            scope: WireMessageScope::Direct,
+            channel_id: None,
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: Some("alice".to_string()),
+            body: "first dm".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+        };
+        let dm2 = MessageDto {
+            id: "dm-2".to_string(),
+            seq: 2,
+            client_msg_id: "cdm-2".to_string(),
+            body: "latest dm".to_string(),
+            created_at: "2026-12-27T01:01:00Z".to_string(),
+            ..dm1.clone()
+        };
+        assert!(state.upsert_direct_message("bob", &dm1, false));
+        assert!(state.upsert_direct_message("bob", &dm2, false));
+        let dm_unread_before = state.direct_unread_counts.get("bob").copied().unwrap_or(0);
+
+        // Editing older dm-1 must NOT overwrite latest preview ("latest dm") or bump unread.
+        let mut dm1_edited = dm1.to_core_chat_message();
+        dm1_edited.body = "older edited".to_string();
+        dm1_edited.edited_at = Some("2026-12-27T01:02:00Z".to_string());
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::DirectMessageUpdated {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:02:00Z".to_string(),
+                    event_type: SSE_EVENT_DIRECT_MESSAGE_UPDATED.to_string(),
+                    identity: "bob".to_string(),
+                    message: dm1_edited,
+                },
+            })
+        );
+        assert_eq!(
+            state.direct_conversations[0].last_message_preview,
+            "latest dm"
+        );
+        assert_eq!(
+            state.direct_unread_counts.get("bob").copied().unwrap_or(0),
+            dm_unread_before
+        );
+
+        // Editing latest dm-2 DOES update conversation preview.
+        let mut dm2_edited = dm2.to_core_chat_message();
+        dm2_edited.body = "latest edited".to_string();
+        dm2_edited.edited_at = Some("2026-12-27T01:03:00Z".to_string());
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::DirectMessageUpdated {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:03:00Z".to_string(),
+                    event_type: SSE_EVENT_DIRECT_MESSAGE_UPDATED.to_string(),
+                    identity: "bob".to_string(),
+                    message: dm2_edited,
+                },
+            })
+        );
+        assert_eq!(
+            state.direct_conversations[0].last_message_preview,
+            "latest edited"
+        );
+
+        // Third-party DM edit is fail-closed rejected.
+        let mut foreign_dm = dm2.to_core_chat_message();
+        foreign_dm.sender_identity = "eve".to_string();
+        foreign_dm.recipient_identity = Some("mallory".to_string());
+        foreign_dm.body = "should not leak".to_string();
+        assert!(
+            !state.apply_sse_event(&DecodedSseEvent::DirectMessageUpdated {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:04:00Z".to_string(),
+                    event_type: SSE_EVENT_DIRECT_MESSAGE_UPDATED.to_string(),
+                    identity: "eve".to_string(),
+                    message: foreign_dm,
+                },
+            })
+        );
+        assert!(!state.direct_messages_by_peer.contains_key("eve"));
+        assert!(!state.direct_messages_by_peer.contains_key("mallory"));
     }
 }
