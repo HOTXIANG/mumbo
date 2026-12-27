@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mumbo-org/mumbo/server/internal/acl"
 	"github.com/mumbo-org/mumbo/server/internal/adminauth"
 	"github.com/mumbo-org/mumbo/server/internal/attachments"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
@@ -60,6 +61,19 @@ type createMessageRequest struct {
 	AttachmentIDs     []string       `json:"attachment_ids,omitempty"`
 	MentionIdentities []string       `json:"mention_identities,omitempty"`
 	MentionAll        bool           `json:"mention_all,omitempty"`
+}
+
+type updateMessageRequest struct {
+	Body              string          `json:"body"`
+	Format            *message.Format `json:"format,omitempty"`
+	MentionIdentities *[]string       `json:"mention_identities,omitempty"`
+	MentionAll        *bool           `json:"mention_all,omitempty"`
+}
+
+type messageDeleteResponse struct {
+	Message        message.Message `json:"message"`
+	Deleted        bool            `json:"deleted"`
+	AlreadyDeleted bool            `json:"already_deleted"`
 }
 
 type messageMutationResponse struct {
@@ -368,6 +382,8 @@ func (s *Server) writeMessageError(w http.ResponseWriter, err error, op string) 
 		writeError(w, http.StatusBadRequest, "invalid_message", err.Error())
 	case errors.Is(err, message.ErrIdempotencyConflict):
 		writeError(w, http.StatusConflict, "client_msg_id_conflict", err.Error())
+	case errors.Is(err, message.ErrMessageDeleted):
+		writeError(w, http.StatusConflict, "message_deleted", err.Error())
 	case errors.Is(err, message.ErrNotFound):
 		writeError(w, http.StatusNotFound, "message_not_found", err.Error())
 	default:
@@ -826,6 +842,311 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, messageMutationResponse{Message: msg, Deduplicated: true})
+}
+
+func (s *Server) cleanupUnreferencedAttachments(ctx context.Context, attachmentIDs []string, scope message.Scope) {
+	if s.attachments == nil || len(attachmentIDs) == 0 {
+		return
+	}
+	for _, attID := range attachmentIDs {
+		referenced, err := s.messages.HasAttachmentReference(attID)
+		if err != nil {
+			if scope != message.ScopeDirect {
+				s.logger.Warn("failed to check attachment reference on message delete", "attachment_id", attID, "error", err)
+			}
+			continue
+		}
+		if referenced {
+			continue
+		}
+		if err := s.attachments.Delete(ctx, attID); err != nil && !errors.Is(err, attachments.ErrNotFound) {
+			if scope != message.ScopeDirect {
+				s.logger.Warn("failed to delete unreferenced attachment on message delete", "attachment_id", attID, "error", err)
+			}
+		}
+	}
+}
+
+func (s *Server) handleUpdateChannelMessage(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+
+	existing, err := s.messages.Get(messageID)
+	if err != nil {
+		s.writeMessageError(w, err, "get channel message")
+		return
+	}
+	if (existing.Scope != message.ScopeChannel && existing.Scope != message.ScopeTree) || existing.ChannelID != ch.ID {
+		writeError(w, http.StatusNotFound, "message_not_found", "message not found in channel")
+		return
+	}
+	// Editing is strictly author-only; manage_messages never grants edit access.
+	if existing.SenderIdentity != authIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "only the message author may edit this message")
+		return
+	}
+
+	var req updateMessageRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if existing.DeletedAt != nil {
+		writeError(w, http.StatusConflict, "message_deleted", message.ErrMessageDeleted.Error())
+		return
+	}
+	if req.MentionAll != nil && *req.MentionAll && !existing.MentionAll && !s.checkMentionAllRateLimit(w, r, string(existing.Scope), authIdentity) {
+		return
+	}
+
+	updated, err := s.messages.Update(message.UpdateInput{
+		ID:                messageID,
+		Scope:             message.ScopeChannel,
+		ChannelID:         ch.ID,
+		Body:              req.Body,
+		Format:            req.Format,
+		MentionIdentities: req.MentionIdentities,
+		MentionAll:        req.MentionAll,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "update channel message")
+		return
+	}
+
+	s.publicEvents.PublishMessageUpdated(updated, ch.RoomName())
+	s.eventLog.Record("message_updated", ch.ID, map[string]any{
+		"message_id":      updated.ID,
+		"channel_id":      ch.ID,
+		"scope":           string(updated.Scope),
+		"sender_identity": updated.SenderIdentity,
+		"format":          string(updated.Format),
+		"source":          "http",
+	})
+	writeJSON(w, http.StatusOK, messageMutationResponse{Message: updated, Deduplicated: false})
+}
+
+func (s *Server) handleDeleteChannelMessage(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+
+	existing, err := s.messages.Get(messageID)
+	if err != nil {
+		s.writeMessageError(w, err, "get channel message")
+		return
+	}
+	if (existing.Scope != message.ScopeChannel && existing.Scope != message.ScopeTree) || existing.ChannelID != ch.ID {
+		writeError(w, http.StatusNotFound, "message_not_found", "message not found in channel")
+		return
+	}
+
+	if existing.SenderIdentity != authIdentity {
+		if _, deactivated := s.resolveRBACSubject(r.Context(), authIdentity, nil, false); deactivated {
+			writeError(w, http.StatusForbidden, "user_deactivated", "user account is deactivated")
+			return
+		}
+		perms, err := s.evaluateChannelPermissions(r.Context(), ch.ID, acl.Subject{Identity: authIdentity})
+		if err != nil {
+			s.logger.Error("channel ACL evaluation failed for message delete", "channel_id", ch.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate channel ACL")
+			return
+		}
+		if !perms.ManageMessages {
+			writeError(w, http.StatusForbidden, "forbidden", "manage_messages permission is required to delete another user's message")
+			return
+		}
+	}
+
+	res, err := s.messages.Delete(message.DeleteInput{
+		ID:        messageID,
+		Scope:     message.ScopeChannel,
+		ChannelID: ch.ID,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "delete channel message")
+		return
+	}
+
+	if !res.AlreadyDeleted {
+		s.cleanupUnreferencedAttachments(r.Context(), res.ClearedAttachmentIDs, res.Message.Scope)
+		s.publicEvents.PublishMessageDeleted(res.Message, ch.RoomName())
+		s.eventLog.Record("message_deleted", ch.ID, map[string]any{
+			"message_id":      res.Message.ID,
+			"channel_id":      ch.ID,
+			"scope":           string(res.Message.Scope),
+			"sender_identity": res.Message.SenderIdentity,
+			"deleted_by":      authIdentity,
+			"source":          "http",
+		})
+	}
+	writeJSON(w, http.StatusOK, messageDeleteResponse{
+		Message:        res.Message,
+		Deleted:        true,
+		AlreadyDeleted: res.AlreadyDeleted,
+	})
+}
+
+func (s *Server) handleUpdateDirectMessage(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	existing, err := s.messages.Get(messageID)
+	if err != nil {
+		s.writeMessageError(w, err, "get direct message")
+		return
+	}
+	if existing.Scope != message.ScopeDirect ||
+		(existing.SenderIdentity != authIdentity || existing.RecipientIdentity != peerIdentity) &&
+			(existing.SenderIdentity != peerIdentity || existing.RecipientIdentity != authIdentity) {
+		writeError(w, http.StatusNotFound, "message_not_found", "direct message not found in conversation")
+		return
+	}
+	if existing.SenderIdentity != authIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "only the message author may edit this direct message")
+		return
+	}
+
+	var req updateMessageRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if req.MentionAll != nil && *req.MentionAll {
+		writeError(w, http.StatusBadRequest, "invalid_message", "mention_all is not allowed on direct messages")
+		return
+	}
+	if existing.DeletedAt != nil {
+		writeError(w, http.StatusConflict, "message_deleted", message.ErrMessageDeleted.Error())
+		return
+	}
+
+	updated, err := s.messages.Update(message.UpdateInput{
+		ID:                messageID,
+		Scope:             message.ScopeDirect,
+		IdentityA:         authIdentity,
+		IdentityB:         peerIdentity,
+		Body:              req.Body,
+		Format:            req.Format,
+		MentionIdentities: req.MentionIdentities,
+		MentionAll:        req.MentionAll,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "update direct message")
+		return
+	}
+
+	// Strictly private SSE fan-out; never log DM content or metadata.
+	s.publicEvents.PublishDirectMessageUpdated(updated)
+	writeJSON(w, http.StatusOK, messageMutationResponse{Message: updated, Deduplicated: false})
+}
+
+func (s *Server) handleDeleteDirectMessage(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	existing, err := s.messages.Get(messageID)
+	if err != nil {
+		s.writeMessageError(w, err, "get direct message")
+		return
+	}
+	if existing.Scope != message.ScopeDirect ||
+		(existing.SenderIdentity != authIdentity || existing.RecipientIdentity != peerIdentity) &&
+			(existing.SenderIdentity != peerIdentity || existing.RecipientIdentity != authIdentity) {
+		writeError(w, http.StatusNotFound, "message_not_found", "direct message not found in conversation")
+		return
+	}
+	// manage_messages NEVER applies to direct messages.
+	if existing.SenderIdentity != authIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "only the message author may delete this direct message")
+		return
+	}
+
+	res, err := s.messages.Delete(message.DeleteInput{
+		ID:        messageID,
+		Scope:     message.ScopeDirect,
+		IdentityA: authIdentity,
+		IdentityB: peerIdentity,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "delete direct message")
+		return
+	}
+
+	if !res.AlreadyDeleted {
+		s.cleanupUnreferencedAttachments(r.Context(), res.ClearedAttachmentIDs, message.ScopeDirect)
+		// Strictly private SSE fan-out; never log DM content or metadata.
+		s.publicEvents.PublishDirectMessageDeleted(res.Message)
+	}
+	writeJSON(w, http.StatusOK, messageDeleteResponse{
+		Message:        res.Message,
+		Deleted:        true,
+		AlreadyDeleted: res.AlreadyDeleted,
+	})
 }
 
 func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {

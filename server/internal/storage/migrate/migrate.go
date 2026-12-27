@@ -323,6 +323,18 @@ var migrations = []migration{
 			`ALTER TABLE dm_read_cursors ADD COLUMN IF NOT EXISTS last_read_seq BIGINT NOT NULL DEFAULT 0`,
 		},
 	},
+	{
+		version: 5,
+		name:    "add_message_edit_and_delete",
+		sqlite: []string{
+			`ALTER TABLE messages ADD COLUMN edited_at TEXT NULL`,
+			`ALTER TABLE messages ADD COLUMN deleted_at TEXT NULL`,
+		},
+		postgres: []string{
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TEXT NULL`,
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TEXT NULL`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.

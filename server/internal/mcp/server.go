@@ -34,6 +34,8 @@ type Dependencies struct {
 	PresenceTracker  *presence.Tracker
 	Messages         message.MessageStore
 	OnMessageCreated func(msg message.Message)
+	OnMessageUpdated func(msg message.Message)
+	OnMessageDeleted func(msg message.Message)
 	WebhookDiag      func() any
 	StartedAt        time.Time
 }

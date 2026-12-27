@@ -485,6 +485,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
+	mux.HandleFunc("PATCH /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_update", s.messageLimiter, s.handleUpdateChannelMessage))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_delete", s.messageLimiter, s.handleDeleteChannelMessage))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
@@ -493,6 +495,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/direct-messages", s.handleListDirectConversations)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("PATCH /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_update", s.messageLimiter, s.handleUpdateDirectMessage))
+	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_delete", s.messageLimiter, s.handleDeleteDirectMessage))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}/typing", s.handleSetDirectTyping)
@@ -540,6 +544,16 @@ func NewHandlerWithOptions(
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
 					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+				}
+			},
+			OnMessageUpdated: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageUpdated(msg, ch.RoomName())
+				}
+			},
+			OnMessageDeleted: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageDeleted(msg, ch.RoomName())
 				}
 			},
 			WebhookDiag: webhookDiagFn,

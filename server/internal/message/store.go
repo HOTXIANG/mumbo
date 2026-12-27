@@ -87,6 +87,8 @@ var (
 	ErrNotFound = errors.New("message not found")
 	// ErrIdempotencyConflict indicates client_msg_id was reused with a different sender, scope, or target.
 	ErrIdempotencyConflict = errors.New("client_msg_id already used for a different message")
+	// ErrMessageDeleted indicates an edit was attempted on a deleted message tombstone.
+	ErrMessageDeleted = errors.New("message has been deleted")
 )
 
 var (
@@ -97,22 +99,56 @@ var (
 
 // Message represents a persisted control-plane text message.
 type Message struct {
-	ID                string    `json:"id"`
-	Seq               uint64    `json:"seq"`
-	ClientMsgID       string    `json:"client_msg_id"`
-	Scope             Scope     `json:"scope"`
-	ChannelID         string    `json:"channel_id,omitempty"`
-	SenderIdentity    string    `json:"sender_identity"`
-	SenderDisplayName string    `json:"sender_display_name,omitempty"`
-	RecipientIdentity string    `json:"recipient_identity,omitempty"`
-	Body              string    `json:"body"`
-	Format            Format    `json:"format"`
-	ReplyToID         string    `json:"reply_to_id,omitempty"`
-	TreeRootID        string    `json:"tree_root_id,omitempty"`
-	AttachmentIDs     []string  `json:"attachment_ids,omitempty"`
-	MentionIdentities []string  `json:"mention_identities,omitempty"`
-	MentionAll        bool      `json:"mention_all,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                string     `json:"id"`
+	Seq               uint64     `json:"seq"`
+	ClientMsgID       string     `json:"client_msg_id"`
+	Scope             Scope      `json:"scope"`
+	ChannelID         string     `json:"channel_id,omitempty"`
+	SenderIdentity    string     `json:"sender_identity"`
+	SenderDisplayName string     `json:"sender_display_name,omitempty"`
+	RecipientIdentity string     `json:"recipient_identity,omitempty"`
+	Body              string     `json:"body"`
+	Format            Format     `json:"format"`
+	ReplyToID         string     `json:"reply_to_id,omitempty"`
+	TreeRootID        string     `json:"tree_root_id,omitempty"`
+	AttachmentIDs     []string   `json:"attachment_ids,omitempty"`
+	MentionIdentities []string   `json:"mention_identities,omitempty"`
+	MentionAll        bool       `json:"mention_all,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	EditedAt          *time.Time `json:"edited_at,omitempty"`
+	DeletedAt         *time.Time `json:"deleted_at,omitempty"`
+}
+
+// UpdateInput describes parameters for editing an existing message body, format, or mentions.
+// Target scope fields (Scope + ChannelID or IdentityA/IdentityB) are checked atomically so
+// cross-channel and cross-conversation edits fail with ErrNotFound.
+type UpdateInput struct {
+	ID                string
+	Scope             Scope
+	ChannelID         string
+	IdentityA         string
+	IdentityB         string
+	Body              string
+	Format            *Format
+	MentionIdentities *[]string
+	MentionAll        *bool
+}
+
+// DeleteInput identifies the message to tombstone and optional scope target constraints.
+type DeleteInput struct {
+	ID        string
+	Scope     Scope
+	ChannelID string
+	IdentityA string
+	IdentityB string
+}
+
+// DeleteResult captures the resulting tombstone message, any attachment references
+// cleared by this delete, and whether the message had already been deleted previously.
+type DeleteResult struct {
+	Message              Message
+	ClearedAttachmentIDs []string
+	AlreadyDeleted       bool
 }
 
 // CreateInput describes parameters for creating a channel or direct message.
@@ -214,6 +250,9 @@ type DirectConversation struct {
 // FormatDirectMessagePreview builds a single-line, UTF-8-safe preview snippet for a
 // direct-message conversation summary. Attachment-only messages fall back to "[Image]".
 func FormatDirectMessagePreview(msg Message) string {
+	if msg.DeletedAt != nil {
+		return ""
+	}
 	collapsed := strings.Join(strings.Fields(strings.TrimSpace(msg.Body)), " ")
 	if collapsed != "" {
 		runes := []rune(collapsed)
@@ -271,6 +310,21 @@ type MessageStore interface {
 	// ListDirectConversations returns the caller's direct-message conversation
 	// summaries sorted by last_message_at DESC, peer_identity ASC.
 	ListDirectConversations(identity string, limit int) ([]DirectConversation, error)
+
+	// Get returns a single message by ID or ErrNotFound.
+	Get(id string) (Message, error)
+
+	// Update edits an existing non-deleted message's body, format, and/or mentions
+	// without changing its ID, seq, created_at, or attachment references.
+	Update(in UpdateInput) (Message, error)
+
+	// Delete converts a message into a tombstone (keeping ID and seq) and clears
+	// body, mentions, and attachment references. Repeated deletes are idempotent
+	// and return AlreadyDeleted=true without modifying deleted_at.
+	Delete(in DeleteInput) (DeleteResult, error)
+
+	// HasAttachmentReference reports whether any non-deleted message still references attachmentID.
+	HasAttachmentReference(attachmentID string) (bool, error)
 
 	// PruneExpired removes all channel, tree, and direct messages created strictly
 	// before the cutoff timestamp while preserving read-cursor sequence monotonicity
@@ -995,7 +1049,7 @@ func (s *MemoryStore) ListChannelMessages(channelID string, opts ListOptions) (L
 		if hasBefore && m.Seq >= beforeSeq {
 			continue
 		}
-		matched = append(matched, m)
+		matched = append(matched, cloneStoredMessage(m))
 		if len(matched) == limit+1 {
 			break
 		}
@@ -1044,7 +1098,7 @@ func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListO
 		if hasBefore && m.Seq >= beforeSeq {
 			continue
 		}
-		matched = append(matched, m)
+		matched = append(matched, cloneStoredMessage(m))
 		if len(matched) == limit+1 {
 			break
 		}
@@ -1426,6 +1480,249 @@ func (s *MemoryStore) resolveDirectCursorSeqLocked(drc persistedDirectReadCursor
 		seq = m.Seq
 	}
 	return seq
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+func cloneStoredMessage(m Message) Message {
+	m.AttachmentIDs = slices.Clone(m.AttachmentIDs)
+	m.MentionIdentities = slices.Clone(m.MentionIdentities)
+	m.EditedAt = cloneTimePtr(m.EditedAt)
+	m.DeletedAt = cloneTimePtr(m.DeletedAt)
+	return m
+}
+
+func messageMatchesTarget(m Message, scope Scope, channelID, identityA, identityB string) bool {
+	if scope == "" {
+		return true
+	}
+	if scope == ScopeChannel || scope == ScopeTree {
+		if m.Scope != ScopeChannel && m.Scope != ScopeTree {
+			return false
+		}
+		return channelID != "" && m.ChannelID == channelID
+	}
+	if scope == ScopeDirect {
+		if m.Scope != ScopeDirect {
+			return false
+		}
+		if identityA == "" || identityB == "" {
+			return false
+		}
+		return directConversationKey(m.SenderIdentity, m.RecipientIdentity) == directConversationKey(identityA, identityB)
+	}
+	return false
+}
+
+// Get returns a single message by ID or ErrNotFound.
+func (s *MemoryStore) Get(id string) (Message, error) {
+	msgID, err := validateOptionalID("message_id", id)
+	if err != nil {
+		return Message{}, err
+	}
+	if msgID == "" {
+		return Message{}, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.byID[msgID]
+	if !ok {
+		return Message{}, ErrNotFound
+	}
+	return cloneStoredMessage(m), nil
+}
+
+// Update edits an existing non-deleted message's body, format, and/or mentions.
+func (s *MemoryStore) Update(in UpdateInput) (Message, error) {
+	msgID, err := validateOptionalID("message_id", in.ID)
+	if err != nil {
+		return Message{}, err
+	}
+	if msgID == "" {
+		return Message{}, ErrNotFound
+	}
+
+	var (
+		hasFormat    bool
+		nextFormat   Format
+		hasMentions  bool
+		nextMentions []string
+	)
+	if in.Format != nil {
+		f, err := NormalizeFormat(*in.Format)
+		if err != nil {
+			return Message{}, err
+		}
+		nextFormat = f
+		hasFormat = true
+	}
+	if in.MentionIdentities != nil {
+		mentions, err := ValidateMentionIdentities(*in.MentionIdentities)
+		if err != nil {
+			return Message{}, err
+		}
+		nextMentions = mentions
+		hasMentions = true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return Message{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return Message{}, ErrMessageDeleted
+	}
+	if existing.Scope == ScopeDirect && in.MentionAll != nil && *in.MentionAll {
+		return Message{}, fmt.Errorf("%w: mention_all is not allowed on direct messages", ErrInvalidInput)
+	}
+
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(existing.AttachmentIDs) == 0 {
+		body, err = SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return Message{}, err
+		}
+	}
+
+	updated := cloneStoredMessage(existing)
+	updated.Body = body
+	if hasFormat {
+		updated.Format = nextFormat
+	}
+	if hasMentions {
+		updated.MentionIdentities = slices.Clone(nextMentions)
+	}
+	if in.MentionAll != nil {
+		updated.MentionAll = *in.MentionAll
+	}
+	now := s.now()
+	updated.EditedAt = &now
+
+	idx := -1
+	for i := range s.messages {
+		if s.messages[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Message{}, ErrNotFound
+	}
+
+	prev := s.messages[idx]
+	prevClient, hadClient := s.byClientID[prev.ClientMsgID]
+	s.messages[idx] = updated
+	s.byID[msgID] = updated
+	if hadClient && prevClient.ID == msgID {
+		s.byClientID[prev.ClientMsgID] = updated
+	}
+
+	if err := s.persistLocked(); err != nil {
+		s.messages[idx] = prev
+		s.byID[msgID] = prev
+		if hadClient && prevClient.ID == msgID {
+			s.byClientID[prev.ClientMsgID] = prevClient
+		}
+		return Message{}, err
+	}
+	return cloneStoredMessage(updated), nil
+}
+
+// Delete converts a message into a tombstone (keeping ID and seq) and clears
+// body, mentions, and attachment references. Repeated deletes are idempotent.
+func (s *MemoryStore) Delete(in DeleteInput) (DeleteResult, error) {
+	msgID, err := validateOptionalID("message_id", in.ID)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if msgID == "" {
+		return DeleteResult{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, ok := s.byID[msgID]
+	if !ok || !messageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return DeleteResult{}, ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return DeleteResult{
+			Message:        cloneStoredMessage(existing),
+			AlreadyDeleted: true,
+		}, nil
+	}
+
+	clearedAttachments := slices.Clone(existing.AttachmentIDs)
+	tombstone := cloneStoredMessage(existing)
+	tombstone.Body = ""
+	tombstone.MentionIdentities = nil
+	tombstone.MentionAll = false
+	tombstone.AttachmentIDs = nil
+	tombstone.EditedAt = nil
+	now := s.now()
+	tombstone.DeletedAt = &now
+
+	idx := -1
+	for i := range s.messages {
+		if s.messages[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return DeleteResult{}, ErrNotFound
+	}
+
+	prev := s.messages[idx]
+	prevClient, hadClient := s.byClientID[prev.ClientMsgID]
+	s.messages[idx] = tombstone
+	s.byID[msgID] = tombstone
+	if hadClient && prevClient.ID == msgID {
+		s.byClientID[prev.ClientMsgID] = tombstone
+	}
+
+	if err := s.persistLocked(); err != nil {
+		s.messages[idx] = prev
+		s.byID[msgID] = prev
+		if hadClient && prevClient.ID == msgID {
+			s.byClientID[prev.ClientMsgID] = prevClient
+		}
+		return DeleteResult{}, err
+	}
+	return DeleteResult{
+		Message:              cloneStoredMessage(tombstone),
+		ClearedAttachmentIDs: clearedAttachments,
+		AlreadyDeleted:       false,
+	}, nil
+}
+
+// HasAttachmentReference reports whether any non-deleted message still references attachmentID.
+func (s *MemoryStore) HasAttachmentReference(attachmentID string) (bool, error) {
+	target := strings.TrimSpace(attachmentID)
+	if target == "" {
+		return false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.messages {
+		if m.DeletedAt != nil || len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if slices.Contains(m.AttachmentIDs, target) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // PruneExpired removes all channel, tree, and direct messages created strictly

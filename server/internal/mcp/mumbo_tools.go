@@ -552,6 +552,130 @@ func registerMumboTools(
 	})
 
 	srv.RegisterTool(Tool{
+		Name:        "update_channel_message",
+		Description: "Edit a public channel or tree broadcast message's body, format, or mentions without changing seq, unread counts, or attachment references. Direct messages are forbidden via this tool.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "message_id", "body"},
+			"properties": map[string]any{
+				"channel_id":         map[string]any{"type": "string", "minLength": 1},
+				"message_id":         map[string]any{"type": "string", "minLength": 1},
+				"body":               map[string]any{"type": "string", "maxLength": message.MaxBodyBytes},
+				"format":             map[string]any{"type": "string", "enum": []string{"plain", "markdown"}},
+				"mention_identities": map[string]any{"type": "array", "maxItems": message.MaxMentionsPerMessage, "items": map[string]any{"type": "string"}},
+				"mention_all":        map[string]any{"type": "boolean"},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID         string          `json:"channel_id"`
+			MessageID         string          `json:"message_id"`
+			Body              string          `json:"body"`
+			Format            *message.Format `json:"format"`
+			MentionIdentities *[]string       `json:"mention_identities"`
+			MentionAll        *bool           `json:"mention_all"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		mid := strings.TrimSpace(in.MessageID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		msg, err := deps.Messages.Update(message.UpdateInput{
+			ID:                mid,
+			Scope:             message.ScopeChannel,
+			ChannelID:         cid,
+			Body:              in.Body,
+			Format:            in.Format,
+			MentionIdentities: in.MentionIdentities,
+			MentionAll:        in.MentionAll,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if deps.OnMessageUpdated != nil {
+			deps.OnMessageUpdated(msg)
+		}
+		// Never log message body text in diagnostic event logs.
+		eventLog.Record("message_updated", cid, map[string]any{
+			"message_id":      msg.ID,
+			"channel_id":      cid,
+			"scope":           string(msg.Scope),
+			"sender_identity": msg.SenderIdentity,
+			"format":          string(msg.Format),
+			"source":          "mcp",
+		})
+		return ToolJSONResult(map[string]any{
+			"message":      msg,
+			"deduplicated": false,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "delete_channel_message",
+		Description: "Delete a public channel or tree broadcast message by leaving a tombstone (preserving id and seq) and scrubbing body, mentions, and attachment references. Direct messages are forbidden via this tool.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "message_id"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"message_id": map[string]any{"type": "string", "minLength": 1},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+			MessageID string `json:"message_id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		mid := strings.TrimSpace(in.MessageID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		res, err := deps.Messages.Delete(message.DeleteInput{
+			ID:        mid,
+			Scope:     message.ScopeChannel,
+			ChannelID: cid,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if !res.AlreadyDeleted {
+			if deps.OnMessageDeleted != nil {
+				deps.OnMessageDeleted(res.Message)
+			}
+			// Never log message body text in diagnostic event logs.
+			eventLog.Record("message_deleted", cid, map[string]any{
+				"message_id":      res.Message.ID,
+				"channel_id":      cid,
+				"scope":           string(res.Message.Scope),
+				"sender_identity": res.Message.SenderIdentity,
+				"source":          "mcp",
+			})
+		}
+		return ToolJSONResult(map[string]any{
+			"message":         res.Message,
+			"deleted":         true,
+			"already_deleted": res.AlreadyDeleted,
+		})
+	})
+
+	srv.RegisterTool(Tool{
 		Name:        "list_presence",
 		Description: "Inspect active LiveKit rooms and participants reconciled from webhooks.",
 		InputSchema: map[string]any{
@@ -910,6 +1034,8 @@ func registerMumboResources(
 				{"method": "DELETE", "path": "/api/v1/channels/{id}/live/whip/{ingressID}", "summary": "Delete channel-scoped WHIP live stream ingress"},
 				{"method": "GET", "path": "/api/v1/channels/{id}/messages", "summary": "List paginated channel message history"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/messages", "summary": "Post idempotent channel message"},
+				{"method": "PATCH", "path": "/api/v1/channels/{id}/messages/{messageId}", "summary": "Edit author's channel or tree message"},
+				{"method": "DELETE", "path": "/api/v1/channels/{id}/messages/{messageId}", "summary": "Delete channel or tree message as tombstone"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/messages/tree", "summary": "Broadcast message to channel subtree"},
 				{"method": "GET", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Get caller channel read cursor and unread count"},
 				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
@@ -918,6 +1044,8 @@ func registerMumboResources(
 				{"method": "GET", "path": "/api/v1/direct-messages", "summary": "List caller's direct-message conversations sorted by recency (strict auth)"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}", "summary": "List direct messages with peer (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
+				{"method": "PATCH", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}", "summary": "Edit author's direct message (strict bidirectional auth)"},
+				{"method": "DELETE", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}", "summary": "Delete author's direct message as tombstone (strict bidirectional auth)"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}/read-cursor", "summary": "Get DM read cursor and peer receipt (strict bidirectional auth)"},
 				{"method": "PUT", "path": "/api/v1/direct-messages/{identity}/read-cursor", "summary": "Persist DM read cursor monotonically (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}/typing", "summary": "Send ephemeral typing indicator to DM peer (strict bidirectional auth)"},

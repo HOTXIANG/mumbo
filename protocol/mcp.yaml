@@ -199,6 +199,45 @@ server:
           reply_to_id:
             type: string
             maxLength: 128
+    - name: update_channel_message
+      description: Edit a public channel or tree broadcast message's body, format, or mentions without changing seq, unread counts, or attachment references. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, body]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          body:
+            type: string
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+          mention_identities:
+            type: array
+            maxItems: 50
+            items:
+              type: string
+          mention_all:
+            type: boolean
+    - name: delete_channel_message
+      description: Delete a public channel or tree broadcast message by leaving a tombstone (preserving id and seq) and scrubbing body, mentions, and attachment references. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
     - name: list_presence
       description: Inspect active LiveKit rooms and participants reconciled from webhooks.
       input_schema:
@@ -232,10 +271,6 @@ server:
           metadata:
             type: string
             maxLength: 2048
-          attributes:
-            type: object
-            additionalProperties:
-              type: string
           attributes:
             type: object
             additionalProperties:

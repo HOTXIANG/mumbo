@@ -178,6 +178,8 @@ func scanMessage(scanner interface {
 		mentionsRaw    string
 		mentionAll     bool
 		createdRaw     string
+		editedRaw      sql.NullString
+		deletedRaw     sql.NullString
 	)
 	if err := scanner.Scan(
 		&m.Seq,
@@ -196,6 +198,8 @@ func scanMessage(scanner interface {
 		&mentionsRaw,
 		&mentionAll,
 		&createdRaw,
+		&editedRaw,
+		&deletedRaw,
 	); err != nil {
 		return message.Message{}, err
 	}
@@ -204,6 +208,9 @@ func scanMessage(scanner interface {
 	if strings.TrimSpace(attachmentsRaw) != "" {
 		if err := json.Unmarshal([]byte(attachmentsRaw), &m.AttachmentIDs); err != nil {
 			return message.Message{}, fmt.Errorf("parse message %q attachment_ids: %w", m.ID, err)
+		}
+		if len(m.AttachmentIDs) == 0 {
+			m.AttachmentIDs = nil
 		}
 	}
 	if strings.TrimSpace(mentionsRaw) != "" {
@@ -220,6 +227,20 @@ func scanMessage(scanner interface {
 		return message.Message{}, fmt.Errorf("parse message %q created_at: %w", m.ID, err)
 	}
 	m.CreatedAt = ts
+	if editedRaw.Valid && strings.TrimSpace(editedRaw.String) != "" {
+		ets, err := parseTime(editedRaw.String)
+		if err != nil {
+			return message.Message{}, fmt.Errorf("parse message %q edited_at: %w", m.ID, err)
+		}
+		m.EditedAt = &ets
+	}
+	if deletedRaw.Valid && strings.TrimSpace(deletedRaw.String) != "" {
+		dts, err := parseTime(deletedRaw.String)
+		if err != nil {
+			return message.Message{}, fmt.Errorf("parse message %q deleted_at: %w", m.ID, err)
+		}
+		m.DeletedAt = &dts
+	}
 	return m, nil
 }
 
@@ -296,7 +317,7 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	// Check idempotency by client_msg_id.
 	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -449,7 +470,7 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 	// Check existing tree broadcast with same (sender_identity, root_channel_id, client_msg_id).
 	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -564,7 +585,7 @@ func (s *MessageStore) resolveBeforeSeq(ctx context.Context, raw string, matches
 	}
 	m, err := scanMessage(s.db.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE id = ?
 	`), cursor))
@@ -623,7 +644,7 @@ func (s *MessageStore) ListChannelMessages(channelID string, opts message.ListOp
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE scope IN ('channel', 'tree') AND channel_id = ?
 	`
@@ -683,7 +704,7 @@ func (s *MessageStore) ListDirectMessages(identityA, identityB string, opts mess
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE scope = 'direct'
 		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
@@ -1214,7 +1235,7 @@ func (s *MessageStore) ListDirectConversations(identity string, limit int) ([]me
 
 	msgRows, err := s.db.QueryContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
 		FROM messages
 		WHERE scope = 'direct'
 		  AND (sender_identity = ? OR recipient_identity = ?)
@@ -1276,6 +1297,297 @@ func (s *MessageStore) ListDirectConversations(identity string, limit int) ([]me
 		out = out[:normLimit]
 	}
 	return out, nil
+}
+
+func sqlMessageMatchesTarget(m message.Message, scope message.Scope, channelID, identityA, identityB string) bool {
+	if scope == "" {
+		return true
+	}
+	if scope == message.ScopeChannel || scope == message.ScopeTree {
+		if m.Scope != message.ScopeChannel && m.Scope != message.ScopeTree {
+			return false
+		}
+		return channelID != "" && m.ChannelID == channelID
+	}
+	if scope == message.ScopeDirect {
+		if m.Scope != message.ScopeDirect {
+			return false
+		}
+		if identityA == "" || identityB == "" {
+			return false
+		}
+		return (m.SenderIdentity == identityA && m.RecipientIdentity == identityB) ||
+			(m.SenderIdentity == identityB && m.RecipientIdentity == identityA)
+	}
+	return false
+}
+
+// Get returns a single message by ID or message.ErrNotFound.
+func (s *MessageStore) Get(id string) (message.Message, error) {
+	msgID, err := validateMsgOptionalID("message_id", id)
+	if err != nil {
+		return message.Message{}, err
+	}
+	if msgID == "" {
+		return message.Message{}, message.ErrNotFound
+	}
+	ctx := context.Background()
+	m, err := scanMessage(s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE id = ?
+	`), msgID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.Message{}, message.ErrNotFound
+	}
+	if err != nil {
+		return message.Message{}, fmt.Errorf("get message: %w", err)
+	}
+	return m, nil
+}
+
+// Update edits an existing non-deleted message's body, format, and/or mentions.
+func (s *MessageStore) Update(in message.UpdateInput) (message.Message, error) {
+	msgID, err := validateMsgOptionalID("message_id", in.ID)
+	if err != nil {
+		return message.Message{}, err
+	}
+	if msgID == "" {
+		return message.Message{}, message.ErrNotFound
+	}
+
+	var (
+		hasFormat    bool
+		nextFormat   message.Format
+		hasMentions  bool
+		nextMentions []string
+	)
+	if in.Format != nil {
+		f, err := message.NormalizeFormat(*in.Format)
+		if err != nil {
+			return message.Message{}, err
+		}
+		nextFormat = f
+		hasFormat = true
+	}
+	if in.MentionIdentities != nil {
+		mentions, err := message.ValidateMentionIdentities(*in.MentionIdentities)
+		if err != nil {
+			return message.Message{}, err
+		}
+		nextMentions = mentions
+		hasMentions = true
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("begin update message tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE id = ?
+	`), msgID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.Message{}, message.ErrNotFound
+	}
+	if err != nil {
+		return message.Message{}, fmt.Errorf("lookup message for update: %w", err)
+	}
+	if !sqlMessageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return message.Message{}, message.ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return message.Message{}, message.ErrMessageDeleted
+	}
+	if existing.Scope == message.ScopeDirect && in.MentionAll != nil && *in.MentionAll {
+		return message.Message{}, fmt.Errorf("%w: mention_all is not allowed on direct messages", message.ErrInvalidInput)
+	}
+
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(existing.AttachmentIDs) == 0 {
+		body, err = message.SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return message.Message{}, err
+		}
+	}
+
+	updated := existing
+	updated.Body = body
+	if hasFormat {
+		updated.Format = nextFormat
+	}
+	if hasMentions {
+		updated.MentionIdentities = slices.Clone(nextMentions)
+	}
+	if in.MentionAll != nil {
+		updated.MentionAll = *in.MentionAll
+	}
+	now := s.now()
+	updated.EditedAt = &now
+
+	mentionsJSON, err := encodeMentionIdentities(updated.MentionIdentities)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("encode updated mention_identities: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		UPDATE messages
+		SET body = ?, format = ?, mention_identities_json = ?, mention_all = ?, edited_at = ?
+		WHERE id = ? AND deleted_at IS NULL
+	`), updated.Body, string(updated.Format), mentionsJSON, updated.MentionAll, formatTime(now), msgID)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("update message: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.Message{}, fmt.Errorf("check updated message rows: %w", err)
+	}
+	if affected == 0 {
+		return message.Message{}, message.ErrMessageDeleted
+	}
+
+	if err := tx.Commit(); err != nil {
+		return message.Message{}, fmt.Errorf("commit update message tx: %w", err)
+	}
+	return updated, nil
+}
+
+// Delete converts a message into a tombstone (keeping ID and seq) and clears
+// body, mentions, and attachment references. Repeated deletes are idempotent.
+func (s *MessageStore) Delete(in message.DeleteInput) (message.DeleteResult, error) {
+	msgID, err := validateMsgOptionalID("message_id", in.ID)
+	if err != nil {
+		return message.DeleteResult{}, err
+	}
+	if msgID == "" {
+		return message.DeleteResult{}, message.ErrNotFound
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return message.DeleteResult{}, fmt.Errorf("begin delete message tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE id = ?
+	`), msgID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.DeleteResult{}, message.ErrNotFound
+	}
+	if err != nil {
+		return message.DeleteResult{}, fmt.Errorf("lookup message for delete: %w", err)
+	}
+	if !sqlMessageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return message.DeleteResult{}, message.ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return message.DeleteResult{
+			Message:        existing,
+			AlreadyDeleted: true,
+		}, nil
+	}
+
+	clearedAttachments := slices.Clone(existing.AttachmentIDs)
+	tombstone := existing
+	tombstone.Body = ""
+	tombstone.MentionIdentities = nil
+	tombstone.MentionAll = false
+	tombstone.AttachmentIDs = nil
+	tombstone.EditedAt = nil
+	now := s.now()
+	tombstone.DeletedAt = &now
+
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		UPDATE messages
+		SET body = '', attachment_ids_json = '', mention_identities_json = '', mention_all = ?, edited_at = NULL, deleted_at = ?
+		WHERE id = ? AND deleted_at IS NULL
+	`), false, formatTime(now), msgID)
+	if err != nil {
+		return message.DeleteResult{}, fmt.Errorf("delete message tombstone update: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.DeleteResult{}, fmt.Errorf("check deleted message rows: %w", err)
+	}
+	if affected == 0 {
+		// A concurrent delete committed first (e.g. under PostgreSQL READ COMMITTED).
+		// Re-read the committed tombstone and return idempotently with no cleared attachments.
+		current, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
+			SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+			       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+			FROM messages
+			WHERE id = ?
+		`), msgID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return message.DeleteResult{}, message.ErrNotFound
+		}
+		if err != nil {
+			return message.DeleteResult{}, fmt.Errorf("reload tombstoned message after concurrent delete: %w", err)
+		}
+		if !sqlMessageMatchesTarget(current, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+			return message.DeleteResult{}, message.ErrNotFound
+		}
+		return message.DeleteResult{
+			Message:        current,
+			AlreadyDeleted: true,
+		}, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return message.DeleteResult{}, fmt.Errorf("commit delete message tx: %w", err)
+	}
+	return message.DeleteResult{
+		Message:              tombstone,
+		ClearedAttachmentIDs: clearedAttachments,
+		AlreadyDeleted:       false,
+	}, nil
+}
+
+// HasAttachmentReference reports whether any non-deleted message still references attachmentID.
+func (s *MessageStore) HasAttachmentReference(attachmentID string) (bool, error) {
+	target := strings.TrimSpace(attachmentID)
+	if target == "" {
+		return false, nil
+	}
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT attachment_ids_json
+		FROM messages
+		WHERE deleted_at IS NULL AND attachment_ids_json <> ''
+	`)
+	if err != nil {
+		return false, fmt.Errorf("query attachment references: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, fmt.Errorf("scan attachment_ids_json: %w", err)
+		}
+		var ids []string
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return false, fmt.Errorf("decode attachment_ids_json: %w", err)
+		}
+		if slices.Contains(ids, target) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate attachment references: %w", err)
+	}
+	return false, nil
 }
 
 // PruneExpired atomically deletes all channel, tree, and direct messages created
