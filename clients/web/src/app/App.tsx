@@ -835,7 +835,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   <span class="switch-pill-phase">
                     {formatChannelSwitchPhaseLabel(sw.phase)}
                   </span>
-                  <span class="switch-pill-percent">{switchPct}%</span>
+                  <span class="switch-pill-percent" aria-hidden="true">
+                    {switchPct}%
+                  </span>
                 </>
               )}
             </div>

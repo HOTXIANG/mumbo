@@ -7,7 +7,16 @@ import {
   AUDIO_PREFS_STORAGE_KEY,
   AVATAR_INITIAL_FALLBACK_PALETTE,
   CHANNEL_SWITCH_ERROR_MAX_LEN,
+  CHANNEL_SWITCH_PROGRESS,
+  CHAT_AUTO_FOLD_MESSAGE_WINDOW,
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
+  clearRememberedImageSizes,
+  estimateChatGroupHeight,
+  foldTimelineEntries,
+  rememberImageSize,
+  resolveChatImageSize,
+  resolveScrollToBottomState,
+  shouldScheduleAutoFold,
   CHAT_IMAGE_MAX_HEIGHT_PX,
   CHAT_IMAGE_MAX_WIDTH_PX,
   CHAT_PENDING_IMAGE_MAX_HEIGHT_PX,
@@ -2944,4 +2953,103 @@ test("Issue #631 typing state: self/ignored filter, fail-closed DM guard, TTL cl
     },
   });
   assert.equal(pub.typingUpdated?.identity, "bob");
+});
+
+test("Issue #706: jump button tolerance, timeline folding, and stable image heights", () => {
+  assert.deepEqual(resolveScrollToBottomState(0), { locked: true, showButton: false });
+  assert.deepEqual(resolveScrollToBottomState(24), { locked: true, showButton: false });
+  assert.deepEqual(resolveScrollToBottomState(151), { locked: false, showButton: false });
+  assert.deepEqual(resolveScrollToBottomState(152), { locked: false, showButton: true });
+  // Hidden from the click until the jump animation lands.
+  assert.deepEqual(resolveScrollToBottomState(4000, true), { locked: true, showButton: false });
+
+  const entries = Array.from({ length: 120 }, (_, i) => i);
+  const folded = foldTimelineEntries(entries, CHAT_AUTO_FOLD_MESSAGE_WINDOW);
+  assert.equal(folded.foldedCount, 70);
+  assert.equal(folded.visible[0], 70);
+  assert.equal(folded.visible.length, 50);
+  assert.equal(foldTimelineEntries(entries, 150).visible, entries);
+
+  const settled = { isLockedToBottom: true, isQuickLookOpen: false, windowLimit: 100, entryCount: 120 };
+  assert.equal(shouldScheduleAutoFold(settled), true);
+  assert.equal(shouldScheduleAutoFold({ ...settled, isLockedToBottom: false }), false);
+  assert.equal(shouldScheduleAutoFold({ ...settled, isQuickLookOpen: true }), false);
+  assert.equal(shouldScheduleAutoFold({ ...settled, windowLimit: 50 }), false);
+
+  clearRememberedImageSizes();
+  assert.equal(resolveChatImageSize("img"), null);
+  rememberImageSize("img", 560, 480);
+  assert.deepEqual(resolveChatImageSize("img"), { width: 280, height: 240 });
+  assert.deepEqual(resolveChatImageSize("img", { width: 100, height: 50 }), { width: 100, height: 50 });
+  for (let i = 0; i < 512; i += 1) rememberImageSize(`other-${i}`, 10, 10);
+  assert.equal(resolveChatImageSize("img"), null, "oldest entry is evicted past 512");
+  clearRememberedImageSizes();
+
+  const groups = groupChatMessages(
+    [
+      {
+        id: "m1",
+        channelId: "c",
+        kind: "chat",
+        senderId: "me",
+        senderName: "Me",
+        body: "",
+        attachmentIds: ["a"],
+        sentAtIso: "2026-12-26T10:00:00Z",
+        status: "sent",
+      },
+    ],
+    "me",
+  );
+  const small = estimateChatGroupHeight(groups[0], { a: { width: 280, height: 60 } });
+  const tall = estimateChatGroupHeight(groups[0], { a: { width: 280, height: 240 } });
+  assert.equal(tall - small, 180);
+});
+
+test("Issue #706: channel switch progress is monotonic and keeps moving while media connects", async () => {
+  let finishConnect: () => void = () => {};
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({
+      roomFactory: { createRoom: () => new MockSwitchRoom() },
+    }),
+    fetchImpl: async () => new Response("{}", { status: 404 }),
+  });
+  const internals = controller as unknown as {
+    api: unknown;
+    session: { connect: () => Promise<void> };
+    acquireJoinToken: () => Promise<unknown>;
+  };
+  try {
+    internals.api = {};
+    internals.acquireJoinToken = async () => ({
+      url: "wss://lk.example.com",
+      token: "tok",
+      channel_id: "ch-a",
+      room_name: "mumbo-a",
+      identity: "alice",
+      display_name: "Alice",
+    });
+    internals.session.connect = () => new Promise<void>((resolve) => (finishConnect = resolve));
+
+    const seen: number[] = [];
+    const unsubscribe = controller.subscribe((s) => {
+      if (s.channelSwitch.phase !== "idle") seen.push(s.channelSwitch.progress);
+    });
+    const join = controller.joinChannel("ch-a");
+    await new Promise((r) => setTimeout(r, 380));
+    finishConnect();
+    await join;
+    unsubscribe();
+
+    for (let i = 1; i < seen.length; i += 1) assert.ok(seen[i] >= seen[i - 1], "never regresses");
+    for (const milestone of [0.15, 0.28, 0.4, 0.5, 0.57, 0.64, 0.96, 1]) {
+      assert.ok(seen.includes(milestone), `expected ${milestone} in ${[...new Set(seen)]}`);
+    }
+    assert.ok(Math.max(...CHANNEL_SWITCH_PROGRESS.connectingSteps) < CHANNEL_SWITCH_PROGRESS.finalizing);
+    const settled = seen.length;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(seen.length, settled, "steps stop once media is connected");
+  } finally {
+    controller.dispose();
+  }
 });

@@ -264,7 +264,7 @@ class ParticipantRow extends Component<ParticipantRowProps> {
 
     return (
       <div
-        class={`participant-row${isDraggingThis ? " dragging" : ""}`}
+        class={`participant-row${isSelf ? " self" : ""}${isDraggingThis ? " dragging" : ""}`}
         style={{
           marginLeft: `calc(${depth + 1} * var(--indent-unit) + 6px)`,
         }}

@@ -323,15 +323,20 @@ export function bubbleShowsTail(position: BubblePosition): boolean {
 }
 
 /**
- * Tail suppression rule from docs/ui-reference/imessage-chat/README.md §2:
- * When a text bubble is immediately followed by one or more image attachments
- * inside the same message, the text bubble omits its tail.
+ * Tail placement for one message, matching Apple `MessagesView.messageRow`.
+ * Attachments render above the body text, so the text bubble is always the
+ * bottom element when present and owns the tail; an image only carries the
+ * tail when the message has no body.
  */
-export function computeEffectiveShowsTail(
+export function resolveMessageTails(
   position: BubblePosition,
-  hasAttachmentsInMessage: boolean,
-): boolean {
-  return bubbleShowsTail(position) && !hasAttachmentsInMessage;
+  hasBody: boolean,
+): { showsTextTail: boolean; showsImageTail: boolean } {
+  const showsTail = bubbleShowsTail(position);
+  return {
+    showsTextTail: showsTail,
+    showsImageTail: !hasBody && showsTail,
+  };
 }
 
 /**
@@ -1046,9 +1051,32 @@ export function computeQuickLookFrameSize(
   };
 }
 
+/**
+ * Size at which an image is drawn inside the Quick Look frame: 100% scale,
+ * shrunk proportionally only when it exceeds the frame. Falls back to the whole
+ * frame while the natural size is unknown.
+ */
+export function computeQuickLookContentSize(
+  naturalWidth: number | null | undefined,
+  naturalHeight: number | null | undefined,
+  frame: { width: number; height: number },
+): { width: number; height: number } {
+  if (!naturalWidth || !naturalHeight || !(naturalWidth > 0) || !(naturalHeight > 0)) {
+    return { width: frame.width, height: frame.height };
+  }
+  const scale = Math.min(1, frame.width / naturalWidth, frame.height / naturalHeight);
+  return { width: naturalWidth * scale, height: naturalHeight * scale };
+}
+
+/**
+ * Transform that places the Quick Look image over the clicked thumbnail.
+ * With `target` (the image's resting rect) the result lands exactly on
+ * `sourceRect`; without it the scale is approximated from the viewport.
+ */
 export function computeQuickLookMorphOrigin(
   sourceRect: RectLike | null | undefined,
   viewport: { width: number; height: number },
+  target?: RectLike | null,
 ): QuickLookMorphOrigin | null {
   if (!sourceRect) return null;
   if (
@@ -1065,6 +1093,13 @@ export function computeQuickLookMorphOrigin(
   }
   const srcCenterX = sourceRect.left + sourceRect.width / 2;
   const srcCenterY = sourceRect.top + sourceRect.height / 2;
+  if (target && target.width > 0 && target.height > 0) {
+    return {
+      translateX: srcCenterX - (target.left + target.width / 2),
+      translateY: srcCenterY - (target.top + target.height / 2),
+      scale: Math.min(sourceRect.width / target.width, sourceRect.height / target.height),
+    };
+  }
   const vpCenterX = viewport.width / 2;
   const vpCenterY = viewport.height / 2;
   const rawScale = Math.min(

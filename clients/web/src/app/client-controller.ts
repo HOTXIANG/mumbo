@@ -65,6 +65,7 @@ import {
   CHAT_OPTIMISTIC_TIMEOUT_MS,
   DEFAULT_MAX_CONCURRENT_STREAMS,
   DEFAULT_MIXER_TRACKS,
+  CHANNEL_SWITCH_PROGRESS,
   INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_WEB_APP_STATE,
   TOAST_CHAT_DURATION_MS,
@@ -290,6 +291,7 @@ export class MumboWebClientController {
   private sessionConnectClaimGen = 0;
   private channelSwitchAbort: AbortController | null = null;
   private channelSwitchResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private channelSwitchProgressTimer: ReturnType<typeof setInterval> | null = null;
   private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
@@ -1256,7 +1258,7 @@ export class MumboWebClientController {
         targetChannelId: targetId,
         targetChannelName,
         phase: "requesting_token",
-        progress: 0.15,
+        progress: CHANNEL_SWITCH_PROGRESS.requestingToken,
         errorMessage: null,
       },
     });
@@ -1287,11 +1289,13 @@ export class MumboWebClientController {
         throw tokenErr;
       }
       const tokenMintMs = Math.max(0, Math.round(performance.now() - tokenStartMs));
+      this.advanceChannelSwitchProgress(gen, CHANNEL_SWITCH_PROGRESS.tokenReady);
       await preflightPromise;
       if (isStale()) {
         pendingToken = null;
         return false;
       }
+      this.advanceChannelSwitchProgress(gen, CHANNEL_SWITCH_PROGRESS.preflightReady);
 
       const nextTiming: JoinTimingDiagnostics = {
         ...(typeof this.joinTiming?.serverConnectMs === "number"
@@ -1319,9 +1323,10 @@ export class MumboWebClientController {
         targetChannelId: join.channel_id,
         targetChannelName: resolvedName,
         phase: "connecting_media",
-        progress: 0.55,
+        progress: CHANNEL_SWITCH_PROGRESS.connectingMedia,
         errorMessage: null,
       });
+      this.startChannelSwitchProgressSteps(gen);
 
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
@@ -1351,13 +1356,14 @@ export class MumboWebClientController {
         return false;
       }
 
+      this.stopChannelSwitchProgressSteps();
       const timeToEnterMs = Math.max(0, Math.round(performance.now() - joinStartMs));
       this.setChannelSwitchState({
         generation: gen,
         targetChannelId: join.channel_id,
         targetChannelName: resolvedName,
         phase: "finalizing",
-        progress: 0.9,
+        progress: CHANNEL_SWITCH_PROGRESS.finalizing,
         errorMessage: null,
       });
 
@@ -1393,7 +1399,7 @@ export class MumboWebClientController {
           targetChannelId: join.channel_id,
           targetChannelName: resolvedName,
           phase: "ready",
-          progress: 1.0,
+          progress: CHANNEL_SWITCH_PROGRESS.ready,
           errorMessage: null,
         },
       });
@@ -1421,6 +1427,7 @@ export class MumboWebClientController {
         pendingToken = null;
         return false;
       }
+      this.stopChannelSwitchProgressSteps();
       if (this.channelSwitchAbort === abortController) {
         this.channelSwitchAbort = null;
       }
@@ -1454,7 +1461,7 @@ export class MumboWebClientController {
         targetChannelId: targetId,
         targetChannelName,
         phase: "failed",
-        progress: 0.55,
+        progress: this.state.channelSwitch.progress,
         errorMessage: message,
       });
       this.pushToast("error", "Join failed", message);
@@ -5406,7 +5413,44 @@ export class MumboWebClientController {
     this.patch({ channelSwitch });
   }
 
+  /** Raises progress for the active switch; never lowers it or touches a newer switch. */
+  private advanceChannelSwitchProgress(generation: number, progress: number): void {
+    const current = this.state.channelSwitch;
+    if (
+      this.disposed ||
+      generation !== this.channelSwitchGen ||
+      current.generation !== generation ||
+      (current.phase !== "requesting_token" && current.phase !== "connecting_media") ||
+      progress <= current.progress
+    ) {
+      return;
+    }
+    this.setChannelSwitchState({ ...current, progress });
+  }
+
+  private startChannelSwitchProgressSteps(generation: number): void {
+    this.stopChannelSwitchProgressSteps();
+    let step = 0;
+    this.channelSwitchProgressTimer = setInterval(() => {
+      const next = CHANNEL_SWITCH_PROGRESS.connectingSteps[step];
+      step += 1;
+      if (next === undefined || generation !== this.channelSwitchGen) {
+        this.stopChannelSwitchProgressSteps();
+        return;
+      }
+      this.advanceChannelSwitchProgress(generation, next);
+    }, CHANNEL_SWITCH_PROGRESS.connectingStepIntervalMs);
+  }
+
+  private stopChannelSwitchProgressSteps(): void {
+    if (this.channelSwitchProgressTimer !== null) {
+      clearInterval(this.channelSwitchProgressTimer);
+      this.channelSwitchProgressTimer = null;
+    }
+  }
+
   private clearChannelSwitchResetTimer(): void {
+    this.stopChannelSwitchProgressSteps();
     if (this.channelSwitchResetTimer !== null) {
       clearTimeout(this.channelSwitchResetTimer);
       this.channelSwitchResetTimer = null;

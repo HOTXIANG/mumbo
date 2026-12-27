@@ -80,7 +80,6 @@
   --channel-user-bg: rgba(142, 127, 255, 0.18);
   --channel-count-bg: rgba(0, 0, 0, 0.10);
   --channel-text-glow: 0 0 10px rgba(48, 209, 88, 0.35);
-  --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.22)) drop-shadow(0 0 14px rgba(140, 128, 255, 0.28));
   --status-green: var(--accent-green-light);
   --status-yellow: var(--accent-yellow-light);
   --status-orange: var(--accent-orange-light);
@@ -178,7 +177,6 @@
     --channel-selected-bg: rgba(10, 132, 255, 0.38);
     --channel-user-bg: rgba(120, 118, 210, 0.32);
     --channel-count-bg: rgba(255, 255, 255, 0.14);
-    --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
     --status-green: var(--accent-green);
     --status-yellow: var(--accent-yellow);
     --status-orange: var(--accent-orange);
@@ -276,7 +274,6 @@
   --channel-selected-bg: rgba(10, 132, 255, 0.38);
   --channel-user-bg: rgba(120, 118, 210, 0.32);
   --channel-count-bg: rgba(255, 255, 255, 0.14);
-  --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
   --status-green: var(--accent-green);
   --status-yellow: var(--accent-yellow);
   --status-orange: var(--accent-orange);
@@ -393,10 +390,6 @@ textarea:focus-visible {
 
 /* Welcome Screen — mirrors macos-welcome-light/dark & iphone-welcome */
 .welcome-shell {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
   background:
     radial-gradient(circle at 20% 20%, var(--bg-ambient-1), transparent 48%),
     radial-gradient(circle at 80% 80%, var(--bg-ambient-2), transparent 52%),
@@ -404,58 +397,19 @@ textarea:focus-visible {
 }
 
 .welcome-sidebar {
-  padding: 28px 24px;
+  padding: 20px 16px;
   border-right: 1px solid var(--border-subtle);
   background: var(--glass-bg);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 18px;
+  gap: 16px;
   overflow-y: auto;
 }
 
-.welcome-topbar {
-  width: 100%;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-}
-
-.welcome-logo {
-  width: 120px;
-  height: 120px;
-  object-fit: contain;
-  filter: var(--logo-glow);
-  user-select: none;
-}
-
-.logo-for-dark {
-  display: none;
-}
-.logo-for-light {
-  display: block;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .logo-for-dark {
-    display: block;
-  }
-  :root:not([data-theme="light"]) .logo-for-light {
-    display: none;
-  }
-}
-
-:root[data-theme="dark"] .logo-for-dark {
-  display: block;
-}
-:root[data-theme="dark"] .logo-for-light {
-  display: none;
-}
-
 .welcome-heading {
-  text-align: center;
+  text-align: start;
 }
 
 .welcome-heading h1 {
@@ -1257,6 +1211,10 @@ textarea:focus-visible {
   color: var(--talking-name-color);
 }
 
+.participant-row.self .participant-name {
+  color: var(--self-accent);
+}
+
 .participant-name {
   flex: 1;
   min-width: 0;
@@ -1343,22 +1301,10 @@ textarea:focus-visible {
   overflow-y: auto;
   overscroll-behavior-y: contain;
   touch-action: pan-y;
-  padding: 12px 16px 76px;
+  padding: 12px 16px calc(var(--chat-dock-h, 70px) + 8px);
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.chat-pane.has-pending .chat-scroll {
-  padding-bottom: 158px;
-}
-
-.chat-pane.has-intake-error .chat-scroll {
-  padding-bottom: 112px;
-}
-
-.chat-pane.has-pending.has-intake-error .chat-scroll {
-  padding-bottom: 192px;
 }
 
 .chat-empty {
@@ -1593,8 +1539,7 @@ textarea:focus-visible {
 
 .chat-composer-dock {
   position: absolute;
-  left: 0;
-  right: 0;
+  inset-inline: 0 var(--chat-scrollbar-w, 0px);
   bottom: 0;
   z-index: 5;
   padding-top: 14px;
@@ -3115,15 +3060,43 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 14px;
-  padding: 8px 10px;
-  border-radius: 16px;
-  background: var(--chat-pill-bg);
-  border: 1px solid var(--chat-pill-border);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
-  box-shadow: var(--chat-pill-shadow);
+  padding: 10px 10px 8px;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.chat-pending-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-composer-divider {
+  height: 1px;
+  margin: 0 12px;
+  background: var(--border-subtle);
+}
+
+.chat-composer-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-height: 34px;
+  padding-inline: 14px;
+}
+
+.chat-show-earlier {
+  align-self: center;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border: 1px solid var(--chat-pill-border);
+  border-radius: var(--radius-capsule);
+  background: var(--chat-control-bg);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 .chat-pending-card {
@@ -3307,7 +3280,18 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-.chat-attachment-card.placeholder {
+/* Known size: the card owns the box so the row height is final before decode. */
+.chat-attachment-card.sized {
+  max-width: min(280px, 100%);
+}
+
+.chat-attachment-card.sized .chat-attachment-open-btn,
+.chat-attachment-card.sized .chat-attachment-img {
+  width: 100%;
+  height: 100%;
+}
+
+.chat-attachment-card.placeholder:not(.sized) {
   min-width: 140px;
   min-height: 96px;
 }
@@ -3498,7 +3482,6 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
   padding: 0 16px;
 }
 
@@ -3508,7 +3491,6 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
 }
 
 .image-gallery-media-frame {
@@ -3521,7 +3503,7 @@ textarea:focus-visible {
   max-width: 78vw;
   max-height: 78vh;
   cursor: zoom-in;
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
 }
 
@@ -4721,6 +4703,8 @@ textarea:focus-visible {
 .chat-group-block {
   display: flex;
   flex-direction: column;
+  /* Never compress offscreen groups: that would shift the scrollbar while scrolling. */
+  flex-shrink: 0;
   gap: 8px;
   content-visibility: auto;
   contain-intrinsic-size: auto 72px;
@@ -4891,13 +4875,21 @@ textarea:focus-visible {
   margin-bottom: 3px;
 }
 
-.chat-item:hover .chat-bubble,
-.chat-item:focus-within .chat-bubble {
+.chat-item:hover .chat-bubble {
   max-width: 90%;
 }
 
-.chat-item:hover .chat-hover-time,
-.chat-item:focus-within .chat-hover-time {
+.chat-item:hover .chat-hover-time {
+  opacity: 1;
+  transition-delay: 80ms;
+}
+
+/* Keyboard focus only: a clicked image keeps focus and would pin the narrow bubble. */
+.chat-item:has(:focus-visible) .chat-bubble {
+  max-width: 90%;
+}
+
+.chat-item:has(:focus-visible) .chat-hover-time {
   opacity: 1;
   transition-delay: 80ms;
 }
@@ -5015,8 +5007,10 @@ textarea:focus-visible {
 /* Floating Liquid Glass Scroll-to-Bottom Button */
 .chat-scroll-to-bottom {
   position: absolute;
-  inset-inline-end: 16px;
-  bottom: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  /* 12px above the capsule: the dock adds 24px of padding above it. */
+  bottom: calc(var(--chat-dock-h, 70px) - 12px);
   z-index: 8;
   width: 36px;
   height: 36px;
@@ -5034,21 +5028,22 @@ textarea:focus-visible {
   transition: transform 0.16s cubic-bezier(0.22, 1.15, 0.36, 1), background 0.14s ease;
 }
 
+@keyframes mumbo-jump-btn-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.85);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-scroll-to-bottom {
+    animation: mumbo-jump-btn-in 0.18s ease-out;
+  }
+}
+
 .chat-scroll-to-bottom:hover {
-  transform: scale(1.06);
+  transform: translateX(-50%) scale(1.06);
   background: var(--glass-bg-elevated);
-}
-
-.chat-pane.has-pending .chat-scroll-to-bottom {
-  bottom: 148px;
-}
-
-.chat-pane.has-intake-error .chat-scroll-to-bottom {
-  bottom: 102px;
-}
-
-.chat-pane.has-pending.has-intake-error .chat-scroll-to-bottom {
-  bottom: 182px;
 }
 
 .chat-scroll-badge {
@@ -5565,23 +5560,43 @@ textarea:focus-visible {
   border-radius: 12px;
 }
 
-/* Quick Look scale-morph & fade transitions */
+/* Quick Look zoom: the backdrop and controls fade while the image itself stays
+   opaque and travels between its thumbnail and the preview frame. */
 .image-gallery-backdrop {
-  opacity: 1;
+  overflow: hidden;
+  transition: background-color 0.22s ease-out;
+}
+
+.image-gallery-topbar,
+.image-gallery-footer {
+  position: relative;
+  z-index: 1;
   transition: opacity 0.18s ease-out;
 }
 
 .image-gallery-backdrop.phase-opening,
 .image-gallery-backdrop.phase-closing {
+  background-color: transparent;
+}
+
+.image-gallery-backdrop.phase-opening :is(.image-gallery-topbar, .image-gallery-footer, .image-gallery-nav),
+.image-gallery-backdrop.phase-closing :is(.image-gallery-topbar, .image-gallery-footer, .image-gallery-nav) {
   opacity: 0;
 }
 
-.image-gallery-backdrop.phase-open .image-gallery-img {
-  transition: transform 0.24s cubic-bezier(0.22, 1.12, 0.36, 1);
+.image-gallery-backdrop.phase-opening .image-gallery-media-frame {
+  transition: none;
 }
 
-.image-gallery-backdrop.phase-closing .image-gallery-img {
-  transition: transform 0.18s ease-in;
+/* No on-screen thumbnail to travel to: fade the whole preview. */
+.image-gallery-backdrop.no-origin {
+  transition: opacity 0.18s ease-out;
+}
+
+.image-gallery-backdrop.no-origin.phase-opening,
+.image-gallery-backdrop.no-origin.phase-closing {
+  background-color: rgba(0, 0, 0, 0.94);
+  opacity: 0;
 }
 
 /* ==========================================================================
@@ -5621,8 +5636,8 @@ textarea:focus-visible {
 
 .chat-plus-btn {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   border: 1px solid var(--chat-pill-border);
   background: var(--chat-control-bg);
@@ -5721,22 +5736,22 @@ textarea:focus-visible {
 .chat-composer-field {
   flex: 1;
   min-width: 0;
-  min-height: 34px;
+  min-height: 36px;
   border: 1px solid var(--chat-pill-border);
-  border-radius: 20px;
+  border-radius: 18px;
   background: var(--chat-control-bg);
   -webkit-backdrop-filter: var(--chat-glass-blur);
   backdrop-filter: var(--chat-glass-blur);
   box-shadow: var(--chat-pill-shadow);
-  padding: 2px 14px 2px 14px;
   display: flex;
-  align-items: flex-end;
-  gap: 6px;
+  flex-direction: column;
+  overflow: hidden;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.chat-composer-field.has-send {
-  padding-inline-end: 4px;
+/* 1px border + 3px = 4px concentric inset around the 28px send button. */
+.chat-composer-field.has-send .chat-composer-input-row {
+  padding-inline-end: 3px;
 }
 
 .chat-composer-field:focus-within {
@@ -5746,14 +5761,16 @@ textarea:focus-visible {
 
 .chat-composer-field .chat-input {
   flex: 1;
-  min-height: 28px;
+  min-width: 0;
+  min-height: 34px;
+  field-sizing: content;
   border: none;
   border-radius: 0;
   background: transparent;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   box-shadow: none;
-  padding: 5px 0;
+  padding: 8px 0;
 }
 
 .chat-composer-field .chat-input:focus {
@@ -5764,7 +5781,7 @@ textarea:focus-visible {
 .send-btn.embedded {
   width: 28px;
   height: 28px;
-  margin-bottom: 1px;
+  margin-bottom: 3px;
   flex-shrink: 0;
   animation: mumbo-send-pop 0.24s cubic-bezier(0.22, 1.25, 0.36, 1) both;
 }
@@ -6223,7 +6240,10 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: 6px;
+  /* Floats above the dock so opening it does not change the measured dock height. */
+  position: absolute;
+  inset-inline: 14px;
+  bottom: calc(100% - 8px);
   padding: 6px 8px;
   border-radius: 14px;
   border: 1px solid var(--reader-popover-border);
@@ -7075,6 +7095,10 @@ textarea:focus-visible {
 
 .chat-scroll-host {
   --scroll-edge-tint: var(--bg-chat);
+}
+
+.chat-scroll-host > .scroll-edge-overlay {
+  inset-inline-end: var(--chat-scrollbar-w, 0px);
 }
 
 .channel-list-scroll-host {
