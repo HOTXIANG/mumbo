@@ -79,6 +79,7 @@
   --channel-selected-bg: rgba(102, 204, 255, 0.28);
   --channel-user-bg: rgba(142, 127, 255, 0.18);
   --channel-count-bg: rgba(0, 0, 0, 0.10);
+  --channel-nonenterable-hover-bg: rgba(0, 0, 0, 0.04);
   --channel-text-glow: 0 0 10px rgba(48, 209, 88, 0.35);
   --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.22)) drop-shadow(0 0 14px rgba(140, 128, 255, 0.28));
   --status-green: var(--accent-green-light);
@@ -178,6 +179,7 @@
     --channel-selected-bg: rgba(10, 132, 255, 0.38);
     --channel-user-bg: rgba(120, 118, 210, 0.32);
     --channel-count-bg: rgba(255, 255, 255, 0.14);
+    --channel-nonenterable-hover-bg: rgba(255, 255, 255, 0.055);
     --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
     --status-green: var(--accent-green);
     --status-yellow: var(--accent-yellow);
@@ -276,6 +278,7 @@
   --channel-selected-bg: rgba(10, 132, 255, 0.38);
   --channel-user-bg: rgba(120, 118, 210, 0.32);
   --channel-count-bg: rgba(255, 255, 255, 0.14);
+  --channel-nonenterable-hover-bg: rgba(255, 255, 255, 0.055);
   --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
   --status-green: var(--accent-green);
   --status-yellow: var(--accent-yellow);
@@ -944,6 +947,113 @@ textarea:focus-visible {
   opacity: 0.72;
 }
 
+/* Non-enterable category/folder & restricted rows (Apple benchmark: docs/ui-reference/channel-tree-categories/) */
+.channel-row.kind-category-folder {
+  margin-top: 2px;
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+.channel-row.kind-category-folder:hover {
+  background: var(--channel-nonenterable-hover-bg);
+}
+
+.channel-row.kind-category-folder .channel-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.channel-row.kind-restricted {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+  opacity: 0.78;
+}
+
+.channel-row.kind-restricted:hover {
+  background: var(--channel-nonenterable-hover-bg);
+}
+
+.channel-row.kind-restricted .channel-name {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.channel-row.kind-category-folder.selected,
+.channel-row.kind-restricted.selected {
+  background: var(--channel-selected-bg);
+}
+
+.channel-row.kind-category-folder.current,
+.channel-row.kind-restricted.current {
+  background: var(--channel-current-bg);
+  border-color: var(--channel-current-border);
+}
+
+.channel-row.kind-category-folder.current .channel-name,
+.channel-row.kind-restricted.current .channel-name {
+  color: var(--status-green);
+  text-shadow: var(--channel-text-glow);
+  font-weight: 600;
+}
+
+.channel-row.kind-category-folder.current .channel-kind-icon,
+.channel-row.kind-restricted.current .channel-kind-icon {
+  color: var(--status-green);
+  opacity: 1;
+}
+
+.channel-row.kind-category-folder.switching,
+.channel-row.kind-restricted.switching {
+  background: var(--switch-row-bg);
+  border-color: var(--switch-row-border);
+}
+
+.channel-row.kind-category-folder.switching .channel-name,
+.channel-row.kind-restricted.switching .channel-name {
+  color: var(--accent-blue);
+  font-weight: 600;
+}
+
+.channel-row.kind-category-folder.drop-target,
+.channel-row.kind-restricted.drop-target {
+  border: 1.75px solid var(--accent-blue);
+  background: var(--channel-selected-bg);
+}
+
+.channel-row.kind-category-folder.drop-denied,
+.channel-row.kind-restricted.drop-denied {
+  border: 1.75px dashed var(--status-red);
+  opacity: 0.72;
+}
+
+.channel-kind-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.channel-kind-icon.category-folder {
+  opacity: 0.88;
+}
+
+.channel-kind-icon.restricted {
+  opacity: 0.76;
+}
+
+.channel-row.current .channel-kind-icon.channel {
+  color: var(--status-green);
+}
+
+.channel-row.switching .channel-kind-icon.channel {
+  color: var(--accent-blue);
+}
+
 .channel-row-spinner {
   width: 13px;
   height: 13px;
@@ -1153,6 +1263,14 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+.channel-badge.password {
+  background: transparent;
+  padding: 0 2px;
+  color: var(--accent-orange);
+  display: inline-flex;
+  align-items: center;
 }
 
 .channel-badge.full {
