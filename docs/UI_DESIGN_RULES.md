@@ -126,12 +126,12 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
 
 - **EN:**
   - Once Apple UI is implemented and verified, record its visual appearance and behavioral spec under `docs/ui-reference/` (updating [`docs/ui-reference/neomumble/`](ui-reference/neomumble/README.md) for baseline screens or creating `docs/ui-reference/<feature-slug>/` for new features) **before** porting to other platforms:
-    1. **Screenshots (`screenshots/`):** Clean Light & Dark captures across key form factors (compact mobile, tablet/desktop split or window) and states (empty, active/connected, disabled/muted, error/stale). Use **synthetic demo data only** (zero personal credentials, private hostnames, or PII). Optimize PNG dimensions and file size to keep the repository lightweight. For canonical macOS Liquid Glass reference baselines, **MUST** capture from a focused active-key window (`NSApp.isActive && window.isKeyWindow`) via real WindowServer composition (`screencapture -x -o -l <windowID>` or `SCScreenshotManager`) — see [macOS Active/Key-Window Capture Rule for Liquid Glass Reference Screenshots](#macos-activekey-window-capture-rule-for-liquid-glass-reference-screenshots--macos-液态玻璃参考截图的前台激活与焦点窗口强制规范) below.
+    1. **Screenshots (`screenshots/`):** Clean Light & Dark captures across key form factors (compact mobile, tablet/desktop split or window) and states (empty, active/connected, disabled/muted, error/stale). Use **synthetic demo data only** (zero personal credentials, private hostnames, or PII). Optimize PNG dimensions and file size to keep the repository lightweight. For canonical macOS Liquid Glass reference baselines, **MUST** capture from a focused active-key window (`NSApp.isActive && window.isKeyWindow`) via real WindowServer composition (`screencapture -x -o -l <windowID>` or `SCScreenshotManager`) — see [macOS Active/Key-Window Capture Rule for Liquid Glass Reference Screenshots](#macos-activekey-window-capture-rule-for-liquid-glass-reference-screenshots--macos-液态玻璃参考截图的前台激活与焦点窗口强制规范) below — **and** strictly from the real `MumboApp` executable's production SwiftUI scenes (never dummy showcase layouts or detached `.borderless` subviews) — see [Real Production App Scene Capture Rule for macOS ui-reference Baselines](#real-production-app-scene-capture-rule-for-macos-ui-reference-baselines--macos-参考截图必须源自真实-mumboapp-生产场景的强制规范) below.
     2. **Layout Metrics & Design Tokens:** Exact corner radii, padding/spacing, row heights, font sizes/weights, glass/blur/material layering & shadow parameters, semantic colors, and responsive width breakpoints.
     3. **Interaction & State Logic:** Navigation hierarchy, state transitions, animation/haptic cadence, edge cases (long-name truncation, focus loss, disconnected/stale handling, scroll thresholds), and accessibility labels.
 - **ZH:**
   - Apple 端完成并验证后、在向其他平台复刻**之前**，必须将视觉效果与交互逻辑归档到 `docs/ui-reference/`（基线页面更新 [`docs/ui-reference/neomumble/`](ui-reference/neomumble/README.md)，新功能新建 `docs/ui-reference/<feature-slug>/`）：
-    1. **截图归档（`screenshots/`）**：保存浅色与深色模式下的关键形态截图（移动端紧凑视图、平板/桌面分栏或主窗口）及核心状态（空态、连接/激活态、闭麦/禁用态、错误/陈旧态）。**严禁**包含真实凭据、私有地址或个人数据，仅可使用合成演示数据；PNG 需做尺寸与体积优化。规范级 macOS 液态玻璃参考基线**必须**来自前台激活且获得焦点的窗口（`NSApp.isActive && window.isKeyWindow`）并经真实 WindowServer 合成截图（`screencapture -x -o -l <windowID>` 或 `SCScreenshotManager`）——详见下方 [macOS 液态玻璃参考截图的前台激活与焦点窗口强制规范](#macos-activekey-window-capture-rule-for-liquid-glass-reference-screenshots--macos-液态玻璃参考截图的前台激活与焦点窗口强制规范)。
+    1. **截图归档（`screenshots/`）**：保存浅色与深色模式下的关键形态截图（移动端紧凑视图、平板/桌面分栏或主窗口）及核心状态（空态、连接/激活态、闭麦/禁用态、错误/陈旧态）。**严禁**包含真实凭据、私有地址或个人数据，仅可使用合成演示数据；PNG 需做尺寸与体积优化。规范级 macOS 液态玻璃参考基线**必须**来自前台激活且获得焦点的窗口（`NSApp.isActive && window.isKeyWindow`）并经真实 WindowServer 合成截图（`screencapture -x -o -l <windowID>` 或 `SCScreenshotManager`）——详见下方 [macOS 液态玻璃参考截图的前台激活与焦点窗口强制规范](#macos-activekey-window-capture-rule-for-liquid-glass-reference-screenshots--macos-液态玻璃参考截图的前台激活与焦点窗口强制规范)——**且必须**直接源自真实 `MumboApp` 可执行文件的生产 SwiftUI 场景（严禁假展示布局或脱离主应用壳层的 `.borderless` 子视图截图）——详见下方 [macOS 参考截图必须源自真实 MumboApp 生产场景的强制规范](#real-production-app-scene-capture-rule-for-macos-ui-reference-baselines--macos-参考截图必须源自真实-mumboapp-生产场景的强制规范)。
     2. **布局尺寸与设计令牌**：精确记录圆角、内边距/间距、行高、字号/字重、玻璃/模糊材质层次与阴影参数、语义色以及响应式宽度阈值。
     3. **交互与状态逻辑**：记录导航层级、状态流转、动效/触觉反馈节奏、边界行为（长名称省略、失焦处理、断连/陈旧态、滚动阈值）与无障碍语义标签。
 
@@ -163,6 +163,55 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
     - 离屏 `NSView.cacheDisplay(in:to:)` 或 SwiftUI `ImageRenderer` 渲染导出。（*说明：*`ImageRenderer` 与 `cacheDisplay` 仍允许仅用于不产出 `docs/ui-reference/` 规范 PNG 的离线非视觉单元/冒烟断言，例如 `XCTAssertNotNil(renderer.cgImage)`。）
   - **狭义对比例外（`*-unfocused-*`）**：仅当需要显式记录失焦/非激活态表现时允许采集失焦截图，且文件名**必须**包含 `*-unfocused-*` 标识（例如 `foo-light-unfocused-bar.png` 或 `foo-unfocused-dark.png`），并同时附带对应的前台焦点基线截图。
   - **采集溯源与禁止静默回退**：所有归档 macOS 截图的 `docs/ui-reference/<feature-slug>/README.md` 都**必须**记录采集溯源信息：macOS 版本、前台/焦点断言状态（`NSApp.isActive && window.isKeyWindow`）及采集方式（`screencapture -x -o -l <windowID>` 或 `SCScreenshotManager`）。当 WindowServer 截图失败或输出过小/空 PNG 时，**严禁**静默回退到离屏 `cacheDisplay`——必须显式报错失败。
+
+### Real Production App Scene Capture Rule for macOS ui-reference Baselines / macOS 参考截图必须源自真实 MumboApp 生产场景的强制规范
+
+- **EN:**
+  - **Why real production scenes matter:** Focused active-key WindowServer capture guarantees authentic composition *of* the window, while this rule guarantees authenticity *inside* the window. Dummy showcase layouts and detached subviews silently diverge from the shipped app — omitting real `NavigationSplitView` chrome, toolbar placement, Liquid Glass layering, sheet/popover presentation, window vibrancy, and keyboard/focus rings — which misleads cross-platform replication on Android, Windows, Linux, and Web.
+  - **FORBIDDEN for full-screen / window / sheet / Settings / Mixer `docs/ui-reference/` baselines:**
+    - Dummy or throwaway SwiftUI showcase apps.
+    - Hand-assembled fake `VStack` / `HStack` layouts mimicking app chrome, sidebars, toolbars, or window headers.
+    - Detached `.borderless` `NSWindow` subview captures outside the real `MumboApp` scene graph.
+  - **MANDATORY capture path:**
+    - Launch the **real `MumboApp` executable** running its real production SwiftUI scenes:
+      - `WindowGroup("Mumbo")` → `MumboWorkspaceView` (`clients/apple/Sources/MumboApp/MumboApp.swift:47-53`, `clients/apple/Sources/MumboUI/MumboRootView.swift:291`)
+      - `Settings { PreferencesView(...) }` (`clients/apple/Sources/MumboApp/MumboApp.swift:160-169`)
+      - `Window("Audio Plugin Mixer", id: MumboWindowID.audioMixer)` (`clients/apple/Sources/MumboApp/MumboApp.swift:148-156`)
+      - Real `.sheet` / `.popover` / `QLPreviewPanel` presentations attached to those production scenes
+    - Seed with **100% synthetic data** (`MockVoiceTransport` at `clients/apple/Sources/MumboCore/VoiceTransport.swift:710` + in-memory `MumboSessionStore`, zero real credentials, PII, or private hostnames).
+    - Satisfy the active/key-window precondition above (`NSApp.isActive && window.isKeyWindow`) and capture via real WindowServer composition (`/usr/sbin/screencapture -x -o -l <windowNumber>` or `SCScreenshotManager`), with zero silent `cacheDisplay` / `ImageRenderer` fallback.
+  - **Narrow exception (`*-component-matrix-*`):** Explicit `*-component-matrix-*` micro-state comparison images are permitted **only** when they embed unmodified production SwiftUI components to compare isolated micro-states side by side. They **MUST NEVER** replace full-window screen baselines.
+  - **Required provenance in `docs/ui-reference/<slug>/README.md`:** In addition to the `#747` fields (macOS version, `NSApp.isActive && window.isKeyWindow` assertion status, and capture method), every `docs/ui-reference/<slug>/README.md` archiving macOS captures **MUST** record:
+    - Exact **real `MumboApp` scene name** (e.g., `WindowGroup("Mumbo") / MumboWorkspaceView`, `Settings { PreferencesView }`, `Window("Audio Plugin Mixer")`, or attached `.sheet`/`.popover`/`QLPreviewPanel`).
+    - Exact **reproducible command** (`scripts/capture-macos-ui-reference.sh --scenario <id>`, canonical command convention introduced by the companion Apple capture-mode task).
+  - **Historical root-cause examples (read-only audit citations from baseline `32ceedb`):**
+    - `clients/apple/Tests/MumboUITests/MacReferenceScreenshotHarness.swift:91` — default `styleMask: NSWindow.StyleMask = [.borderless]` encourages detached standalone subview windows instead of real production app windows.
+    - `clients/apple/Tests/MumboUITests/MessageActionsUITests.swift:170-239` — hand-assembled fake `statesShowcase` `VStack` mimicking message-action sections (and lines `157-168` capture a detached `MessagesView` without the real `MumboApp` shell/chrome).
+    - `clients/apple/Tests/MumboUITests/LiveStageAndGoLiveViewTests.swift:210-299` — captures detached `LiveStageView` and `GoLiveSheetView` instances directly instead of presenting them inside real `MumboApp` windows/sheets.
+    - `docs/ui-reference/neomumble-chrome-v3/README.md:17` — at baseline `32ceedb`, documented mirrored sidebar tokens rendered via offscreen `NSHostingView.cacheDisplay` rather than capturing the real `MumboApp` window (subsequently recaptured in focused state by `#784`).
+- **ZH:**
+  - **为何必须源自真实生产场景**：前台焦点 WindowServer 截图规范确保了窗口**外部合成**的真实性，本规范则确保窗口**内部内容**的真实性。假展示布局与脱离主应用的孤立子视图会悄然偏离真实发布应用——缺失真实的 `NavigationSplitView` 壳层、工具栏排布、Liquid Glass 分层、sheet/popover 弹出形态、窗口 vibrancy 与键盘/焦点环——从而误导 Android、Windows、Linux 与 Web 的跨端复刻基准。
+  - **全屏 / 主窗口 / Sheet / Settings / Mixer 规范级 `docs/ui-reference/` 基线明令禁止**：
+    - 虚假或一次性的 SwiftUI 展示 App（dummy showcase apps）。
+    - 手工拼装、模仿应用壳层/侧边栏/工具栏/窗口标题栏的假 `VStack` / `HStack` 布局。
+    - 脱离真实 `MumboApp` 场景图的 `.borderless` `NSWindow` 孤立子视图截图。
+  - **强制采集路径**：
+    - 启动**真实的 `MumboApp` 可执行文件**并运行其真实生产 SwiftUI 场景：
+      - `WindowGroup("Mumbo")` → `MumboWorkspaceView`（`clients/apple/Sources/MumboApp/MumboApp.swift:47-53`，`clients/apple/Sources/MumboUI/MumboRootView.swift:291`）
+      - `Settings { PreferencesView(...) }`（`clients/apple/Sources/MumboApp/MumboApp.swift:160-169`）
+      - `Window("Audio Plugin Mixer", id: MumboWindowID.audioMixer)`（`clients/apple/Sources/MumboApp/MumboApp.swift:148-156`）
+      - 挂载在上述生产场景中的真实 `.sheet` / `.popover` / `QLPreviewPanel` 呈现界面
+    - 使用 **100% 合成数据** 注入（`clients/apple/Sources/MumboCore/VoiceTransport.swift:710` 的 `MockVoiceTransport` + 内存版 `MumboSessionStore`，严禁真实凭据、个人隐私信息或私有主机名）。
+    - 严格满足上方前台焦点窗口前置条件（`NSApp.isActive && window.isKeyWindow`）并通过真实 WindowServer 合成采集（`/usr/sbin/screencapture -x -o -l <windowNumber>` 或 `SCScreenshotManager`），严禁静默回退至 `cacheDisplay` / `ImageRenderer`。
+  - **狭义例外（`*-component-matrix-*`）**：仅当需要并排对比孤立微状态且内部嵌入**未经修改的真实生产 SwiftUI 组件**时，才允许使用显式命名的 `*-component-matrix-*` 对比图；此类图片**绝不得**替代完整窗口页面基线。
+  - **`docs/ui-reference/<slug>/README.md` 强制溯源字段**：除 `#747` 要求的 macOS 版本、`NSApp.isActive && window.isKeyWindow` 断言状态与采集方式外，所有归档 macOS 截图的 `docs/ui-reference/<slug>/README.md` 还**必须**记录：
+    - 精确的**真实 `MumboApp` 场景名**（如 `WindowGroup("Mumbo") / MumboWorkspaceView`、`Settings { PreferencesView }`、`Window("Audio Plugin Mixer")` 或所挂载的 `.sheet`/`.popover`/`QLPreviewPanel`）。
+    - 精确的**可复现命令**（`scripts/capture-macos-ui-reference.sh --scenario <id>`，此为配套 Apple 采集模式任务引入的规范命令约定）。
+  - **历史根因示例（基于基线 `32ceedb` 的只读审计引用）**：
+    - `clients/apple/Tests/MumboUITests/MacReferenceScreenshotHarness.swift:91` — 默认 `styleMask: NSWindow.StyleMask = [.borderless]` 导致孤立子视图窗口取代真实生产应用窗口。
+    - `clients/apple/Tests/MumboUITests/MessageActionsUITests.swift:170-239` — 手工拼装假 `statesShowcase` `VStack` 模仿消息操作区（第 `157-168` 行亦直接截取脱离 `MumboApp` 外壳的 `MessagesView`）。
+    - `clients/apple/Tests/MumboUITests/LiveStageAndGoLiveViewTests.swift:210-299` — 直接截取孤立的 `LiveStageView` 与 `GoLiveSheetView` 实例，未在真实 `MumboApp` 窗口/sheet 中呈现。
+    - `docs/ui-reference/neomumble-chrome-v3/README.md:17` — 在 `32ceedb` 基线时记录了通过离屏 `NSHostingView.cacheDisplay` 渲染镜像侧边栏令牌（后续已在 `#784` 中以焦点态重新采集）。
 
 ### Stage 3 — Faithfully Replicate on Other Native Platforms / 阶段三：在其他原生平台忠实复刻
 
@@ -216,6 +265,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
 - [ ] New/changed UI was designed and built on Apple (`clients/apple/`) first per Apple HIG, aesthetics, and ergonomics (unless a documented narrow exception applies).
 - [ ] Light/Dark screenshots (synthetic data only, optimized PNGs) plus layout tokens and interaction logic are recorded under `docs/ui-reference/`.
 - [ ] Canonical macOS Liquid Glass reference screenshots under `docs/ui-reference/` were captured from a focused active-key window (`NSApp.isActive && window.isKeyWindow`) via `screencapture -x -o -l <windowID>` or `SCScreenshotManager`, with capture provenance recorded and zero silent offscreen `cacheDisplay` / `ImageRenderer` fallbacks (unless explicitly labeled `*-unfocused-*` comparison shots alongside a focused baseline).
+- [ ] Canonical macOS full-screen / window / sheet / Settings / Mixer baselines under `docs/ui-reference/` come strictly from the real `MumboApp` executable's production scenes (`WindowGroup("Mumbo")` / `MumboWorkspaceView`, `Settings { PreferencesView }`, `Window("Audio Plugin Mixer")`, real `.sheet`/`.popover`/`QLPreviewPanel`) seeded with 100% synthetic data (`MockVoiceTransport` + in-memory `MumboSessionStore`) — zero dummy showcase apps, hand-assembled fake `VStack`/`HStack` chrome, or detached `.borderless` subview captures (only explicit `*-component-matrix-*` unmodified-component micro-state sheets allowed, never replacing full-window baselines) — and `docs/ui-reference/<slug>/README.md` records exact scene name + reproducible command (`scripts/capture-macos-ui-reference.sh --scenario <id>`).
 - [ ] Non-Apple implementation faithfully replicates the Apple reference using the platform's native UI SDK (no Electron/Flutter/React Native/WebView).
 - [ ] Apple-native interactive capabilities required by the mandate are replicated natively (no skipped `"OS-only"` features, or linked tracking Issue if intentionally out of scope for a single PR).
 - [ ] Scroll-edge soft blur/fade, Spacebar Quick Look sizing/zoom, Photo Stack flipping/context menu, Live Photo/HDR fallback, pull-to-reveal sidebar search, and contrast-safe self-ID accent match [`docs/ui-reference/apple-native-parity/README.md`](ui-reference/apple-native-parity/README.md).
