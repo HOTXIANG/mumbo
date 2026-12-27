@@ -1,6 +1,4 @@
 import { useRef } from "preact/hooks";
-import logoDarkGlass from "../assets/logo-dark-glass.png";
-import logoPurpleGlass from "../assets/logo-purple-glass.png";
 import type { ThemePreference, WebAppViewState } from "./state.ts";
 import { IconLink, IconMoon, IconServer, IconSun } from "./Icons.tsx";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
@@ -45,10 +43,12 @@ export function WelcomeView({
   };
 
   return (
-    <div class="welcome-shell">
-      <div class="scroll-edge-host welcome-sidebar-host">
-        <aside ref={sidebarRef} class="welcome-sidebar">
-        <div class="welcome-topbar">
+    <div class="app-shell">
+      <header class="app-toolbar" data-glass-surface="static-chrome" data-glass-role="toolbar">
+        <div class="toolbar-left">
+          <span class="toolbar-title">Mumbo</span>
+        </div>
+        <div class="toolbar-right">
           <button
             type="button"
             class="btn-glass-pill"
@@ -60,22 +60,10 @@ export function WelcomeView({
             <span>{themeLabel(state.theme)}</span>
           </button>
         </div>
-
-        <img
-          src={logoPurpleGlass}
-          alt="Mumbo"
-          class="welcome-logo logo-for-light"
-          width={120}
-          height={120}
-        />
-        <img
-          src={logoDarkGlass}
-          alt="Mumbo"
-          class="welcome-logo logo-for-dark"
-          width={120}
-          height={120}
-        />
-
+      </header>
+      <div class="split-body welcome-shell">
+      <div class="scroll-edge-host welcome-sidebar-host">
+        <aside ref={sidebarRef} class="welcome-sidebar">
         <div class="welcome-heading">
           <h1>Join a Server</h1>
           <p>Zero-install browser voice client for Mumbo</p>
@@ -164,6 +152,7 @@ export function WelcomeView({
           channels, inspect live presence, and join encrypted voice rooms.
         </p>
       </main>
+      </div>
     </div>
   );
 }

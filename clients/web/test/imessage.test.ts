@@ -20,8 +20,9 @@ import {
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
   computeBubblePosition,
-  computeEffectiveShowsTail,
+  computeQuickLookContentSize,
   computeQuickLookFrameSize,
+  resolveMessageTails,
   computeQuickLookMorphOrigin,
   computeScrollEdgeOpacities,
   cycleStackIndex,
@@ -65,9 +66,11 @@ test("bubble grouping positions, corner radii (LTR/RTL), and tail suppression ma
   assert.equal(bubbleShowsTail("last"), true);
 
   // Tail suppressed when followed by attachments in the same message.
-  assert.equal(computeEffectiveShowsTail("single", true), false);
-  assert.equal(computeEffectiveShowsTail("last", true), false);
-  assert.equal(computeEffectiveShowsTail("last", false), true);
+  // Attachments sit above the text: the text bubble owns the tail whenever it exists.
+  assert.deepEqual(resolveMessageTails("single", true), { showsTextTail: true, showsImageTail: false });
+  assert.deepEqual(resolveMessageTails("last", true), { showsTextTail: true, showsImageTail: false });
+  assert.deepEqual(resolveMessageTails("last", false), { showsTextTail: true, showsImageTail: true });
+  assert.deepEqual(resolveMessageTails("middle", false), { showsTextTail: false, showsImageTail: false });
 
   // Incoming (.leading, LTR) uniform 18px corner matrix (iMessage v2)
   assert.deepEqual(getBubbleCornerRadii("single", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
@@ -185,7 +188,7 @@ test("groupChatMessages computes positions, tail suppression, separators, varian
   assert.equal(groups[1].timeSeparatorLabel, "Today 10:21");
   assert.equal(groups[1].items[0].position, "single");
 
-  // Outgoing group: attachment suppresses tail, Delivered only on latest sent
+  // Outgoing group: only the last message has a tail, Delivered only on latest sent
   assert.equal(groups[2].isSelf, true);
   assert.equal(groups[2].items[0].position, "first");
   assert.equal(groups[2].items[0].effectiveShowsTail, false);
@@ -303,6 +306,22 @@ test("Quick Look Space gating, gallery keys, IME safety, and morph origin geomet
   assert.equal(morph.translateY, -125);
   assert.ok(morph.scale >= 0.18 && morph.scale <= 0.95);
   assert.equal(computeQuickLookMorphOrigin(null, { width: 1000, height: 800 }), null);
+
+  // With the resting rect, the transformed image lands exactly on the thumbnail.
+  const source = { left: 40, top: 300, width: 200, height: 100 };
+  const target = { left: 250, top: 150, width: 500, height: 250 };
+  const exact = computeQuickLookMorphOrigin(source, { width: 1000, height: 800 }, target);
+  assert.ok(exact);
+  const w = target.width * exact.scale;
+  const h = target.height * exact.scale;
+  assert.ok(Math.abs(target.left + target.width / 2 + exact.translateX - w / 2 - source.left) < 1e-6);
+  assert.ok(Math.abs(target.top + target.height / 2 + exact.translateY - h / 2 - source.top) < 1e-6);
+  assert.ok(Math.abs(w - source.width) < 1e-6 && Math.abs(h - source.height) < 1e-6);
+
+  // Small images are drawn at 100% inside the minimum frame, large ones shrink to fit.
+  assert.deepEqual(computeQuickLookContentSize(120, 80, { width: 420, height: 280 }), { width: 120, height: 80 });
+  assert.deepEqual(computeQuickLookContentSize(2000, 1000, { width: 1000, height: 500 }), { width: 1000, height: 500 });
+  assert.deepEqual(computeQuickLookContentSize(0, 0, { width: 640, height: 480 }), { width: 640, height: 480 });
 });
 
 test("classifyClipboardPaste deduplicates items/files and preserves mixed text/non-image paste", () => {
@@ -691,7 +710,7 @@ test("Issue #617 static parity invariants: scroll-edge overlays, photo stack men
 
   assert.ok(chatSrc.includes("activeDragSwipeAllowedRef"));
   assert.ok(chatSrc.includes("useLayoutEffect"));
-  assert.ok(chatSrc.includes("CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX"));
+  assert.ok(chatSrc.includes("resolveScrollToBottomState"));
   assert.ok(chatSrc.includes("chat-sender-btn"));
   assert.ok(chatSrc.includes("ScrollEdgeOverlays"));
   assert.ok(channelTreeSrc.includes("pull_dismiss"));
@@ -848,4 +867,25 @@ test("Issue #631 TypingComposerEmitter, formatTypingSummary, sliceTypingAvatarSt
   assert.ok(chatSrc.includes("onComposerTypingActivity"));
   assert.ok(chatSrc.includes("onComposerTypingStop"));
   assert.ok(chatSrc.includes('onBlur={() => {'));
+});
+
+test("Issue #706 static parity: image above text, attachments inside the capsule, centered jump button", () => {
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  const welcomeSrc = readFileSync(join(WEB_ROOT, "src/app/WelcomeView.tsx"), "utf8");
+
+  assert.ok(chatSrc.indexOf("<PhotoStackView") < chatSrc.indexOf('<div class="chat-item-row">'));
+  const field = chatSrc.indexOf("class={`chat-composer-field");
+  const strip = chatSrc.indexOf('class="chat-pending-strip"');
+  const divider = chatSrc.indexOf('class="chat-composer-divider"');
+  const row = chatSrc.indexOf('class="chat-composer-input-row"');
+  assert.ok(field > 0 && field < strip && strip < divider && divider < row);
+  assert.equal(chatSrc.includes("Shift+Return"), false);
+
+  const jumpRule = cssSrc.match(/\.chat-scroll-to-bottom\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(jumpRule.includes("left: 50%") && jumpRule.includes("translateX(-50%)"));
+  const stripRule = cssSrc.match(/\.chat-pending-strip\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.equal(stripRule.includes("backdrop-filter"), false, "strip must not nest a second glass surface");
+  assert.ok(/\.participant-row\.self \.participant-name\s*\{\s*color: var\(--self-accent\)/.test(cssSrc));
+  assert.equal(/logo-(purple|dark)-glass/.test(welcomeSrc), false);
 });
