@@ -469,9 +469,11 @@ public static class TimelineDiffPlanner
         string mentions = m.MentionIdentities is { Count: > 0 }
             ? string.Join(",", m.MentionIdentities)
             : string.Empty;
+        string editedMs = m.EditedAt?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+        string deletedMs = m.DeletedAt?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{m.Id}|{(m.IsSystem ? 1 : 0)}|{(int)pos}|{(isLocal ? 1 : 0)}|{(ctx.IsConnected ? 1 : 0)}|{(ctx.IsRightToLeft ? 1 : 0)}|{(ctx.IsDirectConversation ? 1 : 0)}|{(showTimeSep ? 1 : 0)}|{(showSenderHeader ? 1 : 0)}|{m.SenderIdentity}|{m.SenderDisplayName}|{m.SentAt.ToUnixTimeMilliseconds()}|{m.Seq}|{m.MentionAll}|{mentions}|{attachments}|{m.Body}");
+            $"{m.Id}|{(m.IsSystem ? 1 : 0)}|{(int)pos}|{(isLocal ? 1 : 0)}|{(ctx.IsConnected ? 1 : 0)}|{(ctx.IsRightToLeft ? 1 : 0)}|{(ctx.IsDirectConversation ? 1 : 0)}|{(showTimeSep ? 1 : 0)}|{(showSenderHeader ? 1 : 0)}|{m.SenderIdentity}|{m.SenderDisplayName}|{m.SentAt.ToUnixTimeMilliseconds()}|{m.Seq}|{m.MentionAll}|{mentions}|{attachments}|{editedMs}|{deletedMs}|{m.Body}");
     }
 
     private static string BuildDeliverySignature(
