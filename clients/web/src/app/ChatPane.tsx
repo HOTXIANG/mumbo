@@ -86,6 +86,10 @@ import type {
   ThumbnailFrameResult,
   TypingStopReason,
 } from "./imessage.ts";
+import {
+  classifyEmojiOnlyMessage,
+  normalizeEmojiOnlyDisplay,
+} from "./emoji-only.ts";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
@@ -473,6 +477,14 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
               const hasAttachments = Boolean(
                 entry.attachmentIds && entry.attachmentIds.length > 0,
               );
+              const emojiKind = hasBody
+                ? classifyEmojiOnlyMessage(entry.body, {
+                    isDeleted: Boolean(entry.deletedAt),
+                    hasAttachments,
+                    isFailed: entry.status === "failed",
+                  })
+                : "standard";
+              const isEmojiOnly = emojiKind !== "standard";
               const dmPeerId =
                 entry.senderId === selfIdentity
                   ? (entry.recipientIdentity ?? "")
@@ -572,25 +584,53 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                 <div
                   key={entry.id}
                   data-message-id={entry.id}
-                  class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail ? " has-tail" : ""}`}
+                  class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail && !isEmojiOnly ? " has-tail" : ""}${isEmojiOnly ? " has-emoji-only" : ""}`}
                 >
                   <div class="chat-item-row">
-                    {hasBody && (
-                      <div
-                        class={`chat-bubble pos-${position}${itemVariant}${isMentionHighlighted ? " mention-highlighted" : ""}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
-                        style={bubbleStyle}
-                        onContextMenu={handleBubbleContextMenu}
-                      >
-                        {isMentionHighlighted && (
-                          <span class="chat-mention-accent-bar" aria-hidden="true" />
-                        )}
-                        {this.renderContent(entry)}
-                        {Boolean(entry.editedAt) && !entry.deletedAt && (
-                          <span class="chat-edited-badge">{editLabels.editedBadge}</span>
-                        )}
-                        {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
-                      </div>
-                    )}
+                    {hasBody &&
+                      (isEmojiOnly ? (
+                        <div
+                          class={`chat-bubble chat-emoji-only ${emojiKind}`}
+                          aria-label={entry.body}
+                          onContextMenu={handleBubbleContextMenu}
+                          onCopy={(e) => {
+                            const sel =
+                              typeof window !== "undefined" ? window.getSelection() : null;
+                            if (!sel || sel.isCollapsed || !e.clipboardData) return;
+                            const target = e.currentTarget as HTMLElement;
+                            const anchorInside = sel.anchorNode
+                              ? target.contains(sel.anchorNode)
+                              : false;
+                            const focusInside = sel.focusNode
+                              ? target.contains(sel.focusNode)
+                              : false;
+                            if (anchorInside && focusInside) {
+                              e.preventDefault();
+                              e.clipboardData.setData("text/plain", entry.body);
+                            }
+                          }}
+                        >
+                          {normalizeEmojiOnlyDisplay(entry.body)}
+                          {Boolean(entry.editedAt) && !entry.deletedAt && (
+                            <span class="chat-edited-badge">{editLabels.editedBadge}</span>
+                          )}
+                        </div>
+                      ) : (
+                        <div
+                          class={`chat-bubble pos-${position}${itemVariant}${isMentionHighlighted ? " mention-highlighted" : ""}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
+                          style={bubbleStyle}
+                          onContextMenu={handleBubbleContextMenu}
+                        >
+                          {isMentionHighlighted && (
+                            <span class="chat-mention-accent-bar" aria-hidden="true" />
+                          )}
+                          {this.renderContent(entry)}
+                          {Boolean(entry.editedAt) && !entry.deletedAt && (
+                            <span class="chat-edited-badge">{editLabels.editedBadge}</span>
+                          )}
+                          {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
+                        </div>
+                      ))}
 
                     {timeLabel && (
                       <span class="chat-hover-time" aria-hidden="true">
