@@ -43,6 +43,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	}
 	s.registerAdminRoomRoutes(mux)
 	s.registerAdminChannelRoutes(mux)
+	s.registerAdminNodeRoutes(mux)
 	s.registerAdminAgentRoutes(mux)
 	s.registerAdminDiagnosticRoutes(mux)
 	s.registerAdminMediaRoutes(mux)

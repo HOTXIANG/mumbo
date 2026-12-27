@@ -34,6 +34,7 @@ type whipSession struct {
 	IngressID           string
 	ChannelID           string
 	RoomName            string
+	NodeID              string
 	ParticipantIdentity string
 	OwnerIdentity       string
 	Title               string
@@ -170,6 +171,8 @@ type createWHIPResponse struct {
 	IngressID           string     `json:"ingress_id"`
 	ChannelID           string     `json:"channel_id"`
 	RoomName            string     `json:"room_name"`
+	StreamNodeID        string     `json:"stream_node_id,omitempty"`
+	StreamNodeRegion    string     `json:"stream_node_region,omitempty"`
 	ParticipantIdentity string     `json:"participant_identity"`
 	OwnerIdentity       string     `json:"owner_identity"`
 	Title               string     `json:"title"`
@@ -183,11 +186,34 @@ type createWHIPResponse struct {
 	IdleExpiresAt       *time.Time `json:"idle_expires_at,omitempty"`
 }
 
+type createLiveTokenRequest struct {
+	Role string `json:"role,omitempty"`
+}
+
+type createLiveTokenResponse struct {
+	URL              string    `json:"url"`
+	Token            string    `json:"token"`
+	ChannelID        string    `json:"channel_id"`
+	RoomName         string    `json:"room_name"`
+	StreamNodeID     string    `json:"stream_node_id"`
+	StreamNodeRegion string    `json:"stream_node_region,omitempty"`
+	Role             string    `json:"role"`
+	Identity         string    `json:"identity"`
+	DisplayName      string    `json:"display_name"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	TokenTTLSeconds  int64     `json:"token_ttl_seconds"`
+	ServerTime       time.Time `json:"server_time"`
+}
+
 type channelLiveStream = presence.LiveStream
 
 type channelLiveResponse struct {
 	ChannelID            string              `json:"channel_id"`
 	RoomName             string              `json:"room_name"`
+	VoiceNodeID          string              `json:"voice_node_id,omitempty"`
+	StreamNodeID         string              `json:"stream_node_id,omitempty"`
+	StreamNodeRegion     string              `json:"stream_node_region,omitempty"`
+	StreamSplit          bool                `json:"stream_split"`
 	E2EEEnabled          bool                `json:"e2ee_enabled"`
 	WHIPAvailable        bool                `json:"whip_available"`
 	MaxConcurrentStreams int                 `json:"max_concurrent_streams"`
@@ -205,7 +231,7 @@ type deleteWHIPResponse struct {
 // Keep screen share source constant referenced for upcoming Track 1 integration.
 var _ = liveStreamSourceScreenShare
 
-func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateChannelLiveToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
@@ -215,8 +241,143 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
+	ch, err := s.channels.Get(id)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel for live token failed", "channel_id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	voiceRT, streamRT, streamSplit, err := s.resolveChannelNodes(ch)
+	if err != nil {
+		writeNodeRegistryError(w, err)
+		return
+	}
+
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithVerifier(w, r, voiceRT.IdentityVerifier)
 	if !ok {
+		return
+	}
+	if tokenRoom != ch.RoomName() {
+		writeError(w, http.StatusForbidden, "forbidden", "join token room does not match target channel")
+		return
+	}
+
+	if !streamSplit {
+		writeError(w, http.StatusConflict, "stream_not_split", "channel voice and stream share the same media node; use the voice room directly")
+		return
+	}
+
+	var req createLiveTokenRequest
+	if r.Body != nil {
+		if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role == "" {
+		role = "viewer"
+	}
+	if role != "broadcaster" && role != "viewer" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "role must be \"broadcaster\" or \"viewer\"")
+		return
+	}
+
+	if !s.enforceMessageAccessPolicy(w, r, "live_token_mint", ch.ID, authIdentity) {
+		return
+	}
+
+	canPublish := false
+	canSubscribe := true
+	canPublishData := false
+	var publishSources []string
+	if role == "broadcaster" {
+		if ch.E2EEEnabled {
+			writeError(w, http.StatusConflict, "e2ee_live_split_forbidden", "cannot broadcast on a split live room for an E2EE-enabled channel")
+			return
+		}
+		perms, err := s.evaluateChannelPermissions(r.Context(), ch.ID, acl.Subject{Identity: authIdentity})
+		if err != nil {
+			s.logger.Error("evaluate channel permissions for live token failed", "channel_id", ch.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate channel permissions")
+			return
+		}
+		if !perms.ScreenShare {
+			writeError(w, http.StatusForbidden, "screen_share_forbidden", "screen share permission is required to broadcast in the live room")
+			return
+		}
+		canPublish = true
+		canPublishData = true
+		publishSources = []string{"screen_share", "screen_share_audio"}
+	}
+
+	if streamRT.Minter == nil {
+		writeError(w, http.StatusServiceUnavailable, "token_mint_failed", "stream node token minter is not configured")
+		return
+	}
+
+	liveRoom := ch.LiveRoomName()
+	res, err := streamRT.Minter.MintJoinToken(livekit.TokenRequest{
+		Identity:          authIdentity,
+		DisplayName:       authIdentity,
+		RoomName:          liveRoom,
+		CanPublish:        &canPublish,
+		CanSubscribe:      &canSubscribe,
+		CanPublishData:    &canPublishData,
+		CanPublishSources: publishSources,
+	})
+	if err != nil {
+		s.logger.Error("mint split live token failed", "channel_id", ch.ID, "stream_node_id", streamRT.Node.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue live room token")
+		return
+	}
+
+	serverTime := res.IssuedAt.UTC()
+	if serverTime.IsZero() {
+		serverTime = time.Now().UTC()
+	}
+	ttlSeconds := res.TTLSeconds
+	if ttlSeconds <= 0 && !res.ExpiresAt.IsZero() {
+		ttlSeconds = int64(res.ExpiresAt.UTC().Sub(serverTime).Round(time.Second) / time.Second)
+	}
+	if s.eventLog != nil {
+		s.eventLog.Record("live_token_minted", ch.ID, map[string]any{
+			"channel_id":     ch.ID,
+			"room_name":      liveRoom,
+			"identity":       res.Identity,
+			"role":           role,
+			"stream_node_id": streamRT.Node.ID,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, createLiveTokenResponse{
+		URL:              streamRT.Node.WSURL,
+		Token:            res.Token,
+		ChannelID:        ch.ID,
+		RoomName:         liveRoom,
+		StreamNodeID:     streamRT.Node.ID,
+		StreamNodeRegion: streamRT.Node.Region,
+		Role:             role,
+		Identity:         res.Identity,
+		DisplayName:      res.DisplayName,
+		ExpiresAt:        res.ExpiresAt,
+		TokenTTLSeconds:  ttlSeconds,
+		ServerTime:       serverTime,
+	})
+}
+
+func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_channel_id", "channel id is required")
 		return
 	}
 
@@ -228,6 +389,17 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 		}
 		s.logger.Error("lookup channel for WHIP failed", "channel_id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	voiceRT, streamRT, streamSplit, err := s.resolveChannelNodes(ch)
+	if err != nil {
+		writeNodeRegistryError(w, err)
+		return
+	}
+
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithVerifier(w, r, voiceRT.IdentityVerifier)
+	if !ok {
 		return
 	}
 
@@ -285,14 +457,19 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if s.ingress == nil {
+	ingressMgr := streamRT.Ingress
+	if ingressMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "ingress_unavailable", "LiveKit Ingress manager is not configured")
 		return
 	}
-	secretCreator, ok := s.ingress.(livekit.IngressSecretCreator)
-	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "ingress_unavailable", "LiveKit Ingress manager does not support one-time stream key creation")
-		return
+	secretCreator := streamRT.IngressCreator
+	if secretCreator == nil {
+		var ok bool
+		secretCreator, ok = ingressMgr.(livekit.IngressSecretCreator)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "ingress_unavailable", "LiveKit Ingress manager does not support one-time stream key creation")
+			return
+		}
 	}
 
 	maxStreams := s.cfg.EffectiveLiveMaxConcurrentStreams()
@@ -307,6 +484,11 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 		}
 	}()
 
+	targetRoom := ch.RoomName()
+	if streamSplit {
+		targetRoom = ch.LiveRoomName()
+	}
+
 	participantIdentity := whipParticipantIdentity(authIdentity)
 	ingressName := title
 	if ingressName == "" {
@@ -319,7 +501,7 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 	created, err := secretCreator.CreateIngressWithSecret(ctx, livekit.CreateIngressRequest{
 		InputType:           "WHIP_INPUT",
 		Name:                ingressName,
-		RoomName:            ch.RoomName(),
+		RoomName:            targetRoom,
 		ParticipantIdentity: participantIdentity,
 		ParticipantName:     ingressName,
 		EnableTranscoding:   &enableTranscoding,
@@ -331,12 +513,16 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
-		s.logger.Error("create WHIP ingress failed", "channel_id", ch.ID, "room_name", ch.RoomName())
+		s.logger.Error("create WHIP ingress failed", "channel_id", ch.ID, "room_name", targetRoom, "stream_node_id", streamRT.Node.ID)
 		writeError(w, http.StatusBadGateway, "ingress_error", "failed to create WHIP ingress endpoint")
 		return
 	}
 
-	whipURL := resolvePublicWHIPURL(s.cfg.IngressPublicWHIPURL, created.URL)
+	publicWHIPBase := strings.TrimSpace(streamRT.Node.PublicWHIPURL)
+	if publicWHIPBase == "" && streamRT.Node.IsDefault {
+		publicWHIPBase = s.cfg.IngressPublicWHIPURL
+	}
+	whipURL := resolvePublicWHIPURL(publicWHIPBase, created.URL)
 	now := time.Now().UTC()
 	var idleExpiresAt *time.Time
 	if s.cfg.LiveWHIPIdleTTL > 0 {
@@ -347,7 +533,8 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 	sess := whipSession{
 		IngressID:           created.IngressID,
 		ChannelID:           ch.ID,
-		RoomName:            ch.RoomName(),
+		RoomName:            targetRoom,
+		NodeID:              streamRT.Node.ID,
 		ParticipantIdentity: created.ParticipantIdentity,
 		OwnerIdentity:       authIdentity,
 		Title:               title,
@@ -366,7 +553,8 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 		s.eventLog.Record("whip_ingress_created", created.IngressID, map[string]any{
 			"ingress_id":     created.IngressID,
 			"channel_id":     ch.ID,
-			"room_name":      ch.RoomName(),
+			"room_name":      targetRoom,
+			"stream_node_id": streamRT.Node.ID,
 			"owner_identity": authIdentity,
 			"preset":         normalizedPreset,
 			"has_stream_key": created.HasStreamKey,
@@ -376,7 +564,9 @@ func (s *Server) handleCreateChannelWHIP(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, createWHIPResponse{
 		IngressID:           created.IngressID,
 		ChannelID:           ch.ID,
-		RoomName:            ch.RoomName(),
+		RoomName:            targetRoom,
+		StreamNodeID:        streamRT.Node.ID,
+		StreamNodeRegion:    streamRT.Node.Region,
 		ParticipantIdentity: created.ParticipantIdentity,
 		OwnerIdentity:       authIdentity,
 		Title:               title,
@@ -416,13 +606,23 @@ func (s *Server) handleGetChannelLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	streams := s.mergedLiveStreams(ch.ID, ch.RoomName())
+	voiceRT, streamRT, streamSplit, _ := s.resolveChannelNodes(ch)
+	// Correlate streams across both primary mumbo-<id> and split mumbo-live-<id> rooms.
+	streams := s.mergedLiveStreams(ch.ID, "")
+	displayRoom := ch.RoomName()
+	if streamSplit {
+		displayRoom = ch.LiveRoomName()
+	}
 
 	writeJSON(w, http.StatusOK, channelLiveResponse{
 		ChannelID:            ch.ID,
-		RoomName:             ch.RoomName(),
+		RoomName:             displayRoom,
+		VoiceNodeID:          voiceRT.Node.ID,
+		StreamNodeID:         streamRT.Node.ID,
+		StreamNodeRegion:     streamRT.Node.Region,
+		StreamSplit:          streamSplit,
 		E2EEEnabled:          ch.E2EEEnabled,
-		WHIPAvailable:        s.ingress != nil && !ch.E2EEEnabled,
+		WHIPAvailable:        streamRT.Ingress != nil && !ch.E2EEEnabled,
 		MaxConcurrentStreams: s.cfg.EffectiveLiveMaxConcurrentStreams(),
 		ActiveCount:          len(streams),
 		Streams:              streams,
@@ -602,15 +802,6 @@ func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request)
 			actor = principal.Subject
 		}
 	}
-	if !isAdmin {
-		var ok bool
-		authIdentity, tokenRoom, ok = s.authenticateJoinTokenWithRoom(w, r)
-		if !ok {
-			return
-		}
-		actor = authIdentity
-	}
-
 	ch, err := s.channels.Get(id)
 	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
@@ -622,13 +813,26 @@ func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if !isAdmin && tokenRoom != ch.RoomName() {
-		writeError(w, http.StatusForbidden, "forbidden", "join token room does not match target channel")
-		return
+	voiceRT, _, _, nodeErr := s.resolveChannelNodes(ch)
+	if !isAdmin {
+		if nodeErr != nil {
+			writeNodeRegistryError(w, nodeErr)
+			return
+		}
+		var ok bool
+		authIdentity, tokenRoom, ok = s.authenticateJoinTokenWithVerifier(w, r, voiceRT.IdentityVerifier)
+		if !ok {
+			return
+		}
+		actor = authIdentity
+		if tokenRoom != ch.RoomName() {
+			writeError(w, http.StatusForbidden, "forbidden", "join token room does not match target channel")
+			return
+		}
 	}
 
 	sess, ok := s.liveSessions.get(ingressID)
-	if !ok || sess.ChannelID != ch.ID || sess.RoomName != ch.RoomName() {
+	if !ok || sess.ChannelID != ch.ID || (sess.RoomName != ch.RoomName() && sess.RoomName != ch.LiveRoomName()) {
 		writeError(w, http.StatusNotFound, "ingress_not_found", "WHIP ingress not found in this channel")
 		return
 	}
@@ -646,33 +850,35 @@ func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if s.ingress == nil {
+	targetIngress := s.ingressForNode(sess.NodeID)
+	if targetIngress == nil {
 		writeError(w, http.StatusServiceUnavailable, "ingress_unavailable", "LiveKit Ingress manager is not configured")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 	defer cancel()
-	if _, err := s.ingress.DeleteIngress(ctx, ingressID); err != nil {
+	if _, err := targetIngress.DeleteIngress(ctx, ingressID); err != nil {
 		if errors.Is(err, livekit.ErrIngressNotFound) {
 			s.liveSessions.delete(ingressID)
 			writeError(w, http.StatusNotFound, "ingress_not_found", "WHIP ingress not found")
 			return
 		}
-		s.logger.Error("delete WHIP ingress failed", "channel_id", ch.ID, "ingress_id", ingressID)
+		s.logger.Error("delete WHIP ingress failed", "channel_id", ch.ID, "ingress_id", ingressID, "node_id", sess.NodeID)
 		writeError(w, http.StatusBadGateway, "ingress_error", "failed to delete WHIP ingress endpoint")
 		return
 	}
 
 	s.liveSessions.delete(ingressID)
 	if s.presence != nil {
-		s.presence.RemoveLiveStream(ch.RoomName(), ingressID)
+		s.presence.RemoveLiveStream(sess.RoomName, ingressID)
 	}
 	if s.eventLog != nil {
 		s.eventLog.Record("whip_ingress_deleted", ingressID, map[string]any{
 			"ingress_id": ingressID,
 			"channel_id": ch.ID,
-			"room_name":  ch.RoomName(),
+			"room_name":  sess.RoomName,
+			"node_id":    sess.NodeID,
 			"actor":      actor,
 		})
 	}
@@ -680,7 +886,7 @@ func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, deleteWHIPResponse{
 		IngressID: ingressID,
 		ChannelID: ch.ID,
-		RoomName:  ch.RoomName(),
+		RoomName:  sess.RoomName,
 		Deleted:   true,
 	})
 }

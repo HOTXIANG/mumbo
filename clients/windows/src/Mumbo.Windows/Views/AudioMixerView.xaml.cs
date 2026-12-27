@@ -69,10 +69,9 @@ public sealed partial class AudioMixerView : UserControl
     public const string MasterBus1TrackKey = "masterBus1";
     public const string MasterBus2TrackKey = "masterBus2";
 
-    private const double MinGainPercent = 0.0;
-    private const double MaxGainPercent = 200.0;
-    private const double DefaultGainPercent = 100.0;
-    private const double UnitySnapDeltaPercent = 2.5;
+    private const double MinGainPercent = VolumeSliderMath.DefaultMinPercent;
+    private const double MaxGainPercent = VolumeSliderMath.DefaultMaxPercent;
+    private const double DefaultGainPercent = VolumeSliderMath.DefaultUnityPercent;
     private const int MaxUndoHistory = 20;
 
     private static readonly global::Windows.UI.Color ColorAppleBlue = global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF);
@@ -101,6 +100,10 @@ public sealed partial class AudioMixerView : UserControl
     };
     private readonly List<string> _remoteOrder = new();
     private readonly Dictionary<string, TrackStripVisual> _visuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SidebarRowVisual> _sidebarVisuals = new(StringComparer.Ordinal);
+    private TrackStripVisual? _splitDetailVisual;
+    private string? _splitDetailTrackKey;
+    private int _activeRackSlotCount;
     private readonly Stack<Dictionary<string, TrackSnapshot>> _undoStack = new();
 
     private string _selectedTrackKey = InputTrackKey;
@@ -116,9 +119,14 @@ public sealed partial class AudioMixerView : UserControl
         {
             InitializeComponent();
             BufferSizeComboBox.SelectedIndex = 1;
+            SplitBufferComboBox.SelectedIndex = 1;
             PresetComboBox.SelectedIndex = 0;
+            SplitPresetComboBox.SelectedIndex = 0;
             InitializeFixedTracks();
             RebuildFixedTrackStrips();
+            RebuildSplitSidebar();
+            RebuildSplitDetailPane();
+            ApplyLayoutMode();
             UpdateHeaderSummary();
             UpdateUndoButtonLabel();
             ActualThemeChanged += (_, _) => RefreshThemeBrushes();
@@ -158,10 +166,74 @@ public sealed partial class AudioMixerView : UserControl
         set
         {
             _showsBackButton = value;
-            if (BackButton is not null)
-            {
-                BackButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-            }
+            ApplyLayoutMode();
+        }
+    }
+
+    private void ApplyLayoutMode()
+    {
+        bool isSplitStandalone = !_showsBackButton;
+        if (BackButton is not null)
+        {
+            BackButton.Visibility = _showsBackButton ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (SplitSidebarColumn is not null)
+        {
+            SplitSidebarColumn.Width = isSplitStandalone ? new GridLength(236) : new GridLength(0);
+            SplitSidebarColumn.MinWidth = isSplitStandalone ? 204 : 0;
+            SplitSidebarColumn.MaxWidth = isSplitStandalone ? 300 : 0;
+        }
+
+        if (SplitDividerColumn is not null)
+        {
+            SplitDividerColumn.Width = isSplitStandalone ? new GridLength(1) : new GridLength(0);
+        }
+
+        if (SplitSidebarBorder is not null)
+        {
+            SplitSidebarBorder.Visibility = isSplitStandalone ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (SplitSidebarDivider is not null)
+        {
+            SplitSidebarDivider.Visibility = isSplitStandalone ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (LegacyHeaderBorder is not null)
+        {
+            LegacyHeaderBorder.Visibility = isSplitStandalone ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        if (SplitDetailHeaderBorder is not null)
+        {
+            SplitDetailHeaderBorder.Visibility = isSplitStandalone ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (LegacyScrollHost is not null)
+        {
+            LegacyScrollHost.Visibility = isSplitStandalone ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        if (SplitDetailScrollHost is not null)
+        {
+            SplitDetailScrollHost.Visibility = isSplitStandalone ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (LegacyFooterBorder is not null)
+        {
+            LegacyFooterBorder.Visibility = isSplitStandalone ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        if (SplitPresetBarBorder is not null)
+        {
+            SplitPresetBarBorder.Visibility = isSplitStandalone ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (isSplitStandalone && _isInitialized)
+        {
+            RebuildSplitSidebar();
+            RebuildSplitDetailPane();
         }
     }
 
@@ -230,6 +302,7 @@ public sealed partial class AudioMixerView : UserControl
         {
             _tracks.Remove(staleKey);
             _visuals.Remove(staleKey);
+            _sidebarVisuals.Remove(staleKey);
         }
 
         if (!_tracks.ContainsKey(_selectedTrackKey))
@@ -238,6 +311,8 @@ public sealed partial class AudioMixerView : UserControl
         }
 
         RebuildRemoteTrackStrips();
+        RebuildSplitSidebar();
+        RebuildSplitDetailPane();
         UpdateHeaderSummary();
     }
 
@@ -286,6 +361,16 @@ public sealed partial class AudioMixerView : UserControl
         {
             ApplyMeterVisual(state, visual);
         }
+
+        if (_splitDetailVisual is not null && string.Equals(_splitDetailTrackKey, trackKey, StringComparison.Ordinal))
+        {
+            ApplyMeterVisual(state, _splitDetailVisual);
+        }
+
+        if (_sidebarVisuals.TryGetValue(trackKey, out var sidebarVisual))
+        {
+            sidebarVisual.LevelScale.ScaleX = state.IsMutedOrBypassed ? 0f : state.Level;
+        }
     }
 
     /// <summary>
@@ -321,6 +406,7 @@ public sealed partial class AudioMixerView : UserControl
 
         _selectedTrackKey = resolvedKey;
         RefreshSelectionBorders();
+        RebuildSplitDetailPane();
     }
 
     /// <summary>Updates the standalone page back-button label based on server connection state.</summary>
@@ -335,20 +421,34 @@ public sealed partial class AudioMixerView : UserControl
     /// <summary>Updates the local monitor status dot and label in the standalone page header.</summary>
     public void SetAudioMonitorStatus(bool isInVoiceCall, bool isLocalPreviewActive)
     {
+        SolidColorBrush dotBrush;
+        string statusText;
         if (isInVoiceCall)
         {
-            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
-            LocalMonitorStatusText.Text = "Active Voice Call";
+            dotBrush = CreateBrush(ColorAppleGreen);
+            statusText = "Active Voice Call";
         }
         else if (isLocalPreviewActive)
         {
-            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
-            LocalMonitorStatusText.Text = "Local Monitor · Zero network uplink";
+            dotBrush = CreateBrush(ColorAppleGreen);
+            statusText = "Local Monitor · Zero network uplink";
         }
         else
         {
-            LocalMonitorStatusDot.Fill = CreateBrush(ColorMutedGray);
-            LocalMonitorStatusText.Text = "Idle";
+            dotBrush = CreateBrush(ColorMutedGray);
+            statusText = "Idle";
+        }
+
+        LocalMonitorStatusDot.Fill = dotBrush;
+        LocalMonitorStatusText.Text = statusText;
+        if (SplitMonitorStatusDot is not null)
+        {
+            SplitMonitorStatusDot.Fill = CreateBrush(dotBrush.Color);
+        }
+
+        if (SplitMonitorStatusText is not null)
+        {
+            SplitMonitorStatusText.Text = statusText;
         }
     }
 
@@ -371,15 +471,22 @@ public sealed partial class AudioMixerView : UserControl
     /// </summary>
     public void SetActiveRackPreset(string? presetIdOrName, int activeSlotCount)
     {
+        _activeRackSlotCount = Math.Max(0, activeSlotCount);
+        string rackLabel = _activeRackSlotCount > 0
+            ? $"Edit Rack ({_activeRackSlotCount})…"
+            : "Edit Rack…";
         if (EditRackLabel is not null)
         {
-            EditRackLabel.Text = activeSlotCount > 0
-                ? $"Edit Rack ({activeSlotCount})…"
-                : "Edit Rack…";
+            EditRackLabel.Text = rackLabel;
+        }
+
+        if (SplitEditRackLabel is not null)
+        {
+            SplitEditRackLabel.Text = rackLabel;
         }
 
         AudioPluginPreset? preset = AudioPluginPresets.FindByIdOrName(presetIdOrName);
-        if (preset is null || PresetComboBox is null)
+        if (preset is null)
         {
             return;
         }
@@ -389,19 +496,30 @@ public sealed partial class AudioMixerView : UserControl
         try
         {
             _selectedPreset = preset.Name;
-            for (int i = 0; i < PresetComboBox.Items.Count; i++)
-            {
-                if (PresetComboBox.Items[i] is ComboBoxItem { Tag: string tag }
-                    && string.Equals(tag, preset.Name, StringComparison.OrdinalIgnoreCase))
-                {
-                    PresetComboBox.SelectedIndex = i;
-                    break;
-                }
-            }
+            SyncComboBoxByTag(PresetComboBox, preset.Name);
+            SyncComboBoxByTag(SplitPresetComboBox, preset.Name);
         }
         finally
         {
             _isUpdating = prev;
+        }
+    }
+
+    private static void SyncComboBoxByTag(ComboBox? comboBox, string tagValue)
+    {
+        if (comboBox is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < comboBox.Items.Count; i++)
+        {
+            if (comboBox.Items[i] is ComboBoxItem { Tag: string tag }
+                && string.Equals(tag, tagValue, StringComparison.OrdinalIgnoreCase))
+            {
+                comboBox.SelectedIndex = i;
+                break;
+            }
         }
     }
 
@@ -502,8 +620,14 @@ public sealed partial class AudioMixerView : UserControl
 
         cardBorder.PointerPressed += (_, _) =>
         {
+            if (string.Equals(_selectedTrackKey, state.TrackKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             _selectedTrackKey = state.TrackKey;
             RefreshSelectionBorders();
+            RebuildSplitDetailPane();
         };
 
         var grid = new Grid { ColumnSpacing = 12 };
@@ -648,7 +772,7 @@ public sealed partial class AudioMixerView : UserControl
             Minimum = MinGainPercent,
             Maximum = MaxGainPercent,
             StepFrequency = 1,
-            TickFrequency = 100,
+            TickPlacement = TickPlacement.None,
             Value = state.GainPercent,
             IsThumbToolTipEnabled = false,
             VerticalAlignment = VerticalAlignment.Center,
@@ -684,7 +808,8 @@ public sealed partial class AudioMixerView : UserControl
 
             gainValueText.Text = FormatGainPercent(snapped);
             gainValueText.Foreground = GetGainTextBrush(snapped);
-            StatusFooterText.Text = $"{state.TrackName} gain set to {FormatGainPercent(snapped)}.";
+            SyncPeerVisuals(state);
+            SetStatusFooter($"{state.TrackName} gain set to {FormatGainPercent(snapped)}.");
             RaiseTrackChanged(state);
         };
 
@@ -761,7 +886,8 @@ public sealed partial class AudioMixerView : UserControl
                     sendPillText.Foreground = string.Equals(capturedOption, "Send Off", StringComparison.Ordinal)
                         ? ResolveThemeBrush("MixerMutedTextBrush")
                         : CreateBrush(ColorAppleBlue);
-                    StatusFooterText.Text = $"{state.TrackName} route changed to {capturedOption}.";
+                    SyncPeerVisuals(state);
+                    SetStatusFooter($"{state.TrackName} route changed to {capturedOption}.");
                     RaiseTrackChanged(state);
                 };
                 sendFlyout.Items.Add(item);
@@ -829,9 +955,10 @@ public sealed partial class AudioMixerView : UserControl
             state.IsMutedOrBypassed = muteToggle.IsChecked == true;
             ApplyMuteVisual(state, visual);
             ApplyMeterVisual(state, visual);
-            StatusFooterText.Text = state.IsMutedOrBypassed
+            SyncPeerVisuals(state);
+            SetStatusFooter(state.IsMutedOrBypassed
                 ? $"{state.TrackName} muted/bypassed."
-                : $"{state.TrackName} active.";
+                : $"{state.TrackName} active.");
             RaiseTrackChanged(state);
         };
 
@@ -842,6 +969,333 @@ public sealed partial class AudioMixerView : UserControl
         return visual;
     }
 
+    /// <summary>
+    /// Builds a responsive multi-row card for the standalone split-view detail pane so
+    /// controls never overflow horizontally at the 760px minimum window width.
+    /// </summary>
+    private TrackStripVisual CreateSplitDetailTrackCard(TrackStripState state)
+    {
+        var cardBorder = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 12, 14, 12),
+            Background = ResolveThemeBrush("MixerCardBgBrush"),
+            BorderBrush = ResolveThemeBrush("MixerCardBorderBrush"),
+        };
+
+        var rootStack = new StackPanel { Spacing = 14 };
+
+        // Row 0: Badge + Name/Subtitle + Mute/Bypass + Send/Route Pill
+        var headerGrid = new Grid { ColumnSpacing = 12 };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var (badgeBg, badgeFg) = GetBadgePalette(state.Badge);
+        var badgeBorder = new Border
+        {
+            Width = 40,
+            Height = 26,
+            CornerRadius = new CornerRadius(7),
+            Background = badgeBg,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = state.Badge,
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                FontFamily = _monospaceFont,
+                Foreground = badgeFg,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badgeBorder, 0);
+        headerGrid.Children.Add(badgeBorder);
+
+        var nameStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        var nameText = new TextBlock
+        {
+            Text = state.TrackName,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResolveThemeBrush("MixerPrimaryTextBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+        };
+        var subtitleText = new TextBlock
+        {
+            Text = state.Subtitle,
+            FontSize = 11,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+        };
+        nameStack.Children.Add(nameText);
+        nameStack.Children.Add(subtitleText);
+        Grid.SetColumn(nameStack, 1);
+        headerGrid.Children.Add(nameStack);
+
+        var muteIcon = new FontIcon
+        {
+            Glyph = state.IsMutedOrBypassed ? "\uE74F" : "\uE767",
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var muteLabel = new TextBlock
+        {
+            Text = GetMuteButtonLabel(state),
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var muteToggle = new ToggleButton
+        {
+            IsChecked = state.IsMutedOrBypassed,
+            MinWidth = 82,
+            Padding = new Thickness(9, 5, 9, 5),
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Children = { muteIcon, muteLabel },
+            },
+        };
+        Grid.SetColumn(muteToggle, 2);
+        headerGrid.Children.Add(muteToggle);
+
+        var sendPillText = new TextBlock
+        {
+            Text = state.SendRouteLabel,
+            FontSize = 11,
+            FontFamily = _monospaceFont,
+            FontWeight = FontWeights.Medium,
+            Foreground = state.CanEditSendRoute ? CreateBrush(ColorAppleBlue) : ResolveThemeBrush("MixerMutedTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        FrameworkElement sendElement;
+        if (state.CanEditSendRoute)
+        {
+            var sendFlyout = new MenuFlyout();
+            foreach (var option in state.SendOptions)
+            {
+                string capturedOption = option;
+                var item = new MenuFlyoutItem { Text = capturedOption };
+                item.Click += (_, _) =>
+                {
+                    if (string.Equals(state.SendRouteLabel, capturedOption, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    PushUndoSnapshot();
+                    state.SendRouteLabel = capturedOption;
+                    sendPillText.Text = capturedOption;
+                    sendPillText.Foreground = string.Equals(capturedOption, "Send Off", StringComparison.Ordinal)
+                        ? ResolveThemeBrush("MixerMutedTextBrush")
+                        : CreateBrush(ColorAppleBlue);
+                    SyncPeerVisuals(state);
+                    SetStatusFooter($"{state.TrackName} route changed to {capturedOption}.");
+                    RaiseTrackChanged(state);
+                };
+                sendFlyout.Items.Add(item);
+            }
+
+            sendElement = new Button
+            {
+                Padding = new Thickness(10, 5, 10, 5),
+                CornerRadius = new CornerRadius(999),
+                Background = CreateBrush(ColorAppleBlueTint),
+                BorderBrush = CreateBrush(Colors.Transparent),
+                VerticalAlignment = VerticalAlignment.Center,
+                Flyout = sendFlyout,
+                Content = sendPillText,
+            };
+        }
+        else
+        {
+            sendElement = new Border
+            {
+                Padding = new Thickness(10, 5, 10, 5),
+                CornerRadius = new CornerRadius(999),
+                Background = ResolveThemeBrush("MixerPillBgBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = sendPillText,
+            };
+        }
+
+        Grid.SetColumn(sendElement, 3);
+        headerGrid.Children.Add(sendElement);
+        rootStack.Children.Add(headerGrid);
+
+        // Row 1: Full-width Live Level Meter Bar
+        var meterStack = new StackPanel { Spacing = 4 };
+        var meterLabelGrid = new Grid();
+        meterLabelGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        meterLabelGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var meterCaption = new TextBlock
+        {
+            Text = "LEVEL",
+            FontSize = 10,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 50,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        };
+        var meterDbText = new TextBlock
+        {
+            Text = "-∞ dB",
+            FontSize = 11,
+            FontFamily = _monospaceFont,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        };
+        Grid.SetColumn(meterCaption, 0);
+        Grid.SetColumn(meterDbText, 1);
+        meterLabelGrid.Children.Add(meterCaption);
+        meterLabelGrid.Children.Add(meterDbText);
+
+        var meterScale = new ScaleTransform { ScaleX = state.Level, ScaleY = 1.0 };
+        var meterFill = new Border
+        {
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = CreateBrush(ColorAppleGreen),
+            RenderTransformOrigin = new global::Windows.Foundation.Point(0, 0.5),
+            RenderTransform = meterScale,
+        };
+        var meterTrack = new Border
+        {
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = ResolveThemeBrush("MixerMeterTrackBrush"),
+            Child = meterFill,
+        };
+        meterStack.Children.Add(meterLabelGrid);
+        meterStack.Children.Add(meterTrack);
+        rootStack.Children.Add(meterStack);
+
+        // Row 2: Full-width Tick-Free Gain Slider (0–200% with 1% rounding + 100% snap)
+        var gainStack = new StackPanel { Spacing = 4 };
+        var gainHeader = new Grid();
+        gainHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        gainHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var gainCaption = new TextBlock
+        {
+            Text = "Gain",
+            FontSize = 11,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        };
+        var gainValueText = new TextBlock
+        {
+            Text = FormatGainPercent(state.GainPercent),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = _monospaceFont,
+            Foreground = GetGainTextBrush(state.GainPercent),
+        };
+        Grid.SetColumn(gainCaption, 0);
+        Grid.SetColumn(gainValueText, 1);
+        gainHeader.Children.Add(gainCaption);
+        gainHeader.Children.Add(gainValueText);
+
+        var gainSlider = new Slider
+        {
+            Minimum = MinGainPercent,
+            Maximum = MaxGainPercent,
+            StepFrequency = 1,
+            TickPlacement = TickPlacement.None,
+            Value = state.GainPercent,
+            IsThumbToolTipEnabled = false,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        gainSlider.ValueChanged += (_, args) =>
+        {
+            if (_isUpdating)
+            {
+                return;
+            }
+
+            double snapped = SnapGainPercent(args.NewValue);
+            if (Math.Abs(snapped - state.GainPercent) < 0.01)
+            {
+                return;
+            }
+
+            PushUndoSnapshot();
+            state.GainPercent = snapped;
+
+            if (Math.Abs(snapped - args.NewValue) > 0.01)
+            {
+                _isUpdating = true;
+                try
+                {
+                    gainSlider.Value = snapped;
+                }
+                finally
+                {
+                    _isUpdating = false;
+                }
+            }
+
+            gainValueText.Text = FormatGainPercent(snapped);
+            gainValueText.Foreground = GetGainTextBrush(snapped);
+            SyncPeerVisuals(state);
+            SetStatusFooter($"{state.TrackName} gain set to {FormatGainPercent(snapped)}.");
+            RaiseTrackChanged(state);
+        };
+
+        gainStack.Children.Add(gainHeader);
+        gainStack.Children.Add(gainSlider);
+        rootStack.Children.Add(gainStack);
+
+        var visual = new TrackStripVisual(
+            cardBorder,
+            nameText,
+            subtitleText,
+            meterCaption,
+            meterTrack,
+            meterFill,
+            meterScale,
+            meterDbText,
+            gainCaption,
+            gainSlider,
+            gainValueText,
+            muteToggle,
+            muteIcon,
+            muteLabel,
+            sendPillText,
+            sendElement as Border);
+
+        muteToggle.Click += (_, _) =>
+        {
+            if (_isUpdating)
+            {
+                return;
+            }
+
+            PushUndoSnapshot();
+            state.IsMutedOrBypassed = muteToggle.IsChecked == true;
+            ApplyMuteVisual(state, visual);
+            ApplyMeterVisual(state, visual);
+            SyncPeerVisuals(state);
+            SetStatusFooter(state.IsMutedOrBypassed
+                ? $"{state.TrackName} muted/bypassed."
+                : $"{state.TrackName} active.");
+            RaiseTrackChanged(state);
+        };
+
+        ApplyMuteVisual(state, visual);
+        ApplyMeterVisual(state, visual);
+
+        cardBorder.Child = rootStack;
+        return visual;
+    }
+
     private void BufferSizeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_isInitialized || _isUpdating)
@@ -849,21 +1303,48 @@ public sealed partial class AudioMixerView : UserControl
             return;
         }
 
-        if (BufferSizeComboBox?.SelectedItem is ComboBoxItem item &&
+        ApplyBufferSizeFromComboBox(BufferSizeComboBox, SplitBufferComboBox);
+    }
+
+    private void SplitBufferComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isInitialized || _isUpdating)
+        {
+            return;
+        }
+
+        ApplyBufferSizeFromComboBox(SplitBufferComboBox, BufferSizeComboBox);
+    }
+
+    private void ApplyBufferSizeFromComboBox(ComboBox? source, ComboBox? mirror)
+    {
+        if (source?.SelectedItem is ComboBoxItem item &&
             item.Tag is string tag &&
             int.TryParse(tag, NumberStyles.Integer, CultureInfo.InvariantCulture, out int frames))
         {
             _bufferSizeFrames = frames;
+            bool prev = _isUpdating;
+            _isUpdating = true;
+            try
+            {
+                SyncComboBoxByTag(mirror, tag);
+            }
+            finally
+            {
+                _isUpdating = prev;
+            }
+
             if (BufferFooterText is not null)
             {
                 BufferFooterText.Text = $"48 kHz · {frames} f";
             }
 
-            if (StatusFooterText is not null)
+            if (SplitBufferFooterText is not null)
             {
-                StatusFooterText.Text = $"Buffer size set to {frames} frames (placeholder).";
+                SplitBufferFooterText.Text = $"{frames}f · 48 kHz";
             }
 
+            SetStatusFooter($"Buffer size set to {frames} frames.");
             BufferSizeChanged?.Invoke(this, frames);
         }
     }
@@ -875,17 +1356,39 @@ public sealed partial class AudioMixerView : UserControl
             return;
         }
 
-        if (PresetComboBox?.SelectedItem is ComboBoxItem item &&
+        ApplyPresetFromComboBox(PresetComboBox, SplitPresetComboBox);
+    }
+
+    private void SplitPresetComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isInitialized || _isUpdating)
+        {
+            return;
+        }
+
+        ApplyPresetFromComboBox(SplitPresetComboBox, PresetComboBox);
+    }
+
+    private void ApplyPresetFromComboBox(ComboBox? source, ComboBox? mirror)
+    {
+        if (source?.SelectedItem is ComboBoxItem item &&
             item.Tag is string presetName)
         {
             PushUndoSnapshot();
             _selectedPreset = presetName;
-            ApplyPresetDefaults(presetName);
-            if (StatusFooterText is not null)
+            bool prev = _isUpdating;
+            _isUpdating = true;
+            try
             {
-                StatusFooterText.Text = $"Applied preset \"{presetName}\".";
+                SyncComboBoxByTag(mirror, presetName);
+            }
+            finally
+            {
+                _isUpdating = prev;
             }
 
+            ApplyPresetDefaults(presetName);
+            SetStatusFooter($"Applied preset \"{presetName}\".");
             PresetChanged?.Invoke(this, presetName);
         }
     }
@@ -896,16 +1399,29 @@ public sealed partial class AudioMixerView : UserControl
         {
             var snapshot = _undoStack.Pop();
             RestoreSnapshot(snapshot);
-            StatusFooterText.Text = "Restored previous mixer state.";
+            SetStatusFooter("Restored previous mixer state.");
         }
         else
         {
             ResetAllTracksToDefaults();
-            StatusFooterText.Text = "Reset all tracks to 100% unity gain and unmuted.";
+            SetStatusFooter("Reset all tracks to 100% unity gain and unmuted.");
         }
 
         UpdateUndoButtonLabel();
         ResetRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void SetStatusFooter(string message)
+    {
+        if (StatusFooterText is not null)
+        {
+            StatusFooterText.Text = message;
+        }
+
+        if (SplitStatusFooterText is not null)
+        {
+            SplitStatusFooterText.Text = message;
+        }
     }
 
     private void ApplyPresetDefaults(string presetName)
@@ -929,6 +1445,8 @@ public sealed partial class AudioMixerView : UserControl
                 {
                     SyncVisualFromState(state, visual);
                 }
+
+                SyncPeerVisuals(state);
             }
         }
         finally
@@ -948,6 +1466,7 @@ public sealed partial class AudioMixerView : UserControl
         try
         {
             PresetComboBox.SelectedIndex = 0;
+            SplitPresetComboBox.SelectedIndex = 0;
             _selectedPreset = "Default Flat";
 
             foreach (var state in _tracks.Values)
@@ -967,6 +1486,8 @@ public sealed partial class AudioMixerView : UserControl
                 {
                     SyncVisualFromState(state, visual);
                 }
+
+                SyncPeerVisuals(state);
             }
         }
         finally
@@ -1022,6 +1543,8 @@ public sealed partial class AudioMixerView : UserControl
                     {
                         SyncVisualFromState(state, visual);
                     }
+
+                    SyncPeerVisuals(state);
                 }
             }
         }
@@ -1116,6 +1639,284 @@ public sealed partial class AudioMixerView : UserControl
             pair.Value.CardBorder.Background = ResolveThemeBrush(selected ? "MixerSelectedCardBgBrush" : "MixerCardBgBrush");
             pair.Value.CardBorder.BorderBrush = ResolveThemeBrush(selected ? "MixerSelectedBorderBrush" : "MixerCardBorderBrush");
         }
+
+        foreach (var pair in _sidebarVisuals)
+        {
+            bool selected = string.Equals(pair.Key, _selectedTrackKey, StringComparison.Ordinal);
+            ApplySidebarRowSelection(pair.Value, selected);
+        }
+    }
+
+    private void RebuildSplitSidebar()
+    {
+        if (SplitFixedTracksPanel is null || SplitRemoteTracksPanel is null)
+        {
+            return;
+        }
+
+        _sidebarVisuals.Clear();
+        SplitFixedTracksPanel.Children.Clear();
+        SplitRemoteTracksPanel.Children.Clear();
+
+        foreach (string key in _fixedOrder)
+        {
+            if (_tracks.TryGetValue(key, out var state))
+            {
+                SidebarRowVisual row = CreateSidebarRowVisual(state);
+                _sidebarVisuals[key] = row;
+                SplitFixedTracksPanel.Children.Add(row.RowBorder);
+            }
+        }
+
+        foreach (string key in _remoteOrder)
+        {
+            if (_tracks.TryGetValue(key, out var state))
+            {
+                SidebarRowVisual row = CreateSidebarRowVisual(state);
+                _sidebarVisuals[key] = row;
+                SplitRemoteTracksPanel.Children.Add(row.RowBorder);
+            }
+        }
+
+        if (SplitRemoteSection is not null)
+        {
+            SplitRemoteSection.Visibility = _remoteOrder.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private SidebarRowVisual CreateSidebarRowVisual(TrackStripState state)
+    {
+        bool isSelected = string.Equals(_selectedTrackKey, state.TrackKey, StringComparison.Ordinal);
+        var (badgeBg, badgeFg) = GetBadgePalette(state.Badge);
+
+        var badgeText = new TextBlock
+        {
+            Text = state.Badge,
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            FontFamily = _monospaceFont,
+            Foreground = badgeFg,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var badgeBorder = new Border
+        {
+            Width = 34,
+            Height = 24,
+            CornerRadius = new CornerRadius(6),
+            Background = badgeBg,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = badgeText,
+        };
+
+        var nameText = new TextBlock
+        {
+            Text = state.TrackName,
+            FontSize = 13,
+            FontWeight = FontWeights.Medium,
+            Foreground = isSelected ? CreateBrush(Colors.White) : ResolveThemeBrush("MixerPrimaryTextBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var muteDot = new Border
+        {
+            Width = 7,
+            Height = 7,
+            CornerRadius = new CornerRadius(4),
+            Background = CreateBrush(state.IsFixed ? ColorAppleOrange : ColorAppleRed),
+            Visibility = state.IsMutedOrBypassed ? Visibility.Visible : Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var levelScale = new ScaleTransform
+        {
+            ScaleX = state.IsMutedOrBypassed ? 0f : state.Level,
+            ScaleY = 1.0,
+        };
+        var miniMeter = new Border
+        {
+            Height = 2,
+            CornerRadius = new CornerRadius(1),
+            Background = ResolveThemeBrush("MixerMeterTrackBrush"),
+            Margin = new Thickness(0, 3, 0, 0),
+            Child = new Border
+            {
+                Height = 2,
+                CornerRadius = new CornerRadius(1),
+                Background = isSelected ? CreateBrush(global::Windows.UI.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)) : CreateBrush(ColorAppleGreen),
+                RenderTransformOrigin = new global::Windows.Foundation.Point(0, 0.5),
+                RenderTransform = levelScale,
+            },
+        };
+
+        var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var topRow = new Grid { ColumnSpacing = 6 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(nameText, 0);
+        Grid.SetColumn(muteDot, 1);
+        topRow.Children.Add(nameText);
+        topRow.Children.Add(muteDot);
+        infoStack.Children.Add(topRow);
+        infoStack.Children.Add(miniMeter);
+
+        var rowGrid = new Grid { ColumnSpacing = 10 };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(badgeBorder, 0);
+        Grid.SetColumn(infoStack, 1);
+        rowGrid.Children.Add(badgeBorder);
+        rowGrid.Children.Add(infoStack);
+
+        var rowBorder = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 7, 10, 7),
+            Background = isSelected ? ResolveThemeBrush("MixerAccentBrush") : CreateBrush(Colors.Transparent),
+            Child = rowGrid,
+        };
+        rowBorder.PointerPressed += (_, _) =>
+        {
+            if (string.Equals(_selectedTrackKey, state.TrackKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _selectedTrackKey = state.TrackKey;
+            RefreshSelectionBorders();
+            RebuildSplitDetailPane();
+        };
+
+        return new SidebarRowVisual(state.TrackKey, state.Badge, rowBorder, badgeBorder, badgeText, nameText, muteDot, levelScale);
+    }
+
+    private void ApplySidebarRowSelection(SidebarRowVisual row, bool selected)
+    {
+        var (defaultBg, defaultFg) = GetBadgePalette(row.Badge);
+        row.RowBorder.Background = selected ? ResolveThemeBrush("MixerAccentBrush") : CreateBrush(Colors.Transparent);
+        row.BadgeBorder.Background = selected
+            ? CreateBrush(global::Windows.UI.Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF))
+            : defaultBg;
+        row.BadgeText.Foreground = selected ? ResolveThemeBrush("MixerAccentBrush") : defaultFg;
+        row.NameText.Foreground = selected ? CreateBrush(Colors.White) : ResolveThemeBrush("MixerPrimaryTextBrush");
+        if (_tracks.TryGetValue(row.TrackKey, out var state))
+        {
+            row.MuteDot.Visibility = state.IsMutedOrBypassed ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void RebuildSplitDetailPane()
+    {
+        if (SplitDetailContentPanel is null)
+        {
+            return;
+        }
+
+        SplitDetailContentPanel.Children.Clear();
+        _splitDetailVisual = null;
+        _splitDetailTrackKey = null;
+
+        if (!_tracks.TryGetValue(_selectedTrackKey, out var state))
+        {
+            return;
+        }
+
+        if (SplitDetailTrackTitleText is not null)
+        {
+            SplitDetailTrackTitleText.Text = state.TrackName;
+        }
+
+        TrackStripVisual detailCard = CreateSplitDetailTrackCard(state);
+        _splitDetailVisual = detailCard;
+        _splitDetailTrackKey = state.TrackKey;
+        SplitDetailContentPanel.Children.Add(detailCard.CardBorder);
+
+        // Inline DSP rack / plugin chain card (actions stay inside the card, never top-right toolbar).
+        var rackCard = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 12, 14, 12),
+            Background = ResolveThemeBrush("MixerCardBgBrush"),
+            BorderBrush = ResolveThemeBrush("MixerCardBorderBrush"),
+        };
+        var rackGrid = new Grid { ColumnSpacing = 12 };
+        rackGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rackGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var rackInfo = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        rackInfo.Children.Add(new TextBlock
+        {
+            Text = "PLUGIN CHAIN",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 60,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        });
+        rackInfo.Children.Add(new TextBlock
+        {
+            Text = _activeRackSlotCount > 0
+                ? $"{_activeRackSlotCount} active DSP slot{(_activeRackSlotCount == 1 ? string.Empty : "s")} · Edit inline slots in Audio Rack."
+                : "No DSP plugins configured on this rack. Open Audio Rack to insert plugins.",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = ResolveThemeBrush("MixerPrimaryTextBrush"),
+        });
+
+        var inlineEditButton = new Button
+        {
+            Padding = new Thickness(10, 6, 10, 6),
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE9E9", FontSize = 12, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = "Open Rack…", FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center },
+                },
+            },
+        };
+        inlineEditButton.Click += EditRackButton_Click;
+
+        Grid.SetColumn(rackInfo, 0);
+        Grid.SetColumn(inlineEditButton, 1);
+        rackGrid.Children.Add(rackInfo);
+        rackGrid.Children.Add(inlineEditButton);
+        rackCard.Child = rackGrid;
+        SplitDetailContentPanel.Children.Add(rackCard);
+    }
+
+    private void SyncPeerVisuals(TrackStripState state)
+    {
+        bool prev = _isUpdating;
+        _isUpdating = true;
+        try
+        {
+            if (_visuals.TryGetValue(state.TrackKey, out var legacyVisual))
+            {
+                SyncVisualFromState(state, legacyVisual);
+            }
+
+            if (_splitDetailVisual is not null && string.Equals(_splitDetailTrackKey, state.TrackKey, StringComparison.Ordinal))
+            {
+                SyncVisualFromState(state, _splitDetailVisual);
+            }
+
+            if (_sidebarVisuals.TryGetValue(state.TrackKey, out var sidebarVisual))
+            {
+                sidebarVisual.MuteDot.Visibility = state.IsMutedOrBypassed ? Visibility.Visible : Visibility.Collapsed;
+                sidebarVisual.LevelScale.ScaleX = state.IsMutedOrBypassed ? 0f : state.Level;
+            }
+        }
+        finally
+        {
+            _isUpdating = prev;
+        }
     }
 
     private void UpdateHeaderSummary()
@@ -1128,7 +1929,12 @@ public sealed partial class AudioMixerView : UserControl
 
     private void UpdateUndoButtonLabel()
     {
-        UndoResetLabel.Text = _undoStack.Count > 0 ? $"Undo ({_undoStack.Count})" : "Reset";
+        string label = _undoStack.Count > 0 ? $"Undo ({_undoStack.Count})" : "Reset";
+        UndoResetLabel.Text = label;
+        if (SplitUndoResetLabel is not null)
+        {
+            SplitUndoResetLabel.Text = label;
+        }
     }
 
     private void RaiseTrackChanged(TrackStripState state)
@@ -1176,6 +1982,16 @@ public sealed partial class AudioMixerView : UserControl
 
             ApplyMuteVisual(state, visual);
         }
+
+        foreach (var pair in _sidebarVisuals)
+        {
+            ApplySidebarRowSelection(pair.Value, string.Equals(pair.Key, _selectedTrackKey, StringComparison.Ordinal));
+        }
+
+        if (!_showsBackButton)
+        {
+            RebuildSplitDetailPane();
+        }
     }
 
     private Brush ResolveThemeBrush(string resourceKey)
@@ -1220,16 +2036,11 @@ public sealed partial class AudioMixerView : UserControl
     private static double ClampGain(double gainPercent) =>
         Math.Clamp(gainPercent, MinGainPercent, MaxGainPercent);
 
-    private static double SnapGainPercent(double rawPercent)
-    {
-        double clamped = ClampGain(rawPercent);
-        return Math.Abs(clamped - DefaultGainPercent) <= UnitySnapDeltaPercent
-            ? DefaultGainPercent
-            : Math.Round(clamped);
-    }
+    private static double SnapGainPercent(double rawPercent) =>
+        VolumeSliderMath.SnapPercent(rawPercent, MinGainPercent, MaxGainPercent, DefaultGainPercent);
 
     private static string FormatGainPercent(double gainPercent) =>
-        string.Create(CultureInfo.InvariantCulture, $"{Math.Round(gainPercent):0}%");
+        VolumeSliderMath.FormatPercent(gainPercent);
 
     private static SolidColorBrush CreateBrush(global::Windows.UI.Color color) => new(color);
 
@@ -1289,6 +2100,16 @@ public sealed partial class AudioMixerView : UserControl
     }
 
     private sealed record TrackSnapshot(double GainPercent, bool IsMutedOrBypassed, string SendRouteLabel);
+
+    private sealed record SidebarRowVisual(
+        string TrackKey,
+        string Badge,
+        Border RowBorder,
+        Border BadgeBorder,
+        TextBlock BadgeText,
+        TextBlock NameText,
+        Border MuteDot,
+        ScaleTransform LevelScale);
 
     private sealed class TrackStripVisual
     {

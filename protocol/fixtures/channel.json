@@ -23,6 +23,7 @@
     "screen_share_audio": true,
     "camera": false,
     "write_acl": false,
-    "move": false
+    "move": false,
+    "create_invite": false
   }
 }

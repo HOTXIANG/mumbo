@@ -114,6 +114,7 @@ fun GoLiveSheet(
     onStopWhip: () -> Unit,
     onWhipStreamKeyCopied: () -> Unit,
     onDismiss: () -> Unit,
+    splitNodeBadgeLabel: String? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val context = LocalContext.current
@@ -185,6 +186,10 @@ fun GoLiveSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        SplitNodeRoutingBadge(label = splitNodeBadgeLabel)
+                    }
                 }
                 if (activeLiveCount > 0 || ephemeralWhipSession != null) {
                     val shownCount = maxOf(activeLiveCount, if (ephemeralWhipSession != null) 1 else 0)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -84,6 +85,10 @@ func (s *Server) HTTPHandler(authToken string) http.Handler {
 			return
 		}
 
+		if expectedToken == "" && !isDirectLoopbackRequest(r) {
+			writeHTTPError(w, http.StatusUnauthorized, "unauthorized", "MUMBO_MCP_AUTH_TOKEN must be configured to use MCP from another host")
+			return
+		}
 		if expectedToken != "" && !checkBearerToken(r.Header.Get("Authorization"), expectedToken) {
 			writeHTTPError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 			return
@@ -151,6 +156,34 @@ func isAllowedOrigin(origin string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// isDirectLoopbackRequest reports whether r came straight from this machine.
+// Requests relayed by a local reverse proxy also arrive from a loopback peer,
+// so forwarding headers and non-loopback Host values are rejected.
+func isDirectLoopbackRequest(r *http.Request) bool {
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-Ip", "Via"} {
+		if len(r.Header.Values(name)) > 0 {
+			return false
+		}
+	}
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !isLoopbackHost(peer) {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return isLoopbackHost(strings.Trim(host, "[]"))
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func checkBearerToken(header, expected string) bool {

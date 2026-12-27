@@ -10,6 +10,7 @@ import { EventsView } from "../features/events/EventsView.tsx";
 import { InvitesView } from "../features/invites/InvitesView.tsx";
 import { MCPDiagnosticsView } from "../features/mcp/MCPDiagnosticsView.tsx";
 import { MediaOpsView } from "../features/media/MediaOpsView.tsx";
+import { NodesView } from "../features/nodes/NodesView.tsx";
 import { RolesView } from "../features/roles/RolesView.tsx";
 import { RoomsView } from "../features/rooms/RoomsView.tsx";
 import { UsersView } from "../features/users/UsersView.tsx";
@@ -77,6 +78,10 @@ export function RouteContent({
 
   if (route === "media") {
     return <MediaOpsView client={client} role={role} locale={locale} />;
+  }
+
+  if (route === "nodes") {
+    return <NodesView client={client} role={role} locale={locale} />;
   }
 
   if (route === "users") {

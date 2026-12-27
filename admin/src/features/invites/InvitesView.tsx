@@ -254,6 +254,14 @@ export function InvitesView({ client, role, locale, referenceNowMs }: InvitesVie
                       <td>
                         <div>{inv.label || "—"}</div>
                         {inv.note ? <div class="muted-note">{inv.note}</div> : null}
+                        {inv.channel_id ? (
+                          <div class="muted-note mono">
+                            {t(locale, "invites.memberCreated", {
+                              channel: inv.channel_id,
+                              creator: inv.created_by ?? "—",
+                            })}
+                          </div>
+                        ) : null}
                       </td>
                       <td class="tabular">{formatInviteUsage(inv)}</td>
                       <td class="mono">{formatDate(inv.expires_at)}</td>

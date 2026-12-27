@@ -1,3 +1,4 @@
+import Combine
 import MumboCore
 import SwiftUI
 
@@ -45,7 +46,36 @@ final class WelcomeHubState: ObservableObject {
     @Published var showingLogoutConfirmation = false
     @Published private var didSeedInitialSection = false
 
-    let probeModel = FavouriteServerProbeViewModel()
+    let probeModel: FavouriteServerProbeViewModel = {
+        #if os(macOS) && DEBUG
+        if ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" {
+            return FavouriteServerProbeViewModel { url in
+                let isLab = url.host?.contains("lab.") == true
+                return MumboStatusProbeResult(
+                    status: MumboPublicStatus(
+                        status: "ok",
+                        version: "1.0.0",
+                        channelCount: isLab ? 4 : 6,
+                        activeUsers: isLab ? 3 : 8,
+                        maxUsers: 64,
+                        allowAnonymous: true,
+                        serverTime: "2026-12-27T05:00:00Z"
+                    ),
+                    rttMs: isLab ? 24 : 12
+                )
+            }
+        }
+        #endif
+        return FavouriteServerProbeViewModel()
+    }()
+
+    private var probeModelCancellable: AnyCancellable?
+
+    init() {
+        probeModelCancellable = probeModel.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
 
     func seedInitialSectionIfNeeded(hasBookmarks: Bool) {
         guard !didSeedInitialSection else { return }

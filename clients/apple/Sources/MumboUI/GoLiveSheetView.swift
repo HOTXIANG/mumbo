@@ -153,6 +153,12 @@ public struct GoLiveSheetView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if let splitLabel = liveMeta?.splitBadgeLabel ?? (store.activeChannelID == channel.id ? store.splitStreamState.badgeLabel : nil) {
+                SplitNodeRoutingBadge(
+                    label: splitLabel,
+                    isError: store.activeChannelID == channel.id && store.splitStreamError != nil
+                )
+            }
             if let meta = liveMeta {
                 Text("\(meta.activeCount)/\(meta.maxConcurrentStreams) active")
                     .font(.caption2.weight(.semibold).monospacedDigit())

@@ -85,6 +85,12 @@ curl -X POST http://127.0.0.1:8080/api/v1/channels/root/token \
   -d '{"identity":"alice","display_name":"Alice"}'
 ```
 
+Channel and message access:
+
+- Creating, editing, and deleting channels requires a login session (`POST /api/v1/auth/session`) whose account holds `write_acl`, for example through the `owner` or `admin` role. The admin API can also create and delete channels (`/api/v1/admin/channels`).
+- Reading and sending messages requires a join token. Password-protected channels require a token issued for that channel.
+- Direct messages require a signed-in session. Set `MUMBO_GUEST_DIRECT_MESSAGES=true` to allow unsigned guests, but anyone can then read a guest's direct messages by reusing that guest's name.
+
 Verify server tests and lint:
 
 ```bash

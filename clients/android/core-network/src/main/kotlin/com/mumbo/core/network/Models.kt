@@ -53,6 +53,8 @@ data class EffectivePermissions(
     @SerialName("write_acl")
     val writeAcl: Boolean = false,
     val move: Boolean = false,
+    @SerialName("create_invite")
+    val createInvite: Boolean = false,
 )
 
 @Serializable
@@ -77,7 +79,23 @@ data class Channel(
     val unreadCount: Int? = null,
     @SerialName("last_read_message_id")
     val lastReadMessageId: String? = null,
-)
+    @SerialName("voice_node_id")
+    val voiceNodeId: String? = null,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
+) {
+    val normalizedVoiceNodeId: String?
+        get() = voiceNodeId?.trim()?.takeIf { it.isNotEmpty() }
+
+    val normalizedStreamNodeId: String?
+        get() = streamNodeId?.trim()?.takeIf { it.isNotEmpty() }
+
+    val isExplicitlySplitConfigured: Boolean
+        get() {
+            val stream = normalizedStreamNodeId ?: return false
+            return stream != normalizedVoiceNodeId
+        }
+}
 
 @Serializable
 data class MoveChannelParticipantRequest(
@@ -137,6 +155,32 @@ data class CreateChannelRequest(
     val position: Int = 0,
     @SerialName("max_users")
     val maxUsers: Int = 0,
+    @SerialName("voice_node_id")
+    val voiceNodeId: String? = null,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
+)
+
+@Serializable
+data class UpdateChannelRequest(
+    val name: String? = null,
+    val description: String? = null,
+    val position: Int? = null,
+    @SerialName("max_users")
+    val maxUsers: Int? = null,
+    @SerialName("parent_id")
+    val parentId: String? = null,
+    val temporary: Boolean? = null,
+    @SerialName("allow_screen_share")
+    val allowScreenShare: Boolean? = null,
+    @SerialName("allow_video")
+    val allowVideo: Boolean? = null,
+    @SerialName("e2ee_enabled")
+    val e2eeEnabled: Boolean? = null,
+    @SerialName("voice_node_id")
+    val voiceNodeId: String? = null,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
 )
 
 @Serializable
@@ -170,11 +214,44 @@ data class JoinTokenResponse(
     val expiresAt: String,
     @SerialName("audio_profile") val audioProfile: String? = null,
     @SerialName("audio_preset") val audioPreset: AudioProfilePreset? = null,
+    @SerialName("voice_node_id")
+    val voiceNodeId: String? = null,
+    @SerialName("voice_node_region")
+    val voiceNodeRegion: String? = null,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
+    @SerialName("stream_node_region")
+    val streamNodeRegion: String? = null,
+    @SerialName("stream_split")
+    val streamSplit: Boolean = false,
+    @SerialName("live_room_name")
+    val liveRoomName: String? = null,
 ) {
-    /** Redacts the raw signed JWT from accidental log/exception formatting. */
+    val isStreamSplit: Boolean
+        get() = streamSplit
+
+    val effectiveLiveRoomName: String?
+        get() = if (streamSplit) {
+            liveRoomName?.trim()?.takeIf { it.isNotEmpty() } ?: "mumbo-live-$channelId"
+        } else {
+            null
+        }
+
+    val splitBadgeLabel: String?
+        get() = formatSplitNodeBadgeLabel(
+            streamSplit = streamSplit,
+            streamNodeRegion = streamNodeRegion,
+            streamNodeId = streamNodeId,
+        )
+
+    /** Redacts the raw signed JWT and URL query/fragment from accidental log/exception formatting. */
     override fun toString(): String {
-        return "JoinTokenResponse(url=$url, token=<redacted>, channelId=$channelId, " +
-            "roomName=$roomName, identity=$identity, displayName=$displayName, expiresAt=$expiresAt)"
+        val safeUrl = redactMediaNodeUrl(url)
+        return "JoinTokenResponse(url=$safeUrl, token=<redacted>, channelId=$channelId, " +
+            "roomName=$roomName, identity=$identity, displayName=$displayName, expiresAt=$expiresAt, " +
+            "voiceNodeId=$voiceNodeId, voiceNodeRegion=$voiceNodeRegion, " +
+            "streamNodeId=$streamNodeId, streamNodeRegion=$streamNodeRegion, " +
+            "streamSplit=$streamSplit, liveRoomName=$liveRoomName)"
     }
 }
 
@@ -306,7 +383,9 @@ data class PublicEvent(
         const val TYPE_CHANNEL_DELETED = "channel_deleted"
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
         const val TYPE_MESSAGE_CREATED = "message_created"
+        const val TYPE_MESSAGE_UPDATED = "message_updated"
         const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
+        const val TYPE_DIRECT_MESSAGE_UPDATED = "direct_message_updated"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
         const val TYPE_TYPING_UPDATED = "typing_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
@@ -475,6 +554,14 @@ data class ChannelLiveResponse(
     val channelId: String,
     @SerialName("room_name")
     val roomName: String,
+    @SerialName("voice_node_id")
+    val voiceNodeId: String? = null,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
+    @SerialName("stream_node_region")
+    val streamNodeRegion: String? = null,
+    @SerialName("stream_split")
+    val streamSplit: Boolean = false,
     @SerialName("e2ee_enabled")
     val e2eeEnabled: Boolean = false,
     @SerialName("whip_available")
@@ -485,9 +572,192 @@ data class ChannelLiveResponse(
     val activeCount: Int = 0,
     val streams: List<LiveStream> = emptyList(),
 ) {
+    val splitBadgeLabel: String?
+        get() = formatSplitNodeBadgeLabel(
+            streamSplit = streamSplit,
+            streamNodeRegion = streamNodeRegion,
+            streamNodeId = streamNodeId,
+        )
+
     companion object {
         const val DEFAULT_MAX_CONCURRENT_STREAMS: Int = 2
     }
+}
+
+// Distributed Media Nodes & Split Live-Stream Token DTOs (aligned with protocol/openapi.yaml).
+
+@Serializable
+enum class MediaNodeCapability(val wireValue: String) {
+    @SerialName("voice")
+    VOICE("voice"),
+
+    @SerialName("stream")
+    STREAM("stream"),
+}
+
+@Serializable
+enum class MediaNodeHealthStatus(val wireValue: String) {
+    @SerialName("unknown")
+    UNKNOWN("unknown"),
+
+    @SerialName("healthy")
+    HEALTHY("healthy"),
+
+    @SerialName("degraded")
+    DEGRADED("degraded"),
+
+    @SerialName("unhealthy")
+    UNHEALTHY("unhealthy"),
+}
+
+/**
+ * Redacted summary of a registered media node returned by `/api/v1/admin/nodes`.
+ * Strictly omits `api_secret` and raw `api_key`.
+ */
+@Serializable
+data class MediaNodeSummary(
+    val id: String,
+    val name: String,
+    val region: String? = null,
+    @SerialName("ws_url")
+    val wsUrl: String = "",
+    val capabilities: List<MediaNodeCapability> = emptyList(),
+    val enabled: Boolean = true,
+    @SerialName("is_default")
+    val isDefault: Boolean = false,
+    @SerialName("health_status")
+    val healthStatus: MediaNodeHealthStatus = MediaNodeHealthStatus.UNKNOWN,
+    @SerialName("voice_channel_count")
+    val voiceChannelCount: Int = 0,
+    @SerialName("stream_channel_count")
+    val streamChannelCount: Int = 0,
+) {
+    val normalizedRegion: String?
+        get() = region?.trim()?.takeIf { it.isNotEmpty() }
+
+    val displayLabel: String
+        get() = normalizedRegion?.let { "$name · $it" } ?: name
+
+    fun supports(capability: MediaNodeCapability): Boolean = capability in capabilities
+
+    override fun toString(): String =
+        "MediaNodeSummary(id=$id, name=$name, region=$region, wsUrl=${redactMediaNodeUrl(wsUrl)}, " +
+            "capabilities=$capabilities, enabled=$enabled, isDefault=$isDefault, " +
+            "healthStatus=$healthStatus, voiceChannelCount=$voiceChannelCount, " +
+            "streamChannelCount=$streamChannelCount)"
+}
+
+@Serializable
+data class MediaNodeListResponse(
+    val items: List<MediaNodeSummary> = emptyList(),
+)
+
+@Serializable
+enum class LiveStreamTokenRole(val wireValue: String) {
+    @SerialName("viewer")
+    VIEWER("viewer"),
+
+    @SerialName("broadcaster")
+    BROADCASTER("broadcaster"),
+}
+
+@Serializable
+data class LiveStreamTokenRequest(
+    val role: LiveStreamTokenRole = LiveStreamTokenRole.VIEWER,
+)
+
+/**
+ * Scoped LiveKit join token response for a split channel Live-Stream room
+ * (`POST /api/v1/channels/{id}/live/token`). Redacts [token] and URL query/fragment in [toString].
+ */
+@Serializable
+data class LiveStreamTokenResponse(
+    val url: String,
+    val token: String,
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String,
+    @SerialName("stream_node_id")
+    val streamNodeId: String,
+    @SerialName("stream_node_region")
+    val streamNodeRegion: String? = null,
+    val role: LiveStreamTokenRole = LiveStreamTokenRole.VIEWER,
+    val identity: String,
+    @SerialName("display_name")
+    val displayName: String = "",
+    @SerialName("expires_at")
+    val expiresAt: String,
+    @SerialName("token_ttl_seconds")
+    val tokenTtlSeconds: Long? = null,
+    @SerialName("server_time")
+    val serverTime: String? = null,
+) {
+    val splitBadgeLabel: String
+        get() = formatSplitNodeBadgeLabel(
+            streamSplit = true,
+            streamNodeRegion = streamNodeRegion,
+            streamNodeId = streamNodeId,
+        ) ?: "Stream · Split"
+
+    override fun toString(): String =
+        "LiveStreamTokenResponse(url=${redactMediaNodeUrl(url)}, token=<redacted>, " +
+            "channelId=$channelId, roomName=$roomName, streamNodeId=$streamNodeId, " +
+            "streamNodeRegion=$streamNodeRegion, role=${role.wireValue}, identity=$identity, " +
+            "displayName=$displayName, expiresAt=$expiresAt, tokenTtlSeconds=$tokenTtlSeconds)"
+}
+
+/**
+ * Formats a compact region-aware split badge label matching Apple's
+ * `ChannelLiveMeta.splitBadgeLabel` (`docs/ui-reference/distributed-media-nodes/README.md`).
+ */
+fun formatSplitNodeBadgeLabel(
+    streamSplit: Boolean,
+    streamNodeRegion: String?,
+    streamNodeId: String?,
+): String? {
+    if (!streamSplit) return null
+    val region = streamNodeRegion?.trim()?.takeIf { it.isNotEmpty() }
+    if (region != null) return "Stream · $region"
+    val nodeId = streamNodeId?.trim()?.takeIf { it.isNotEmpty() }
+    if (nodeId != null) return "Stream · $nodeId"
+    return "Stream · Split"
+}
+
+private val MEDIA_URL_QUERY_FRAGMENT_REGEX = Regex(
+    "(https?|wss?)://([^\\s/?#]+)(/[^\\s?#]*)?[?#][^\\s\"'<>)]+",
+    RegexOption.IGNORE_CASE,
+)
+
+private val MEDIA_JWT_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+
+/** Strips query strings, fragments, and userinfo from WS/HTTP media node URLs for safe logs/UI. */
+fun redactMediaNodeUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
+    val schemeEnd = withoutQuery.indexOf("://")
+    if (schemeEnd <= 0) return withoutQuery
+    val afterScheme = withoutQuery.substring(schemeEnd + 3)
+    val slashIdx = afterScheme.indexOf('/')
+    val authority = if (slashIdx >= 0) afterScheme.substring(0, slashIdx) else afterScheme
+    val path = if (slashIdx >= 0) afterScheme.substring(slashIdx) else ""
+    val atIdx = authority.lastIndexOf('@')
+    return if (atIdx >= 0) {
+        withoutQuery.substring(0, schemeEnd + 3) + authority.substring(atIdx + 1) + path
+    } else {
+        withoutQuery
+    }
+}
+
+/** Strips raw JWTs, explicit secrets, and WS/HTTP URL query strings/fragments from error strings. */
+fun redactSensitiveMediaText(raw: String, explicitSecret: String? = null): String {
+    var sanitized = MEDIA_URL_QUERY_FRAGMENT_REGEX.replace(raw, "$1://$2$3")
+    val secret = explicitSecret?.trim()
+    if (!secret.isNullOrEmpty()) {
+        sanitized = sanitized.replace(secret, "<redacted>")
+    }
+    return MEDIA_JWT_REGEX.replace(sanitized, "<redacted>")
 }
 
 /**
@@ -522,6 +792,10 @@ data class CreateWhipIngressResponse(
     val channelId: String,
     @SerialName("room_name")
     val roomName: String,
+    @SerialName("stream_node_id")
+    val streamNodeId: String? = null,
+    @SerialName("stream_node_region")
+    val streamNodeRegion: String? = null,
     @SerialName("participant_identity")
     val participantIdentity: String,
     @SerialName("owner_identity")
@@ -544,6 +818,7 @@ data class CreateWhipIngressResponse(
 ) {
     override fun toString(): String =
         "CreateWhipIngressResponse(ingressId=$ingressId, channelId=$channelId, roomName=$roomName, " +
+            "streamNodeId=$streamNodeId, streamNodeRegion=$streamNodeRegion, " +
             "preset=${preset.wireValue}, enableTranscoding=$enableTranscoding, " +
             "whipUrl=<redacted>, streamKey=<redacted>, hasStreamKey=$hasStreamKey, status=$status)"
 }
@@ -706,6 +981,27 @@ data class CreateMessageRequest(
     val mentionAll: Boolean = false,
 )
 
+/**
+ * Request body for `PATCH /api/v1/channels/{id}/messages/{messageId}` and
+ * `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}`.
+ * Optional nullable fields are omitted when `null` (`explicitNulls = false`), preserving existing
+ * server values; passing an explicit empty list for [mentionIdentities] serializes `[]` to clear.
+ * Overrides [toString] so message bodies are never leaked into logs.
+ */
+@Serializable
+data class UpdateMessageRequest(
+    val body: String,
+    val format: String? = null,
+    @SerialName("mention_identities")
+    val mentionIdentities: List<String>? = null,
+    @SerialName("mention_all")
+    val mentionAll: Boolean? = null,
+) {
+    override fun toString(): String =
+        "UpdateMessageRequest(bodyLength=${body.length}, format=${format ?: "<omitted>"}, " +
+            "mentionCount=${mentionIdentities?.size ?: -1}, mentionAll=$mentionAll)"
+}
+
 @Serializable
 data class MessageDto(
     val id: String,
@@ -735,6 +1031,10 @@ data class MessageDto(
     val mentionAll: Boolean = false,
     @SerialName("created_at")
     val createdAt: String = "",
+    @SerialName("edited_at")
+    val editedAt: String? = null,
+    @SerialName("deleted_at")
+    val deletedAt: String? = null,
 ) {
     /** Redacts direct-message bodies and participant identities from accidental log formatting. */
     override fun toString(): String =
@@ -743,7 +1043,8 @@ data class MessageDto(
         } else {
             "MessageDto(id=$id, seq=$seq, scope=$scope, channelId=$channelId, " +
                 "senderIdentity=$senderIdentity, attachmentCount=${attachmentIds.size}, " +
-                "mentionCount=${mentionIdentities.size}, mentionAll=$mentionAll, createdAt=$createdAt)"
+                "mentionCount=${mentionIdentities.size}, mentionAll=$mentionAll, " +
+                "createdAt=$createdAt, editedAt=$editedAt, deletedAt=$deletedAt)"
         }
 }
 

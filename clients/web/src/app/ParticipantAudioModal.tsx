@@ -1,6 +1,6 @@
 import type { PresenceParticipant } from "../index.ts";
 import type { ParticipantAudioPreference } from "./state.ts";
-import { VOLUME_MAX, VOLUME_MIN } from "./state.ts";
+import { VOLUME_MAX, VOLUME_MIN, snapVolumeGain } from "./state.ts";
 import { IconClose } from "./Icons.tsx";
 
 interface ParticipantAudioModalProps {
@@ -41,6 +41,7 @@ export function ParticipantAudioModal({
           <div class="slider-row">
             <input
               id="mumbo-user-gain"
+              class="volume-slider-tickless"
               type="range"
               min={VOLUME_MIN}
               max={VOLUME_MAX}
@@ -48,7 +49,8 @@ export function ParticipantAudioModal({
               value={preference.gain}
               onInput={(e) => {
                 const val = Number((e.currentTarget as HTMLInputElement).value);
-                onChange({ gain: val });
+                const rounded = Math.round(val * 100) / 100;
+                onChange({ gain: snapVolumeGain(rounded) });
               }}
             />
           </div>

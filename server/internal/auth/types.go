@@ -166,7 +166,8 @@ type RefreshTokenRecord struct {
 	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 }
 
-// InviteRecord stores the SHA-256 hash and lifecycle state of an admin-issued invite code.
+// InviteRecord stores the SHA-256 hash and lifecycle state of an invite code.
+// ChannelID is set only on invites that members create for a channel.
 // Plaintext invite codes are never persisted or exposed after initial creation.
 type InviteRecord struct {
 	ID        string     `json:"id"`
@@ -176,6 +177,7 @@ type InviteRecord struct {
 	MaxUses   int        `json:"max_uses"`
 	Uses      int        `json:"uses"`
 	CreatedBy string     `json:"created_by,omitempty"`
+	ChannelID string     `json:"channel_id,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
@@ -184,7 +186,7 @@ type InviteRecord struct {
 	Version   int64      `json:"version"`
 }
 
-// PublicInvite is the secret-free invite metadata returned by admin endpoints.
+// PublicInvite is the secret-free invite metadata returned by the API.
 type PublicInvite struct {
 	ID        string     `json:"id"`
 	Label     string     `json:"label,omitempty"`
@@ -192,6 +194,7 @@ type PublicInvite struct {
 	MaxUses   int        `json:"max_uses"`
 	Uses      int        `json:"uses"`
 	CreatedBy string     `json:"created_by,omitempty"`
+	ChannelID string     `json:"channel_id,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
@@ -213,6 +216,7 @@ func (inv InviteRecord) Public(now time.Time) PublicInvite {
 		MaxUses:   inv.MaxUses,
 		Uses:      inv.Uses,
 		CreatedBy: inv.CreatedBy,
+		ChannelID: inv.ChannelID,
 		CreatedAt: inv.CreatedAt,
 		ExpiresAt: inv.ExpiresAt,
 		RevokedAt: inv.RevokedAt,
@@ -260,6 +264,8 @@ type CreateInviteInput struct {
 	MaxUses   int
 	ExpiresAt *time.Time
 	CreatedBy string
+	// ChannelID marks a member-created invite for that channel.
+	ChannelID string
 }
 
 // CreateInviteResult returns public invite metadata and the one-time plaintext code.

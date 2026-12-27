@@ -10,9 +10,41 @@ import (
 )
 
 func (s *Server) registerAdminChannelRoutes(mux *http.ServeMux) {
+	mux.Handle("POST /api/v1/admin/channels", adminSecurityHeadersMiddleware(
+		s.admin.RequireRole(adminauth.RoleAdmin, http.HandlerFunc(s.handleAdminCreateChannel)),
+	))
+	mux.Handle("DELETE /api/v1/admin/channels/{id}", adminSecurityHeadersMiddleware(
+		s.admin.RequireRole(adminauth.RoleAdmin, http.HandlerFunc(s.handleAdminDeleteChannel)),
+	))
 	mux.Handle("PATCH /api/v1/admin/channels/{id}", adminSecurityHeadersMiddleware(
 		s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminPatchChannel)),
 	))
+}
+
+func (s *Server) handleAdminCreateChannel(w http.ResponseWriter, r *http.Request) {
+	if s.channels == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "channel store is not configured")
+		return
+	}
+	var req channel.CreateRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	s.createChannel(w, r, req, "admin")
+}
+
+func (s *Server) handleAdminDeleteChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_channel_id", "channel id is required")
+		return
+	}
+	if s.channels == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "channel store is not configured")
+		return
+	}
+	s.deleteChannel(w, r, id, "admin")
 }
 
 func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +62,22 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	if req.VoiceNodeID != nil || req.StreamNodeID != nil {
+		if principal, ok := adminauth.PrincipalFromContext(r.Context()); !ok || !principal.Role.Allows(adminauth.RoleAdmin) {
+			writeError(w, http.StatusForbidden, "forbidden", "admin role is required to update media node bindings")
+			return
+		}
+		var vid, sid string
+		if req.VoiceNodeID != nil {
+			vid = *req.VoiceNodeID
+		}
+		if req.StreamNodeID != nil {
+			sid = *req.StreamNodeID
+		}
+		if !s.validateChannelNodeBindings(w, vid, sid) {
+			return
+		}
 	}
 
 	updated, err := s.channels.Update(id, req)

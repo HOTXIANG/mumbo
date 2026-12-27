@@ -29,8 +29,8 @@ func TestEvaluateBackwardCompatibleDefaults(t *testing.T) {
 	if !pRoot.Traverse || !pRoot.Enter || !pRoot.Speak || !pRoot.TextMessage {
 		t.Fatalf("expected root defaults to allow traverse/enter/speak/text_message, got %+v", pRoot)
 	}
-	if pRoot.ScreenShare || pRoot.ScreenShareAudio || pRoot.Camera || pRoot.WriteACL || pRoot.Move {
-		t.Fatalf("expected root defaults to disallow screen/camera/write_acl/move, got %+v", pRoot)
+	if pRoot.ScreenShare || pRoot.ScreenShareAudio || pRoot.Camera || pRoot.WriteACL || pRoot.Move || pRoot.ManageMessages {
+		t.Fatalf("expected root defaults to disallow screen/camera/write_acl/move/manage_messages, got %+v", pRoot)
 	}
 	if !PermMove.Valid() {
 		t.Fatal("expected PermMove to be valid")
@@ -38,9 +38,19 @@ func TestEvaluateBackwardCompatibleDefaults(t *testing.T) {
 	if !slices.Contains(AllPermissions(), PermMove) {
 		t.Fatalf("expected AllPermissions to contain %q, got %v", PermMove, AllPermissions())
 	}
+	if !PermManageMessages.Valid() {
+		t.Fatal("expected PermManageMessages to be valid")
+	}
+	if !slices.Contains(AllPermissions(), PermManageMessages) {
+		t.Fatalf("expected AllPermissions to contain %q, got %v", PermManageMessages, AllPermissions())
+	}
 	pRoot.Set(PermMove, true)
 	if !pRoot.Get(PermMove) || !pRoot.Move {
 		t.Fatalf("expected Set/Get for PermMove to update Move field, got %+v", pRoot)
+	}
+	pRoot.Set(PermManageMessages, true)
+	if !pRoot.Get(PermManageMessages) || !pRoot.ManageMessages {
+		t.Fatalf("expected Set/Get for PermManageMessages to update ManageMessages field, got %+v", pRoot)
 	}
 	if got := pRoot.PublishSources(); !reflect.DeepEqual(got, []string{"microphone"}) {
 		t.Fatalf("expected root publish sources [microphone], got %v", got)

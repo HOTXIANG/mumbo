@@ -156,6 +156,7 @@ func TestHDRAndLivePhotoHTTPAPIAndE2EEAndRange(t *testing.T) {
 	}
 
 	cfg := config.Config{
+		GuestDirectMessages:         true,
 		ListenAddr:                  ":0",
 		LiveKitURL:                  "ws://localhost:7880",
 		LiveKitAPIKey:               testAPIKey,

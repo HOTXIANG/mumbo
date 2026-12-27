@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
@@ -83,6 +84,7 @@ public sealed partial class MainWindow : Window
     private string? _lastMessagesChannelId;
     private int _lastMessagesCount = -1;
     private string? _lastMessageId;
+    private long _lastMessagesRevision = -1;
     private bool _wasMessagesJoined;
     private string? _lastDirectPeerId;
     private string? _hydratedDirectInboxScopeKey;
@@ -96,7 +98,10 @@ public sealed partial class MainWindow : Window
         ConnectionLost: true,
         PushToTalkSoundCue: false);
     private ToastMessage? _lastShownToast;
+    private string _appVersionDisplay = "0.1.0";
     private string _coreVersionDisplay = "0.1.0";
+    private readonly AppUpdateService _updateService;
+    private readonly HttpAppUpdateTransport _updateTransport;
 
     public MainWindow(MumboSessionStore session)
         : this(session, audioDeviceService: null)
@@ -126,6 +131,13 @@ public sealed partial class MainWindow : Window
         ConfigureLiquidGlassChrome();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
+        _updateTransport = new HttpAppUpdateTransport();
+        _updateService = new AppUpdateService(
+            new JsonAppUpdatePreferenceStore(),
+            _updateTransport,
+            new WindowsUpdateInstaller(),
+            _appVersionDisplay);
+        _updateService.StateChanged += UpdateService_StateChanged;
         ApplyBrandLogos();
         LoadNotificationPreferences();
         SeedWelcomeDefaults();
@@ -152,6 +164,10 @@ public sealed partial class MainWindow : Window
         UpdateCompactLayoutState(DefaultWindowWidth);
         UpdateUi();
         _ = RestoreAudioDevicePreferencesSafeAsync();
+        if (_updateService.ShouldRunAutomaticCheck())
+        {
+            _ = RunDeferredAutoUpdateCheckSafeAsync();
+        }
     }
 
     private void ConfigureWindowBounds()
@@ -199,6 +215,14 @@ public sealed partial class MainWindow : Window
 
     private void LoadCoreVersionBadge()
     {
+        string? informationalVersion = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        string rawAppVersion = string.IsNullOrWhiteSpace(informationalVersion)
+            ? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0"
+            : informationalVersion.Split('+')[0].TrimStart('v', 'V');
+        _appVersionDisplay = SemanticVersion.TryParse(rawAppVersion, out _) ? rawAppVersion : "0.1.0";
+
         try
         {
             string version = MumboCoreNative.GetVersion();
@@ -301,6 +325,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SendTypingAsync = (isTyping, channelId, peerIdentity, ct) =>
             _session.SendTypingAsync(isTyping, channelId, peerIdentity, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.MessageEditSubmitted += MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
@@ -354,6 +379,7 @@ public sealed partial class MainWindow : Window
 
         _session.AttachmentCache.OriginalDownloadStateChanged -= AttachmentCache_OriginalDownloadStateChanged;
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.MessageEditSubmitted -= MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested -= MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested -= MessagesPane_BackToChannelRequested;
         MessagesPane.MentionCandidatesProvider = null;
@@ -416,6 +442,9 @@ public sealed partial class MainWindow : Window
         _isClosed = true;
 
         _session.PropertyChanged -= OnSessionPropertyChanged;
+        _updateService.StateChanged -= UpdateService_StateChanged;
+        _updateService.CancelActiveOperation();
+        _updateTransport.Dispose();
         Activated -= MainWindow_Activated;
         RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
@@ -1039,6 +1068,7 @@ public sealed partial class MainWindow : Window
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));
 
         bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        _updateService.UpdateActiveCallState(AppUpdateService.IsVoiceCallActive(_session.VoiceState));
         LeaveVoiceButton.Visibility = inVoice ? Visibility.Visible : Visibility.Collapsed;
         LeaveVoiceButton.IsEnabled = inVoice && !_session.IsBusy;
 
@@ -1253,6 +1283,7 @@ public sealed partial class MainWindow : Window
                 canSendDm ? $"Message {peerName}..." : "Connect and join a channel to send direct messages...");
 
             IReadOnlyList<ChatMessage> dmMessages = _session.GetDirectMessages(peerId);
+            long dmRevision = _session.ChatMessagesRevision;
             string? latestDmId = dmMessages.Count > 0 ? dmMessages[^1].Id : null;
             if (canSendDm && dmMessages.Count > 0 && !string.IsNullOrEmpty(latestDmId))
             {
@@ -1263,7 +1294,8 @@ public sealed partial class MainWindow : Window
             if (peerChanged
                 || _lastMessagesChannelId is not null
                 || _lastMessagesCount != dmMessages.Count
-                || !string.Equals(_lastMessageId, latestDmId, StringComparison.Ordinal))
+                || !string.Equals(_lastMessageId, latestDmId, StringComparison.Ordinal)
+                || _lastMessagesRevision != dmRevision)
             {
                 if (peerChanged || _lastMessagesChannelId is not null)
                 {
@@ -1275,6 +1307,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesChannelId = null;
                 _lastMessagesCount = dmMessages.Count;
                 _lastMessageId = latestDmId;
+                _lastMessagesRevision = dmRevision;
                 MessagesPane.SetMessages(dmMessages, _session.ActiveBookmark?.Identity);
             }
             else
@@ -1307,6 +1340,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesChannelId = null;
                 _lastMessagesCount = 0;
                 _lastMessageId = null;
+                _lastMessagesRevision = -1;
                 MessagesPane.ClearPendingAttachments();
                 MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.ActiveBookmark?.Identity);
             }
@@ -1329,6 +1363,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetConnected(isJoined);
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
+        long messagesRevision = _session.ChatMessagesRevision;
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
         if (isJoined && messages.Count > 0 && !string.IsNullOrEmpty(latestId))
         {
@@ -1342,7 +1377,8 @@ public sealed partial class MainWindow : Window
         bool channelChanged = !string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal);
         if (channelChanged
             || _lastMessagesCount != messages.Count
-            || !string.Equals(_lastMessageId, latestId, StringComparison.Ordinal))
+            || !string.Equals(_lastMessageId, latestId, StringComparison.Ordinal)
+            || _lastMessagesRevision != messagesRevision)
         {
             if (channelChanged)
             {
@@ -1354,6 +1390,7 @@ public sealed partial class MainWindow : Window
                 !channelChanged
                 && _lastMessagesCount >= 1
                 && messages.Count == _lastMessagesCount + 1
+                && _lastMessagesRevision + 1 == messagesRevision
                 && messages.Count >= 2
                 && !string.IsNullOrEmpty(_lastMessageId)
                 && string.Equals(messages[^2].Id, _lastMessageId, StringComparison.Ordinal);
@@ -1361,6 +1398,7 @@ public sealed partial class MainWindow : Window
             _lastMessagesChannelId = selected.Id;
             _lastMessagesCount = messages.Count;
             _lastMessageId = latestId;
+            _lastMessagesRevision = messagesRevision;
             if (canIncrementalAppend)
             {
                 MessagesPane.AppendMessage(messages[^1], _session.ActiveBookmark?.Identity);
@@ -1407,6 +1445,7 @@ public sealed partial class MainWindow : Window
     {
         ElementTheme theme = RootGrid.ActualTheme;
         bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        _updateService.UpdateActiveCallState(AppUpdateService.IsVoiceCallActive(_session.VoiceState));
         Channel? activeChannel = _session.ActiveChannel;
         Channel? selectedChannel = _session.SelectedChannel;
 
@@ -2495,6 +2534,58 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void MessagesPane_MessageEditSubmitted(object? sender, MessageEditSubmitRequest request)
+    {
+        if (request.IsDirect)
+        {
+            string? peerId = ReadReceiptPolicy.NonEmptyTrimmed(request.PeerIdentity);
+            if (peerId is null)
+            {
+                return;
+            }
+
+            ChatMessage? previous = _session.GetDirectMessages(peerId)
+                .FirstOrDefault(m => string.Equals(m.Id, request.MessageId, StringComparison.Ordinal));
+            bool ok = await _session.EditDirectMessageAsync(
+                peerId,
+                request.MessageId,
+                request.Body,
+                request.MentionIdentities);
+            if (!ok
+                && previous is not null
+                && !_isClosed
+                && string.Equals(_session.FocusedDirectPeerIdentity, peerId, StringComparison.Ordinal))
+            {
+                MessagesPane.RestoreFailedEdit(previous, request.Body, onlyIfIdle: true);
+            }
+
+            return;
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(request.ChannelId) ?? _session.SelectedChannelId;
+        if (channelId is null)
+        {
+            return;
+        }
+
+        ChatMessage? previousChannel = _session.GetChatMessages(channelId)
+            .FirstOrDefault(m => string.Equals(m.Id, request.MessageId, StringComparison.Ordinal));
+        bool channelOk = await _session.EditChannelMessageAsync(
+            channelId,
+            request.MessageId,
+            request.Body,
+            request.MentionIdentities,
+            request.MentionAll);
+        if (!channelOk
+            && previousChannel is not null
+            && !_isClosed
+            && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
+            && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
+        {
+            MessagesPane.RestoreFailedEdit(previousChannel, request.Body, onlyIfIdle: true);
+        }
+    }
+
     private void ChannelTreePane_DirectConversationSelected(object? sender, string peerIdentity)
     {
         OpenDirectConversationAndHydrate(peerIdentity);
@@ -2943,7 +3034,9 @@ public sealed partial class MainWindow : Window
                 loadLiveVideoFileAsync: (id, ct) => _session.LoadLiveVideoFileAsync(id, ct),
                 shouldMuteLivePhotoByDefault: () => _session.ShouldMuteLivePhotoByDefault(isHoverTriggered: false),
                 retentionPolicyProvider: () => _session.ServerInfo?.RetentionPolicy,
-                originalStateProvider: _session.GetOriginalDownloadState);
+                originalStateProvider: _session.GetOriginalDownloadState,
+                originFillsBounds: request.OriginFillsBounds,
+                originFrameResolver: request.OriginFrameResolver);
             await ShowDialogSafeAsync(dialog);
         }
         finally
@@ -3021,7 +3114,9 @@ public sealed partial class MainWindow : Window
         var window = new PreferencesWindow(initialTab);
         PreferencesView view = window.View;
 
-        view.SetVersionInfo(_coreVersionDisplay);
+        view.SetVersionInfo(_appVersionDisplay, _coreVersionDisplay);
+        view.SetUpdatePreferences(_updateService.Preferences);
+        view.SetUpdateState(_updateService.State);
         view.SetPttHotkeyDisplay(DefaultPttHotkeyDisplay);
         view.SetTransmitMode(_session.TransmitMode);
         view.SetVadThresholds(_session.VadLowerThreshold, _session.VadUpperThreshold);
@@ -3099,6 +3194,12 @@ public sealed partial class MainWindow : Window
         view.AppearancePreferencesChanged += PreferencesView_AppearancePreferencesChanged;
         view.OpenAudioMixerRequested += PreferencesView_OpenAudioMixerRequested;
         view.ResetPreferencesRequested += PreferencesView_ResetPreferencesRequested;
+        view.UpdateCheckRequested += PreferencesView_UpdateCheckRequested;
+        view.UpdateDownloadRequested += PreferencesView_UpdateDownloadRequested;
+        view.UpdateApplyRequested += PreferencesView_UpdateApplyRequested;
+        view.UpdateSkipVersionRequested += PreferencesView_UpdateSkipVersionRequested;
+        view.UpdateClearSkippedVersionRequested += PreferencesView_UpdateClearSkippedVersionRequested;
+        view.UpdatePreferencesChanged += PreferencesView_UpdatePreferencesChanged;
 
         window.Closed += (_, _) =>
         {
@@ -3131,6 +3232,12 @@ public sealed partial class MainWindow : Window
             view.AppearancePreferencesChanged -= PreferencesView_AppearancePreferencesChanged;
             view.OpenAudioMixerRequested -= PreferencesView_OpenAudioMixerRequested;
             view.ResetPreferencesRequested -= PreferencesView_ResetPreferencesRequested;
+            view.UpdateCheckRequested -= PreferencesView_UpdateCheckRequested;
+            view.UpdateDownloadRequested -= PreferencesView_UpdateDownloadRequested;
+            view.UpdateApplyRequested -= PreferencesView_UpdateApplyRequested;
+            view.UpdateSkipVersionRequested -= PreferencesView_UpdateSkipVersionRequested;
+            view.UpdateClearSkippedVersionRequested -= PreferencesView_UpdateClearSkippedVersionRequested;
+            view.UpdatePreferencesChanged -= PreferencesView_UpdatePreferencesChanged;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -3290,6 +3397,142 @@ public sealed partial class MainWindow : Window
         }
 
         OpenAudioMixerWindow();
+    }
+
+    private void UpdateService_StateChanged(object? sender, AppUpdateState state)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed && _preferencesWindow is not null)
+            {
+                _preferencesWindow.View.SetUpdateState(state);
+            }
+        });
+    }
+
+    private async Task RunDeferredAutoUpdateCheckSafeAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (_isClosed)
+            {
+                return;
+            }
+
+            bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+            AppUpdateState result = await _updateService.CheckForUpdatesAsync(manual: false, isVoiceActive: voiceActive);
+            if (!_isClosed && result.Kind == UpdateStateKind.UpdateAvailable && result.Manifest is not null)
+            {
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(
+                            ToastKind.Info,
+                            AppUpdateLocalization.Get("UpdateAvailable"),
+                            $"{result.CurrentVersion} → {result.Manifest.Version}");
+                    }
+                });
+            }
+        }
+        catch
+        {
+            // Never crash startup on background update check failures.
+        }
+    }
+
+    private async void PreferencesView_UpdateCheckRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        await _updateService.CheckForUpdatesAsync(manual: true, isVoiceActive: voiceActive);
+    }
+
+    private async void PreferencesView_UpdateDownloadRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        await _updateService.DownloadAndStageUpdateAsync(isVoiceActive: voiceActive);
+    }
+
+    private async void PreferencesView_UpdateApplyRequested(object? sender, bool userConfirmedInterruptingCall)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        try
+        {
+            await _updateService.ApplyPreparedUpdateAsync(voiceActive, userConfirmedInterruptingCall);
+            Close();
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
+    }
+
+    private void PreferencesView_UpdateSkipVersionRequested(object? sender, string version)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateService.SkipVersion(version);
+            _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
+    }
+
+    private void PreferencesView_UpdateClearSkippedVersionRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _updateService.ClearSkippedVersion();
+        _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+    }
+
+    private void PreferencesView_UpdatePreferencesChanged(object? sender, AppUpdatePreferences preferences)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateService.UpdatePreferences(preferences);
+            _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
     }
 
     private void PreferencesView_ResetPreferencesRequested(object? sender, EventArgs e)

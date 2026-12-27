@@ -1,0 +1,799 @@
+{
+  "description": "Synthetic negative validation vectors for protocol/update-manifest.schema.json (RFC 2606 example.invalid URLs only). Each case carries a complete manifest differing from a valid baseline by a single violated invariant.",
+  "schema": "../../update-manifest.schema.json",
+  "cases": [
+    {
+      "name": "http_downgrade_url",
+      "expected_error_path": "/artifacts/0/url",
+      "reason": "Insecure http:// artifact URLs must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "http://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "userinfo_in_url",
+      "expected_error_path": "/artifacts/0/url",
+      "reason": "Embedded userinfo in HTTPS artifact URLs must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://user:pass@example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "userinfo_in_mirror_url",
+      "expected_error_path": "/artifacts/0/mirror_urls/0",
+      "reason": "Embedded userinfo in mirror URLs must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "windows",
+            "arch": "x64",
+            "format": "zip",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip",
+            "mirror_urls": [
+              "https://token@mirror.example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip"
+            ],
+            "filename": "mumbo-windows-x64.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "http_downgrade_release_notes_url",
+      "expected_error_path": "/release_notes_url",
+      "reason": "release_notes_url must use HTTPS without userinfo.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "release_notes_url": "http://example.invalid/mumbo/releases/tag/v0.2.0",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "uppercase_sha256",
+      "expected_error_path": "/artifacts/0/sha256",
+      "reason": "SHA-256 digests must be strictly lowercase hex.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "truncated_sha256",
+      "expected_error_path": "/artifacts/0/sha256",
+      "reason": "Truncated SHA-256 digests must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "deadbeef",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_sha256_on_downloadable",
+      "expected_error_path": "/artifacts/0/sha256",
+      "reason": "Downloadable artifacts (in_app_replace) require sha256.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_size_bytes_on_downloadable",
+      "expected_error_path": "/artifacts/0/size_bytes",
+      "reason": "Downloadable artifacts (in_app_replace) require size_bytes.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_filename_on_downloadable",
+      "expected_error_path": "/artifacts/0/filename",
+      "reason": "Downloadable artifacts (in_app_replace) require filename.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "sha256_on_external_release_link",
+      "expected_error_path": "/artifacts/0/sha256",
+      "reason": "external_release_link artifacts must omit sha256.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "ios",
+            "arch": "universal",
+            "format": "release_link",
+            "install_mode": "external_release_link",
+            "url": "https://example.invalid/mumbo/releases/tag/v0.2.0",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "size_bytes_on_external_release_link",
+      "expected_error_path": "/artifacts/0/size_bytes",
+      "reason": "external_release_link artifacts must omit size_bytes.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "ios",
+            "arch": "universal",
+            "format": "release_link",
+            "install_mode": "external_release_link",
+            "url": "https://example.invalid/mumbo/releases/tag/v0.2.0",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "filename_on_external_release_link",
+      "expected_error_path": "/artifacts/0/filename",
+      "reason": "external_release_link artifacts must omit filename.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "ios",
+            "arch": "universal",
+            "format": "release_link",
+            "install_mode": "external_release_link",
+            "url": "https://example.invalid/mumbo/releases/tag/v0.2.0",
+            "filename": "Mumbo-0.2.0-ios.ipa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "extra_root_property",
+      "expected_error_path": "/",
+      "reason": "Root object sets additionalProperties: false.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "unexpected_field": "nope",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "extra_artifact_property",
+      "expected_error_path": "/artifacts/0",
+      "reason": "Artifact entries set additionalProperties: false.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024,
+            "exec_hook": "rm -rf /"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_traversal_filename",
+      "expected_error_path": "/artifacts/0/filename",
+      "reason": "Filenames containing '../' path traversal must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo.dmg",
+            "filename": "../mumbo.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "double_dot_filename",
+      "expected_error_path": "/artifacts/0/filename",
+      "reason": "Filenames containing '..' sequences must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo.dmg",
+            "filename": "mumbo..dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "backslash_filename",
+      "expected_error_path": "/artifacts/0/filename",
+      "reason": "Filenames containing backslashes must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "windows",
+            "arch": "x64",
+            "format": "zip",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip",
+            "filename": "dir\\mumbo-windows-x64.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "leading_v_semver",
+      "expected_error_path": "/version",
+      "reason": "version must be SemVer 2.0.0 without a leading 'v'.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "v0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "leading_zero_semver",
+      "expected_error_path": "/version",
+      "reason": "SemVer 2.0.0 forbids leading zeroes in numeric identifiers.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "01.0.0",
+        "tag": "v1.0.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v1.0.0/Mumbo-1.0.0-macos-universal.dmg",
+            "filename": "Mumbo-1.0.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_min_supported_version",
+      "expected_error_path": "/min_supported_version",
+      "reason": "min_supported_version must be SemVer 2.0.0 without a leading 'v'.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "min_supported_version": "v0.1.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_channel",
+      "expected_error_path": "/channel",
+      "reason": "channel must be 'stable' or 'preview'.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "nightly",
+        "version": "0.2.0",
+        "tag": "nightly",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/nightly/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_platform",
+      "expected_error_path": "/artifacts/0/platform",
+      "reason": "platform must be one of macos, ios, windows, linux, android, web.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "freebsd",
+            "arch": "x64",
+            "format": "tar_gz",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-freebsd-x64.tar.gz",
+            "filename": "mumbo-freebsd-x64.tar.gz",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_arch",
+      "expected_error_path": "/artifacts/0/arch",
+      "reason": "arch must be one of universal, arm64, x64, noarch.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "linux",
+            "arch": "riscv64",
+            "format": "tar_gz",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-linux-riscv64.tar.gz",
+            "filename": "mumbo-linux-riscv64.tar.gz",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_format",
+      "expected_error_path": "/artifacts/0/format",
+      "reason": "format must be one of the canonical enum values.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "windows",
+            "arch": "x64",
+            "format": "exe",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.exe",
+            "filename": "mumbo-windows-x64.exe",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_install_mode",
+      "expected_error_path": "/artifacts/0/install_mode",
+      "reason": "install_mode must be one of the canonical enum values.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "windows",
+            "arch": "x64",
+            "format": "zip",
+            "install_mode": "silent_exec",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip",
+            "filename": "mumbo-windows-x64.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "size_bytes_zero",
+      "expected_error_path": "/artifacts/0/size_bytes",
+      "reason": "size_bytes must be at least 1 byte.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "size_bytes_exceeds_1gib",
+      "expected_error_path": "/artifacts/0/size_bytes",
+      "reason": "size_bytes must not exceed 1073741824 (1 GiB).",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1073741825
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate_platform_arch_format",
+      "expected_error_path": "/artifacts/1",
+      "reason": "Duplicate (platform, arch, format) tuples are forbidden.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal-a.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal-a.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          },
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal-b.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal-b.dmg",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "size_bytes": 2048
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsupported_schema_version",
+      "expected_error_path": "/schema_version",
+      "reason": "schema_version must be const 1.",
+      "manifest": {
+        "schema_version": 2,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty_artifacts",
+      "expected_error_path": "/artifacts",
+      "reason": "artifacts array must contain at least 1 entry.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": []
+      }
+    },
+    {
+      "name": "tag_with_whitespace",
+      "expected_error_path": "/tag",
+      "reason": "Release tag must not contain whitespace or control characters.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0 beta",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate_mirror_urls",
+      "expected_error_path": "/artifacts/0/mirror_urls",
+      "reason": "mirror_urls entries must be unique.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "mirror_urls": [
+              "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+              "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg"
+            ],
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_generated_at",
+      "expected_error_path": "/generated_at",
+      "reason": "generated_at must be a valid RFC 3339 date-time timestamp.",
+      "manifest": {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "generated_at": "not-a-timestamp",
+        "artifacts": [
+          {
+            "platform": "macos",
+            "arch": "universal",
+            "format": "dmg",
+            "install_mode": "in_app_replace",
+            "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+            "filename": "Mumbo-0.2.0-macos-universal.dmg",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size_bytes": 1024
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 package com.mumbo.feature.channels
 
 import androidx.compose.runtime.Immutable
+import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
@@ -12,6 +13,7 @@ import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.ReadCursorDto
@@ -20,9 +22,12 @@ import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
+import com.mumbo.core.network.formatSplitNodeBadgeLabel
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.LiveVideoTrackInfo
 import com.mumbo.core.voice.ScreenSharePreset
+import com.mumbo.core.voice.SplitStreamRoomState
+import com.mumbo.core.voice.SplitStreamStatus
 import com.mumbo.core.voice.StreamAudioOverride
 import com.mumbo.core.voice.VideoQoSSnapshot
 import com.mumbo.core.voice.VoiceAudioDevice
@@ -77,6 +82,10 @@ data class SpeakingState(
 data class ChannelLiveConfig(
     val channelId: String,
     val roomName: String = "",
+    val voiceNodeId: String? = null,
+    val streamNodeId: String? = null,
+    val streamNodeRegion: String? = null,
+    val streamSplit: Boolean = false,
     val e2eeEnabled: Boolean = false,
     val whipAvailable: Boolean = false,
     val maxConcurrentStreams: Int = ChannelLiveResponse.DEFAULT_MAX_CONCURRENT_STREAMS,
@@ -90,6 +99,13 @@ data class ChannelLiveConfig(
 
     val canStartWhip: Boolean
         get() = !e2eeEnabled && whipAvailable && hasCapacity
+
+    val splitBadgeLabel: String?
+        get() = formatSplitNodeBadgeLabel(
+            streamSplit = streamSplit,
+            streamNodeRegion = streamNodeRegion,
+            streamNodeId = streamNodeId,
+        )
 }
 
 /**
@@ -349,6 +365,8 @@ data class ChannelChatMessage(
     val clientMsgId: String = "",
     val mentionIdentities: List<String> = emptyList(),
     val mentionAll: Boolean = false,
+    val editedAt: String? = null,
+    val deletedAt: String? = null,
 )
 
 @Immutable
@@ -613,6 +631,17 @@ data class ChannelSessionUiState(
     val ephemeralWhipSession: EphemeralWhipSession? = null,
     val liveVideoTracks: List<LiveVideoTrackInfo> = emptyList(),
     val videoQoSByTrackSid: Map<String, VideoQoSSnapshot> = emptyMap(),
+    // Distributed Media Nodes & split Live-Stream room state (#775).
+    val activeVoiceNodeId: String? = null,
+    val activeVoiceNodeRegion: String? = null,
+    val activeStreamNodeId: String? = null,
+    val activeStreamNodeRegion: String? = null,
+    val activeLiveRoomName: String? = null,
+    val isStreamRoomSplit: Boolean = false,
+    val splitStreamState: SplitStreamRoomState = SplitStreamRoomState.DISCONNECTED,
+    val splitStreamError: String? = null,
+    val mediaNodes: List<MediaNodeSummary> = emptyList(),
+    val isLoadingMediaNodes: Boolean = false,
     // Read receipts & unread counts (#523). DM cursors strictly isolated and wiped on disconnect.
     val unreadCountsByChannel: Map<String, Int> = emptyMap(),
     val channelReadCursorsByChannel: Map<String, List<ReadCursorDto>> = emptyMap(),
@@ -640,6 +669,8 @@ data class ChannelSessionUiState(
     val canModerateParticipants: Boolean = false,
     val isMovingParticipant: Boolean = false,
     val pendingMovePasswordPrompt: MovePasswordPromptState? = null,
+    // In-app APK updater state (`ADR 0007`, `docs/ui-reference/in-app-updates/README.md`).
+    val updateState: UpdateUiState = UpdateUiState(),
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
@@ -713,6 +744,27 @@ data class ChannelSessionUiState(
 
     val isCurrentChannelE2EE: Boolean
         get() = e2eeEnabled || (currentChannelLiveConfig?.e2eeEnabled == true)
+
+    val activeVoiceNodeBadgeLabel: String?
+        get() {
+            if (activeChannelId == null) return null
+            val region = activeVoiceNodeRegion?.trim()?.takeIf { it.isNotEmpty() }
+            if (region != null) return "Voice · $region"
+            val id = activeVoiceNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            return id?.let { "Voice · $it" }
+        }
+
+    val activeSplitNodeBadgeLabel: String?
+        get() {
+            if (isStreamRoomSplit) {
+                return formatSplitNodeBadgeLabel(
+                    streamSplit = true,
+                    streamNodeRegion = activeStreamNodeRegion ?: currentChannelLiveConfig?.streamNodeRegion,
+                    streamNodeId = activeStreamNodeId ?: currentChannelLiveConfig?.streamNodeId,
+                )
+            }
+            return currentChannelLiveConfig?.splitBadgeLabel
+        }
 
     val watchedStream: LiveStream?
         get() = watchedStreamId?.let { id ->

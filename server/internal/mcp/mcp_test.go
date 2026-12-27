@@ -88,15 +88,15 @@ func TestInitializePingNotificationsAndTools(t *testing.T) {
 		t.Fatalf("ping failed: %+v", resp)
 	}
 
-	// Tools list has 15 base tools + 33 admin tools = 48 when debug & admin tools enabled.
+	// Tools list has 30 base tools + 73 admin tools = 103 when debug & admin tools enabled.
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	rawTools, _ := json.Marshal(resp.Result)
 	var toolList ToolsListResult
 	if err := json.Unmarshal(rawTools, &toolList); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(toolList.Tools) != 48 {
-		t.Fatalf("expected 48 tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 103 {
+		t.Fatalf("expected 103 tools, got %d", len(toolList.Tools))
 	}
 
 	// Create channel, get it, mint token, check events redact token & secrets.
@@ -179,8 +179,8 @@ func TestDebugToolsGatingAndResourcesPrompts(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var toolList ToolsListResult
 	_ = json.Unmarshal(raw, &toolList)
-	if len(toolList.Tools) != 46 {
-		t.Fatalf("expected 46 tools when debug tools disabled, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 101 {
+		t.Fatalf("expected 101 tools when debug tools disabled, got %d", len(toolList.Tools))
 	}
 
 	// simulate_webhook should return method not found.
@@ -194,8 +194,8 @@ func TestDebugToolsGatingAndResourcesPrompts(t *testing.T) {
 	rawResList, _ := json.Marshal(resp.Result)
 	var resList ResourcesListResult
 	_ = json.Unmarshal(rawResList, &resList)
-	if len(resList.Resources) != 9 {
-		t.Fatalf("expected 9 resources, got %d", len(resList.Resources))
+	if len(resList.Resources) != 13 {
+		t.Fatalf("expected 13 resources, got %d", len(resList.Resources))
 	}
 	for _, r := range resList.Resources {
 		rr, ok := callRPC(t, srv, `{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"`+r.URI+`"}}`)
@@ -213,8 +213,8 @@ func TestDebugToolsGatingAndResourcesPrompts(t *testing.T) {
 	rawPrompts, _ := json.Marshal(resp.Result)
 	var pList PromptsListResult
 	_ = json.Unmarshal(rawPrompts, &pList)
-	if len(pList.Prompts) != 5 {
-		t.Fatalf("expected 5 prompts, got %d", len(pList.Prompts))
+	if len(pList.Prompts) != 7 {
+		t.Fatalf("expected 7 prompts, got %d", len(pList.Prompts))
 	}
 	for _, p := range pList.Prompts {
 		pr, ok := callRPC(t, srv, `{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"`+p.Name+`"}}`)
