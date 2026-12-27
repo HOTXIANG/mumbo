@@ -560,6 +560,377 @@ public static class PhotoStackMath
         double scale = Math.Clamp(Math.Min(originWidth / targetWidth, originHeight / targetHeight), 0.08, 1.0);
         return (scale, originCx - targetCx, originCy - targetCy);
     }
+
+    /// <summary>
+    /// Computes the aspect-fitted sub-rectangle for an image of pixel dimensions
+    /// <paramref name="pixelWidth"/>×<paramref name="pixelHeight"/> inside <paramref name="bounds"/>.
+    /// Used when <c>fillsBounds == false</c> (aspect-fit single image thumbnails).
+    /// </summary>
+    public static QuickLookSourceRect ComputeFittedRectWithinBounds(
+        double pixelWidth,
+        double pixelHeight,
+        QuickLookSourceRect bounds)
+    {
+        if (!bounds.IsValid)
+        {
+            return QuickLookSourceRect.Empty;
+        }
+
+        if (!double.IsFinite(pixelWidth) || pixelWidth <= 0.0
+            || !double.IsFinite(pixelHeight) || pixelHeight <= 0.0)
+        {
+            return bounds;
+        }
+
+        double imageAspect = pixelWidth / pixelHeight;
+        double boundsAspect = bounds.Width / bounds.Height;
+        if (!double.IsFinite(imageAspect) || !double.IsFinite(boundsAspect) || imageAspect <= 0.0)
+        {
+            return bounds;
+        }
+
+        double drawW;
+        double drawH;
+        if (imageAspect > boundsAspect)
+        {
+            drawW = bounds.Width;
+            drawH = drawW / imageAspect;
+        }
+        else
+        {
+            drawH = bounds.Height;
+            drawW = drawH * imageAspect;
+        }
+
+        return new QuickLookSourceRect(
+            bounds.X + ((bounds.Width - drawW) * 0.5),
+            bounds.Y + ((bounds.Height - drawH) * 0.5),
+            Math.Max(1.0, drawW),
+            Math.Max(1.0, drawH));
+    }
+
+    /// <summary>
+    /// Computes origin-to-target zoom transform honoring <paramref name="fillsBounds"/>:
+    /// aspect-fill stack/grid cards (<c>true</c>) animate from the full card rect, while
+    /// aspect-fit single images (<c>false</c>) fit the image's aspect ratio within the rect first.
+    /// </summary>
+    public static (double Scale, double OffsetX, double OffsetY) ComputeOriginZoomTransform(
+        QuickLookSourceRect origin,
+        bool fillsBounds,
+        double targetX,
+        double targetY,
+        double targetWidth,
+        double targetHeight,
+        double pixelWidth = 0.0,
+        double pixelHeight = 0.0)
+    {
+        if (!origin.IsValid)
+        {
+            return (0.92, 0.0, 12.0);
+        }
+
+        QuickLookSourceRect effectiveOrigin = fillsBounds
+            ? origin
+            : ComputeFittedRectWithinBounds(pixelWidth, pixelHeight, origin);
+
+        return ComputeOriginZoomTransform(
+            effectiveOrigin.X,
+            effectiveOrigin.Y,
+            effectiveOrigin.Width,
+            effectiveOrigin.Height,
+            targetX,
+            targetY,
+            targetWidth,
+            targetHeight);
+    }
+}
+
+/// <summary>Window-space rectangle for Quick Look thumbnail zoom transitions.</summary>
+public readonly record struct QuickLookSourceRect(double X, double Y, double Width, double Height)
+{
+    public static QuickLookSourceRect Empty => new(0.0, 0.0, 0.0, 0.0);
+
+    public bool IsValid =>
+        double.IsFinite(X)
+        && double.IsFinite(Y)
+        && double.IsFinite(Width)
+        && double.IsFinite(Height)
+        && Width > 0.0
+        && Height > 0.0;
+
+    /// <summary>
+    /// Intersects <paramref name="rect"/> with <paramref name="viewport"/>, returning
+    /// <see cref="Empty"/> when invalid or clipped below <paramref name="minVisibleDimension"/>.
+    /// </summary>
+    public static QuickLookSourceRect ClipToViewport(
+        QuickLookSourceRect rect,
+        QuickLookSourceRect viewport,
+        double minVisibleDimension = 1.0)
+    {
+        if (!rect.IsValid || !viewport.IsValid)
+        {
+            return Empty;
+        }
+
+        double left = Math.Max(rect.X, viewport.X);
+        double top = Math.Max(rect.Y, viewport.Y);
+        double right = Math.Min(rect.X + rect.Width, viewport.X + viewport.Width);
+        double bottom = Math.Min(rect.Y + rect.Height, viewport.Y + viewport.Height);
+        double w = right - left;
+        double h = bottom - top;
+        double threshold = double.IsFinite(minVisibleDimension) && minVisibleDimension > 0.0
+            ? minVisibleDimension
+            : 1.0;
+
+        if (!double.IsFinite(w) || !double.IsFinite(h) || w <= threshold || h <= threshold)
+        {
+            return Empty;
+        }
+
+        return new QuickLookSourceRect(left, top, w, h);
+    }
+}
+
+/// <summary>Resolved Quick Look thumbnail rect paired with its aspect-fill semantics.</summary>
+public readonly record struct QuickLookFrameEntry(QuickLookSourceRect Rect, bool FillsBounds);
+
+/// <summary>
+/// Owner-scoped live thumbnail frame resolver store mirroring Apple's
+/// <c>MumboQuickLookFrameStore</c> (<c>#707</c>):
+/// <list type="bullet">
+/// <item>Resolvers are keyed by both <c>attachmentId</c> and owning control instance so
+/// dismantling one control never wipes newly mounted target-channel probes.</item>
+/// <item>Distinguishes aspect-fill stack/grid cards (<c>FillsBounds = true</c>) from
+/// aspect-fit single images (<c>FillsBounds = false</c>).</item>
+/// <item>When an alive primary resolver returns <see cref="QuickLookSourceRect.Empty"/>
+/// (scrolled offscreen/clipped), falls back to live fallback resolvers or returns <c>null</c>
+/// rather than a stale cached rect.</item>
+/// </list>
+/// </summary>
+public sealed class QuickLookFrameStore
+{
+    private readonly record struct ResolverEntry(
+        object? Owner,
+        bool FillsBounds,
+        Func<QuickLookSourceRect?> Resolver);
+
+    private readonly Dictionary<string, QuickLookSourceRect> _cachedFrames = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<ResolverEntry>> _primaryResolvers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<ResolverEntry>> _fallbackResolvers = new(StringComparer.Ordinal);
+
+    public int TrackedAttachmentCount =>
+        _primaryResolvers.Keys
+            .Union(_fallbackResolvers.Keys, StringComparer.Ordinal)
+            .Union(_cachedFrames.Keys, StringComparer.Ordinal)
+            .Count();
+
+    public void UpdateCachedFrame(string attachmentId, QuickLookSourceRect rect)
+    {
+        if (string.IsNullOrEmpty(attachmentId))
+        {
+            return;
+        }
+
+        if (rect.IsValid)
+        {
+            _cachedFrames[attachmentId] = rect;
+        }
+        else
+        {
+            _cachedFrames.Remove(attachmentId);
+        }
+    }
+
+    public void SetPrimaryResolver(
+        string attachmentId,
+        object owner,
+        bool fillsBounds,
+        Func<QuickLookSourceRect?> resolver)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(resolver);
+        if (string.IsNullOrEmpty(attachmentId))
+        {
+            return;
+        }
+
+        SetResolver(_primaryResolvers, attachmentId, owner, fillsBounds, resolver);
+    }
+
+    public void SetFallbackResolver(
+        string attachmentId,
+        object owner,
+        bool fillsBounds,
+        Func<QuickLookSourceRect?> resolver)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(resolver);
+        if (string.IsNullOrEmpty(attachmentId))
+        {
+            return;
+        }
+
+        SetResolver(_fallbackResolvers, attachmentId, owner, fillsBounds, resolver);
+    }
+
+    /// <summary>
+    /// Removes only resolvers registered by <paramref name="owner"/>, preserving newly mounted
+    /// target-channel probes across channel switches.
+    /// </summary>
+    public void UnregisterOwner(object owner)
+    {
+        if (owner is null)
+        {
+            return;
+        }
+
+        foreach (string key in _primaryResolvers.Keys.ToList())
+        {
+            List<ResolverEntry> entries = _primaryResolvers[key];
+            int removed = entries.RemoveAll(e => ReferenceEquals(e.Owner, owner));
+            if (entries.Count == 0)
+            {
+                _primaryResolvers.Remove(key);
+                if (removed > 0)
+                {
+                    _cachedFrames.Remove(key);
+                }
+            }
+        }
+
+        foreach (string key in _fallbackResolvers.Keys.ToList())
+        {
+            List<ResolverEntry> entries = _fallbackResolvers[key];
+            entries.RemoveAll(e => ReferenceEquals(e.Owner, owner));
+            if (entries.Count == 0)
+            {
+                _fallbackResolvers.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolves the live frame entry for <paramref name="attachmentId"/>, preferring the most
+    /// recently mounted valid primary resolver, then fallback resolvers, and only falling back
+    /// to cached frames when no alive primary resolver is registered.
+    /// </summary>
+    public QuickLookFrameEntry? ResolveEntry(string attachmentId)
+    {
+        if (string.IsNullOrEmpty(attachmentId))
+        {
+            return null;
+        }
+
+        bool sawAlivePrimary = false;
+        bool primaryFillsBounds = false;
+
+        if (_primaryResolvers.TryGetValue(attachmentId, out List<ResolverEntry>? primaries))
+        {
+            for (int i = primaries.Count - 1; i >= 0; i--)
+            {
+                ResolverEntry entry = primaries[i];
+                QuickLookSourceRect? live = entry.Resolver();
+                if (!live.HasValue)
+                {
+                    continue;
+                }
+
+                if (!sawAlivePrimary)
+                {
+                    sawAlivePrimary = true;
+                    primaryFillsBounds = entry.FillsBounds;
+                }
+
+                if (live.Value.IsValid)
+                {
+                    return new QuickLookFrameEntry(live.Value, entry.FillsBounds);
+                }
+            }
+        }
+
+        if (_fallbackResolvers.TryGetValue(attachmentId, out List<ResolverEntry>? fallbacks))
+        {
+            for (int i = fallbacks.Count - 1; i >= 0; i--)
+            {
+                ResolverEntry entry = fallbacks[i];
+                QuickLookSourceRect? live = entry.Resolver();
+                if (live.HasValue && live.Value.IsValid)
+                {
+                    return new QuickLookFrameEntry(live.Value, entry.FillsBounds);
+                }
+            }
+        }
+
+        if (sawAlivePrimary)
+        {
+            return new QuickLookFrameEntry(QuickLookSourceRect.Empty, primaryFillsBounds);
+        }
+
+        if (_cachedFrames.TryGetValue(attachmentId, out QuickLookSourceRect cached) && cached.IsValid)
+        {
+            return new QuickLookFrameEntry(cached, false);
+        }
+
+        return null;
+    }
+
+    public QuickLookSourceRect ResolveRect(string attachmentId) =>
+        ResolveEntry(attachmentId)?.Rect ?? QuickLookSourceRect.Empty;
+
+    private static void SetResolver(
+        Dictionary<string, List<ResolverEntry>> map,
+        string attachmentId,
+        object owner,
+        bool fillsBounds,
+        Func<QuickLookSourceRect?> resolver)
+    {
+        if (!map.TryGetValue(attachmentId, out List<ResolverEntry>? entries))
+        {
+            entries = new List<ResolverEntry>(2);
+            map[attachmentId] = entries;
+        }
+
+        entries.RemoveAll(e => ReferenceEquals(e.Owner, owner));
+        entries.Add(new ResolverEntry(owner, fillsBounds, resolver));
+    }
+}
+
+/// <summary>
+/// Pure volume/gain percentage rounding and 100% magnetic-snap helper shared by
+/// per-user audio flyouts and mixer sliders (tick-free slider UX aligned with #707).
+/// </summary>
+public static class VolumeSliderMath
+{
+    public const double DefaultMinPercent = 0.0;
+    public const double DefaultMaxPercent = 200.0;
+    public const double DefaultUnityPercent = 100.0;
+    public const double DefaultUnitySnapDeltaPercent = 2.5;
+
+    /// <summary>
+    /// Clamps <paramref name="rawPercent"/> to [min, max], rounds to the nearest 1%,
+    /// and magnetically snaps to 100% within ±<paramref name="unitySnapDeltaPercent"/>.
+    /// </summary>
+    public static double SnapPercent(
+        double rawPercent,
+        double minPercent = DefaultMinPercent,
+        double maxPercent = DefaultMaxPercent,
+        double unityPercent = DefaultUnityPercent,
+        double unitySnapDeltaPercent = DefaultUnitySnapDeltaPercent)
+    {
+        if (!double.IsFinite(rawPercent))
+        {
+            return unityPercent;
+        }
+
+        double clamped = Math.Clamp(rawPercent, minPercent, maxPercent);
+        double rounded = Math.Round(clamped, MidpointRounding.AwayFromZero);
+        return Math.Abs(rounded - unityPercent) <= unitySnapDeltaPercent
+            ? unityPercent
+            : rounded;
+    }
+
+    public static string FormatPercent(double percent) =>
+        string.Create(CultureInfo.InvariantCulture, $"{Math.Round(percent, MidpointRounding.AwayFromZero):0}%");
 }
 
 /// <summary>Result of accumulating a wheel delta into a discrete Photo Stack step.</summary>

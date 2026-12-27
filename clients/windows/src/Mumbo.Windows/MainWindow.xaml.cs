@@ -2943,7 +2943,9 @@ public sealed partial class MainWindow : Window
                 loadLiveVideoFileAsync: (id, ct) => _session.LoadLiveVideoFileAsync(id, ct),
                 shouldMuteLivePhotoByDefault: () => _session.ShouldMuteLivePhotoByDefault(isHoverTriggered: false),
                 retentionPolicyProvider: () => _session.ServerInfo?.RetentionPolicy,
-                originalStateProvider: _session.GetOriginalDownloadState);
+                originalStateProvider: _session.GetOriginalDownloadState,
+                originFillsBounds: request.OriginFillsBounds,
+                originFrameResolver: request.OriginFrameResolver);
             await ShowDialogSafeAsync(dialog);
         }
         finally
