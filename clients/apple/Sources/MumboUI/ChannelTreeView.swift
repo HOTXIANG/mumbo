@@ -1982,13 +1982,13 @@ private struct UserAudioSettingsPopover: View {
                     value: Binding(
                         get: { volume },
                         set: { rawValue in
-                            let snapped = ParticipantAudioPreference.snapVolume(rawValue)
+                            let rounded = (rawValue * 100).rounded() / 100
+                            let snapped = ParticipantAudioPreference.snapVolume(rounded)
                             volume = snapped
                             onSetVolume(snapped)
                         }
                     ),
-                    in: ParticipantAudioPreference.volumeRange,
-                    step: 0.01
+                    in: ParticipantAudioPreference.volumeRange
                 )
             }
 

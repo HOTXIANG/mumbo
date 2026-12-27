@@ -2688,7 +2688,8 @@ public struct MessagesView: View {
         quickLookState.resetForChannelSwitch()
         prefetchCache?.clearForChannelSwitch()
         #endif
-        quickLookFrameStore.clearAll()
+        // Individual `QuickLookThumbnailFrameProbe` views unregister themselves by owner on
+        // dismantle; calling `clearAll()` here wipes newly mounted probes for the target channel.
     }
 
     #if os(iOS)

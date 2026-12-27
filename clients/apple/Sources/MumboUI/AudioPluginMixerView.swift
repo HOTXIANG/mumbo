@@ -75,30 +75,17 @@ public struct AudioPluginMixerView: View {
     private var canRestorePrevious: Bool { rackManager.canRestorePreviousChain(for: trackKey) }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            standaloneHeader
-            Divider()
-
-            if let permissionErrorMessage {
-                permissionBanner(message: permissionErrorMessage)
-            }
-
-            if #available(iOS 18.0, macOS 15.0, *) {
-                mixerResponsiveContent(isWide: mixerContainerWidth >= 680)
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.width
-                    } action: { newWidth in
-                        if abs(mixerContainerWidth - newWidth) > 1 {
-                            mixerContainerWidth = newWidth
-                        }
-                    }
+        Group {
+            #if os(macOS)
+            if !showsBackButton {
+                macMixerSplitView
             } else {
-                GeometryReader { proxy in
-                    mixerResponsiveContent(isWide: proxy.size.width >= 680)
-                }
+                legacyResponsiveLayout
             }
+            #else
+            legacyResponsiveLayout
+            #endif
         }
-        .background(Color.secondarySystemBackground)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showingPicker) {
             AudioPluginPickerSheet(rackManager: rackManager, trackKey: trackKey) { discovered in
@@ -194,6 +181,170 @@ public struct AudioPluginMixerView: View {
         #endif
     }
 
+    private var legacyResponsiveLayout: some View {
+        VStack(spacing: 0) {
+            standaloneHeader
+            Divider()
+
+            if let permissionErrorMessage {
+                permissionBanner(message: permissionErrorMessage)
+            }
+
+            if #available(iOS 18.0, macOS 15.0, *) {
+                mixerResponsiveContent(isWide: mixerContainerWidth >= 680)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        if abs(mixerContainerWidth - newWidth) > 1 {
+                            mixerContainerWidth = newWidth
+                        }
+                    }
+            } else {
+                GeometryReader { proxy in
+                    mixerResponsiveContent(isWide: proxy.size.width >= 680)
+                }
+            }
+        }
+        .background(Color.secondarySystemBackground)
+    }
+
+    #if os(macOS)
+    private var macMixerSplitView: some View {
+        NavigationSplitView {
+            macTrackSidebar
+                .navigationTitle("")
+                .navigationSplitViewColumnWidth(min: 204, ideal: 236, max: 300)
+        } detail: {
+            macDetailContent
+                .navigationTitle("")
+                .toolbar {
+                    macDetailTitleToolbarItem
+                    macFlexibleToolbarSpacer
+                }
+                .modifier(MixerMacToolbarBackgroundModifier())
+        }
+    }
+
+    private var macTrackSidebar: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(MumboTrackKey.fixedTracks, id: \.rawKey) { track in
+                    trackSidebarRow(track)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .scrollIndicators(.hidden)
+        .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                HStack {
+                    Text("Buffer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(meterSnapshot.bufferFrames)f · \(meterSnapshot.sampleRateHz / 1000) kHz")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+        }
+    }
+
+    private var macDetailContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let permissionErrorMessage {
+                    permissionBanner(message: permissionErrorMessage)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                if rackManager.isSafeModeActive {
+                    safeModeBanner
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                trackSendsCard
+                meterStrip
+                pluginChainCard
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                presetBar
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var macDetailTitleToolbarItem: some ToolbarContent {
+        let titleContent = HStack(spacing: 8) {
+            Text(selectedTrack.displayTitle)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(audioModeDotColor)
+                    .frame(width: 7, height: 7)
+                Text(audioModeLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if audioMode == .localMonitor {
+                    Text("· Zero network uplink")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .navigation) {
+                titleContent
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .navigation) {
+                titleContent
+            }
+        }
+        #else
+        ToolbarItem(placement: .navigation) {
+            titleContent
+        }
+        #endif
+    }
+
+    @ToolbarContentBuilder
+    private var macFlexibleToolbarSpacer: some ToolbarContent {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.flexible)
+        } else {
+            ToolbarItem(placement: .automatic) {
+                Spacer()
+            }
+        }
+        #else
+        ToolbarItem(placement: .automatic) {
+            Spacer()
+        }
+        #endif
+    }
+    #endif
+
     // MARK: - Standalone Page Header & Permission Guidance
 
     private var audioModeLabel: String {
@@ -249,15 +400,6 @@ public struct AudioPluginMixerView: View {
             }
 
             Spacer()
-
-            Button {
-                showingPicker = true
-            } label: {
-                Label("Add Plugin", systemImage: "plus")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(slots.count >= MumboAudioRackConfig.maxInsertSlots)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -361,7 +503,7 @@ public struct AudioPluginMixerView: View {
                     .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                     .frame(width: 34, height: 24)
                     .background(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(isSelected ? Color.white.opacity(0.92) : Color.accentColor.opacity(0.18))
                     )
 
@@ -390,7 +532,7 @@ public struct AudioPluginMixerView: View {
             .padding(.vertical, 7)
             .foregroundStyle(isSelected ? Color.white : Color.primary)
             .background(
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(isSelected ? Color.accentColor : Color.clear)
             )
             .contentShape(Rectangle())
@@ -1194,6 +1336,16 @@ public struct AudioPluginMixerView: View {
 }
 
 #if os(macOS)
+private struct MixerMacToolbarBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+        } else {
+            content
+        }
+    }
+}
+
 private final class MumboWeakWindowBox {
     weak var window: NSWindow?
 }

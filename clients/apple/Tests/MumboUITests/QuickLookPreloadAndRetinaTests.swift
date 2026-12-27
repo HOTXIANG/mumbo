@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import MumboCore
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 @testable import MumboUI
@@ -1151,6 +1152,225 @@ final class QuickLookPreloadAndRetinaTests: XCTestCase {
             visibleScreenSize: screen
         )
         XCTAssertEqual(tiny, CGSize(width: 360, height: 280))
+    }
+
+    @MainActor
+    func testFrameStoreOwnerScopedUnregisterPreservesNewerLiveResolver() {
+        final class OwnerBox {}
+        let store = MumboQuickLookFrameStore()
+        let oldOwner = OwnerBox()
+        let newOwner = OwnerBox()
+
+        let oldRect = CGRect(x: 100, y: 200, width: 180, height: 120)
+        let newRect = CGRect(x: 100, y: 420, width: 220, height: 160)
+
+        store.setFrameResolver(
+            attachmentID: "shared-att",
+            owner: ObjectIdentifier(oldOwner),
+            fillsBounds: false,
+            resolver: { oldRect }
+        )
+        store.setFrameResolver(
+            attachmentID: "shared-att",
+            owner: ObjectIdentifier(newOwner),
+            fillsBounds: true,
+            resolver: { newRect }
+        )
+        XCTAssertEqual(store.frameEntry(for: "shared-att").rect, newRect)
+        XCTAssertTrue(store.frameEntry(for: "shared-att").fillsBounds)
+
+        // Dismantling the old probe MUST NOT remove the newly mounted probe's entry.
+        store.unregister(owner: ObjectIdentifier(oldOwner))
+        XCTAssertEqual(store.frameEntry(for: "shared-att").rect, newRect)
+        XCTAssertTrue(store.frameEntry(for: "shared-att").fillsBounds)
+
+        // Dismantling the new probe removes its entry cleanly.
+        store.unregister(owner: ObjectIdentifier(newOwner))
+        XCTAssertEqual(store.frame(for: "shared-att"), .zero)
+    }
+
+    @MainActor
+    func testFrameStoreDetachedOwnerFallsBackToNextAliveOrStaticAndOffscreenZeroBlocksFallback() {
+        final class OwnerBox {}
+        let store = MumboQuickLookFrameStore()
+        let liveOwner = OwnerBox()
+        let detachedOwner = OwnerBox()
+
+        let staticRect = CGRect(x: 50, y: 60, width: 120, height: 90)
+        let liveRect = CGRect(x: 200, y: 300, width: 200, height: 150)
+
+        store.updateFrame(attachmentID: "att-1", frame: staticRect)
+        store.setFrameResolver(
+            attachmentID: "att-1",
+            owner: ObjectIdentifier(liveOwner),
+            fillsBounds: false,
+            resolver: { liveRect }
+        )
+        // Detached probe returns `nil` -> skipped cleanly so live probe wins.
+        store.setFrameResolver(
+            attachmentID: "att-1",
+            owner: ObjectIdentifier(detachedOwner),
+            fillsBounds: true,
+            resolver: { nil }
+        )
+        XCTAssertEqual(store.frame(for: "att-1"), liveRect)
+
+        // Alive off-screen probe returns `.zero` (non-nil) -> MUST NOT fall back to stale static rect.
+        let offscreenOwner = OwnerBox()
+        store.updateFrame(attachmentID: "att-2", frame: staticRect)
+        store.setFrameResolver(
+            attachmentID: "att-2",
+            owner: ObjectIdentifier(offscreenOwner),
+            fillsBounds: false,
+            resolver: { .zero }
+        )
+        XCTAssertEqual(store.frame(for: "att-2"), .zero)
+    }
+
+    @MainActor
+    func testMacQuickLookSourceFrameAndTransitionImageRespectFillsBounds() {
+        final class OwnerBox {}
+        let store = MumboQuickLookFrameStore()
+        let controller = MacQuickLookPanelController(prefetchCache: nil)
+        controller.frameStore = store
+
+        let srcImage = NSImage(size: CGSize(width: 800, height: 400))
+        srcImage.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSRect(origin: .zero, size: srcImage.size).fill()
+        srcImage.unlockFocus()
+
+        let cardRect = NSRect(x: 400, y: 300, width: 200, height: 200)
+        let ownerStack = OwnerBox()
+        store.setFrameResolver(
+            attachmentID: "stack-card",
+            owner: ObjectIdentifier(ownerStack),
+            fillsBounds: true,
+            resolver: { cardRect }
+        )
+        let stackItem = MacQuickLookPreviewItem(
+            attachmentID: "stack-card",
+            orderIndex: 0,
+            fileURL: tempRootURL.appendingPathComponent("stack.png"),
+            pixelSize: CGSize(width: 800, height: 400),
+            transitionImage: srcImage
+        )
+        XCTAssertEqual(controller.previewPanel(nil, sourceFrameOnScreenFor: stackItem), cardRect)
+        var stackContentRect = NSRect.zero
+        let stackTransition = controller.previewPanel(nil, transitionImageFor: stackItem, contentRect: &stackContentRect) as? NSImage
+        XCTAssertEqual(stackContentRect.size, cardRect.size)
+        XCTAssertEqual(stackTransition?.size, cardRect.size)
+
+        // Single `.scaledToFit()` card (`fillsBounds: false`) returns fitted rect centered inside bounds.
+        let ownerSingle = OwnerBox()
+        store.setFrameResolver(
+            attachmentID: "single-card",
+            owner: ObjectIdentifier(ownerSingle),
+            fillsBounds: false,
+            resolver: { cardRect }
+        )
+        let singleItem = MacQuickLookPreviewItem(
+            attachmentID: "single-card",
+            orderIndex: 0,
+            fileURL: tempRootURL.appendingPathComponent("single.png"),
+            pixelSize: CGSize(width: 800, height: 400),
+            transitionImage: srcImage
+        )
+        let expectedFitted = NSRect(x: 400, y: 350, width: 200, height: 100)
+        XCTAssertEqual(controller.previewPanel(nil, sourceFrameOnScreenFor: singleItem), expectedFitted)
+        var singleContentRect = NSRect.zero
+        _ = controller.previewPanel(nil, transitionImageFor: singleItem, contentRect: &singleContentRect)
+        XCTAssertEqual(singleContentRect.size, expectedFitted.size)
+    }
+
+    @MainActor
+    func testMacFrameProbeLiveScrollViewClipsOffscreenAndTracksAllImages() {
+        let store = MumboQuickLookFrameStore()
+        final class ChannelState: ObservableObject {
+            @Published var channelID = "ch-1"
+            @Published var ids = ["a0", "a1", "a2", "a3"]
+        }
+        struct ScrollHostView: View {
+            @ObservedObject var state: ChannelState
+            let store: MumboQuickLookFrameStore
+            var body: some View {
+                ScrollView {
+                    VStack(spacing: 24) {
+                        ForEach(state.ids, id: \.self) { id in
+                            Color.blue
+                                .frame(width: 180, height: 150)
+                                .background {
+                                    QuickLookThumbnailFrameProbe(
+                                        attachmentID: id,
+                                        frameStore: store,
+                                        fillsBounds: true
+                                    )
+                                    .id("probe-\(id)")
+                                }
+                        }
+                    }
+                    .padding(16)
+                }
+                .id(state.channelID)
+                .frame(width: 400, height: 320)
+            }
+        }
+
+        let state = ChannelState()
+        let window = NSWindow(
+            contentRect: NSRect(x: 200, y: 200, width: 400, height: 320),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = NSHostingView(rootView: ScrollHostView(state: state, store: store))
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        let a0 = store.frame(for: "a0")
+        let a1 = store.frame(for: "a1")
+        let a3 = store.frame(for: "a3")
+        XCTAssertGreaterThan(a0.width, 100)
+        XCTAssertGreaterThan(a1.width, 100)
+        XCTAssertGreaterThan(a0.minY, a1.minY, "Image 0 should sit above Image 1 in screen coordinates")
+        // Image 3 (y ~ 538pt below top in a 320pt window) is completely scrolled off-screen -> .zero
+        XCTAssertEqual(a3, .zero)
+
+        // Simulate channel switch (without clearAll wiping newly mounted resolvers).
+        state.channelID = "ch-2"
+        state.ids = ["b0", "b1", "b2", "b3"]
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        XCTAssertEqual(store.frame(for: "a0"), .zero)
+        let b0 = store.frame(for: "b0")
+        let b1 = store.frame(for: "b1")
+        XCTAssertGreaterThan(b0.width, 100)
+        XCTAssertGreaterThan(b1.width, 100)
+
+        // Scroll down to reveal b2 and b3 -> b0 moves off-screen (.zero), b2/b3 report valid live rects.
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView { return sv }
+            for sub in view.subviews {
+                if let found = findScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+        if let cv = window.contentView, let sv = findScrollView(in: cv), let doc = sv.documentView {
+            let bottomY = max(0, doc.frame.height - sv.contentView.bounds.height)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: bottomY))
+            sv.reflectScrolledClipView(sv.contentView)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            XCTAssertEqual(store.frame(for: "b0"), .zero, "Scrolled-off top image should report .zero")
+            let b2 = store.frame(for: "b2")
+            let b3 = store.frame(for: "b3")
+            XCTAssertGreaterThan(b2.width, 100)
+            XCTAssertGreaterThan(b3.width, 100)
+            XCTAssertGreaterThan(b2.minY, b3.minY, "b2 should sit above b3 in screen coordinates")
+        } else {
+            XCTFail("Expected NSScrollView inside SwiftUI ScrollView")
+        }
     }
     #endif
 }
