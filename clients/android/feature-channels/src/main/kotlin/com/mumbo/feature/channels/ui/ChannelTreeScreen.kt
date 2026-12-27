@@ -1202,6 +1202,7 @@ fun ChannelTreeScreen(
         val parentId = state.selectedChannelId ?: state.serverInfo?.rootChannelId ?: "root"
         CreateChannelDialog(
             parentChannelId = parentId,
+            canEditMediaNodes = state.canModerateParticipants,
             mediaNodes = state.mediaNodes,
             onDismiss = { showCreateDialog = false },
             onCreate = { name, description, voiceNodeId, streamNodeId ->
@@ -3074,6 +3075,7 @@ private fun ParticipantRowCard(
 @Composable
 private fun CreateChannelDialog(
     parentChannelId: String,
+    canEditMediaNodes: Boolean = false,
     mediaNodes: List<MediaNodeSummary> = emptyList(),
     onDismiss: () -> Unit,
     onCreate: (name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit,
@@ -3135,7 +3137,7 @@ private fun CreateChannelDialog(
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (mediaNodes.isNotEmpty()) {
+                if (canEditMediaNodes && mediaNodes.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "Media Nodes",

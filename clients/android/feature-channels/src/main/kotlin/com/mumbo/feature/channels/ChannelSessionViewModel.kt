@@ -188,6 +188,7 @@ class ChannelSessionViewModel(
     private var activeLiveTokenRole: LiveStreamTokenRole? = null
     private var splitStreamGen: Long = 0L
     private var splitStreamJob: Job? = null
+    private val pendingSplitVideoTrackSids: MutableSet<String> = linkedSetOf()
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
     private var updateCheckJob: Job? = null
@@ -253,10 +254,13 @@ class ChannelSessionViewModel(
                         current.switchStatus
                     }
                     val transportSplit = normalizedSnapshot.splitStreamState
+                    val matchesCurrentLiveRoom = transportSplit.liveRoomName == null ||
+                        current.activeLiveRoomName == null ||
+                        transportSplit.liveRoomName == current.activeLiveRoomName
                     val nextSplitError = when {
                         disconnectedFromActive -> null
-                        transportSplit.status == SplitStreamStatus.CONNECTED -> null
-                        transportSplit.status == SplitStreamStatus.FAILED -> {
+                        transportSplit.status == SplitStreamStatus.CONNECTED && matchesCurrentLiveRoom -> null
+                        transportSplit.status == SplitStreamStatus.FAILED && matchesCurrentLiveRoom -> {
                             val rawMsg = transportSplit.errorMessage?.trim().orEmpty()
                             redactToken(rawMsg.ifEmpty { "Live-Stream node disconnected." })
                         }
@@ -264,6 +268,7 @@ class ChannelSessionViewModel(
                     }
                     val nextSplitState = when {
                         disconnectedFromActive -> SplitStreamRoomState.DISCONNECTED
+                        !matchesCurrentLiveRoom && current.splitStreamError != null -> current.splitStreamState
                         current.splitStreamError == null ||
                             transportSplit.status == SplitStreamStatus.CONNECTED ||
                             transportSplit.status == SplitStreamStatus.FAILED -> transportSplit
@@ -1272,7 +1277,7 @@ class ChannelSessionViewModel(
                     )
                 }
                 if (joinToken.isStreamSplit) {
-                    if (routingDecision.shouldDisconnectSecondaryStreamRoom && !routingDecision.isSameVoiceOriginWarmEligible) {
+                    if (routingDecision.shouldDisconnectSecondaryStreamRoom) {
                         runCatching { voiceTransport.disconnectSplitStreamRoom() }
                     }
                     if (routingDecision.shouldConnectSecondaryStreamRoom) {
@@ -1435,6 +1440,7 @@ class ChannelSessionViewModel(
                     cancelActiveSwitch(resetStatus = true)
                 }
                 if (isDeletingActive) {
+                    activeVoiceNodeUrl = null
                     releasePtt()
                     clearLiveStageState(clearCatalog = false)
                     cancelAllAttachmentUploads()
@@ -2839,12 +2845,6 @@ class ChannelSessionViewModel(
     fun watchStream(streamId: String) {
         val state = _uiState.value
         val stream = state.currentChannelLiveStreams.firstOrNull { it.streamId == streamId } ?: return
-        if (state.isStreamRoomSplit &&
-            state.splitStreamState.status != SplitStreamStatus.CONNECTED &&
-            state.splitStreamState.status != SplitStreamStatus.CONNECTING
-        ) {
-            retrySplitStreamConnection()
-        }
         val maxConcurrent = state.maxConcurrentLiveStreams
         val nextSubscribed = state.subscribedStreamIds.toMutableSet()
         var evictedStreamId: String? = null
@@ -2855,6 +2855,9 @@ class ChannelSessionViewModel(
         }
         nextSubscribed.add(streamId)
 
+        val splitNeedsReconnect = state.isStreamRoomSplit &&
+            state.splitStreamState.status != SplitStreamStatus.CONNECTED
+
         _uiState.update {
             it.copy(
                 watchedStreamId = streamId,
@@ -2862,14 +2865,27 @@ class ChannelSessionViewModel(
             )
         }
         evictedStreamId?.let { evictedId ->
-            resolveTrackSid(evictedId)?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
+            resolveTrackSid(evictedId)?.let { sid ->
+                pendingSplitVideoTrackSids.remove(sid)
+                voiceTransport.setVideoTrackSubscribed(sid, false)
+            }
         }
-        resolveTrackSid(stream)?.let { voiceTransport.setVideoTrackSubscribed(it, true) }
+        val targetTrackSid = resolveTrackSid(stream)
+        if (splitNeedsReconnect) {
+            // Defer subscription until Node B connects so secondary SIDs never leak into primary Voice.
+            targetTrackSid?.let { pendingSplitVideoTrackSids.add(it) }
+            if (state.splitStreamState.status != SplitStreamStatus.CONNECTING) {
+                retrySplitStreamConnection()
+            }
+        } else {
+            targetTrackSid?.let { voiceTransport.setVideoTrackSubscribed(it, true) }
+        }
     }
 
     fun stopWatchingStream(streamId: String? = _uiState.value.watchedStreamId) {
         val targetId = streamId ?: return
         val trackSid = resolveTrackSid(targetId)
+        trackSid?.let { pendingSplitVideoTrackSids.remove(it) }
         var shouldReleaseIdleSplitRoom = false
         _uiState.update { current ->
             val nextSubscribed = current.subscribedStreamIds - targetId
@@ -2889,6 +2905,7 @@ class ChannelSessionViewModel(
         }
         trackSid?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
         if (shouldReleaseIdleSplitRoom) {
+            pendingSplitVideoTrackSids.clear()
             splitStreamJob?.cancel()
             splitStreamJob = null
             splitStreamGen += 1L
@@ -3322,6 +3339,7 @@ class ChannelSessionViewModel(
 
     private fun clearLiveStageState(clearCatalog: Boolean, teardownSplit: Boolean = true) {
         whipRequestGen += 1L
+        pendingSplitVideoTrackSids.clear()
         if (teardownSplit) {
             clearSplitStreamSessionState()
             viewModelScope.launch {
@@ -3414,6 +3432,7 @@ class ChannelSessionViewModel(
                     splitStreamState = voiceTransport.state.value.splitStreamState,
                 )
             }
+            flushPendingSplitVideoSubscriptions()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (err: MumboApiException.HttpError) {
@@ -3426,6 +3445,7 @@ class ChannelSessionViewModel(
             if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
                 return
             }
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
             val safeError = redactToken(err.detailMessage.ifBlank { err.message ?: "Live-Stream node unavailable." }, voiceToken)
             _uiState.update { current ->
                 current.copy(
@@ -3443,6 +3463,7 @@ class ChannelSessionViewModel(
             if (!isSplitConnectStillValid(expectedSwitchGeneration, expectedSplitGeneration, channelId)) {
                 return
             }
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
             // Volatile failure isolation: keep primary Voice connected on Node A.
             val safeError = redactToken(err.message ?: "Live-Stream node unavailable.", voiceToken)
             _uiState.update { current ->
@@ -3457,6 +3478,19 @@ class ChannelSessionViewModel(
                     ),
                 )
             }
+        }
+    }
+
+    private fun flushPendingSplitVideoSubscriptions() {
+        val state = _uiState.value
+        val toSubscribe = linkedSetOf<String>()
+        toSubscribe.addAll(pendingSplitVideoTrackSids)
+        pendingSplitVideoTrackSids.clear()
+        for (streamId in state.subscribedStreamIds) {
+            resolveTrackSid(streamId)?.let { toSubscribe.add(it) }
+        }
+        toSubscribe.forEach { sid ->
+            voiceTransport.setVideoTrackSubscribed(sid, true)
         }
     }
 
@@ -3502,6 +3536,7 @@ class ChannelSessionViewModel(
                     splitStreamState = voiceTransport.state.value.splitStreamState,
                 )
             }
+            flushPendingSplitVideoSubscriptions()
             true
         } catch (err: MumboApiException.HttpError) {
             if (err.isStreamNotSplit) {
@@ -3530,6 +3565,7 @@ class ChannelSessionViewModel(
     }
 
     private fun clearSplitStreamSessionState() {
+        pendingSplitVideoTrackSids.clear()
         splitStreamJob?.cancel()
         splitStreamJob = null
         splitStreamGen += 1L

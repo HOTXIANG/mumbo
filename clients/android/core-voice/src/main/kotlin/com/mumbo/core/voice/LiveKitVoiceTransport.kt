@@ -1695,14 +1695,16 @@ class LiveKitVoiceTransport(
         val splitLostScreenShare = !splitStreamManager.isScreenSharingOnSplitRoom &&
             splitState.status != SplitStreamStatus.CONNECTED &&
             !primaryScreenShareActive
-        if (splitLostScreenShare && splitState.status == SplitStreamStatus.FAILED) {
+        val shouldResetScreenShare = splitLostScreenShare &&
+            (splitState.status == SplitStreamStatus.FAILED || splitState.status == SplitStreamStatus.DISCONNECTED)
+        if (shouldResetScreenShare) {
             VoiceForegroundService.screenShareGuard.reset()
         }
         _state.update { current ->
             current.copy(
                 liveVideoTracks = mergedTracks,
                 splitStreamState = splitState,
-                isScreenSharing = if (splitLostScreenShare && splitState.status == SplitStreamStatus.FAILED) {
+                isScreenSharing = if (shouldResetScreenShare) {
                     false
                 } else {
                     current.isScreenSharing
