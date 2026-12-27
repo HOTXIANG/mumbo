@@ -176,6 +176,9 @@ jobs:
     needs: [build-binaries, build-macos-dmg]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Download all server artifacts
         uses: actions/download-artifact@v8
         with:
@@ -198,6 +201,28 @@ jobs:
           files=(mumbo-server-* *.dmg)
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Generate and verify update-manifest.json
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-${GITHUB_SHA::7}"
+            TAG="v${VERSION}"
+          fi
+          python3 -B scripts/generate_update_manifest.py \
+            --artifacts-dir dist \
+            --channel stable \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --sha256sums dist/SHA256SUMS \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --allow-empty-artifacts \
+            --output dist/update-manifest.json
+          if [[ -f dist/update-manifest.json ]]; then
+            python3 -B scripts/generate_update_manifest.py --verify-only dist/update-manifest.json
+          fi
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v7

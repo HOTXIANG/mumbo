@@ -309,6 +309,36 @@ func TestOpenAPIFixtures_SSEEventsRoundTrip(t *testing.T) {
 				}
 			},
 		},
+		{
+			file:     "sse_message_updated.json",
+			wantType: PublicEventMessageUpdated,
+			required: []string{"id", "timestamp", "type", "channel_id", "message"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Message == nil || ev.Message.ID != "msg-1001" || ev.Message.EditedAt == nil || ev.Message.DeletedAt != nil {
+					t.Fatalf("unexpected message_updated payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_message_deleted.json",
+			wantType: PublicEventMessageDeleted,
+			required: []string{"id", "timestamp", "type", "channel_id", "message"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Message == nil || ev.Message.ID != "msg-1001" || ev.Message.Body != "" || ev.Message.DeletedAt == nil {
+					t.Fatalf("unexpected message_deleted payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_message_reactions_updated.json",
+			wantType: PublicEventMessageReactionsUpdated,
+			required: []string{"id", "timestamp", "type", "identity", "action", "reaction"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Reaction == nil || ev.Reaction.MessageID != "msg-1001" || ev.Reaction.Emoji != "👍" || ev.Reaction.Count != 2 || ev.Reaction.Action != "added" {
+					t.Fatalf("unexpected message_reactions_updated payload: %+v", ev)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

@@ -84,9 +84,11 @@ public struct PreferencesView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     private let logBuffer: MumboDiagnosticsLogBuffer
     private let externalSelectedTab: Binding<MumboPreferencesTab>?
+    private let externalUpdateService: AppUpdateService?
     private let onOpenAudioMixer: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.mumboUpdateService) private var environmentUpdateService
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -116,6 +118,7 @@ public struct PreferencesView: View {
         logBuffer: MumboDiagnosticsLogBuffer = .shared,
         initialTab: MumboPreferencesTab = .profile,
         selectedTab: Binding<MumboPreferencesTab>? = nil,
+        updateService: AppUpdateService? = nil,
         onOpenAudioMixer: (() -> Void)? = nil
     ) {
         self.store = store
@@ -123,6 +126,7 @@ public struct PreferencesView: View {
         self.rackManager = rackManager
         self.logBuffer = logBuffer
         self.externalSelectedTab = selectedTab
+        self.externalUpdateService = updateService
         self.onOpenAudioMixer = onOpenAudioMixer
         let resolvedInitial = selectedTab?.wrappedValue ?? initialTab
         self._internalSelectedTab = State(initialValue: resolvedInitial)
@@ -166,7 +170,7 @@ public struct PreferencesView: View {
     }
 
     private static var canUseUserNotifications: Bool {
-        Bundle.main.bundleIdentifier != nil
+        MumboNotificationPresenter.isSystemNotificationCenterAvailable
     }
 
     public var body: some View {
@@ -390,7 +394,8 @@ public struct PreferencesView: View {
     // MARK: - Audio
 
     private var audioTab: some View {
-        Form {
+        ScrollViewReader { scrollProxy in
+            Form {
             Section("Audio Devices") {
                 Picker(
                     "Input (Microphone)",
@@ -752,6 +757,22 @@ public struct PreferencesView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                #if os(macOS)
+                Toggle(l10n("Non-Ducking Desktop Voice Mode"), isOn: $preferences.nonDuckingVoiceModeEnabled)
+                    .disabled(preferences.hiResAudioEnabled || !preferences.voiceProcessingEnabled)
+                    .id("non-ducking-voice-mode")
+                Text(l10n(nonDuckingVoiceModeDescription))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                LabeledContent(l10n("Voice Processing Backend")) {
+                    Text(l10n(audioProcessingBackendStatusLabel))
+                        .font(.caption2)
+                        .foregroundStyle(isUnexpectedPlatformVPIOActive ? Color.orange : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+                #endif
+
                 Toggle("Auto Gain Control", isOn: $preferences.autoGainControlEnabled)
                     .disabled(isPostVADAGCBypassed)
                 Text(autoGainControlDescription)
@@ -788,6 +809,14 @@ public struct PreferencesView: View {
         }
         #if os(macOS)
         .formStyle(.grouped)
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .mumboUIReferenceScrollPreferencesVoiceProcessing)) { _ in
+            guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" else {
+                return
+            }
+            scrollProxy.scrollTo("non-ducking-voice-mode", anchor: .center)
+        }
+        #endif
         #endif
         .onAppear {
             isAudioTabVisible = true
@@ -806,6 +835,7 @@ public struct PreferencesView: View {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
         }
+        }
     }
 
     private var isPostVADAGCBypassed: Bool {
@@ -817,6 +847,57 @@ public struct PreferencesView: View {
             return "Automatically bypassed in Music Hi-Fi / Hi-Res Audio mode to preserve dynamic range."
         }
         return "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold or pumps during silence."
+    }
+
+    private var nonDuckingVoiceModeDescription: String {
+        if preferences.nonDuckingVoiceModeEnabled {
+            return "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Turn off to use Apple system VPIO (ducks other apps)."
+        }
+        return "Uses Apple system Voice Processing I/O (VPIO). May duck other apps' audio (games, music, browsers) while in voice chat."
+    }
+
+    private var isUnexpectedPlatformVPIOActive: Bool {
+        guard !isPostVADAGCBypassed,
+              preferences.nonDuckingVoiceModeEnabled,
+              let status = store.audioProcessingBackendStatus else {
+            return false
+        }
+        return status.usesPlatformVPIO
+    }
+
+    private var audioProcessingBackendStatusLabel: String {
+        Self.audioProcessingBackendStatusLabel(
+            status: store.audioProcessingBackendStatus,
+            isHiResOrMusicHiFi: isPostVADAGCBypassed,
+            preferNonDuckingVoiceMode: preferences.nonDuckingVoiceModeEnabled
+        )
+    }
+
+    static func audioProcessingBackendStatusLabel(
+        status: AudioProcessingBackendStatus?,
+        isHiResOrMusicHiFi: Bool,
+        preferNonDuckingVoiceMode: Bool
+    ) -> String {
+        if isHiResOrMusicHiFi {
+            return "Bypassed (Hi-Res / Music Hi-Fi)"
+        }
+        if let status {
+            switch status.resolvedSummary {
+            case .hybridSoftwareAndPlatform:
+                return "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)"
+            case .platformVPIO:
+                return "Active backend: Apple system VPIO (may duck other apps)"
+            case .softwareAEC3:
+                return "Active backend: WebRTC software AEC3 (non-ducking)"
+            case .bypassed:
+                return "Active backend: Processing bypassed"
+            case .unknown:
+                return "Active backend: Waiting for active capture"
+            }
+        }
+        return preferNonDuckingVoiceMode
+            ? "Configured: WebRTC software AEC3 (non-ducking when connected)"
+            : "Configured: Apple system VPIO (may duck other apps when connected)"
     }
 
     private var microphoneMeterStatusLabel: String {
@@ -1127,6 +1208,10 @@ public struct PreferencesView: View {
                 Toggle(l10n("Chat mention"), isOn: $preferences.notificationPreferences.chatMention)
                 Toggle(l10n("Server Disconnected"), isOn: $preferences.notificationPreferences.serverDisconnected)
                 Toggle(l10n("Muted or Deafened by Admin"), isOn: $preferences.notificationPreferences.mutedOrDeafenedByAdmin)
+                Toggle(l10n("Hide Message Text in Notifications"), isOn: $preferences.notificationPreferences.hideMessageText)
+                Text(l10n("Shows only the sender and conversation name in system notifications."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .disabled(!preferences.notificationsEnabled)
 
@@ -1387,6 +1472,20 @@ public struct PreferencesView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+            }
+
+            if let resolvedUpdateService = externalUpdateService ?? environmentUpdateService {
+                AboutUpdatesSettingsSection(
+                    store: store,
+                    preferences: preferences,
+                    updateService: resolvedUpdateService
+                )
+            } else {
+                FallbackAboutUpdatesSection(
+                    store: store,
+                    preferences: preferences,
+                    currentVersion: Self.appShortVersion
+                )
             }
 
             Section(l10n("License & Notices")) {

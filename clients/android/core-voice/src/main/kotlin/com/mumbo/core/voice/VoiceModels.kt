@@ -1,6 +1,8 @@
 package com.mumbo.core.voice
 
 import com.mumbo.core.mcp.MediaQoSSnapshot
+import com.mumbo.core.network.formatSplitNodeBadgeLabel
+import com.mumbo.core.network.redactSensitiveMediaText
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.net.URI
@@ -464,6 +466,96 @@ data class VoiceParticipant(
     val avatarUrl: String? = null,
 )
 
+/**
+ * Lifecycle state of the isolated secondary Live-Stream room on Node B (`stream_split == true`).
+ */
+enum class SplitStreamStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    FAILED,
+}
+
+data class SplitStreamRoomState(
+    val status: SplitStreamStatus = SplitStreamStatus.DISCONNECTED,
+    val streamNodeId: String? = null,
+    val streamNodeRegion: String? = null,
+    val liveRoomName: String? = null,
+    val errorMessage: String? = null,
+) {
+    val isConnected: Boolean
+        get() = status == SplitStreamStatus.CONNECTED
+
+    val isActive: Boolean
+        get() = status != SplitStreamStatus.DISCONNECTED
+
+    val splitBadgeLabel: String?
+        get() = formatSplitNodeBadgeLabel(
+            streamSplit = isActive || !streamNodeId.isNullOrBlank() || !streamNodeRegion.isNullOrBlank(),
+            streamNodeRegion = streamNodeRegion,
+            streamNodeId = streamNodeId,
+        )
+
+    override fun toString(): String =
+        "SplitStreamRoomState(status=$status, streamNodeId=$streamNodeId, " +
+            "streamNodeRegion=$streamNodeRegion, liveRoomName=$liveRoomName, " +
+            "errorMessage=${if (errorMessage != null) "<redacted>" else "null"})"
+
+    companion object {
+        val DISCONNECTED = SplitStreamRoomState()
+
+        fun sanitizeError(raw: String?, explicitSecret: String? = null): String {
+            val cleaned = redactSensitiveMediaText(raw?.trim().orEmpty(), explicitSecret)
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim()
+            return if (cleaned.isEmpty()) "Live-Stream node unavailable." else cleaned
+        }
+    }
+}
+
+/**
+ * Pure routing helper determining whether a primary Voice channel switch can reuse the
+ * existing audio session or whether the secondary Live-Stream room must be torn down/reconnected.
+ */
+data class SplitStreamRoutingDecision(
+    val isSameVoiceOriginWarmEligible: Boolean,
+    val shouldConnectSecondaryStreamRoom: Boolean,
+    val shouldDisconnectSecondaryStreamRoom: Boolean,
+) {
+    companion object {
+        fun evaluate(
+            activeVoiceUrl: String?,
+            nextVoiceUrl: String,
+            previousStreamSplit: Boolean,
+            previousStreamNodeId: String?,
+            previousLiveRoomName: String?,
+            previousStreamConnected: Boolean,
+            nextStreamSplit: Boolean,
+            nextStreamNodeId: String?,
+            nextLiveRoomName: String?,
+        ): SplitStreamRoutingDecision {
+            val sameOrigin = activeVoiceUrl?.let { isSameServerOrigin(it, nextVoiceUrl) } ?: false
+            if (!nextStreamSplit) {
+                return SplitStreamRoutingDecision(
+                    isSameVoiceOriginWarmEligible = sameOrigin,
+                    shouldConnectSecondaryStreamRoom = false,
+                    shouldDisconnectSecondaryStreamRoom = previousStreamSplit || previousStreamConnected,
+                )
+            }
+            val streamChanged = !previousStreamSplit ||
+                !previousStreamConnected ||
+                previousStreamNodeId != nextStreamNodeId ||
+                previousLiveRoomName != nextLiveRoomName
+            return SplitStreamRoutingDecision(
+                isSameVoiceOriginWarmEligible = sameOrigin,
+                shouldConnectSecondaryStreamRoom = streamChanged,
+                shouldDisconnectSecondaryStreamRoom = streamChanged && (previousStreamSplit || previousStreamConnected),
+            )
+        }
+    }
+}
+
 data class VoiceSessionSnapshot(
     val connectionState: VoiceConnectionState = VoiceConnectionState.Disconnected,
     val isMuted: Boolean = false,
@@ -479,6 +571,7 @@ data class VoiceSessionSnapshot(
     val screenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60,
     val participants: List<VoiceParticipant> = emptyList(),
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
+    val splitStreamState: SplitStreamRoomState = SplitStreamRoomState.DISCONNECTED,
     val micPublishError: String? = null,
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,

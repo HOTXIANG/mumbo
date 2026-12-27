@@ -263,11 +263,14 @@ func (s *Server) handleSetChannelTyping(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, true) {
 		return
 	}
 
@@ -303,7 +306,7 @@ func (s *Server) handleSetDirectTyping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}

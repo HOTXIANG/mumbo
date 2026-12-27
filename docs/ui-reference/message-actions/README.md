@@ -1,0 +1,120 @@
+# Message Actions (Reply, Edit, Delete, Reactions) — Apple UI Reference
+
+> **Governance mandate:** [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) (*Apple-First UI Design Benchmark*)
+> **SDK boundary:** [`docs/adr/0002-native-client-sdks.md`](../../adr/0002-native-client-sdks.md)
+> **Related specs:**
+> - [`docs/ui-reference/apple-native-parity/README.md`](../apple-native-parity/README.md) (shared chat/bubble/composer metrics & contrast-safe self accent)
+> - [`docs/ui-reference/liquid-glass-materials/README.md`](../liquid-glass-materials/README.md) (scroll-performance red line: zero per-item live blur shaders on scrolling rows)
+>
+> **Status:** Apple benchmark implemented for Issue `#695`. Non-Apple platforms (Android, Windows, Linux, Web) must replicate these layouts, tokens, and interaction rules using their native UI SDKs.
+
+---
+
+## 1. Light & Dark Synthetic Reference Screenshots
+
+All screenshots are captured directly from real `MumboUI` views (`MessagesView`, `MumboComposerActionBannerView`, `MumboReactionPillsView`, `MumboQuickReactionPickerView`, `MumboQuotedReplyHeaderView`, `MumboDeletedMessageBubbleView`) on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_MESSAGE_ACTIONS_SCREENSHOTS=1`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1280 × 1040` and `1040 × 1000` px) with **100% synthetic data** (`Maya`, `Alex`, `Sam`, `Pat`, `#Studio-Lobby`). Zero real credentials, hostnames, or PII.
+
+| View / State | Light Mode | Dark Mode | Logical Size (pt) / PNG Scale |
+| --- | :---: | :---: | :---: |
+| **Message timeline with quote, `(edited)`, reactions & deleted tombstone** | ![Timeline Light](message-actions-timeline-light.png) | ![Timeline Dark](message-actions-timeline-dark.png) | `640 × 520` pt (`2x`) |
+| **Standalone action states** (reply banner, edit banner, active/inactive reaction pills, quick reaction picker, deleted quote, tombstone) | ![States Light](message-actions-states-light.png) | ![States Dark](message-actions-states-dark.png) | `520 × 500` pt (`2x`) |
+
+---
+
+## 2. Layout Metrics & Design Tokens (`MumboMessageActionsStyle`)
+
+Source: `clients/apple/Sources/MumboUI/MessageActionsUI.swift`
+
+| Token | Value | Notes |
+| --- | :---: | --- |
+| `replyBarWidth` | **`2.5 pt`** | Leading vertical accent strip inside quote header and composer banner |
+| `replyCornerRadius` | **`8 pt`** | Continuous superellipse quote header card |
+| `replyHorizontalPadding` / `replyVerticalPadding` | **`8 pt` / `5 pt`** | Compact single-line quote padding (`replyMaxLines = 1`) |
+| `reactionPillMinHeight` | **`24 pt`** | Minimum pill height (also trailing add-reaction button) |
+| `reactionPillHorizontalPadding` / `reactionPillVerticalPadding` | **`7 pt` / `3 pt`** | Inner padding around `emoji` (`13 pt`) + count (`11 pt .semibold .monospacedDigit`) |
+| `reactionPillSpacing` | **`4 pt`** | Horizontal & vertical gap in `MumboReactionFlowLayout` |
+| `reactionRowTopPadding` | **`2 pt`** | Separation between message bubble and reaction row |
+| `quickEmojiButtonSize` | **`30 pt`** | Circular hit target for each of the 6 quick emojis (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`) |
+| `composerBannerCornerRadius` | **`12 pt`** | Continuous corner radius for Reply / Edit banner above composer capsule |
+| `composerBannerHorizontalPadding` / `VerticalPadding` | **`12 pt` / `7 pt`** | Padding inside static composer action banner |
+| `highlightDurationSeconds` | **`1.5 s`** | Duration of target message accent outline pulse after clicking a quoted reply |
+
+### Light & Dark Semantic Surface Colors (Tier 3 Scroll-Safe — Zero Live Shaders)
+
+| Surface | Light Mode | Dark Mode | Border |
+| --- | --- | --- | --- |
+| **Active reaction pill (`reacted_by_me == true`)** | `#0070B8 @ 0.14` | `cyan @ 0.22` | `1.0 pt` `#0070B8 @ 0.52` (Light) / `cyan @ 0.58` (Dark) |
+| **Active reaction count text** | `#0070B8` (`Color.mumboSelfAccent`) | `cyan` (`Color.mumboSelfAccent`) | — |
+| **Inactive reaction pill** | `black @ 0.055` | `white @ 0.09` | `0.75 pt` `black @ 0.09` (Light) / `white @ 0.14` (Dark) |
+| **Quoted reply card** | `black @ 0.045` | `white @ 0.06` | `0.75 pt` `black @ 0.08` (Light) / `white @ 0.11` (Dark) |
+| **Deleted tombstone bubble** | `black @ 0.04` | `white @ 0.055` | `0.75 pt` `black @ 0.09` (Light) / `white @ 0.12` (Dark) |
+| **Composer Reply banner accent** | `#0070B8` (`Color.mumboSelfAccent`) | `cyan` (`Color.mumboSelfAccent`) | `0.75 pt` hairline |
+| **Composer Edit banner accent** | `Color.orange` | `Color.orange` | `0.75 pt` hairline |
+
+> **Scroll-performance red line:** Every row-embedded surface (quoted reply header, deleted tombstone bubble, `(edited)` label, reaction pills) uses **flat alpha tints and hairline borders** — zero per-item `backdrop-filter`, `glassEffect`, `RuntimeShader`, Win2D brush, or `gsk::BlurNode`.
+
+---
+
+## 3. Interaction & State Logic
+
+1. **Context Menu (Native):**
+   - macOS: right-click context menu; iOS: long-press context menu.
+   - Available on non-system, `.sent`, non-deleted messages with a `serverMessageID`.
+   - Menu order: `Add Reaction` submenu (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, divider, `More Emoji…`), `Reply`, `Edit` (author-only), `Delete` (destructive; author OR channel `manage_messages`, never for another user's DM), divider, `Read by…`.
+2. **Quoted Reply:**
+   - Selecting `Reply` opens `MumboComposerActionBannerView` (`.reply`) above the composer and focuses input.
+   - Pressing `Escape` or clicking `×` cancels the reply.
+   - Submitting sends `reply_to_id` in `POST /api/v1/channels/{id}/messages` or `POST /api/v1/direct-messages/{peer}`.
+   - Clicking a quote resolves against loaded messages:
+     - **Found:** expands folded window if necessary, scrolls target to `.center`, and flashes a `2 pt` accent border for `1.5 s`.
+     - **Deleted:** displays italic `"Original message was deleted"` / `"原消息已删除"` and shows inline notice on tap.
+     - **Unavailable / expired:** displays italic `"Original message unavailable"` / `"原消息不可用"` and shows inline notice on tap.
+3. **Edit (Context Menu & Telegram-Style Up-Arrow Quick Edit):**
+   - Author-only (`senderID == localIdentity`) in both channels and 1:1 DMs.
+   - **Entry points:**
+     - Native context menu `Edit` item.
+     - **Telegram-style Up-Arrow (`↑`) Quick Edit** inside a focused composer on macOS (`moveUp(_:)`) and iOS/iPadOS hardware keyboards (`UIKeyCommand.inputUpArrow` with `wantsPriorityOverSystemBehavior = true`).
+   - **Resolver eligibility (`MumboMessageQuickEditResolver.latestEditableMessage`):** scans `filteredMessages` newest-to-oldest and picks the first message matching all guards:
+     - `localIdentity` is non-nil and non-blank, and `message.senderID == localIdentity`.
+     - `serverMessageID` is non-nil and non-blank.
+     - `deliveryState == .sent` (skips `.sending` / `.failed` local echoes).
+     - `deletedAt == nil` and `kind != .systemEvent`.
+     - `body.trimmingCharacters(in: .whitespacesAndNewlines)` is non-empty (skips image-only / whitespace-only messages).
+   - **Live trigger guards:** quick edit activates **only** when `!hasMarkedText` (`markedTextRange == nil` on UIKit), `!isMentionPopoverOpen`, live native text buffer is strictly empty (`string.isEmpty` / `(text ?? "").isEmpty`), no pending attachments, not already editing, `replyingToMessage == nil`, `onEditMessage != nil`, `isJoined && !isSending`, and an editable own message exists. Preconditions are re-evaluated synchronously on the main actor before entering edit mode.
+   - **Key precedence tables:**
+     | Key | Strict Precedence (highest → lowest) |
+     | --- | --- |
+     | **Up Arrow (`↑`)** | `IME (hasMarkedText / markedTextRange)` → `@mention` autocomplete (`.moveSelectionUp`) → Up-Arrow Quick Edit (`.editLastMessage`) → normal caret movement (`.passThrough`) |
+     | **Down Arrow (`↓`)** | `IME` → `@mention` autocomplete (`.moveSelectionDown`) → normal caret movement (`.passThrough`; never triggers quick edit) |
+     | **Escape (`Esc`)** | `Reaction picker` (in `MessagesView.onKeyPress`) → `IME` → `Quick Look` → `@mention` popover (`.dismissCompletion`) → `Cancel Edit` (`.cancelEdit`, **keeps composer focus**) → `Dismiss Focus` (`.dismissFocus`) |
+   - **Edit mode transition:** clears `replyingToMessage`, pre-fills `draftText`, places caret at `message.body.utf16.count`, keeps composer focused, centers/expands/flashes target message (`1.5 s`, respecting `accessibilityReduceMotion`), and presents `MumboComposerActionBannerView` (`.edit`) with a `reduceMotion`-aware transition (`.opacity` when enabled; `.move(edge: .bottom).combined(with: .opacity)` otherwise).
+   - **Escape & cancel focus contract:** pressing `Escape` while editing cancels edit mode, clears draft and mention autocomplete state, resets `caretUTF16Offset` and `pendingCaretUTF16Offset` to `0`, and **keeps the composer focused** (`isFirstResponder` / `isComposerFocused == true`) on both macOS (`cancelOperation(_:)` without `makeFirstResponder(nil)`) and iOS/iPadOS hardware keyboards (`UIKeyCommand.inputEscape` without `resignFirstResponder()`). Clicking `×` cancels edit without stealing focus.
+   - **Unchanged-edit no-op:** submitting when `draft.trimmingCharacters(in: .whitespacesAndNewlines) == originalBody.trimmingCharacters(in: .whitespacesAndNewlines)` cleanly exits edit mode, clears draft/mention state, keeps composer focus, and sends **zero** `onEditMessage` / `PATCH` calls (no spurious `(edited)` badge).
+   - **Changed-edit submit & rollback:** calls `PATCH` (`.../messages/{id}`) optimistically, renders localized `(edited)` / `(已编辑)` indicator when `edited_at != nil`. On failure: restores exact previous message snapshot, restores edit banner & draft text, surfaces error toast + inline notice.
+   - **iOS/iPadOS hardware keyboard:** `PasteInterceptingUITextView` registers `UIKeyCommand.inputUpArrow` and `UIKeyCommand.inputEscape` only when `markedTextRange == nil` and only when the corresponding guard applies, leaving soft-keyboard typing, caret navigation, IME composition, and Quick Look dismissal intact.
+   - **Reference screenshot note:** PNG baselines under `docs/ui-reference/message-actions/` remain untouched here (non-blocking coordination with `#787`, which recaptures macOS baselines via `MumboApp` production scenes).
+   - **Reuse & zero new strings:** reuses existing `MumboComposerActionBannerView` and existing `Localizable.xcstrings` keys (`"Editing message"`, `"Cancel edit"`).
+4. **Delete:**
+   - Always presents a native `.confirmationDialog` (`"Delete Message?"`, destructive `"Delete"`, `"Cancel"`).
+   - Author may delete own messages (channel & DM). Users with `manage_messages` may delete others' channel messages (**never** DMs).
+   - Optimistically renders localized tombstone (`"This message was deleted"` / `"此消息已删除"`), clearing `body`, `attachmentIDs`, `mentionIdentities`, `mentionAll`, and `reactions`.
+   - On failure: restores exact previous snapshot and surfaces error toast + inline notice.
+5. **Reactions:**
+   - Quick emoji list: `["👍", "❤️", "😂", "🎉", "😮", "😢"]` plus `More Emoji…` popover with system emoji picker trigger (`NSApp.orderFrontCharacterPalette(nil)` on macOS; custom emoji text input on both platforms).
+   - Clicking any reaction pill optimistically toggles `PUT` / `DELETE` (`.../reactions/{percent-encoded-emoji}`).
+   - Wrapping `MumboReactionFlowLayout` ensures zero horizontal clipping on compact widths.
+   - On failure: restores exact previous reaction array and surfaces error toast + inline notice.
+6. **Real-Time SSE & Reconnect Sync:**
+   - Handles `message_updated` (plus `message_edited` alias), `message_deleted`, `direct_message_updated` (plus `direct_message_edited` alias), `direct_message_deleted`, and `message_reactions_updated` (both `channel` and fail-closed `direct` scopes).
+   - For `message_reactions_updated` in DMs, resolves the conversation peer symmetrically relative to `actor` (`actor == local ? peer_identity : actor`) and rejects unrelated events.
+   - Preserves viewer's `reacted_by_me` flag when another user reacts (`actor != localIdentity`).
+   - Updates only the targeted message in place without duplicating or reordering the timeline.
+   - On SSE reconnect or `lag`, refreshes focused channel history and focused DM history so missed edits, deletions, and reactions reconcile cleanly in place.
+7. **Accessibility (VoiceOver & Keyboard):**
+   - Reaction pills announce `"<emoji>, <count> reactions[, reacted by you]"` with `.isSelected` trait and add/remove hint.
+   - Quote headers announce `"Reply to <sender>: <preview>"` with jump/unavailable hint.
+   - Tombstones announce `"This message was deleted"`.
+   - Composer banners announce `"Cancel reply"` / `"Cancel edit"`.
+   - `Escape` dismisses open reaction picker, closes `@mention` popover, cancels edit (**preserving composer focus**), or cancels reply before dismissing composer focus.
+8. **Localization:**
+   - All strings have both `en` and `zh-Hans` entries in `clients/apple/Sources/MumboUI/Resources/Localizable.xcstrings`.

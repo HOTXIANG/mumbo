@@ -255,6 +255,10 @@ func (s *Server) resolveTokenIdentity(
 		writeError(w, http.StatusBadRequest, "invalid_identity", "identity exceeds maximum length")
 		return "", "", "", false
 	}
+	if isReservedIdentity(identity) {
+		writeError(w, http.StatusForbidden, "identity_reserved", "identity belongs to a registered account; sign in to use it")
+		return "", "", "", false
+	}
 	if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
 		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")
 		return "", "", "", false

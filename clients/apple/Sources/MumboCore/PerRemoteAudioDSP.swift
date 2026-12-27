@@ -227,6 +227,558 @@ public enum MumboAECERLEHarness {
         }
         return (sumSq / Double(count)).squareRoot()
     }
+
+    /// Builds a `MumboAECERLEReport` from live or synthetic `VoiceEnhancementAECTelemetry`.
+    /// Always preserves `telemetry.hardwareDeviceVerified` so synthetic/post-APM runs can never
+    /// unlock `MumboCustomAudioIOGate.allowDefaultCustomRenderer`.
+    public static func makeReport(
+        label: String,
+        telemetry: VoiceEnhancementAECTelemetry,
+        latency: MumboLatencySummary,
+        blockBudgetUs: Double = MumboCustomAudioIOGate.standardBlockBudgetUs
+    ) -> MumboAECERLEReport {
+        MumboAECERLEReport(
+            label: label,
+            hardwareDeviceVerified: telemetry.hardwareDeviceVerified,
+            erleDB: telemetry.erleDB,
+            doubleTalkClipRatio: telemetry.doubleTalkClipRatio,
+            howlingDetected: telemetry.howlingDetected,
+            latency: latency,
+            blockBudgetUs: blockBudgetUs
+        )
+    }
+}
+
+// MARK: - Real-Time-Safe Residual Software Echo Suppressor (Non-Ducking Mode)
+
+/// Lock-free, zero-allocation, zero-ObjC streaming residual software echo suppressor
+/// using coarse/fine lag estimation, a compact 32-tap time-aligned NLMS adaptive filter,
+/// double-talk weight freeze, and a smooth soft-limiter ceiling.
+///
+/// Signal-placement invariant: when running inside LiveKit's `capturePostProcessingDelegate`,
+/// the reference comes from `renderPreProcessingDelegate` and capture has already passed through
+/// WebRTC APM. All telemetry published by this type therefore keeps `hardwareDeviceVerified = false`.
+public final class MumboResidualEchoSuppressor: @unchecked Sendable {
+    public static let defaultHistoryCapacity = 2_048 // Power of two (~42.7 ms @ 48 kHz)
+    public static let defaultMaxSearchLag = 1_024    // (~21.3 ms @ 48 kHz)
+    public static let defaultFilterLength = 32
+    private static let preLagOffset = 4
+    private static let howlingHistoryCapacity = 8
+    private static let softLimitKnee: Float = 0.90
+    private static let softLimitCeiling: Float = 0.985
+    private static let farEndActiveRMSThreshold: Float = 0.004
+    private static let residualEngageRatio: Float = 0.05
+    private static let residualReleaseRatio: Float = 0.035
+    private static let correlationEngageThreshold: Float = 0.25
+    private static let correlationReleaseThreshold: Float = 0.18
+    private static let nlmsStepSize: Float = 0.55
+    private static let nlmsRegularization: Float = 1e-4
+
+    private let historyCapacity: Int
+    private let historyMask: Int
+    private let maxSearchLag: Int
+    private let filterLength: Int
+
+    // Pre-allocated RT-thread-exclusive buffers (zero allocation after init).
+    private let farEndHistory: UnsafeMutablePointer<Float>
+    private let nlmsWeights: UnsafeMutablePointer<Float>
+    private let blockRMSHistory: UnsafeMutablePointer<Float>
+    private var historyWritePos: Int = 0
+    private var historyValidCount: Int = 0
+    private var lockedLag: Int = 0
+    private var lockedCorr: Float = 0.0
+    private var hasLockedLag: Bool = false
+    private var fallbackActiveRT: Bool = false
+    private var smoothedERLEdB: Float = 0.0
+    private var hasERLESample: Bool = false
+    private var howlingHistoryCount: Int = 0
+    private var howlingHistoryHead: Int = 0
+    private var lastResetEpochRT: UInt32 = 0
+
+    // Control <-> RT lock-free atomics.
+    private let resetEpoch = MumboAtomicU32(0)
+    private let erleDBBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let clipRatioBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let howlingFlag = MumboAtomicU32(0)
+    private let residualFallbackFlag = MumboAtomicU32(0)
+    private let farEndActiveFlag = MumboAtomicU32(0)
+
+    public init(
+        historyCapacity: Int = defaultHistoryCapacity,
+        maxSearchLag: Int = defaultMaxSearchLag,
+        filterLength: Int = defaultFilterLength
+    ) {
+        var pow2 = 256
+        let requestedCap = max(256, min(16_384, historyCapacity))
+        while pow2 < requestedCap {
+            pow2 <<= 1
+        }
+        let clampedFilter = max(8, min(64, filterLength))
+        let clampedLag = max(16, min(pow2 - clampedFilter - 1, maxSearchLag))
+
+        self.historyCapacity = pow2
+        self.historyMask = pow2 - 1
+        self.maxSearchLag = clampedLag
+        self.filterLength = clampedFilter
+
+        self.farEndHistory = .allocate(capacity: pow2)
+        self.farEndHistory.initialize(repeating: 0.0, count: pow2)
+
+        self.nlmsWeights = .allocate(capacity: clampedFilter)
+        self.nlmsWeights.initialize(repeating: 0.0, count: clampedFilter)
+
+        self.blockRMSHistory = .allocate(capacity: Self.howlingHistoryCapacity)
+        self.blockRMSHistory.initialize(repeating: 0.0, count: Self.howlingHistoryCapacity)
+    }
+
+    deinit {
+        farEndHistory.deinitialize(count: historyCapacity)
+        farEndHistory.deallocate()
+        nlmsWeights.deinitialize(count: filterLength)
+        nlmsWeights.deallocate()
+        blockRMSHistory.deinitialize(count: Self.howlingHistoryCapacity)
+        blockRMSHistory.deallocate()
+    }
+
+    /// Race-free reset request callable from control threads (e.g., disconnect / warm switch).
+    /// State is cleared lazily at the start of the next audio callback.
+    public func requestReset() {
+        let next = resetEpoch.loadRelaxed() &+ 1
+        resetEpoch.storeRelease(next)
+        erleDBBits.storeRelaxed(Float(0.0).bitPattern)
+        clipRatioBits.storeRelaxed(Float(0.0).bitPattern)
+        howlingFlag.storeRelaxed(0)
+        residualFallbackFlag.storeRelaxed(0)
+        farEndActiveFlag.storeRelaxed(0)
+    }
+
+    /// Reads the latest lock-free AEC telemetry snapshot off the audio thread.
+    /// Always sets `hardwareDeviceVerified = false`.
+    public func telemetrySnapshot() -> VoiceEnhancementAECTelemetry {
+        let erle = Double(Float(bitPattern: erleDBBits.loadRelaxed()))
+        let clip = Double(Float(bitPattern: clipRatioBits.loadRelaxed()))
+        let howling = howlingFlag.loadRelaxed() != 0
+        let residualActive = residualFallbackFlag.loadRelaxed() != 0
+        let farEndActive = farEndActiveFlag.loadRelaxed() != 0
+        return VoiceEnhancementAECTelemetry(
+            erleDB: erle,
+            doubleTalkClipRatio: clip,
+            howlingDetected: howling,
+            residualFallbackActive: residualActive,
+            farEndReferenceActive: farEndActive,
+            hardwareDeviceVerified: false,
+            measurementContext: VoiceEnhancementAECTelemetry.syntheticOrPostAPMContext
+        )
+    }
+
+    /// Real-time audio callback entrypoint.
+    /// Strictly zero locks, zero heap allocations, zero Objective-C messaging.
+    ///
+    /// - Parameters:
+    ///   - channels: Planar capture buffers mutated in place only when residual echo fallback engages.
+    ///   - channelCount: Number of valid capture channels (`>= 1`).
+    ///   - frameCount: Number of frames per channel in this callback.
+    ///   - farEndMono: Optional normalized (`[-1, 1]` scaled by `farEndSampleScale`) far-end reference frames.
+    ///   - farEndFrameCount: Number of valid frames in `farEndMono`.
+    ///   - sampleScale: Multiplier converting `channels` into normalized unit `[-1, 1]` range.
+    ///   - farEndSampleScale: Multiplier converting `farEndMono` into normalized unit `[-1, 1]` range.
+    public func processInPlace(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        farEndMono: UnsafePointer<Float>?,
+        farEndFrameCount: Int,
+        sampleScale: Float = 1.0,
+        farEndSampleScale: Float = 1.0
+    ) {
+        let epoch = resetEpoch.loadAcquire()
+        if epoch != lastResetEpochRT {
+            clearInternalStateRT()
+            lastResetEpochRT = epoch
+        }
+
+        guard channelCount > 0, frameCount > 0 else { return }
+        guard let farEndMono, farEndFrameCount > 0 else {
+            farEndActiveFlag.storeRelaxed(0)
+            residualFallbackFlag.storeRelaxed(0)
+            fallbackActiveRT = false
+            return
+        }
+
+        let safeScale = (sampleScale.isFinite && sampleScale > 0.0) ? sampleScale : 1.0
+        let invScale = 1.0 / safeScale
+        let safeFarScale = (farEndSampleScale.isFinite && farEndSampleScale > 0.0) ? farEndSampleScale : 1.0
+        let validFarFrames = min(frameCount, farEndFrameCount)
+
+        // 1. Append normalized far-end mono reference into the fixed circular delay history.
+        let blockStartWrite = historyWritePos
+        var farEnergy: Double = 0.0
+        for i in 0..<validFarFrames {
+            let s = MumboAudioDSPHelpers.sanitizeUnitSample(farEndMono[i] * safeFarScale)
+            farEndHistory[(blockStartWrite + i) & historyMask] = s
+            farEnergy += Double(s * s)
+        }
+        if validFarFrames < frameCount {
+            for i in validFarFrames..<frameCount {
+                farEndHistory[(blockStartWrite + i) & historyMask] = 0.0
+            }
+        }
+        historyWritePos = (blockStartWrite + frameCount) & historyMask
+        historyValidCount = min(historyCapacity, historyValidCount + frameCount)
+
+        let farRMS = Float((farEnergy / Double(frameCount)).squareRoot())
+
+        // 2. Measure pre-residual capture mono RMS (read-only pass; zero mutation if bypassed/idle).
+        let primaryMic = channels[0]
+        var preEnergy: Double = 0.0
+        for i in 0..<frameCount {
+            let m: Float
+            if channelCount == 1 {
+                m = MumboAudioDSPHelpers.sanitizeUnitSample(primaryMic[i] * safeScale)
+            } else {
+                var sum: Float = 0.0
+                for ch in 0..<channelCount {
+                    sum += MumboAudioDSPHelpers.sanitizeUnitSample(channels[ch][i] * safeScale)
+                }
+                m = sum / Float(channelCount)
+            }
+            preEnergy += Double(m * m)
+        }
+        let micPreRMS = Float((preEnergy / Double(frameCount)).squareRoot())
+
+        guard farRMS >= Self.farEndActiveRMSThreshold else {
+            farEndActiveFlag.storeRelaxed(0)
+            residualFallbackFlag.storeRelaxed(0)
+            fallbackActiveRT = false
+            updateHowlingHistoryRT(blockRMS: micPreRMS)
+            return
+        }
+
+        farEndActiveFlag.storeRelaxed(1)
+
+        // 3. Coarse-to-fine delay estimation against circular far-end history (frozen during strong near-end speech).
+        let maxAvailableLag = min(maxSearchLag, max(0, historyValidCount - filterLength - 1))
+        let allowLagSearch = !hasLockedLag || micPreRMS <= farRMS * 1.8
+        if allowLagSearch {
+            let search = estimateLag(
+                channelCount: channelCount,
+                channels: channels,
+                frameCount: frameCount,
+                sampleScale: safeScale,
+                blockStartWrite: blockStartWrite,
+                maxLag: maxAvailableLag
+            )
+            if !hasLockedLag || search.correlation > lockedCorr + 0.08 || lockedCorr < Self.correlationReleaseThreshold {
+                if search.correlation >= Self.correlationReleaseThreshold {
+                    if !hasLockedLag || abs(search.lag - lockedLag) > filterLength / 2 {
+                        nlmsWeights.initialize(repeating: 0.0, count: filterLength)
+                    }
+                    lockedLag = search.lag
+                    lockedCorr = search.correlation
+                    hasLockedLag = true
+                }
+            } else {
+                lockedCorr = computeCorrelationAtLag(
+                    channels: channels,
+                    channelCount: channelCount,
+                    frameCount: frameCount,
+                    sampleScale: safeScale,
+                    blockStartWrite: blockStartWrite,
+                    lag: lockedLag
+                )
+            }
+        } else {
+            lockedCorr = computeCorrelationAtLag(
+                channels: channels,
+                channelCount: channelCount,
+                frameCount: frameCount,
+                sampleScale: safeScale,
+                blockStartWrite: blockStartWrite,
+                lag: lockedLag
+            )
+        }
+
+        // 4. Hysteresis check: engage residual fallback only when correlated echo exceeds target attenuation.
+        let echoToFarRatio = micPreRMS / max(farRMS, 1e-6)
+        let shouldEngage: Bool
+        if fallbackActiveRT {
+            shouldEngage = hasLockedLag && echoToFarRatio >= Self.residualReleaseRatio && (lockedCorr >= Self.correlationReleaseThreshold || hasERLESample)
+        } else {
+            shouldEngage = hasLockedLag && lockedCorr >= Self.correlationEngageThreshold && echoToFarRatio >= Self.residualEngageRatio
+        }
+        fallbackActiveRT = shouldEngage
+        residualFallbackFlag.storeRelaxed(shouldEngage ? 1 : 0)
+
+        guard shouldEngage else {
+            clipRatioBits.storeRelaxed(computeClipRatio(channels: channels, channelCount: channelCount, frameCount: frameCount, sampleScale: safeScale).bitPattern)
+            updateHowlingHistoryRT(blockRMS: micPreRMS)
+            return
+        }
+
+        // 5. Run time-aligned 32-tap NLMS adaptive filter with double-talk weight freeze and soft limiter.
+        let baseLag = max(0, lockedLag - Self.preLagOffset)
+        let weights = nlmsWeights
+        let history = farEndHistory
+        let mask = historyMask
+        let taps = filterLength
+        let isLikelyDoubleTalkBlock = micPreRMS > farRMS * 1.15 && (!hasERLESample || smoothedERLEdB < 6.0)
+
+        var postEnergy: Double = 0.0
+        var clippedSamples = 0
+        var totalSamples = 0
+
+        for i in 0..<frameCount {
+            let refBasePos = blockStartWrite + i - baseLag
+
+            // Predicted echo yHat = sum(w[k] * x[k]) and reference energy ||x||^2.
+            var yHat: Float = 0.0
+            var xEnergy: Float = 0.0
+            for k in 0..<taps {
+                let xk = history[(refBasePos - k) & mask]
+                yHat += weights[k] * xk
+                xEnergy += xk * xk
+            }
+            if !yHat.isFinite {
+                yHat = 0.0
+                weights.initialize(repeating: 0.0, count: taps)
+            }
+
+            // Compute mono mic sample for adaptation error signal.
+            let micMono: Float
+            if channelCount == 1 {
+                micMono = MumboAudioDSPHelpers.sanitizeUnitSample(channels[0][i] * safeScale)
+            } else {
+                var sum: Float = 0.0
+                for ch in 0..<channelCount {
+                    sum += MumboAudioDSPHelpers.sanitizeUnitSample(channels[ch][i] * safeScale)
+                }
+                micMono = sum / Float(channelCount)
+            }
+
+            let errorMono = micMono - yHat
+            let absYHat = abs(yHat)
+            let isSampleDoubleTalk = isLikelyDoubleTalkBlock || (absYHat > 0.015 && abs(errorMono) > 2.4 * absYHat)
+
+            // Freeze NLMS weights during double-talk to prevent divergence / speech distortion.
+            if !isSampleDoubleTalk && xEnergy > 1e-6 {
+                let step = (Self.nlmsStepSize * errorMono) / (xEnergy + Self.nlmsRegularization)
+                if step.isFinite {
+                    for k in 0..<taps {
+                        let xk = history[(refBasePos - k) & mask]
+                        var nextW = weights[k] + step * xk
+                        if !nextW.isFinite {
+                            nextW = 0.0
+                        } else if nextW > 2.0 {
+                            nextW = 2.0
+                        } else if nextW < -2.0 {
+                            nextW = -2.0
+                        }
+                        weights[k] = nextW
+                    }
+                }
+            }
+
+            // Apply echo estimate subtraction + soft ceiling across all channels.
+            var outMonoSum: Float = 0.0
+            for ch in 0..<channelCount {
+                let rawIn = MumboAudioDSPHelpers.sanitizeUnitSample(channels[ch][i] * safeScale)
+                let cancelled = rawIn - yHat
+                let limited = Self.softLimit(cancelled)
+                if !limited.isFinite || abs(limited) >= 0.99 {
+                    clippedSamples += 1
+                }
+                totalSamples += 1
+                channels[ch][i] = limited * invScale
+                outMonoSum += limited
+            }
+            let outMono = outMonoSum / Float(channelCount)
+            postEnergy += Double(outMono * outMono)
+        }
+
+        // 6. Publish lock-free telemetry (ERLE dB, clipping ratio, howling detection).
+        let blockERLE = Float(10.0 * log10(max(preEnergy, 1e-12) / max(postEnergy, 1e-12)))
+        let clampedERLE = blockERLE.isFinite ? max(-24.0, min(60.0, blockERLE)) : 0.0
+        if hasERLESample {
+            smoothedERLEdB = 0.65 * smoothedERLEdB + 0.35 * clampedERLE
+        } else {
+            smoothedERLEdB = clampedERLE
+            hasERLESample = true
+        }
+        erleDBBits.storeRelaxed(smoothedERLEdB.bitPattern)
+
+        let clipRatio: Float = totalSamples > 0 ? Float(Double(clippedSamples) / Double(totalSamples)) : 0.0
+        clipRatioBits.storeRelaxed(clipRatio.bitPattern)
+
+        let micPostRMS = Float((postEnergy / Double(frameCount)).squareRoot())
+        updateHowlingHistoryRT(blockRMS: micPostRMS)
+    }
+
+    @inline(__always)
+    private static func softLimit(_ sample: Float) -> Float {
+        guard sample.isFinite else { return 0.0 }
+        let absVal = abs(sample)
+        if absVal <= softLimitKnee {
+            return sample
+        }
+        let excess = absVal - softLimitKnee
+        let headroom = softLimitCeiling - softLimitKnee
+        let compressed = softLimitKnee + headroom * tanhf(excess / max(headroom, 1e-4))
+        return sample >= 0.0 ? compressed : -compressed
+    }
+
+    private func estimateLag(
+        channelCount: Int,
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        frameCount: Int,
+        sampleScale: Float,
+        blockStartWrite: Int,
+        maxLag: Int
+    ) -> (lag: Int, correlation: Float) {
+        let coarseStride = 4
+        let sampleStride = max(1, frameCount / 96)
+        var bestLag = 0
+        var bestCorr: Float = 0.0
+
+        var lag = 0
+        while lag <= maxLag {
+            let corr = computeCorrelationAtLag(
+                channels: channels,
+                channelCount: channelCount,
+                frameCount: frameCount,
+                sampleScale: sampleScale,
+                blockStartWrite: blockStartWrite,
+                lag: lag,
+                sampleStride: sampleStride
+            )
+            if corr > bestCorr {
+                bestCorr = corr
+                bestLag = lag
+            }
+            lag += coarseStride
+        }
+
+        let refineStart = max(0, bestLag - coarseStride)
+        let refineEnd = min(maxLag, bestLag + coarseStride)
+        if refineEnd >= refineStart {
+            for candidate in refineStart...refineEnd {
+                let corr = computeCorrelationAtLag(
+                    channels: channels,
+                    channelCount: channelCount,
+                    frameCount: frameCount,
+                    sampleScale: sampleScale,
+                    blockStartWrite: blockStartWrite,
+                    lag: candidate,
+                    sampleStride: max(1, frameCount / 160)
+                )
+                if corr > bestCorr {
+                    bestCorr = corr
+                    bestLag = candidate
+                }
+            }
+        }
+        return (bestLag, bestCorr)
+    }
+
+    private func computeCorrelationAtLag(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        sampleScale: Float,
+        blockStartWrite: Int,
+        lag: Int,
+        sampleStride: Int = 2
+    ) -> Float {
+        let stride = max(1, sampleStride)
+        var dot: Double = 0.0
+        var eFar: Double = 0.0
+        var eMic: Double = 0.0
+        var i = 0
+        while i < frameCount {
+            let far = Double(farEndHistory[(blockStartWrite + i - lag) & historyMask])
+            let mic: Double
+            if channelCount == 1 {
+                mic = Double(MumboAudioDSPHelpers.sanitizeUnitSample(channels[0][i] * sampleScale))
+            } else {
+                var sum: Float = 0.0
+                for ch in 0..<channelCount {
+                    sum += MumboAudioDSPHelpers.sanitizeUnitSample(channels[ch][i] * sampleScale)
+                }
+                mic = Double(sum / Float(channelCount))
+            }
+            dot += far * mic
+            eFar += far * far
+            eMic += mic * mic
+            i += stride
+        }
+        let denom = (eFar * eMic).squareRoot()
+        guard denom > 1e-12 else { return 0.0 }
+        let ratio = abs(dot) / denom
+        return ratio.isFinite ? Float(min(1.0, max(0.0, ratio))) : 0.0
+    }
+
+    private func computeClipRatio(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        sampleScale: Float
+    ) -> Float {
+        var clipped = 0
+        let total = channelCount * frameCount
+        guard total > 0 else { return 0.0 }
+        for ch in 0..<channelCount {
+            let ptr = channels[ch]
+            for i in 0..<frameCount {
+                let s = ptr[i] * sampleScale
+                if !s.isFinite || abs(s) >= 0.99 {
+                    clipped += 1
+                }
+            }
+        }
+        return Float(Double(clipped) / Double(total))
+    }
+
+    private func updateHowlingHistoryRT(blockRMS: Float) {
+        let safeRMS = blockRMS.isFinite ? max(0.0, blockRMS) : 0.0
+        blockRMSHistory[howlingHistoryHead] = safeRMS
+        howlingHistoryHead = (howlingHistoryHead + 1) % Self.howlingHistoryCapacity
+        howlingHistoryCount = min(Self.howlingHistoryCapacity, howlingHistoryCount + 1)
+
+        guard howlingHistoryCount >= 4 else {
+            howlingFlag.storeRelaxed(0)
+            return
+        }
+
+        let oldestIndex = (howlingHistoryHead - howlingHistoryCount + Self.howlingHistoryCapacity) % Self.howlingHistoryCapacity
+        let newestIndex = (howlingHistoryHead - 1 + Self.howlingHistoryCapacity) % Self.howlingHistoryCapacity
+        let firstRMS = Double(blockRMSHistory[oldestIndex])
+        let lastRMS = Double(blockRMSHistory[newestIndex])
+
+        let detected: Bool
+        if lastRMS < 0.08 {
+            detected = false
+        } else if firstRMS <= 1e-6 {
+            detected = lastRMS >= 0.25
+        } else {
+            detected = (lastRMS / firstRMS) >= 2.0
+        }
+        howlingFlag.storeRelaxed(detected ? 1 : 0)
+    }
+
+    private func clearInternalStateRT() {
+        farEndHistory.initialize(repeating: 0.0, count: historyCapacity)
+        nlmsWeights.initialize(repeating: 0.0, count: filterLength)
+        blockRMSHistory.initialize(repeating: 0.0, count: Self.howlingHistoryCapacity)
+        historyWritePos = 0
+        historyValidCount = 0
+        lockedLag = 0
+        lockedCorr = 0.0
+        hasLockedLag = false
+        fallbackActiveRT = false
+        smoothedERLEdB = 0.0
+        hasERLESample = false
+        howlingHistoryCount = 0
+        howlingHistoryHead = 0
+    }
 }
 
 // MARK: - Multichannel Soundcard Input Mapping (Issue #319 / #28)

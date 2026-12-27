@@ -170,6 +170,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let inputChannelMapping: MumboAtomicInputChannelMapping?
     public let perRemoteDSPPool: MumboPerRemoteDSPTrackPool?
     public let voiceEnhancementSlot: MumboVoiceEnhancementSlot?
+    public let farEndReferenceRingBuffer: MumboLockFreeMonitorRingBuffer?
 
     private let isInputTrack: Bool
     private let cachedName: String
@@ -205,7 +206,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         healthTracker: MumboAudioCallbackHealthTracker? = nil,
         inputChannelMapping: MumboAtomicInputChannelMapping? = nil,
         perRemoteDSPPool: MumboPerRemoteDSPTrackPool? = nil,
-        voiceEnhancementSlot: MumboVoiceEnhancementSlot? = nil
+        voiceEnhancementSlot: MumboVoiceEnhancementSlot? = nil,
+        farEndReferenceRingBuffer: MumboLockFreeMonitorRingBuffer? = nil
     ) {
         self.trackKey = trackKey
         self.chain = chain
@@ -221,6 +223,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         self.inputChannelMapping = inputChannelMapping
         self.perRemoteDSPPool = perRemoteDSPPool
         self.voiceEnhancementSlot = voiceEnhancementSlot
+        self.farEndReferenceRingBuffer = farEndReferenceRingBuffer
         self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
         self.cachedName = "mumbo_au_rack_\(trackKey)"
 
@@ -552,6 +555,17 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                 )
                 sidechainBus.publishDuckGain(gain2, for: .masterBus2)
             }
+            // Lock-free far-end reference tap for non-ducking software-AEC residual fallback & ERLE telemetry.
+            // Read-only copy: render PCM is never mutated, and skipped completely in Hi-Res / .off bypass.
+            if let farEndRing = farEndReferenceRingBuffer,
+               voiceEnhancementSlot?.isFarEndReferenceTapEnabled == true {
+                farEndRing.write(
+                    channels: channelPointerStorage,
+                    channelCount: safeChannels,
+                    frameCount: frames,
+                    sampleScale: MumboAudioDSPHelpers.int16ToUnit
+                )
+            }
             let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
                 from: channelPointerStorage,
                 channelCount: safeChannels,
@@ -627,13 +641,18 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let sidetoneRingBuffer = MumboLockFreePCMRingBuffer(maxChannels: 2, capacityFrames: 16_384)
     public let inputGate = MumboInStreamAudioGate(mode: .vad, postVADAGCEnabled: true)
     public let localLoopbackRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
+    /// Pre-allocated lock-free SPSC far-end reference buffer fed by `masterBusProcessor`
+    /// (`renderPreProcessingDelegate`) and drained by `voiceEnhancementSlot` on capture.
+    public let farEndReferenceRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
     public let healthTracker = MumboAudioCallbackHealthTracker()
     public let inputChannelMapping = MumboAtomicInputChannelMapping()
     /// Fixed-capacity (`<= 8` tracks) built-in per-remote pre-mix DSP pool (macOS desktop only,
     /// gated off by default until physical loudspeaker AEC/ERLE gate passes per ADR 0005).
     public let perRemoteDSPPool = MumboPerRemoteDSPTrackPool(maxTracks: MumboPerRemoteDSPTrackPool.defaultMaxTracks)
     /// Optional lock-free neural 3A / BVC capture extension slot (zero-overhead pass-through when unconfigured).
-    public let voiceEnhancementSlot = MumboVoiceEnhancementSlot()
+    public lazy var voiceEnhancementSlot = MumboVoiceEnhancementSlot(
+        farEndReferenceRingBuffer: farEndReferenceRingBuffer
+    )
 
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
     public var masterBusChain: MumboAudioUnitDSPChain { masterBus1Chain }
@@ -650,7 +669,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         healthTracker: healthTracker,
         inputChannelMapping: inputChannelMapping,
         perRemoteDSPPool: perRemoteDSPPool,
-        voiceEnhancementSlot: voiceEnhancementSlot
+        voiceEnhancementSlot: voiceEnhancementSlot,
+        farEndReferenceRingBuffer: farEndReferenceRingBuffer
     )
     private lazy var masterBusProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.masterBus1.rawKey,
@@ -660,7 +680,9 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         primaryDucker: masterBus1Ducker,
         secondaryDucker: masterBus2Ducker,
         audioGate: nil,
-        healthTracker: healthTracker
+        healthTracker: healthTracker,
+        voiceEnhancementSlot: voiceEnhancementSlot,
+        farEndReferenceRingBuffer: farEndReferenceRingBuffer
     )
 
     // Control-thread synchronization only (never acquired on audio callback threads).
@@ -875,6 +897,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         inputProcessor.resetMeter()
         masterBusProcessor.resetMeter()
         sidechainBus.reset()
+        voiceEnhancementSlot.requestEchoSuppressorReset()
         drainAutoBypassEvents()
         reclaimRetiredSnapshots()
     }
@@ -893,6 +916,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         AudioManager.shared.capturePostProcessingDelegate = nil
         AudioManager.shared.renderPreProcessingDelegate = nil
         sidetonePlayer.stop()
+        farEndReferenceRingBuffer.reset()
+        voiceEnhancementSlot.requestEchoSuppressorReset()
         inputProcessor.resetMeter()
         masterBusProcessor.resetMeter()
         sidechainBus.reset()
@@ -967,6 +992,11 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     /// Real-time lock-free output PCM telemetry from the render pre-processing delegate.
     public func outputLevelSnapshot() -> MumboAudioLevelSnapshot {
         masterBusProcessor.meterSnapshot()
+    }
+
+    /// Control-thread lock-free AEC / residual-echo telemetry snapshot (always unverified unless physical rig passes).
+    public func aecTelemetrySnapshot() -> VoiceEnhancementAECTelemetry {
+        voiceEnhancementSlot.aecTelemetrySnapshot()
     }
 
     public func meterSnapshot() -> MumboAudioRackMeterSnapshot {

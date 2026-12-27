@@ -35,9 +35,10 @@ use crate::attachments::{
     INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    classify_photo_stack_drag, decide_quick_look_key_action, sample_bottom_corner_gradient_argb32,
-    CornerTailGradient, ImageDimensionMemory, PhotoStackDragLock, PhotoStackMode, PhotoStackState,
-    PhotoStackWheelAccumulator, QuickLookKeyAction, PHOTO_STACK_CARD_MAX_HEIGHT,
+    classify_photo_stack_drag, clip_rect_to_viewport, decide_quick_look_key_action,
+    sample_bottom_corner_gradient_argb32, CornerTailGradient, ImageDimensionMemory,
+    PhotoStackDragLock, PhotoStackMode, PhotoStackState, PhotoStackWheelAccumulator,
+    QuickLookKeyAction, ResolvedBounds, SharedQuickLookBoundsRegistry, PHOTO_STACK_CARD_MAX_HEIGHT,
     PHOTO_STACK_CARD_MAX_WIDTH, PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT,
     PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS,
     PHOTO_STACK_SWIPE_THRESHOLD_PX, PHOTO_STACK_V_MARGIN, TAIL_HEIGHT, TAIL_WIDTH,
@@ -810,6 +811,7 @@ fn handle_card_activate(
     bearer_token: &Option<String>,
     on_open: &OpenGalleryFn,
     bounds: Option<(i32, i32, i32, i32)>,
+    fills_bounds: bool,
     focus_ref: Option<glib::WeakRef<gtk::Widget>>,
 ) {
     let Some(active_id) = attachment_ids.get(active_index) else {
@@ -818,7 +820,13 @@ fn handle_card_activate(
     let state = cache.original_download_state(active_id);
     match QuickLookOpenGate::evaluate(&state) {
         QuickLookOpenGate::Allowed(_) => {
-            on_open(attachment_ids.to_vec(), active_index, bounds, focus_ref);
+            on_open(GalleryOpenRequest {
+                attachment_ids: attachment_ids.to_vec(),
+                initial_index: active_index,
+                origin_rect: bounds,
+                origin_fills_bounds: fills_bounds,
+                return_focus_widget: focus_ref,
+            });
         }
         QuickLookOpenGate::BlockedDownloading | QuickLookOpenGate::BlockedExpired => {
             // Stay blocked while downloading `.original` or when terminally expired (`410 Gone`).
@@ -855,6 +863,11 @@ pub struct PhotoStackOptions {
     pub is_e2ee: bool,
     pub is_zh_hans: bool,
     pub attachment_retention_seconds: Option<i64>,
+    /// Optional owner-scoped live Quick Look bounds registry.
+    pub bounds_registry: Option<SharedQuickLookBoundsRegistry>,
+    /// Optional scrolling viewport widget (`gtk::ScrolledWindow`) used to clip
+    /// resolved thumbnail bounds to the visible viewport.
+    pub viewport_weak: Option<glib::WeakRef<gtk::Widget>>,
     /// Notified (`true` / `false`) during pointer hover or horizontal deck drag
     /// so the parent timeline suppresses swipe-for-timestamp reveal.
     pub on_drag_active: Option<Rc<dyn Fn(bool)>>,
@@ -865,11 +878,17 @@ pub struct PhotoStackOptions {
 
 /// Callback receiving a resized card and its height delta in px.
 pub type HeightChangeFn = Rc<dyn Fn(&gtk::Widget, i32)>;
+/// Payload emitted when a thumbnail card, stack card, or grid tile opens Quick Look.
+pub struct GalleryOpenRequest {
+    pub attachment_ids: Vec<String>,
+    pub initial_index: usize,
+    pub origin_rect: Option<(i32, i32, i32, i32)>,
+    pub origin_fills_bounds: bool,
+    pub return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
+}
 
 /// Callback invoked when the user clicks or presses `Space` to open Quick Look.
-pub type OpenGalleryFn = Rc<
-    dyn Fn(Vec<String>, usize, Option<(i32, i32, i32, i32)>, Option<glib::WeakRef<gtk::Widget>>),
->;
+pub type OpenGalleryFn = Rc<dyn Fn(GalleryOpenRequest)>;
 
 /// Computes `widget`'s bounding rectangle relative to `window` (in px), if mapped.
 pub fn widget_bounds_in_window<W: IsA<gtk::Widget>, P: IsA<gtk::Widget>>(
@@ -883,6 +902,64 @@ pub fn widget_bounds_in_window<W: IsA<gtk::Widget>, P: IsA<gtk::Widget>>(
         return None;
     }
     Some((rect.x().round() as i32, rect.y().round() as i32, w, h))
+}
+
+/// Computes `widget`'s bounds in `window` coordinates clipped to an optional
+/// visible scrolling `viewport`, returning a 3-state [`ResolvedBounds`].
+pub fn clipped_widget_bounds_in_window<W: IsA<gtk::Widget>, P: IsA<gtk::Widget>>(
+    widget: &W,
+    window: &P,
+    viewport: Option<&gtk::Widget>,
+) -> ResolvedBounds {
+    if !widget.is_mapped() || !widget.is_visible() {
+        return ResolvedBounds::OffScreen;
+    }
+    let Some(rect) = widget_bounds_in_window(widget, window) else {
+        return ResolvedBounds::OffScreen;
+    };
+    if let Some(vp) = viewport {
+        if !vp.is_mapped() {
+            return ResolvedBounds::OffScreen;
+        }
+        let Some(vp_rect) = widget_bounds_in_window(vp, window) else {
+            return ResolvedBounds::OffScreen;
+        };
+        match clip_rect_to_viewport(rect, vp_rect) {
+            Some(clipped) => ResolvedBounds::Rect(clipped),
+            None => ResolvedBounds::OffScreen,
+        }
+    } else {
+        ResolvedBounds::Rect(rect)
+    }
+}
+
+fn clipped_rect_opt<W: IsA<gtk::Widget>, P: IsA<gtk::Widget>>(
+    widget: &W,
+    window: &P,
+    viewport_weak: Option<&glib::WeakRef<gtk::Widget>>,
+) -> Option<(i32, i32, i32, i32)> {
+    let vp = viewport_weak.and_then(|v| v.upgrade());
+    match clipped_widget_bounds_in_window(widget, window, vp.as_ref()) {
+        ResolvedBounds::Rect(rect) => Some(rect),
+        ResolvedBounds::OffScreen | ResolvedBounds::Detached => None,
+    }
+}
+
+fn make_widget_bounds_resolver(
+    widget_weak: glib::WeakRef<gtk::Widget>,
+    window_weak: glib::WeakRef<gtk::Widget>,
+    viewport_weak: Option<glib::WeakRef<gtk::Widget>>,
+) -> crate::chat_presentation::BoundsResolverFn {
+    Rc::new(move || {
+        let Some(widget) = widget_weak.upgrade() else {
+            return ResolvedBounds::Detached;
+        };
+        let Some(window) = window_weak.upgrade() else {
+            return ResolvedBounds::Detached;
+        };
+        let viewport = viewport_weak.as_ref().and_then(|v| v.upgrade());
+        clipped_widget_bounds_in_window(&widget, &window, viewport.as_ref())
+    })
 }
 
 /// Builds either a frameless single-image card (`len == 1`) or an interactive
@@ -1365,6 +1442,24 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     });
 
     let win_weak = window.upcast_ref::<gtk::Widget>().downgrade();
+    let vp_single = opts.viewport_weak.clone();
+    if let Some(ref registry) = opts.bounds_registry {
+        let owner_id = registry.borrow_mut().allocate_owner_id();
+        let resolver = make_widget_bounds_resolver(
+            button.clone().upcast::<gtk::Widget>().downgrade(),
+            win_weak.clone(),
+            vp_single.clone(),
+        );
+        registry
+            .borrow_mut()
+            .set_primary_resolver(att_id.clone(), owner_id, false, resolver);
+        let reg_destroy = Rc::downgrade(registry);
+        button.connect_destroy(move |_| {
+            if let Some(reg) = reg_destroy.upgrade() {
+                reg.borrow_mut().unregister_owner(owner_id);
+            }
+        });
+    }
     let open_click = Rc::clone(on_open);
     let ids_click = opts.attachment_ids.clone();
     let click_cache = Arc::clone(&opts.cache);
@@ -1372,10 +1467,11 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let click_identity = opts.identity.clone();
     let click_client = opts.api_client.clone();
     let click_token = opts.bearer_token.clone();
+    let vp_click = vp_single.clone();
     button.connect_clicked(move |btn| {
         let bounds = win_weak
             .upgrade()
-            .and_then(|w| widget_bounds_in_window(btn, &w));
+            .and_then(|w| clipped_rect_opt(btn, &w, vp_click.as_ref()));
         let focus_ref = btn.clone().upcast::<gtk::Widget>().downgrade();
         handle_card_activate(
             &click_cache,
@@ -1387,11 +1483,13 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             &click_token,
             &open_click,
             bounds,
+            false,
             Some(focus_ref),
         );
     });
 
     let win_weak_key = window.upcast_ref::<gtk::Widget>().downgrade();
+    let vp_key = vp_single.clone();
     let open_key = Rc::clone(on_open);
     let ids_key = opts.attachment_ids.clone();
     let btn_weak_key = button.downgrade();
@@ -1414,7 +1512,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             let (bounds, focus_ref) = if let Some(btn) = btn_weak_key.upgrade() {
                 let b = win_weak_key
                     .upgrade()
-                    .and_then(|w| widget_bounds_in_window(&btn, &w));
+                    .and_then(|w| clipped_rect_opt(&btn, &w, vp_key.as_ref()));
                 (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
             } else {
                 (None, None)
@@ -1429,6 +1527,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                 &key_token,
                 &open_key,
                 bounds,
+                false,
                 focus_ref,
             );
             return glib::Propagation::Stop;
@@ -1611,7 +1710,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             let (bounds, focus_ref) = if let Some(btn) = menu_btn_weak.upgrade() {
                 let b = menu_win_weak
                     .upgrade()
-                    .and_then(|w| widget_bounds_in_window(&btn, &w));
+                    .and_then(|w| clipped_rect_opt(&btn, &w, vp_single.as_ref()));
                 (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
             } else {
                 (None, None)
@@ -1626,6 +1725,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                 &menu_token,
                 &menu_open,
                 bounds,
+                false,
                 focus_ref,
             );
         }),
@@ -1705,6 +1805,10 @@ struct DeckRuntime {
     grid_tile_buttons: RefCell<GridTileButtonMap>,
     grid_tile_visuals: RefCell<GridTileVisualsMap>,
     window_weak: glib::WeakRef<gtk::Widget>,
+    viewport_weak: Option<glib::WeakRef<gtk::Widget>>,
+    bounds_registry: Option<SharedQuickLookBoundsRegistry>,
+    stack_bounds_owner_id: Option<u64>,
+    last_bound_active_id: RefCell<Option<String>>,
     on_open: OpenGalleryFn,
     layer_cards: RefCell<Vec<LayerCardWeak>>,
 }
@@ -1841,6 +1945,18 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     stack_overlay.add_overlay(&stack_orig_badges.retry_button);
     stack_overlay.set_clip_overlay(&stack_orig_badges.retry_button, false);
 
+    let stack_bounds_owner_id = opts
+        .bounds_registry
+        .as_ref()
+        .map(|reg| reg.borrow_mut().allocate_owner_id());
+    if let (Some(ref registry), Some(owner_id)) = (&opts.bounds_registry, stack_bounds_owner_id) {
+        let reg_destroy = Rc::downgrade(registry);
+        stack_overlay.connect_destroy(move |_| {
+            if let Some(reg) = reg_destroy.upgrade() {
+                reg.borrow_mut().unregister_owner(owner_id);
+            }
+        });
+    }
     let layer_count = count.min(PHOTO_STACK_MAX_VISIBLE_LAYERS);
     let runtime = Rc::new(DeckRuntime {
         state: RefCell::new(PhotoStackState::new(count, 0, PhotoStackMode::Stack)),
@@ -1886,6 +2002,10 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         grid_tile_buttons: RefCell::new(HashMap::new()),
         grid_tile_visuals: RefCell::new(HashMap::new()),
         window_weak: window.upcast_ref::<gtk::Widget>().downgrade(),
+        viewport_weak: opts.viewport_weak.clone(),
+        bounds_registry: opts.bounds_registry.clone(),
+        stack_bounds_owner_id,
+        last_bound_active_id: RefCell::new(None),
         on_open: Rc::clone(&on_open),
         layer_cards: RefCell::new(Vec::with_capacity(layer_count)),
     });
@@ -2079,6 +2199,27 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             .push(fail.downgrade());
 
         let win_weak_t = window.upcast_ref::<gtk::Widget>().downgrade();
+        let vp_tile = opts.viewport_weak.clone();
+        if let Some(ref registry) = opts.bounds_registry {
+            let tile_owner_id = registry.borrow_mut().allocate_owner_id();
+            let resolver = make_widget_bounds_resolver(
+                tile.clone().upcast::<gtk::Widget>().downgrade(),
+                win_weak_t.clone(),
+                vp_tile.clone(),
+            );
+            registry.borrow_mut().set_primary_resolver(
+                att_id.clone(),
+                tile_owner_id,
+                true,
+                resolver,
+            );
+            let reg_destroy = Rc::downgrade(registry);
+            tile.connect_destroy(move |_| {
+                if let Some(reg) = reg_destroy.upgrade() {
+                    reg.borrow_mut().unregister_owner(tile_owner_id);
+                }
+            });
+        }
         let open_t = Rc::clone(&on_open);
         let ids_t = ids.clone();
         let cache_t = Arc::clone(&opts.cache);
@@ -2086,10 +2227,11 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         let identity_t = opts.identity.clone();
         let client_t = opts.api_client.clone();
         let token_t = opts.bearer_token.clone();
+        let vp_t_click = vp_tile.clone();
         tile.connect_clicked(move |btn| {
             let bounds = win_weak_t
                 .upgrade()
-                .and_then(|w| widget_bounds_in_window(btn, &w));
+                .and_then(|w| clipped_rect_opt(btn, &w, vp_t_click.as_ref()));
             let focus_ref = btn.clone().upcast::<gtk::Widget>().downgrade();
             handle_card_activate(
                 &cache_t,
@@ -2101,11 +2243,13 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 &token_t,
                 &open_t,
                 bounds,
+                true,
                 Some(focus_ref),
             );
         });
 
         let win_weak_tk = window.upcast_ref::<gtk::Widget>().downgrade();
+        let vp_tk = vp_tile.clone();
         let open_tk = Rc::clone(&on_open);
         let ids_tk = ids.clone();
         let tile_weak_k = tile.downgrade();
@@ -2128,7 +2272,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 let (bounds, focus_ref) = if let Some(btn) = tile_weak_k.upgrade() {
                     let b = win_weak_tk
                         .upgrade()
-                        .and_then(|w| widget_bounds_in_window(&btn, &w));
+                        .and_then(|w| clipped_rect_opt(&btn, &w, vp_tk.as_ref()));
                     (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
                 } else {
                     (None, None)
@@ -2143,6 +2287,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     &token_tk,
                     &open_tk,
                     bounds,
+                    true,
                     focus_ref,
                 );
                 return glib::Propagation::Stop;
@@ -2185,7 +2330,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     let b = rt
                         .window_weak
                         .upgrade()
-                        .and_then(|w| widget_bounds_in_window(&btn, &w));
+                        .and_then(|w| clipped_rect_opt(&btn, &w, rt.viewport_weak.as_ref()));
                     (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
                 } else {
                     (None, None)
@@ -2200,6 +2345,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     &rt.bearer_token,
                     &rt.on_open,
                     bounds,
+                    true,
                     focus_ref,
                 );
             }),
@@ -2999,21 +3145,94 @@ fn step_deck(runtime: &Rc<DeckRuntime>, delta: isize) {
     }
 }
 
+struct StackCardOrigin {
+    bounds: Option<(i32, i32, i32, i32)>,
+    focus_ref: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+fn active_stack_card_bounds(runtime: &DeckRuntime) -> StackCardOrigin {
+    let front_card = runtime
+        .layer_cards
+        .borrow()
+        .first()
+        .and_then(|c| c.button.upgrade())
+        .map(|b| b.upcast::<gtk::Widget>());
+    let target = front_card.or_else(|| {
+        runtime
+            .stack_root_weak
+            .upgrade()
+            .map(|r| r.upcast::<gtk::Widget>())
+    });
+    if let Some(widget) = target {
+        let bounds = runtime
+            .window_weak
+            .upgrade()
+            .and_then(|w| clipped_rect_opt(&widget, &w, runtime.viewport_weak.as_ref()));
+        let focus_ref = runtime
+            .stack_root_weak
+            .upgrade()
+            .map(|r| r.upcast::<gtk::Widget>().downgrade())
+            .or_else(|| Some(widget.downgrade()));
+        StackCardOrigin { bounds, focus_ref }
+    } else {
+        StackCardOrigin {
+            bounds: None,
+            focus_ref: None,
+        }
+    }
+}
+
+fn sync_stack_bounds_resolvers(runtime: &DeckRuntime, active_att_id: Option<&str>) {
+    let (Some(ref registry), Some(owner_id)) =
+        (&runtime.bounds_registry, runtime.stack_bounds_owner_id)
+    else {
+        return;
+    };
+    let active_owned = active_att_id.map(str::to_string);
+    if *runtime.last_bound_active_id.borrow() == active_owned {
+        return;
+    }
+    *runtime.last_bound_active_id.borrow_mut() = active_owned.clone();
+
+    let front_weak = runtime
+        .layer_cards
+        .borrow()
+        .first()
+        .and_then(|c| c.button.upgrade())
+        .map(|b| b.upcast::<gtk::Widget>().downgrade());
+    let root_weak = runtime
+        .stack_root_weak
+        .upgrade()
+        .map(|r| r.upcast::<gtk::Widget>().downgrade());
+    let Some(widget_weak) = front_weak.or(root_weak) else {
+        registry.borrow_mut().unregister_owner(owner_id);
+        return;
+    };
+    let resolver = make_widget_bounds_resolver(
+        widget_weak,
+        runtime.window_weak.clone(),
+        runtime.viewport_weak.clone(),
+    );
+
+    let mut reg = registry.borrow_mut();
+    reg.unregister_owner(owner_id);
+    if let Some(ref primary_id) = active_owned {
+        reg.set_primary_resolver(primary_id.clone(), owner_id, true, Rc::clone(&resolver));
+        for sibling_id in &runtime.attachment_ids {
+            if sibling_id != primary_id {
+                reg.set_fallback_resolver(sibling_id.clone(), owner_id, true, Rc::clone(&resolver));
+            }
+        }
+    }
+}
+
 fn open_active_card_gallery(runtime: &Rc<DeckRuntime>) {
     let active_idx = {
         let mut st = runtime.state.borrow_mut();
         st.clamp_to(runtime.attachment_ids.len());
         st.active_index()
     };
-    let (bounds, focus_ref) = if let Some(root) = runtime.stack_root_weak.upgrade() {
-        let b = runtime
-            .window_weak
-            .upgrade()
-            .and_then(|w| widget_bounds_in_window(&root, &w));
-        (b, Some(root.upcast::<gtk::Widget>().downgrade()))
-    } else {
-        (None, None)
-    };
+    let origin = active_stack_card_bounds(runtime);
     handle_card_activate(
         &runtime.cache,
         &runtime.server_url,
@@ -3023,8 +3242,9 @@ fn open_active_card_gallery(runtime: &Rc<DeckRuntime>) {
         &runtime.api_client,
         &runtime.bearer_token,
         &runtime.on_open,
-        bounds,
-        focus_ref,
+        origin.bounds,
+        true,
+        origin.focus_ref,
     );
 }
 
@@ -3044,6 +3264,7 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
             active_id,
         )
     };
+    sync_stack_bounds_resolvers(runtime, active_att_id.as_deref());
     let active_orig_state = active_att_id
         .as_deref()
         .map(|id| runtime.cache.original_download_state(id))

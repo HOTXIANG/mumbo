@@ -152,6 +152,7 @@ fun IMessagePhotoStack(
     onAttachmentExpired: ((attachmentId: String) -> Unit)? = null,
     bubblePosition: IMessageBubblePosition = IMessageBubblePosition.SINGLE,
     showsTail: Boolean = false,
+    boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
@@ -164,10 +165,11 @@ fun IMessagePhotoStack(
     val openOrGateAt: (index: Int, bounds: Rect?) -> Unit = { idx, bounds ->
         val safeIdx = IMessageChatPresentation.clampStackIndex(idx, attachmentIds.size)
         val id = attachmentIds[safeIdx]
+        val resolvedOrigin = boundsRegistry?.resolveEntry(id)?.rect?.toComposeRect() ?: bounds
         if (!enforceOriginalReadyGate) {
             val st = originalStatesById[id] ?: OriginalDownloadState.Idle
             if (st !is OriginalDownloadState.Expired) {
-                onOpenGallery(attachmentIds, safeIdx, bounds)
+                onOpenGallery(attachmentIds, safeIdx, resolvedOrigin)
             }
         } else {
             val st = originalStatesById[id] ?: OriginalDownloadState.Idle
@@ -179,7 +181,7 @@ fun IMessagePhotoStack(
                         statesById = originalStatesById,
                     )
                     if (payload != null) {
-                        onOpenGallery(payload.attachmentIds, payload.initialIndex, bounds)
+                        onOpenGallery(payload.attachmentIds, payload.initialIndex, resolvedOrigin)
                     }
                 }
 
@@ -209,6 +211,7 @@ fun IMessagePhotoStack(
             isOutgoing = isOutgoing,
             bubblePosition = bubblePosition,
             showsTail = showsTail,
+            boundsRegistry = boundsRegistry,
             onEnqueueOriginal = { onEnqueueOriginal?.invoke(singleId) },
             onRetryOriginal = { onRetryOriginal?.invoke(singleId) },
             onAttachmentExpired = { onAttachmentExpired?.invoke(singleId) },
@@ -305,7 +308,9 @@ fun IMessagePhotoStack(
 
     val dragOffsetX = remember { Animatable(0f) }
     val swipeThresholdPx = with(density) { NeoMumbleTokens.IMessageStackSwipeThreshold.toPx() }
-    var frontCardBounds by remember { mutableStateOf<Rect?>(null) }
+    val stackOwnerKey = remember { nextThumbnailOwnerKey("stack") }
+    val frontCardBoundsRef = remember { MutableBoundsRef() }
+    val stackDeckBoundsRef = remember { MutableBoundsRef() }
 
     val cycleBy: (Int) -> Unit = { delta ->
         if (attachmentIds.size > 1) {
@@ -329,15 +334,44 @@ fun IMessagePhotoStack(
     val currentCycleBy by rememberUpdatedState(cycleBy)
     val currentOnDragActiveChange by rememberUpdatedState(onDragActiveChange)
     val currentOnInteractionLockChange by rememberUpdatedState(onInteractionLockChange)
+    val currentOnStackBoundsChanged by rememberUpdatedState(onStackBoundsChanged)
     val currentOnPrefetchOriginal by rememberUpdatedState(onPrefetchOriginal)
     val currentActiveAttachmentId by rememberUpdatedState(activeAttachmentId)
     val currentSwipeThresholdPx by rememberUpdatedState(swipeThresholdPx)
 
+    DisposableEffect(boundsRegistry, stackOwnerKey, mode, activeAttachmentId, attachmentIds, isActiveExpired) {
+        if (boundsRegistry != null && mode == PhotoStackDisplayMode.STACK && !isActiveExpired) {
+            val provider: () -> ThumbnailBoundsRect? = {
+                frontCardBoundsRef.value ?: stackDeckBoundsRef.value
+            }
+            boundsRegistry.unregisterOwner(stackOwnerKey)
+            boundsRegistry.registerPrimary(
+                attachmentId = activeAttachmentId,
+                ownerKey = stackOwnerKey,
+                fillsBounds = true,
+                boundsProvider = provider,
+            )
+            attachmentIds.forEach { siblingId ->
+                if (siblingId != activeAttachmentId) {
+                    boundsRegistry.registerFallback(
+                        attachmentId = siblingId,
+                        ownerKey = stackOwnerKey,
+                        fillsBounds = true,
+                        boundsProvider = provider,
+                    )
+                }
+            }
+        }
+        onDispose {
+            boundsRegistry?.unregisterOwner(stackOwnerKey)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            onDragActiveChange(false)
-            onInteractionLockChange(false)
-            onStackBoundsChanged(null)
+            currentOnDragActiveChange(false)
+            currentOnInteractionLockChange(false)
+            currentOnStackBoundsChanged(null)
         }
     }
 
@@ -370,7 +404,7 @@ fun IMessagePhotoStack(
         if (!enforceOriginalReadyGate) {
             add(
                 CustomAccessibilityAction("Open in viewer") {
-                    openOrGateAt(safeIndex, frontCardBounds)
+                    openOrGateAt(safeIndex, (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect())
                     true
                 },
             )
@@ -378,7 +412,7 @@ fun IMessagePhotoStack(
             when (IMessageChatPresentation.resolveOriginalTapAction(activeOriginalState)) {
                 OriginalActionDecision.OPEN_GALLERY -> add(
                     CustomAccessibilityAction("Open in viewer") {
-                        openOrGateAt(safeIndex, frontCardBounds)
+                        openOrGateAt(safeIndex, (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect())
                         true
                     },
                 )
@@ -447,7 +481,12 @@ fun IMessagePhotoStack(
                         )
                         .onGloballyPositioned { coords ->
                             if (coords.isAttached) {
-                                onStackBoundsChanged(coords.boundsInRoot())
+                                val rootRect = coords.boundsInRoot()
+                                stackDeckBoundsRef.value = rootRect.toThumbnailBoundsRect()
+                                currentOnStackBoundsChanged(rootRect)
+                            } else {
+                                stackDeckBoundsRef.value = null
+                                currentOnStackBoundsChanged(null)
                             }
                         },
                 ) {
@@ -512,8 +551,10 @@ fun IMessagePhotoStack(
                                     .then(
                                         if (isFront) {
                                             Modifier.onGloballyPositioned { coords ->
-                                                if (coords.isAttached) {
-                                                    frontCardBounds = coords.boundsInRoot()
+                                                frontCardBoundsRef.value = if (coords.isAttached) {
+                                                    coords.boundsInRoot().toThumbnailBoundsRect()
+                                                } else {
+                                                    null
                                                 }
                                             }
                                         } else {
@@ -635,7 +676,10 @@ fun IMessagePhotoStack(
                                                             detectTapGestures(
                                                                 onTap = {
                                                                     if (canTapFront) {
-                                                                        openOrGateAt(safeIndex, frontCardBounds)
+                                                                        openOrGateAt(
+                                                                            safeIndex,
+                                                                            (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect(),
+                                                                        )
                                                                     }
                                                                 },
                                                                 onLongPress = {
@@ -821,7 +865,12 @@ fun IMessagePhotoStack(
                                     metadata = activeMeta,
                                 )
                             },
-                            onOpenQuickLook = { openOrGateAt(safeIndex, frontCardBounds) },
+                            onOpenQuickLook = {
+                                openOrGateAt(
+                                    safeIndex,
+                                    (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect(),
+                                )
+                            },
                             onToggleGridMode = toggleMode,
                             onToggleLivePhoto = startStackLivePlayback,
                         )
@@ -888,8 +937,22 @@ fun IMessagePhotoStack(
                                     val canTapTile = !tileExpired && (!enforceOriginalReadyGate ||
                                         IMessageChatPresentation.resolveOriginalTapAction(tileState) !=
                                         OriginalActionDecision.IGNORE_DOWNLOADING)
-                                    var tileBounds by remember(id) { mutableStateOf<Rect?>(null) }
+                                    val tileOwnerKey = remember(id, globalIdx) { nextThumbnailOwnerKey("grid") }
+                                    val tileBoundsRef = remember(id, globalIdx) { MutableBoundsRef() }
                                     var showTileMenu by remember(id) { mutableStateOf(false) }
+                                    DisposableEffect(boundsRegistry, tileOwnerKey, id, tileExpired) {
+                                        if (boundsRegistry != null && !tileExpired) {
+                                            boundsRegistry.registerPrimary(
+                                                attachmentId = id,
+                                                ownerKey = tileOwnerKey,
+                                                fillsBounds = true,
+                                                boundsProvider = { tileBoundsRef.value },
+                                            )
+                                        }
+                                        onDispose {
+                                            boundsRegistry?.unregisterOwner(tileOwnerKey)
+                                        }
+                                    }
                                     val tileA11ySuffix = if (enforceOriginalReadyGate) {
                                         ". ${IMessageChatPresentation.originalAccessibilitySuffix(tileState)}"
                                     } else {
@@ -903,8 +966,10 @@ fun IMessagePhotoStack(
                                                 height = NeoMumbleTokens.IMessageGridTileHeight,
                                             )
                                             .onGloballyPositioned { coords ->
-                                                if (coords.isAttached) {
-                                                    tileBounds = coords.boundsInRoot()
+                                                tileBoundsRef.value = if (coords.isAttached) {
+                                                    coords.boundsInRoot().toThumbnailBoundsRect()
+                                                } else {
+                                                    null
                                                 }
                                             },
                                     ) {
@@ -931,7 +996,7 @@ fun IMessagePhotoStack(
                                                         enabled = canTapTile,
                                                         onClick = {
                                                             activeIndex = globalIdx
-                                                            openOrGateAt(globalIdx, tileBounds)
+                                                            openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
                                                         },
                                                         onLongClick = {
                                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -976,7 +1041,7 @@ fun IMessagePhotoStack(
                                                 },
                                                 onOpenQuickLook = {
                                                     activeIndex = globalIdx
-                                                    openOrGateAt(globalIdx, tileBounds)
+                                                    openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
                                                 },
                                                 onToggleGridMode = toggleMode,
                                                 onToggleLivePhoto = {},
@@ -1038,6 +1103,7 @@ private fun SingleFramelessPhotoCard(
     isOutgoing: Boolean,
     bubblePosition: IMessageBubblePosition,
     showsTail: Boolean,
+    boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
     onEnqueueOriginal: () -> Unit,
     onRetryOriginal: () -> Unit,
     onAttachmentExpired: () -> Unit,
@@ -1066,7 +1132,9 @@ private fun SingleFramelessPhotoCard(
     var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
     var sampledTailColors by remember(attachmentId) { mutableStateOf<SampledTailGradientColors?>(null) }
     var showContextMenu by remember(attachmentId) { mutableStateOf(false) }
-    var cardBounds by remember(attachmentId) { mutableStateOf<Rect?>(null) }
+    val singleOwnerKey = remember { nextThumbnailOwnerKey("single") }
+    val cardBoundsRef = remember(attachmentId) { MutableBoundsRef() }
+    val fallbackCardBoundsRef = remember(attachmentId) { MutableBoundsRef() }
     var isLivePlaying by remember(attachmentId) { mutableStateOf(false) }
     var liveVideoFile by remember(attachmentId) { mutableStateOf<File?>(null) }
     var hasExplicitAudioOverride by remember(attachmentId) { mutableStateOf(false) }
@@ -1074,6 +1142,19 @@ private fun SingleFramelessPhotoCard(
     val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
 
     val isExpired = originalState is OriginalDownloadState.Expired
+    DisposableEffect(boundsRegistry, singleOwnerKey, attachmentId, isExpired) {
+        if (boundsRegistry != null && !isExpired) {
+            boundsRegistry.registerPrimary(
+                attachmentId = attachmentId,
+                ownerKey = singleOwnerKey,
+                fillsBounds = false,
+                boundsProvider = { cardBoundsRef.value ?: fallbackCardBoundsRef.value },
+            )
+        }
+        onDispose {
+            boundsRegistry?.unregisterOwner(singleOwnerKey)
+        }
+    }
     val showHdrBadge = IMessageChatPresentation.shouldShowHdrBadge(metadata, isExpired)
     val showLiveBadge = IMessageChatPresentation.shouldShowLiveBadge(metadata, isExpired)
     val effectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
@@ -1175,7 +1256,7 @@ private fun SingleFramelessPhotoCard(
 
             OriginalActionDecision.OPEN_GALLERY -> listOf(
                 CustomAccessibilityAction("Open in viewer") {
-                    onOpen(cardBounds)
+                    onOpen((cardBoundsRef.value ?: fallbackCardBoundsRef.value)?.toComposeRect())
                     true
                 },
             )
@@ -1209,8 +1290,10 @@ private fun SingleFramelessPhotoCard(
         modifier = modifier
             .size(width = cardWidth + tailPadDp, height = cardHeight)
             .onGloballyPositioned { coords ->
-                if (coords.isAttached) {
-                    cardBounds = coords.boundsInRoot()
+                fallbackCardBoundsRef.value = if (coords.isAttached) {
+                    coords.boundsInRoot().toThumbnailBoundsRect()
+                } else {
+                    null
                 }
             },
     ) {
@@ -1247,7 +1330,7 @@ private fun SingleFramelessPhotoCard(
                     detectTapGestures(
                         onTap = {
                             if (canTapCard) {
-                                onOpen(cardBounds)
+                                onOpen((cardBoundsRef.value ?: fallbackCardBoundsRef.value)?.toComposeRect())
                             }
                         },
                         onLongPress = {
@@ -1287,7 +1370,14 @@ private fun SingleFramelessPhotoCard(
                     .padding(
                         start = if (isOutgoing) 0.dp else tailPadDp,
                         end = if (isOutgoing) tailPadDp else 0.dp,
-                    ),
+                    )
+                    .onGloballyPositioned { coords ->
+                        cardBoundsRef.value = if (coords.isAttached) {
+                            coords.boundsInRoot().toThumbnailBoundsRect()
+                        } else {
+                            null
+                        }
+                    },
             )
             val activeLiveFile = liveVideoFile
             if (isLivePlaying && activeLiveFile != null) {
@@ -1326,7 +1416,9 @@ private fun SingleFramelessPhotoCard(
                     metadata = metadata,
                 )
             },
-            onOpenQuickLook = { onOpen(cardBounds) },
+            onOpenQuickLook = {
+                onOpen((cardBoundsRef.value ?: fallbackCardBoundsRef.value)?.toComposeRect())
+            },
             onToggleGridMode = {},
             onToggleLivePhoto = toggleLivePlayback,
         )

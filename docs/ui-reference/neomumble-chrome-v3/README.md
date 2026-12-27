@@ -14,7 +14,7 @@
 | Component matrix v3: concentric sender header pills (`D = H - 2p`) across `20pt` / `24pt` / `32pt` / `40pt` heights, talking avatar vs. bare silhouette states (idle & talking), icon-only hangup vs. `#472` toolbar trio, hidden vs. revealed `Capsule()` search bar, and `MoveParticipantChannelPickerSheet` | ![Components v3 Light](screenshots/macos-chrome-v3-components-light.png) | ![Components v3 Dark](screenshots/macos-chrome-v3-components-dark.png) | `760 × 680` |
 
 > **Synthetic demo data & capture notes (zero real credentials / zero PII):**
-> - Rendered at 2× Retina (`760 × 1400` and `1520 × 1360` px) via offscreen `NSHostingView.cacheDisplay` on macOS using real `MumboAvatarView`, `MumboChatHeaderMetrics`, and `MoveParticipantChannelPickerSheet` components (the sidebar screenshot mirrors exact `ChannelRowView` / `TintedGlassRowModifier` tokens around real `MumboAvatarView` rows because headless `cacheDisplay` does not composite WindowServer `.glassEffect()` / `ScrollView` layers).
+> - Captured at 2× Retina (`760 × 1400` and `1520 × 1360` px) on macOS `27.3.1` (`26C91`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) using real `MumboAvatarView`, `MumboChatHeaderMetrics`, and `MoveParticipantChannelPickerSheet` components (zero `cacheDisplay` / unfocused bitmap fallback; active Liquid Glass and semantic accents enabled; losslessly optimized PNGs).
 > - All identities (`Maya`, `Alex`, `Sam`, `Jordan`), channels (`Lobby`, `Ops`, `Stage`), and procedural avatar images are 100% synthetic.
 
 ---

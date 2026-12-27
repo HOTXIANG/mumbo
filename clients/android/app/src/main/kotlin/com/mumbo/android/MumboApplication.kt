@@ -1,6 +1,8 @@
 package com.mumbo.android
 
 import android.app.Application
+import com.mumbo.android.update.ApkInstallHelper
+import com.mumbo.core.network.AppUpdateService
 import com.mumbo.core.voice.LiveKitVoiceTransport
 import com.mumbo.core.voice.VoiceTransport
 import com.mumbo.feature.channels.SharedBitmapCacheRegistry
@@ -8,6 +10,14 @@ import com.mumbo.feature.channels.SharedBitmapCacheRegistry
 class MumboApplication : Application() {
     val voiceTransport: VoiceTransport by lazy {
         LiveKitVoiceTransport(applicationContext)
+    }
+
+    val appUpdateService: AppUpdateService by lazy {
+        AppUpdateService()
+    }
+
+    val apkInstallHelper: ApkInstallHelper by lazy {
+        ApkInstallHelper(applicationContext)
     }
 
     override fun onTrimMemory(level: Int) {

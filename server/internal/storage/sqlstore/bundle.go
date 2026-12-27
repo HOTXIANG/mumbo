@@ -47,6 +47,11 @@ func (b *Bundle) ChannelPersistence() *ChannelPersistence {
 	return NewChannelPersistence(b.db, b.dialect)
 }
 
+// MediaNodePersistence returns a SQL-backed nodes.Persistence adapter.
+func (b *Bundle) MediaNodePersistence() *MediaNodePersistence {
+	return NewMediaNodePersistence(b.db, b.dialect)
+}
+
 // PolicyStore returns a SQL-backed policy.Store adapter.
 func (b *Bundle) PolicyStore(now ...func() time.Time) *PolicyStore {
 	var clk func() time.Time

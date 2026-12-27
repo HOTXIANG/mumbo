@@ -6,6 +6,11 @@ import {
 } from "../livekit-transport.ts";
 import type { LoopbackMode } from "../loopback.ts";
 import type { WebTransmitMode } from "../session.ts";
+import type { UpdateChannel } from "../update-checker.ts";
+import {
+  formatRelativeUpdateCheckTime,
+  getUpdateUiLabels,
+} from "../update-checker.ts";
 import type {
   LocalMicPreviewState,
   PreferencesTab,
@@ -30,8 +35,10 @@ import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
   IconAlert,
   IconClose,
+  IconInfo,
   IconLock,
   IconMoon,
+  IconRefresh,
   IconSettings,
   IconSliders,
   IconSun,
@@ -60,6 +67,14 @@ interface PreferencesModalProps {
   onLoopbackGainChange: (gain: number) => void;
   onLoopbackStop: () => void;
   onOpenMixer: () => void;
+  onCheckForUpdates?: () => void;
+  onUpdateChannelChange?: (channel: UpdateChannel) => void;
+  onCustomManifestUrlApply?: (
+    url: string,
+  ) => { ok: true; url: string } | { ok: false; message: string };
+  onAutoCheckForUpdatesChange?: (enabled: boolean) => void;
+  onClearDismissedUpdate?: () => void;
+  onReloadForUpdate?: (confirmedActiveCall: boolean) => void;
   onClose: () => void;
 }
 
@@ -109,6 +124,12 @@ export function PreferencesModal({
   onLoopbackGainChange,
   onLoopbackStop,
   onOpenMixer,
+  onCheckForUpdates,
+  onUpdateChannelChange,
+  onCustomManifestUrlApply,
+  onAutoCheckForUpdatesChange,
+  onClearDismissedUpdate,
+  onReloadForUpdate,
   onClose,
 }: PreferencesModalProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -163,7 +184,84 @@ export function PreferencesModal({
   ).sort((a, b) => a - b);
   const showPermissionBanner =
     preview.status === "denied" || preview.status === "error";
-  const mentionLabels = getMentionLabels(detectPreferredLocale());
+  const locale = detectPreferredLocale();
+  const mentionLabels = getMentionLabels(locale);
+  const updateLabels = getUpdateUiLabels(locale);
+  const update = state.update;
+  const inVoice = state.connectionState.status === "connected";
+  const [customUrlDraft, setCustomUrlDraft] = useState(update.customManifestUrl);
+  const [customUrlError, setCustomUrlError] = useState<string | null>(null);
+  const [confirmingVoiceReload, setConfirmingVoiceReload] = useState(false);
+
+  useEffect(() => {
+    setCustomUrlDraft(update.customManifestUrl);
+    setCustomUrlError(null);
+  }, [update.customManifestUrl]);
+
+  useEffect(() => {
+    if (!inVoice && confirmingVoiceReload) {
+      setConfirmingVoiceReload(false);
+    }
+  }, [inVoice, confirmingVoiceReload]);
+
+  const relativeLastChecked = formatRelativeUpdateCheckTime(update.lastCheckedAt, locale);
+  const updateStatusText = (() => {
+    switch (update.status) {
+      case "checking":
+        return updateLabels.statusChecking;
+      case "up_to_date":
+        return updateLabels.statusUpToDate;
+      case "available":
+        if (update.latestVersion) {
+          return update.updateRequired
+            ? updateLabels.statusRequired(update.latestVersion)
+            : updateLabels.statusAvailable(update.latestVersion);
+        }
+        return updateLabels.statusUpToDate;
+      case "error":
+        return updateLabels.statusError;
+      default:
+        return updateLabels.statusIdle;
+    }
+  })();
+  const updateStatusTone =
+    update.status === "up_to_date"
+      ? "tone-good"
+      : update.status === "available"
+        ? "tone-accent"
+        : update.status === "error"
+          ? "tone-error"
+          : "tone-muted";
+  const activeBadgeChannel = update.latestChannel ?? update.channel;
+  const activeBadgeLabel =
+    activeBadgeChannel === "preview"
+      ? updateLabels.channelPreview
+      : updateLabels.channelStable;
+
+  const handleApplyCustomUrl = () => {
+    if (!onCustomManifestUrlApply) return;
+    const res = onCustomManifestUrlApply(customUrlDraft);
+    if (!res.ok) {
+      setCustomUrlError(res.message);
+      return;
+    }
+    setCustomUrlDraft(res.url);
+    setCustomUrlError(null);
+  };
+
+  const handleResetCustomUrl = () => {
+    setCustomUrlDraft("");
+    setCustomUrlError(null);
+    onCustomManifestUrlApply?.("");
+  };
+
+  const handleAboutReloadClick = () => {
+    if (inVoice) {
+      setConfirmingVoiceReload(true);
+      return;
+    }
+    onReloadForUpdate?.(false);
+  };
 
   return (
     <div
@@ -200,6 +298,16 @@ export function PreferencesModal({
             >
               <IconSliders size={13} />
               <span>Audio</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.preferencesTab === "about"}
+              class={`prefs-tab-btn${state.preferencesTab === "about" ? " active" : ""}`}
+              onClick={() => onSelectTab("about")}
+            >
+              <IconInfo size={13} />
+              <span>{updateLabels.aboutTab}</span>
             </button>
           </div>
 
@@ -303,7 +411,7 @@ export function PreferencesModal({
                 </p>
               </section>
             </div>
-          ) : (
+          ) : state.preferencesTab === "audio" ? (
             <div class="prefs-section-stack" role="tabpanel" aria-label="Audio preferences">
               {showPermissionBanner && (
                 <div class="permission-banner" role="alert">
@@ -638,6 +746,228 @@ export function PreferencesModal({
                     <span>Open Audio Plugin Mixer…</span>
                   </button>
                 </div>
+              </section>
+            </div>
+          ) : (
+            <div class="prefs-section-stack" role="tabpanel" aria-label={updateLabels.aboutTab}>
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">{updateLabels.aboutSectionTitle}</h3>
+                <div class="prefs-kv-row">
+                  <span>{updateLabels.clientName}</span>
+                  <span class={`update-channel-badge ${update.channel}`}>
+                    {update.channel === "preview"
+                      ? updateLabels.channelPreview
+                      : updateLabels.channelStable}
+                  </span>
+                </div>
+                <div class="prefs-kv-row">
+                  <span>{updateLabels.currentVersionLabel}</span>
+                  <span class="mono-val">{update.currentVersion}</span>
+                </div>
+                <div class="prefs-kv-row">
+                  <span>{updateLabels.licenseLabel}</span>
+                  <span class="mono-val">Apache-2.0</span>
+                </div>
+                <div class="prefs-kv-row">
+                  <span>{updateLabels.noticesLabel}</span>
+                </div>
+                <p class="prefs-caption">{updateLabels.noticesBody}</p>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">{updateLabels.updatesSectionTitle}</h3>
+
+                <div class="prefs-kv-row">
+                  <span>{updateLabels.statusLabel}</span>
+                  <span class="update-status-inline">
+                    <span class={updateStatusTone}>{updateStatusText}</span>
+                    {update.status === "available" && (
+                      <span class={`update-channel-badge ${activeBadgeChannel}`}>
+                        {activeBadgeLabel}
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {relativeLastChecked && (
+                  <p class="prefs-caption update-last-checked">
+                    {updateLabels.lastCheckedPrefix(relativeLastChecked)}
+                  </p>
+                )}
+                {update.status === "error" && update.errorMessage && (
+                  <p class="update-error-text" role="alert">
+                    {update.errorMessage}
+                  </p>
+                )}
+
+                <div class="update-action-row">
+                  <button
+                    type="button"
+                    class="btn-primary-pill"
+                    disabled={update.status === "checking"}
+                    onClick={() => onCheckForUpdates?.()}
+                  >
+                    <IconRefresh size={13} />
+                    <span>
+                      {update.status === "checking"
+                        ? updateLabels.checkingButton
+                        : updateLabels.checkButton}
+                    </span>
+                  </button>
+                  {update.status === "available" && update.latestVersion && (
+                    <button
+                      type="button"
+                      class="btn-glass-pill"
+                      onClick={handleAboutReloadClick}
+                    >
+                      <span>{updateLabels.reloadToUpdateButton}</span>
+                    </button>
+                  )}
+                </div>
+
+                {update.status === "available" && inVoice && !confirmingVoiceReload && (
+                  <div class="update-deferral-banner" role="note">
+                    <span class="update-deferral-text">{updateLabels.activeCallNotice}</span>
+                  </div>
+                )}
+
+                {update.status === "available" && inVoice && confirmingVoiceReload && (
+                  <div class="update-deferral-banner" role="alert">
+                    <span class="update-deferral-text">
+                      {updateLabels.activeCallDeferralBanner}
+                    </span>
+                    <div class="update-deferral-actions">
+                      <button
+                        type="button"
+                        class="update-deferral-later-btn"
+                        onClick={() => setConfirmingVoiceReload(false)}
+                      >
+                        {updateLabels.activeCallLater}
+                      </button>
+                      <button
+                        type="button"
+                        class="update-deferral-confirm-btn"
+                        onClick={() => {
+                          setConfirmingVoiceReload(false);
+                          onReloadForUpdate?.(true);
+                        }}
+                      >
+                        {updateLabels.activeCallReloadConfirm}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {update.status === "available" && update.releaseNotesMarkdown && (
+                  <div class="update-release-notes-wrap">
+                    <span class="prefs-caption">{updateLabels.releaseNotesTitle}</span>
+                    <pre class="update-release-notes">{update.releaseNotesMarkdown}</pre>
+                  </div>
+                )}
+
+                <label class="prefs-toggle-row prefs-switch-row" for="prefs-auto-check-updates">
+                  <span>{updateLabels.autoCheckLabel}</span>
+                  <span class="apple-switch">
+                    <input
+                      id="prefs-auto-check-updates"
+                      type="checkbox"
+                      role="switch"
+                      checked={update.autoCheckEnabled}
+                      aria-checked={update.autoCheckEnabled}
+                      onChange={(e) =>
+                        onAutoCheckForUpdatesChange?.(
+                          (e.currentTarget as HTMLInputElement).checked,
+                        )
+                      }
+                    />
+                    <span class="apple-switch-track" aria-hidden="true">
+                      <span class="apple-switch-thumb" />
+                    </span>
+                  </span>
+                </label>
+
+                <div class="prefs-form-block">
+                  <span class="prefs-field-label">{updateLabels.channelLabel}</span>
+                  <div
+                    class="prefs-segmented"
+                    role="group"
+                    aria-label={updateLabels.channelLabel}
+                  >
+                    {(["stable", "preview"] as UpdateChannel[]).map((ch) => (
+                      <button
+                        key={ch}
+                        type="button"
+                        class={`prefs-seg-btn${update.channel === ch ? " active" : ""}`}
+                        aria-pressed={update.channel === ch}
+                        onClick={() => onUpdateChannelChange?.(ch)}
+                      >
+                        <span>
+                          {ch === "stable"
+                            ? updateLabels.channelStable
+                            : updateLabels.channelPreview}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div class="prefs-form-block">
+                  <label class="prefs-field-label" for="prefs-custom-manifest-url">
+                    {updateLabels.customUrlLabel}
+                  </label>
+                  <div class="update-url-row">
+                    <input
+                      id="prefs-custom-manifest-url"
+                      type="text"
+                      class="glass-input update-url-input"
+                      spellcheck={false}
+                      autoComplete="off"
+                      placeholder={updateLabels.customUrlPlaceholder}
+                      value={customUrlDraft}
+                      onInput={(e) => {
+                        setCustomUrlDraft((e.currentTarget as HTMLInputElement).value);
+                        if (customUrlError) setCustomUrlError(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      class="btn-glass-pill"
+                      onClick={handleApplyCustomUrl}
+                    >
+                      {updateLabels.applyButton}
+                    </button>
+                    {(update.customManifestUrl.length > 0 || customUrlDraft.length > 0) && (
+                      <button
+                        type="button"
+                        class="prefs-reset-btn"
+                        onClick={handleResetCustomUrl}
+                      >
+                        {updateLabels.resetButton}
+                      </button>
+                    )}
+                  </div>
+                  <p class="prefs-caption">{updateLabels.customUrlHint}</p>
+                  {customUrlError && (
+                    <p class="update-error-text" role="alert">
+                      {customUrlError}
+                    </p>
+                  )}
+                </div>
+
+                {update.dismissedVersion && (
+                  <div class="prefs-kv-row">
+                    <span>
+                      {updateLabels.dismissedVersionLabel}:{" "}
+                      <span class="mono-val">{update.dismissedVersion}</span>
+                    </span>
+                    <button
+                      type="button"
+                      class="prefs-reset-btn"
+                      onClick={() => onClearDismissedUpdate?.()}
+                    >
+                      {updateLabels.clearButton}
+                    </button>
+                  </div>
+                )}
               </section>
             </div>
           )}

@@ -1,6 +1,11 @@
 import { OpsAPIError, hasRole } from "./client.ts";
 import type { OpsAPIClient } from "./client.ts";
 import { isBanExpired, maskIPCIDR, validateIPCIDR } from "../features/bans/validation.ts";
+import {
+  NODE_ID_PATTERN,
+  validateNodeHttpUrl,
+  validateNodeWSUrl,
+} from "../features/nodes/nodeModel.ts";
 import type {
   EventStreamCallbacks,
   EventStreamSubscription,
@@ -65,9 +70,12 @@ import type {
   ChannelACLResponse,
   ChannelListResponse,
   ChannelRoleOverridesResponse,
+  CreateMediaNodeRequest,
   CreateRBACRoleRequest,
   CreateRegisteredUserRequest,
   DashboardSparklines,
+  DeleteMediaNodeOptions,
+  DeleteMediaNodeResponse,
   DeleteRBACRoleResponse,
   DeleteRegisteredUserResponse,
   DiagnosticEvent,
@@ -76,6 +84,11 @@ import type {
   IngressSnapshot,
   LiveStream,
   MCPDiagnosticsResponse,
+  MediaNode,
+  MediaNodeCapability,
+  MediaNodeHealthStatus,
+  MediaNodeListResponse,
+  MediaNodeProbeResponse,
   MockScenario,
   ParticipantStatsSnapshot,
   PresenceFreshnessSource,
@@ -92,6 +105,7 @@ import type {
   RegisteredUserListResponse,
   RegisteredUserMutationResponse,
   UpdateChannelRequest,
+  UpdateMediaNodeRequest,
   UpdateRBACRoleRequest,
   UpdateRegisteredUserRequest,
   WebhookDiagnosticsResponse,
@@ -662,6 +676,115 @@ export interface MockOpsAPIClientOptions {
   sseEmitIntervalMs?: number;
 }
 
+interface MockMediaNodeRecord {
+  id: string;
+  name: string;
+  region?: string;
+  ws_url: string;
+  api_url?: string;
+  public_whip_url?: string;
+  api_key: string;
+  api_secret: string;
+  capabilities: MediaNodeCapability[];
+  enabled: boolean;
+  is_default: boolean;
+  priority: number;
+  max_rooms: number;
+  health_status: MediaNodeHealthStatus;
+  health_latency_ms: number;
+  last_probe_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function maskMockAPIKey(raw: string): string {
+  const key = raw.trim();
+  if (!key) return "";
+  if (key.length < 8) return "****";
+  return `****${key.slice(-4)}`;
+}
+
+function normalizeMockCapabilities(caps: ReadonlyArray<string>): MediaNodeCapability[] {
+  if (caps.length === 0) {
+    throw new OpsAPIError(400, "invalid_node", 'capabilities must contain at least one of "voice" or "stream"');
+  }
+  const set = new Set<MediaNodeCapability>();
+  for (const raw of caps) {
+    const c = raw.trim().toLowerCase();
+    if (c !== "voice" && c !== "stream") {
+      throw new OpsAPIError(400, "invalid_node", `unsupported capability "${raw}"`);
+    }
+    set.add(c);
+  }
+  const out: MediaNodeCapability[] = [];
+  if (set.has("voice")) out.push("voice");
+  if (set.has("stream")) out.push("stream");
+  return out;
+}
+
+function buildInitialMediaNodes(): MockMediaNodeRecord[] {
+  return [
+    {
+      id: "default",
+      name: "Default Media Node",
+      region: "us-east-1",
+      ws_url: "wss://default.media.example.invalid",
+      api_url: "https://default.media.example.invalid",
+      public_whip_url: "https://whip.default.media.example.invalid/w",
+      api_key: "mock_key_default_0001",
+      api_secret: "mock-secret-placeholder-default",
+      capabilities: ["voice", "stream"],
+      enabled: true,
+      is_default: true,
+      priority: 100,
+      max_rooms: 0,
+      health_status: "healthy",
+      health_latency_ms: 14,
+      last_probe_at: "2026-12-24T11:50:00Z",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-24T11:50:00Z",
+    },
+    {
+      id: "edge-voice-eu",
+      name: "EU Edge Voice",
+      region: "eu-central-1",
+      ws_url: "wss://eu-voice.media.example.invalid",
+      api_key: "mock_key_eu_voice_0002",
+      api_secret: "mock-secret-placeholder-eu",
+      capabilities: ["voice"],
+      enabled: true,
+      is_default: false,
+      priority: 80,
+      max_rooms: 50,
+      health_status: "healthy",
+      health_latency_ms: 28,
+      last_probe_at: "2026-12-24T11:49:00Z",
+      created_at: "2026-12-05T08:00:00Z",
+      updated_at: "2026-12-24T11:49:00Z",
+    },
+    {
+      id: "stream-gpu-us",
+      name: "US Stream GPU",
+      region: "us-west-2",
+      ws_url: "wss://us-stream.media.example.invalid",
+      api_url: "https://us-stream.media.example.invalid",
+      public_whip_url: "https://whip.us-stream.media.example.invalid/w",
+      api_key: "mock_key_us_stream_0003",
+      api_secret: "mock-secret-placeholder-stream",
+      capabilities: ["stream"],
+      enabled: true,
+      is_default: false,
+      priority: 90,
+      max_rooms: 20,
+      health_status: "degraded",
+      health_latency_ms: 142,
+      last_probe_at: "2026-12-24T11:48:00Z",
+      created_at: "2026-12-10T10:30:00Z",
+      updated_at: "2026-12-24T11:48:00Z",
+    },
+  ];
+}
+
 function buildInitialChannels(): Channel[] {
   return [
     {
@@ -694,6 +817,8 @@ function buildInitialChannels(): Channel[] {
       allow_screen_share: true,
       allow_video: true,
       room_name: "mumbo-ch-lobby",
+      voice_node_id: "default",
+      stream_node_id: "stream-gpu-us",
       e2ee_enabled: false,
       e2ee_mode: "none",
       created_at: "2026-12-01T00:05:00Z",
@@ -750,6 +875,7 @@ function buildInitialChannels(): Channel[] {
       position: 3,
       max_users: 12,
       room_name: "mumbo-ch-gaming",
+      voice_node_id: "edge-voice-eu",
       created_at: "2026-12-03T10:00:00Z",
     },
     {
@@ -966,7 +1092,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Full server ownership and administrative authority.",
       rank: 100,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -978,7 +1104,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Server administration, channel ACLs, and user management.",
       rank: 80,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -990,7 +1116,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Room moderation and full participation permissions.",
       rank: 60,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -1002,7 +1128,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Standard registered server member.",
       rank: 40,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message"],
+      allow: ["traverse", "enter", "speak", "text_message", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -1074,6 +1200,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #allowlist: AdminAllowlistState = buildInitialAllowlist();
   #auditEntries: AuditEntry[] = buildMockAuditEntries();
   #nextEventId = 106;
+  #mediaNodes: MockMediaNodeRecord[];
   #channels: Channel[];
   #participantsByRoom: Record<string, AdminParticipantSummary[]>;
   #egress: EgressSnapshot[];
@@ -1188,6 +1315,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
     this.#authMethod = options.authMethod ?? "session";
     this.#unauthorizedListener = options.onUnauthorized ?? null;
     this.#sseEmitIntervalMs = options.sseEmitIntervalMs ?? 3_500;
+    this.#mediaNodes = buildInitialMediaNodes();
     this.#channels = buildInitialChannels();
     this.#participantsByRoom = buildInitialParticipants();
     this.#egress = buildInitialEgress();
@@ -1789,6 +1917,46 @@ export class MockOpsAPIClient implements OpsAPIClient {
       next.allow_video = req.allow_video;
     }
 
+    if (req.voice_node_id !== undefined || req.stream_node_id !== undefined) {
+      this.#assertRole("admin");
+      const nextVoice =
+        req.voice_node_id !== undefined ? (req.voice_node_id ?? "").trim() : (next.voice_node_id ?? "").trim();
+      const nextStream =
+        req.stream_node_id !== undefined ? (req.stream_node_id ?? "").trim() : (next.stream_node_id ?? "").trim();
+
+      if (nextVoice) {
+        const vn = this.#mediaNodes.find((n) => n.id === nextVoice);
+        if (!vn) {
+          throw new OpsAPIError(404, "node_not_found", `media node "${nextVoice}" not found`);
+        }
+        if (!vn.enabled) {
+          throw new OpsAPIError(409, "node_disabled", `media node "${nextVoice}" is disabled`);
+        }
+        if (!vn.capabilities.includes("voice")) {
+          throw new OpsAPIError(400, "node_capability_mismatch", `media node "${nextVoice}" lacks "voice" capability`);
+        }
+      }
+      if (nextStream) {
+        const sn = this.#mediaNodes.find((n) => n.id === nextStream);
+        if (!sn) {
+          throw new OpsAPIError(404, "node_not_found", `media node "${nextStream}" not found`);
+        }
+        if (!sn.enabled) {
+          throw new OpsAPIError(409, "node_disabled", `media node "${nextStream}" is disabled`);
+        }
+        if (!sn.capabilities.includes("stream")) {
+          throw new OpsAPIError(400, "node_capability_mismatch", `media node "${nextStream}" lacks "stream" capability`);
+        }
+      }
+
+      if (req.voice_node_id !== undefined) {
+        next.voice_node_id = nextVoice || undefined;
+      }
+      if (req.stream_node_id !== undefined) {
+        next.stream_node_id = nextStream || undefined;
+      }
+    }
+
     const duplicate = this.#channels.some(
       (c) =>
         c.id !== next.id &&
@@ -1805,6 +1973,392 @@ export class MockOpsAPIClient implements OpsAPIClient {
 
     this.#channels[index] = next;
     return clone(next);
+  }
+
+  #countNodeBindings(nodeId: string): { voice: number; stream: number } {
+    let voice = 0;
+    let stream = 0;
+    for (const ch of this.#channels) {
+      if ((ch.voice_node_id ?? "").trim() === nodeId) voice += 1;
+      if ((ch.stream_node_id ?? "").trim() === nodeId) stream += 1;
+    }
+    return { voice, stream };
+  }
+
+  #redactMediaNode(rec: MockMediaNodeRecord): MediaNode {
+    const counts = this.#countNodeBindings(rec.id);
+    const out: MediaNode = {
+      id: rec.id,
+      name: rec.name,
+      ws_url: rec.ws_url,
+      has_api_key: rec.api_key.trim().length > 0,
+      has_api_secret: rec.api_secret.trim().length > 0,
+      capabilities: [...rec.capabilities],
+      enabled: rec.enabled,
+      is_default: rec.is_default,
+      priority: rec.priority,
+      max_rooms: rec.max_rooms,
+      health_status: rec.health_status,
+      health_latency_ms: rec.health_latency_ms,
+      voice_channel_count: counts.voice,
+      stream_channel_count: counts.stream,
+      created_at: rec.created_at,
+      updated_at: rec.updated_at,
+    };
+    if (rec.region) out.region = rec.region;
+    if (rec.api_url) out.api_url = rec.api_url;
+    if (rec.public_whip_url) out.public_whip_url = rec.public_whip_url;
+    if (rec.api_key.trim()) out.api_key_hint = maskMockAPIKey(rec.api_key);
+    if (rec.last_probe_at) out.last_probe_at = rec.last_probe_at;
+    return clone(out);
+  }
+
+  async listMediaNodes(): Promise<MediaNodeListResponse> {
+    this.#assertAuthorized();
+    return { items: this.#mediaNodes.map((n) => this.#redactMediaNode(n)) };
+  }
+
+  async getMediaNode(id: string): Promise<MediaNode> {
+    this.#assertAuthorized();
+    const rec = this.#mediaNodes.find((n) => n.id === id.trim());
+    if (!rec) {
+      throw new OpsAPIError(404, "node_not_found", `media node "${id}" not found`);
+    }
+    return this.#redactMediaNode(rec);
+  }
+
+  async createMediaNode(req: CreateMediaNodeRequest): Promise<MediaNode> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    const id = req.id.trim();
+    if (!NODE_ID_PATTERN.test(id)) {
+      throw new OpsAPIError(400, "invalid_node", "id must match ^[a-z0-9][a-z0-9_-]{0,62}$");
+    }
+    if (this.#mediaNodes.some((n) => n.id === id)) {
+      throw new OpsAPIError(409, "node_already_exists", `media node "${id}" already exists`);
+    }
+    const name = req.name.trim();
+    if (!name || name.length > 128) {
+      throw new OpsAPIError(400, "invalid_node", "name must be 1-128 characters");
+    }
+    if (!validateNodeWSUrl(req.ws_url)) {
+      throw new OpsAPIError(400, "invalid_node", "ws_url must use ws or wss scheme without userinfo");
+    }
+    if (req.api_url && !validateNodeHttpUrl(req.api_url)) {
+      throw new OpsAPIError(400, "invalid_node", "api_url must use http or https scheme without userinfo");
+    }
+    if (req.public_whip_url && !validateNodeHttpUrl(req.public_whip_url)) {
+      throw new OpsAPIError(400, "invalid_node", "public_whip_url must use http or https scheme without userinfo");
+    }
+    const apiKey = req.api_key.trim();
+    if (!apiKey) {
+      throw new OpsAPIError(400, "invalid_node", "api_key is required");
+    }
+    if (this.#mediaNodes.some((n) => n.api_key === apiKey)) {
+      throw new OpsAPIError(409, "duplicate_api_key", "api_key is already assigned to another media node");
+    }
+    if (!req.api_secret.trim()) {
+      throw new OpsAPIError(400, "invalid_node", "api_secret is required");
+    }
+    const capabilities = normalizeMockCapabilities(req.capabilities);
+    const now = new Date().toISOString();
+    const record: MockMediaNodeRecord = {
+      id,
+      name,
+      region: req.region?.trim() || undefined,
+      ws_url: req.ws_url.trim().replace(/\/+$/, ""),
+      api_url: req.api_url?.trim().replace(/\/+$/, "") || undefined,
+      public_whip_url: req.public_whip_url?.trim().replace(/\/+$/, "") || undefined,
+      api_key: apiKey,
+      api_secret: req.api_secret,
+      capabilities,
+      enabled: req.enabled ?? true,
+      is_default: false,
+      priority: req.priority ?? 0,
+      max_rooms: Math.max(0, req.max_rooms ?? 0),
+      health_status: "unknown",
+      health_latency_ms: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    this.#mediaNodes.push(record);
+    this.#appendAudit("node_created", id, "success", {
+      node_id: id,
+      region: record.region,
+      capabilities: [...record.capabilities],
+      enabled: record.enabled,
+    });
+    return this.#redactMediaNode(record);
+  }
+
+  async updateMediaNode(
+    id: string,
+    req: UpdateMediaNodeRequest,
+    opts: { force?: boolean } = {},
+  ): Promise<MediaNode> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    const trimmedId = id.trim();
+    const idx = this.#mediaNodes.findIndex((n) => n.id === trimmedId);
+    if (idx === -1) {
+      throw new OpsAPIError(404, "node_not_found", `media node "${trimmedId}" not found`);
+    }
+    const current = this.#mediaNodes[idx];
+    const next: MockMediaNodeRecord = { ...current, capabilities: [...current.capabilities] };
+    const changedFields: string[] = [];
+    let secretRotated = false;
+
+    if (req.name !== undefined) {
+      const name = req.name.trim();
+      if (!name || name.length > 128) {
+        throw new OpsAPIError(400, "invalid_node", "name must be 1-128 characters");
+      }
+      next.name = name;
+      changedFields.push("name");
+    }
+    if (req.region !== undefined) {
+      next.region = req.region.trim() || undefined;
+      changedFields.push("region");
+    }
+    if (req.ws_url !== undefined) {
+      if (!validateNodeWSUrl(req.ws_url)) {
+        throw new OpsAPIError(400, "invalid_node", "ws_url must use ws or wss scheme without userinfo");
+      }
+      next.ws_url = req.ws_url.trim().replace(/\/+$/, "");
+      changedFields.push("ws_url");
+    }
+    if (req.api_url !== undefined) {
+      if (req.api_url.trim() && !validateNodeHttpUrl(req.api_url)) {
+        throw new OpsAPIError(400, "invalid_node", "api_url must use http or https scheme without userinfo");
+      }
+      next.api_url = req.api_url.trim().replace(/\/+$/, "") || undefined;
+      changedFields.push("api_url");
+    }
+    if (req.public_whip_url !== undefined) {
+      if (req.public_whip_url.trim() && !validateNodeHttpUrl(req.public_whip_url)) {
+        throw new OpsAPIError(400, "invalid_node", "public_whip_url must use http or https scheme without userinfo");
+      }
+      next.public_whip_url = req.public_whip_url.trim().replace(/\/+$/, "") || undefined;
+      changedFields.push("public_whip_url");
+    }
+    if (req.api_key !== undefined && req.api_key.trim() !== "") {
+      const key = req.api_key.trim();
+      if (this.#mediaNodes.some((n) => n.id !== current.id && n.api_key === key)) {
+        throw new OpsAPIError(409, "duplicate_api_key", "api_key is already assigned to another media node");
+      }
+      next.api_key = key;
+      changedFields.push("api_key");
+    }
+    if (req.api_secret !== undefined && req.api_secret.length > 0) {
+      next.api_secret = req.api_secret;
+      changedFields.push("api_secret");
+      secretRotated = true;
+    }
+
+    const counts = this.#countNodeBindings(current.id);
+    if (req.capabilities !== undefined) {
+      const nextCaps = normalizeMockCapabilities(req.capabilities);
+      if (!opts.force) {
+        if ((counts.voice > 0 && !nextCaps.includes("voice")) || (counts.stream > 0 && !nextCaps.includes("stream"))) {
+          throw new OpsAPIError(
+            409,
+            "node_in_use",
+            "cannot remove required capability while channels are still bound to this node",
+          );
+        }
+      }
+      next.capabilities = nextCaps;
+      changedFields.push("capabilities");
+    }
+    if (req.enabled !== undefined) {
+      if (current.is_default && !req.enabled) {
+        throw new OpsAPIError(400, "default_node_protected", "default media node is protected");
+      }
+      if (!opts.force && !req.enabled && (counts.voice > 0 || counts.stream > 0)) {
+        throw new OpsAPIError(
+          409,
+          "node_in_use",
+          "cannot disable media node while channels are still bound to it",
+        );
+      }
+      next.enabled = req.enabled;
+      changedFields.push("enabled");
+    }
+    if (req.priority !== undefined) {
+      next.priority = req.priority;
+      changedFields.push("priority");
+    }
+    if (req.max_rooms !== undefined) {
+      if (!Number.isInteger(req.max_rooms) || req.max_rooms < 0) {
+        throw new OpsAPIError(400, "invalid_node", "max_rooms must be a non-negative integer");
+      }
+      next.max_rooms = req.max_rooms;
+      changedFields.push("max_rooms");
+    }
+
+    next.updated_at = new Date().toISOString();
+    this.#mediaNodes[idx] = next;
+    this.#appendAudit("node_updated", next.id, "success", {
+      node_id: next.id,
+      changed_fields: changedFields,
+      secret_rotated: secretRotated,
+    });
+    return this.#redactMediaNode(next);
+  }
+
+  async deleteMediaNode(
+    id: string,
+    opts: DeleteMediaNodeOptions = {},
+  ): Promise<DeleteMediaNodeResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    const trimmedId = id.trim();
+    const idx = this.#mediaNodes.findIndex((n) => n.id === trimmedId);
+    if (idx === -1) {
+      throw new OpsAPIError(404, "node_not_found", `media node "${trimmedId}" not found`);
+    }
+    const target = this.#mediaNodes[idx];
+    if (target.is_default) {
+      throw new OpsAPIError(400, "default_node_protected", "default media node is protected");
+    }
+
+    const reassignTo = opts.reassign_to?.trim() || "";
+    const force = Boolean(opts.force);
+    let validatedTarget: MockMediaNodeRecord | null = null;
+    if (reassignTo) {
+      if (reassignTo === trimmedId) {
+        throw new OpsAPIError(400, "invalid_request", "reassign_to must differ from the deleted node");
+      }
+      const cand = this.#mediaNodes.find((n) => n.id === reassignTo);
+      if (!cand) {
+        throw new OpsAPIError(404, "node_not_found", `media node "${reassignTo}" not found`);
+      }
+      if (!cand.enabled) {
+        throw new OpsAPIError(409, "node_disabled", "reassign_to media node is disabled");
+      }
+      validatedTarget = cand;
+    }
+
+    const counts = this.#countNodeBindings(trimmedId);
+    let reassignedChannels = 0;
+    let effectiveTarget = "";
+
+    if (counts.voice > 0 || counts.stream > 0) {
+      if (validatedTarget) {
+        if (counts.voice > 0 && !validatedTarget.capabilities.includes("voice")) {
+          throw new OpsAPIError(400, "node_capability_mismatch", 'reassign_to node lacks required "voice" capability');
+        }
+        if (counts.stream > 0 && !validatedTarget.capabilities.includes("stream")) {
+          throw new OpsAPIError(400, "node_capability_mismatch", 'reassign_to node lacks required "stream" capability');
+        }
+        for (const ch of this.#channels) {
+          let touched = false;
+          if ((ch.voice_node_id ?? "").trim() === trimmedId) {
+            ch.voice_node_id = validatedTarget.id;
+            touched = true;
+          }
+          if ((ch.stream_node_id ?? "").trim() === trimmedId) {
+            ch.stream_node_id = validatedTarget.id;
+            touched = true;
+          }
+          if (touched) reassignedChannels += 1;
+        }
+        effectiveTarget = validatedTarget.id;
+      } else if (force) {
+        for (const ch of this.#channels) {
+          let touched = false;
+          if ((ch.voice_node_id ?? "").trim() === trimmedId) {
+            ch.voice_node_id = undefined;
+            touched = true;
+          }
+          if ((ch.stream_node_id ?? "").trim() === trimmedId) {
+            ch.stream_node_id = undefined;
+            touched = true;
+          }
+          if (touched) reassignedChannels += 1;
+        }
+        effectiveTarget = this.#mediaNodes.find((n) => n.is_default)?.id ?? "default";
+      } else {
+        throw new OpsAPIError(
+          409,
+          "node_in_use",
+          "media node is still referenced by one or more channels; supply reassign_to or force=true",
+        );
+      }
+    }
+
+    this.#mediaNodes.splice(idx, 1);
+    this.#appendAudit("node_deleted", trimmedId, "success", {
+      node_id: trimmedId,
+      reassigned_channels: reassignedChannels,
+      force,
+      ...(effectiveTarget ? { reassigned_to: effectiveTarget } : {}),
+    });
+
+    const resp: DeleteMediaNodeResponse = {
+      deleted: true,
+      node_id: trimmedId,
+      reassigned_channels: reassignedChannels,
+    };
+    if (effectiveTarget) resp.reassigned_to = effectiveTarget;
+    return resp;
+  }
+
+  async probeMediaNode(id: string): Promise<MediaNodeProbeResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    const trimmedId = id.trim();
+    const rec = this.#mediaNodes.find((n) => n.id === trimmedId);
+    if (!rec) {
+      throw new OpsAPIError(404, "node_not_found", `media node "${trimmedId}" not found`);
+    }
+
+    const probedAt = new Date().toISOString();
+    let status: MediaNodeHealthStatus = "healthy";
+    let latencyMs = 18;
+    let roomCount = 2;
+    let errorMessage: string | undefined;
+
+    if (this.#scenario === "degraded-livekit" && rec.is_default) {
+      status = "unhealthy";
+      latencyMs = 5000;
+      roomCount = 0;
+      errorMessage = "mock probe timeout after 5000ms";
+    } else if (rec.id.includes("stream")) {
+      status = "degraded";
+      latencyMs = 136;
+      roomCount = 1;
+    } else if (rec.id.includes("eu")) {
+      status = "healthy";
+      latencyMs = 29;
+      roomCount = 1;
+    }
+
+    rec.health_status = status;
+    rec.health_latency_ms = latencyMs;
+    rec.last_probe_at = probedAt;
+    rec.updated_at = probedAt;
+
+    this.#appendAudit("node_probed", trimmedId, "success", {
+      node_id: trimmedId,
+      status,
+      latency_ms: latencyMs,
+      room_count: roomCount,
+    });
+
+    const res: MediaNodeProbeResponse = {
+      node_id: trimmedId,
+      status,
+      latency_ms: latencyMs,
+      room_count: roomCount,
+      probed_at: probedAt,
+    };
+    if (errorMessage) res.error_message = errorMessage;
+    return res;
   }
 
   async listRooms(): Promise<AdminRoomsResponse> {
@@ -2699,6 +3253,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
       screen_share_audio: ch.allow_screen_share ?? true,
       camera: ch.allow_video ?? true,
       write_acl: hasRole(this.#role, "admin") || opts?.role === "admin",
+      create_invite: opts?.role !== undefined && opts.role !== "guest",
     };
     if (existing) {
       return clone({ ...existing, effective_summary: effective });
@@ -2761,6 +3316,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
         screen_share_audio: ch.allow_screen_share ?? true,
         camera: ch.allow_video ?? true,
         write_acl: true,
+        create_invite: true,
       },
     };
     this.#channelACLs[channelId] = saved;

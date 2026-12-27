@@ -1,0 +1,21 @@
+{
+  "id": 15,
+  "timestamp": "2026-12-24T12:08:00Z",
+  "type": "message_updated",
+  "channel_id": "general",
+  "room_name": "mumbo-general",
+  "identity": "alice",
+  "message": {
+    "id": "msg-1001",
+    "seq": 42,
+    "client_msg_id": "00000000-0000-4000-8000-000000000001",
+    "scope": "channel",
+    "channel_id": "general",
+    "sender_identity": "alice",
+    "sender_display_name": "Alice",
+    "body": "Hello from Mumbo (edited)!",
+    "format": "plain",
+    "created_at": "2026-12-24T12:07:00Z",
+    "edited_at": "2026-12-24T12:08:00Z"
+  }
+}

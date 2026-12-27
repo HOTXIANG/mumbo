@@ -27,7 +27,8 @@ func TestChannelAudioProfileAPIAndTokenPreset(t *testing.T) {
 		t.Fatalf("new minter: %v", err)
 	}
 
-	h := NewHandler(cfg, store, minter, minter, nil)
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	h := withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, ownerOpts...), ownerAuth)
 
 	// Invalid audio_profile returns 400.
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{

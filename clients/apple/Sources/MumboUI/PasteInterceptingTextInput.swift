@@ -48,6 +48,8 @@ public enum MumboComposerKeyAction: Equatable, Sendable {
     case moveSelectionDown
     case acceptCompletion
     case dismissCompletion
+    case editLastMessage
+    case cancelEdit
 }
 
 /// Stateless classifier for clipboard payloads, image `UTType` filtering, IME-safe key
@@ -227,29 +229,51 @@ public enum MumboPasteInspector {
         return .acceptCompletion
     }
 
-    /// Determines how the composer handles Up/Down arrow keys when `@` autocomplete is visible.
+    /// Determines how the composer handles Up/Down arrow keys with strict precedence:
+    /// IME (`hasMarkedText`) > `@mention` autocomplete > Up-Arrow Quick Edit > caret movement.
     public static func actionForArrowKey(
         isUp: Bool,
         hasMarkedText: Bool,
-        isMentionPopoverOpen: Bool
+        isMentionPopoverOpen: Bool,
+        isComposerEmpty: Bool = false,
+        hasPendingAttachments: Bool = false,
+        isEditingMessage: Bool = false,
+        isReplyingToMessage: Bool = false,
+        hasEditableMessage: Bool = false
     ) -> MumboComposerKeyAction {
-        if hasMarkedText || !isMentionPopoverOpen {
+        if hasMarkedText {
             return .passThrough
         }
-        return isUp ? .moveSelectionUp : .moveSelectionDown
+        if isMentionPopoverOpen {
+            return isUp ? .moveSelectionUp : .moveSelectionDown
+        }
+        if isUp,
+           isComposerEmpty,
+           !hasPendingAttachments,
+           !isEditingMessage,
+           !isReplyingToMessage,
+           hasEditableMessage {
+            return .editLastMessage
+        }
+        return .passThrough
     }
 
     /// Determines how the composer handles the Escape key without disrupting IME or Quick Look.
+    /// Strict precedence: IME > Quick Look > `@mention` popover > Cancel Edit > Dismiss Focus.
     public static func actionForEscapeKey(
         hasMarkedText: Bool,
         isQuickLookOpen: Bool,
-        isMentionPopoverOpen: Bool = false
+        isMentionPopoverOpen: Bool = false,
+        isEditingMessage: Bool = false
     ) -> MumboComposerKeyAction {
         if hasMarkedText || isQuickLookOpen {
             return .passThrough
         }
         if isMentionPopoverOpen {
             return .dismissCompletion
+        }
+        if isEditingMessage {
+            return .cancelEdit
         }
         return .dismissFocus
     }
@@ -346,6 +370,39 @@ public enum MumboPasteInspector {
     #endif
 }
 
+/// Pure resolver for Telegram-style Up-Arrow quick edit eligibility and unchanged-edit checks.
+public enum MumboMessageQuickEditResolver {
+    /// Returns the newest editable message authored by `localIdentity`, scanning newest-to-oldest.
+    /// Skips empty/nil identities, other senders, missing/blank `serverMessageID`, non-`.sent`
+    /// delivery states, deleted tombstones, `.systemEvent` entries, and whitespace/image-only bodies.
+    public static func latestEditableMessage(
+        in messages: [MumboChatMessage],
+        localIdentity: String?
+    ) -> MumboChatMessage? {
+        guard let identity = localIdentity,
+              !identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return messages.reversed().first { message in
+            guard message.senderID == identity,
+                  let serverID = message.serverMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !serverID.isEmpty,
+                  message.deliveryState == .sent,
+                  message.deletedAt == nil,
+                  message.kind != .systemEvent else {
+                return false
+            }
+            return !message.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    /// Returns `true` only when the trimmed draft differs from the original trimmed message body.
+    public static func shouldSubmitEdit(draft: String, originalBody: String) -> Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            != originalBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 // MARK: - Cross-Platform Paste-Intercepting Text Input
 
 /// Native text input wrapper that intercepts direct `Cmd+V` / paste image payloads inside the
@@ -358,17 +415,21 @@ public struct PasteInterceptingTextInput {
     @Binding public var isFocused: Bool
     public let isQuickLookOpen: Bool
     public let isMentionPopoverOpen: Bool
+    public let isEditingMessage: Bool
     public let pendingCaretUTF16Offset: Int?
     public let maxLines: Int
     public let minHeight: CGFloat
     public let accessibilityLabelText: String
     public let remainingCapacity: () -> Int
+    public let canQuickEditLastMessage: () -> Bool
     public let onSubmit: () -> Void
     public let onPasteImages: ([MumboPastedImage], Int) -> Void
     public let onPasteImageURLs: ([URL], Int) -> Void
     public let onDismissFocus: () -> Void
     public let onCaretChange: ((Int) -> Void)?
     public let onMentionKeyAction: ((MumboComposerKeyAction) -> Void)?
+    public let onQuickEditLastMessage: (() -> Void)?
+    public let onCancelEdit: (() -> Void)?
     public let onConsumePendingCaret: (() -> Void)?
 
     public init(
@@ -378,17 +439,21 @@ public struct PasteInterceptingTextInput {
         isFocused: Binding<Bool>,
         isQuickLookOpen: Bool = false,
         isMentionPopoverOpen: Bool = false,
+        isEditingMessage: Bool = false,
         pendingCaretUTF16Offset: Int? = nil,
         maxLines: Int = 5,
         minHeight: CGFloat = 20,
         accessibilityLabel: String = "Message composer",
         remainingCapacity: @escaping () -> Int,
+        canQuickEditLastMessage: @escaping () -> Bool = { false },
         onSubmit: @escaping () -> Void,
         onPasteImages: @escaping ([MumboPastedImage], Int) -> Void,
         onPasteImageURLs: @escaping ([URL], Int) -> Void,
         onDismissFocus: @escaping () -> Void = {},
         onCaretChange: ((Int) -> Void)? = nil,
         onMentionKeyAction: ((MumboComposerKeyAction) -> Void)? = nil,
+        onQuickEditLastMessage: (() -> Void)? = nil,
+        onCancelEdit: (() -> Void)? = nil,
         onConsumePendingCaret: (() -> Void)? = nil
     ) {
         self._text = text
@@ -397,17 +462,21 @@ public struct PasteInterceptingTextInput {
         self._isFocused = isFocused
         self.isQuickLookOpen = isQuickLookOpen
         self.isMentionPopoverOpen = isMentionPopoverOpen
+        self.isEditingMessage = isEditingMessage
         self.pendingCaretUTF16Offset = pendingCaretUTF16Offset
         self.maxLines = max(1, maxLines)
         self.minHeight = max(16, minHeight)
         self.accessibilityLabelText = accessibilityLabel
         self.remainingCapacity = remainingCapacity
+        self.canQuickEditLastMessage = canQuickEditLastMessage
         self.onSubmit = onSubmit
         self.onPasteImages = onPasteImages
         self.onPasteImageURLs = onPasteImageURLs
         self.onDismissFocus = onDismissFocus
         self.onCaretChange = onCaretChange
         self.onMentionKeyAction = onMentionKeyAction
+        self.onQuickEditLastMessage = onQuickEditLastMessage
+        self.onCancelEdit = onCancelEdit
         self.onConsumePendingCaret = onConsumePendingCaret
     }
 }
@@ -735,6 +804,12 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.isMentionPopoverOpenProvider = { [weak self] in
                 self?.parent.isMentionPopoverOpen ?? false
             }
+            textView.isEditingMessageProvider = { [weak self] in
+                self?.parent.isEditingMessage ?? false
+            }
+            textView.canQuickEditLastMessageProvider = { [weak self] in
+                self?.parent.canQuickEditLastMessage() ?? false
+            }
             textView.onPasteImages = { [weak self] images, total in
                 self?.parent.onPasteImages(images, total)
             }
@@ -747,6 +822,16 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.onMentionKeyAction = { [weak self] action in
                 DispatchQueue.main.async { [weak self] in
                     self?.parent.onMentionKeyAction?(action)
+                }
+            }
+            textView.onQuickEditLastMessage = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onQuickEditLastMessage?()
+                }
+            }
+            textView.onCancelEdit = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onCancelEdit?()
                 }
             }
             textView.onDismissFocus = { [weak self] in
@@ -803,10 +888,14 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
                 targetTextView.capacityProvider = nil
                 targetTextView.isQuickLookOpenProvider = nil
                 targetTextView.isMentionPopoverOpenProvider = nil
+                targetTextView.isEditingMessageProvider = nil
+                targetTextView.canQuickEditLastMessageProvider = nil
                 targetTextView.onPasteImages = nil
                 targetTextView.onPasteImageURLs = nil
                 targetTextView.onSubmit = nil
                 targetTextView.onMentionKeyAction = nil
+                targetTextView.onQuickEditLastMessage = nil
+                targetTextView.onCancelEdit = nil
                 targetTextView.onDismissFocus = nil
                 targetTextView.onFocusChange = nil
             }
@@ -891,10 +980,14 @@ final class PasteInterceptingNSTextView: NSTextView {
     var capacityProvider: (() -> Int)?
     var isQuickLookOpenProvider: (() -> Bool)?
     var isMentionPopoverOpenProvider: (() -> Bool)?
+    var isEditingMessageProvider: (() -> Bool)?
+    var canQuickEditLastMessageProvider: (() -> Bool)?
     var onPasteImages: (([MumboPastedImage], Int) -> Void)?
     var onPasteImageURLs: (([URL], Int) -> Void)?
     var onSubmit: (() -> Void)?
     var onMentionKeyAction: ((MumboComposerKeyAction) -> Void)?
+    var onQuickEditLastMessage: (() -> Void)?
+    var onCancelEdit: (() -> Void)?
     var onDismissFocus: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
 
@@ -976,11 +1069,22 @@ final class PasteInterceptingNSTextView: NSTextView {
             let action = MumboPasteInspector.actionForArrowKey(
                 isUp: true,
                 hasMarkedText: hasMarkedText(),
-                isMentionPopoverOpen: mentionOpen
+                isMentionPopoverOpen: mentionOpen,
+                isComposerEmpty: string.isEmpty,
+                hasPendingAttachments: false,
+                isEditingMessage: isEditingMessageProvider?() ?? false,
+                isReplyingToMessage: false,
+                hasEditableMessage: canQuickEditLastMessageProvider?() ?? false
             )
-            if action == .moveSelectionUp {
+            switch action {
+            case .moveSelectionUp:
                 onMentionKeyAction?(action)
                 return
+            case .editLastMessage:
+                onQuickEditLastMessage?()
+                return
+            default:
+                break
             }
             super.doCommand(by: selector)
             return
@@ -1030,7 +1134,7 @@ final class PasteInterceptingNSTextView: NSTextView {
                 onMentionKeyAction?(action)
             case .submit:
                 onSubmit?()
-            case .dismissFocus, .moveSelectionUp, .moveSelectionDown, .dismissCompletion:
+            case .dismissFocus, .moveSelectionUp, .moveSelectionDown, .dismissCompletion, .editLastMessage, .cancelEdit:
                 break
             }
             return
@@ -1045,17 +1149,20 @@ final class PasteInterceptingNSTextView: NSTextView {
             let action = MumboPasteInspector.actionForEscapeKey(
                 hasMarkedText: hasMarkedText(),
                 isQuickLookOpen: isQuickLookOpenProvider?() ?? false,
-                isMentionPopoverOpen: mentionOpen
+                isMentionPopoverOpen: mentionOpen,
+                isEditingMessage: isEditingMessageProvider?() ?? false
             )
             switch action {
             case .passThrough:
                 super.doCommand(by: selector)
             case .dismissCompletion:
                 onMentionKeyAction?(action)
+            case .cancelEdit:
+                onCancelEdit?()
             case .dismissFocus:
                 window?.makeFirstResponder(nil)
                 onDismissFocus?()
-            case .submit, .insertNewline, .moveSelectionUp, .moveSelectionDown, .acceptCompletion:
+            case .submit, .insertNewline, .moveSelectionUp, .moveSelectionDown, .acceptCompletion, .editLastMessage:
                 break
             }
             return
@@ -1177,11 +1284,38 @@ extension PasteInterceptingTextInput: UIViewRepresentable {
 
         func bindCallbacks(on textView: PasteInterceptingUITextView, parent: PasteInterceptingTextInput) {
             textView.capacityProvider = parent.remainingCapacity
+            textView.isQuickLookOpenProvider = { [weak self] in
+                self?.parent.isQuickLookOpen ?? false
+            }
+            textView.isMentionPopoverOpenProvider = { [weak self] in
+                self?.parent.isMentionPopoverOpen ?? false
+            }
+            textView.isEditingMessageProvider = { [weak self] in
+                self?.parent.isEditingMessage ?? false
+            }
+            textView.canQuickEditLastMessageProvider = { [weak self] in
+                self?.parent.canQuickEditLastMessage() ?? false
+            }
             textView.onPasteImages = { [weak self] images, total in
                 self?.parent.onPasteImages(images, total)
             }
             textView.onPasteImageURLs = { [weak self] urls, total in
                 self?.parent.onPasteImageURLs(urls, total)
+            }
+            textView.onMentionKeyAction = { [weak self] action in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onMentionKeyAction?(action)
+                }
+            }
+            textView.onQuickEditLastMessage = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onQuickEditLastMessage?()
+                }
+            }
+            textView.onCancelEdit = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onCancelEdit?()
+                }
             }
         }
 
@@ -1234,8 +1368,15 @@ extension PasteInterceptingTextInput: UIViewRepresentable {
 public final class PasteInterceptingUITextView: UITextView {
     private let placeholderLabel = UILabel()
     var capacityProvider: (() -> Int)?
+    var isQuickLookOpenProvider: (() -> Bool)?
+    var isMentionPopoverOpenProvider: (() -> Bool)?
+    var isEditingMessageProvider: (() -> Bool)?
+    var canQuickEditLastMessageProvider: (() -> Bool)?
     var onPasteImages: (([MumboPastedImage], Int) -> Void)?
     var onPasteImageURLs: (([URL], Int) -> Void)?
+    var onMentionKeyAction: ((MumboComposerKeyAction) -> Void)?
+    var onQuickEditLastMessage: (() -> Void)?
+    var onCancelEdit: (() -> Void)?
 
     public var placeholderText: String = "" {
         didSet {
@@ -1272,6 +1413,90 @@ public final class PasteInterceptingUITextView: UITextView {
     func updatePlaceholderVisibility() {
         placeholderLabel.font = font ?? UIFont.preferredFont(forTextStyle: .body)
         placeholderLabel.isHidden = !text.isEmpty || placeholderText.isEmpty
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        var commands = super.keyCommands ?? []
+        guard markedTextRange == nil else {
+            return commands.isEmpty ? nil : commands
+        }
+        let mentionOpen = isMentionPopoverOpenProvider?() ?? false
+        let quickLookOpen = isQuickLookOpenProvider?() ?? false
+        let isEditing = isEditingMessageProvider?() ?? false
+        let canQuickEdit = canQuickEditLastMessageProvider?() ?? false
+        let isComposerEmpty = (text ?? "").isEmpty
+
+        let upAction = MumboPasteInspector.actionForArrowKey(
+            isUp: true,
+            hasMarkedText: false,
+            isMentionPopoverOpen: mentionOpen,
+            isComposerEmpty: isComposerEmpty,
+            isEditingMessage: isEditing,
+            hasEditableMessage: canQuickEdit
+        )
+        if upAction == .moveSelectionUp || upAction == .editLastMessage {
+            let upCommand = UIKeyCommand(
+                input: UIKeyCommand.inputUpArrow,
+                modifierFlags: [],
+                action: #selector(handleComposerUpArrowCommand)
+            )
+            upCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(upCommand)
+        }
+
+        let escapeAction = MumboPasteInspector.actionForEscapeKey(
+            hasMarkedText: false,
+            isQuickLookOpen: quickLookOpen,
+            isMentionPopoverOpen: mentionOpen,
+            isEditingMessage: isEditing
+        )
+        if escapeAction == .dismissCompletion || escapeAction == .cancelEdit {
+            let escapeCommand = UIKeyCommand(
+                input: UIKeyCommand.inputEscape,
+                modifierFlags: [],
+                action: #selector(handleComposerEscapeCommand)
+            )
+            escapeCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(escapeCommand)
+        }
+
+        return commands.isEmpty ? nil : commands
+    }
+
+    @objc private func handleComposerUpArrowCommand() {
+        let action = MumboPasteInspector.actionForArrowKey(
+            isUp: true,
+            hasMarkedText: markedTextRange != nil,
+            isMentionPopoverOpen: isMentionPopoverOpenProvider?() ?? false,
+            isComposerEmpty: (text ?? "").isEmpty,
+            isEditingMessage: isEditingMessageProvider?() ?? false,
+            hasEditableMessage: canQuickEditLastMessageProvider?() ?? false
+        )
+        switch action {
+        case .moveSelectionUp:
+            onMentionKeyAction?(action)
+        case .editLastMessage:
+            onQuickEditLastMessage?()
+        default:
+            break
+        }
+    }
+
+    @objc private func handleComposerEscapeCommand() {
+        let action = MumboPasteInspector.actionForEscapeKey(
+            hasMarkedText: markedTextRange != nil,
+            isQuickLookOpen: isQuickLookOpenProvider?() ?? false,
+            isMentionPopoverOpen: isMentionPopoverOpenProvider?() ?? false,
+            isEditingMessage: isEditingMessageProvider?() ?? false
+        )
+        switch action {
+        case .dismissCompletion:
+            onMentionKeyAction?(action)
+        case .cancelEdit:
+            onCancelEdit?()
+        default:
+            break
+        }
     }
 
     public override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {

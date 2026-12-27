@@ -20,31 +20,33 @@ const DefaultWHIPReapInterval = time.Minute
 
 // WHIPReaperOptions configures a WHIPReaper.
 type WHIPReaperOptions struct {
-	LiveSessions  *LiveSessionRegistry
-	Presence      *presence.Tracker
-	Ingress       livekit.IngressManager
-	Channels      *channel.Store
-	PublicEvents  *PublicEventHub
-	EventLog      *events.Log
-	IdleTTL       time.Duration
-	SweepInterval time.Duration
-	Now           func() time.Time
-	Logger        *slog.Logger
+	LiveSessions   *LiveSessionRegistry
+	Presence       *presence.Tracker
+	Ingress        livekit.IngressManager
+	IngressForNode func(nodeID string) livekit.IngressManager
+	Channels       *channel.Store
+	PublicEvents   *PublicEventHub
+	EventLog       *events.Log
+	IdleTTL        time.Duration
+	SweepInterval  time.Duration
+	Now            func() time.Time
+	Logger         *slog.Logger
 }
 
 // WHIPReaper periodically reaps idle or expired non-publishing WHIP Ingress
 // endpoints while protecting active ENDPOINT_PUBLISHING / live streams.
 type WHIPReaper struct {
-	liveSessions  *LiveSessionRegistry
-	presence      *presence.Tracker
-	ingress       livekit.IngressManager
-	channels      *channel.Store
-	publicEvents  *PublicEventHub
-	eventLog      *events.Log
-	idleTTL       time.Duration
-	sweepInterval time.Duration
-	now           func() time.Time
-	logger        *slog.Logger
+	liveSessions   *LiveSessionRegistry
+	presence       *presence.Tracker
+	ingress        livekit.IngressManager
+	ingressForNode func(nodeID string) livekit.IngressManager
+	channels       *channel.Store
+	publicEvents   *PublicEventHub
+	eventLog       *events.Log
+	idleTTL        time.Duration
+	sweepInterval  time.Duration
+	now            func() time.Time
+	logger         *slog.Logger
 
 	mu            sync.Mutex
 	stopped       bool
@@ -76,17 +78,18 @@ func NewWHIPReaper(opts WHIPReaperOptions) *WHIPReaper {
 		idleTTL = 0
 	}
 	return &WHIPReaper{
-		liveSessions:  opts.LiveSessions,
-		presence:      opts.Presence,
-		ingress:       opts.Ingress,
-		channels:      opts.Channels,
-		publicEvents:  opts.PublicEvents,
-		eventLog:      opts.EventLog,
-		idleTTL:       idleTTL,
-		sweepInterval: interval,
-		now:           nowFn,
-		logger:        logger,
-		firstSeenIdle: make(map[string]time.Time),
+		liveSessions:   opts.LiveSessions,
+		presence:       opts.Presence,
+		ingress:        opts.Ingress,
+		ingressForNode: opts.IngressForNode,
+		channels:       opts.Channels,
+		publicEvents:   opts.PublicEvents,
+		eventLog:       opts.EventLog,
+		idleTTL:        idleTTL,
+		sweepInterval:  interval,
+		now:            nowFn,
+		logger:         logger,
+		firstSeenIdle:  make(map[string]time.Time),
 	}
 }
 
@@ -198,6 +201,7 @@ func (r *WHIPReaper) Sweep(ctx context.Context) int {
 		ingressID string
 		channelID string
 		roomName  string
+		nodeID    string
 		stream    presence.LiveStream
 		reason    string
 	}
@@ -248,6 +252,7 @@ func (r *WHIPReaper) Sweep(ctx context.Context) int {
 			ingressID: sess.IngressID,
 			channelID: firstNonEmptyStr(st.ChannelID, sess.ChannelID),
 			roomName:  firstNonEmptyStr(st.RoomName, sess.RoomName),
+			nodeID:    sess.NodeID,
 			stream:    st,
 			reason:    reason,
 		})
@@ -326,8 +331,17 @@ func (r *WHIPReaper) Sweep(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
+		targetIngress := r.ingress
+		if r.ingressForNode != nil && strings.TrimSpace(cand.nodeID) != "" {
+			if resolved := r.ingressForNode(cand.nodeID); resolved != nil {
+				targetIngress = resolved
+			}
+		}
+		if targetIngress == nil {
+			continue
+		}
 		delCtx, cancelDel := context.WithTimeout(ctx, roomCallTimeout)
-		_, err := r.ingress.DeleteIngress(delCtx, cand.ingressID)
+		_, err := targetIngress.DeleteIngress(delCtx, cand.ingressID)
 		cancelDel()
 		if err != nil && !errors.Is(err, livekit.ErrIngressNotFound) {
 			r.logger.Warn("failed to reap idle WHIP ingress",

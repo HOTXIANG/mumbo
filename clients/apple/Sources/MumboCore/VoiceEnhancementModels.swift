@@ -770,6 +770,74 @@ public enum VoiceEnhancementFallbackReason: String, Codable, Equatable, Hashable
     case modelUnavailable = "model_unavailable"
     case voiceprintMissing = "voiceprint_missing"
     case processingError = "processing_error"
+    case residualEchoFallback = "residual_echo_fallback"
+}
+
+/// Telemetry snapshot for non-ducking software AEC monitoring and residual echo-suppression fallback.
+///
+/// Signal-placement caveat: telemetry captured inside `capturePostProcessingDelegate` reflects
+/// post-APM residual echo behavior (or offline synthetic simulations) rather than raw
+/// un-cancelled acoustic microphone input. `hardwareDeviceVerified` MUST stay `false` until a
+/// physical macOS loudspeaker acoustic rig verifies end-to-end ERLE >= 15.0 dB.
+public struct VoiceEnhancementAECTelemetry: Codable, Equatable, Hashable, Sendable {
+    public static let syntheticOrPostAPMContext = "synthetic_or_post_apm"
+    public static let hardwareVerifiedContext = "hardware_verified"
+
+    public let erleDB: Double
+    public let doubleTalkClipRatio: Double
+    public let howlingDetected: Bool
+    public let residualFallbackActive: Bool
+    public let farEndReferenceActive: Bool
+    public let hardwareDeviceVerified: Bool
+    public let measurementContext: String
+
+    public static let idle = VoiceEnhancementAECTelemetry()
+
+    public init(
+        erleDB: Double = 0.0,
+        doubleTalkClipRatio: Double = 0.0,
+        howlingDetected: Bool = false,
+        residualFallbackActive: Bool = false,
+        farEndReferenceActive: Bool = false,
+        hardwareDeviceVerified: Bool = false,
+        measurementContext: String? = nil
+    ) {
+        self.erleDB = erleDB.isFinite ? max(-24.0, min(60.0, erleDB)) : 0.0
+        self.doubleTalkClipRatio = doubleTalkClipRatio.isFinite ? max(0.0, min(1.0, doubleTalkClipRatio)) : 0.0
+        self.howlingDetected = howlingDetected
+        self.residualFallbackActive = residualFallbackActive
+        self.farEndReferenceActive = farEndReferenceActive
+        self.hardwareDeviceVerified = hardwareDeviceVerified
+        self.measurementContext = measurementContext ?? (
+            hardwareDeviceVerified ? Self.hardwareVerifiedContext : Self.syntheticOrPostAPMContext
+        )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let erle = try c.decodeIfPresent(Double.self, forKey: .erleDB) ?? 0.0
+        let clipRatio = try c.decodeIfPresent(Double.self, forKey: .doubleTalkClipRatio) ?? 0.0
+        let howling = try c.decodeIfPresent(Bool.self, forKey: .howlingDetected) ?? false
+        let residualActive = try c.decodeIfPresent(Bool.self, forKey: .residualFallbackActive) ?? false
+        let farEndActive = try c.decodeIfPresent(Bool.self, forKey: .farEndReferenceActive) ?? false
+        let hwVerified = try c.decodeIfPresent(Bool.self, forKey: .hardwareDeviceVerified) ?? false
+        let context = try c.decodeIfPresent(String.self, forKey: .measurementContext)
+        self.init(
+            erleDB: erle,
+            doubleTalkClipRatio: clipRatio,
+            howlingDetected: howling,
+            residualFallbackActive: residualActive,
+            farEndReferenceActive: farEndActive,
+            hardwareDeviceVerified: hwVerified,
+            measurementContext: context
+        )
+    }
+
+    /// True when the telemetry originates from offline synthetic tests or post-APM monitoring
+    /// rather than a verified physical loudspeaker acoustic rig.
+    public var isSyntheticOrPostAPM: Bool {
+        !hardwareDeviceVerified
+    }
 }
 
 /// Snapshot of the live voice enhancement pipeline state reported to UI and diagnostics.
@@ -781,6 +849,7 @@ public struct VoiceEnhancementRuntimeState: Codable, Equatable, Hashable, Sendab
     public let isBypassedForHiRes: Bool
     public let activeFallbackTier: VoiceEnhancementTier?
     public let statusMessage: String?
+    public let aecTelemetry: VoiceEnhancementAECTelemetry?
 
     public init(
         configuredTier: VoiceEnhancementTier = .standard,
@@ -789,7 +858,8 @@ public struct VoiceEnhancementRuntimeState: Codable, Equatable, Hashable, Sendab
         rtfEstimate: Double = 0.0,
         isBypassedForHiRes: Bool = false,
         activeFallbackTier: VoiceEnhancementTier? = nil,
-        statusMessage: String? = nil
+        statusMessage: String? = nil,
+        aecTelemetry: VoiceEnhancementAECTelemetry? = nil
     ) {
         self.configuredTier = configuredTier
         self.activeTier = activeTier
@@ -798,6 +868,29 @@ public struct VoiceEnhancementRuntimeState: Codable, Equatable, Hashable, Sendab
         self.isBypassedForHiRes = isBypassedForHiRes
         self.activeFallbackTier = activeFallbackTier
         self.statusMessage = statusMessage
+        self.aecTelemetry = aecTelemetry
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let configuredTier = try c.decodeIfPresent(VoiceEnhancementTier.self, forKey: .configuredTier) ?? .standard
+        let activeTier = try c.decodeIfPresent(VoiceEnhancementTier.self, forKey: .activeTier) ?? .standard
+        let fallbackReason = try c.decodeIfPresent(VoiceEnhancementFallbackReason.self, forKey: .fallbackReason) ?? .none
+        let rtfEstimate = try c.decodeIfPresent(Double.self, forKey: .rtfEstimate) ?? 0.0
+        let isBypassedForHiRes = try c.decodeIfPresent(Bool.self, forKey: .isBypassedForHiRes) ?? false
+        let activeFallbackTier = try c.decodeIfPresent(VoiceEnhancementTier.self, forKey: .activeFallbackTier)
+        let statusMessage = try c.decodeIfPresent(String.self, forKey: .statusMessage)
+        let aecTelemetry = try c.decodeIfPresent(VoiceEnhancementAECTelemetry.self, forKey: .aecTelemetry)
+        self.init(
+            configuredTier: configuredTier,
+            activeTier: activeTier,
+            fallbackReason: fallbackReason,
+            rtfEstimate: rtfEstimate,
+            isBypassedForHiRes: isBypassedForHiRes,
+            activeFallbackTier: activeFallbackTier,
+            statusMessage: statusMessage,
+            aecTelemetry: aecTelemetry
+        )
     }
 
     public var isDegraded: Bool {

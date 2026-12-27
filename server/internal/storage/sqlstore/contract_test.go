@@ -615,6 +615,709 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 			t.Fatalf("ListDirectConversations after read failed: %+v err=%v", convsAfterRead, err)
 		}
 	})
+
+	t.Run("messages_edit_delete", func(t *testing.T) {
+		runMessageEditDeleteContract(t, s.messages, s.advanceClock)
+	})
+
+	t.Run("messages_reactions", func(t *testing.T) {
+		runMessageReactionsContract(t, s.messages, s.advanceClock)
+	})
+
+	t.Run("messages_search", func(t *testing.T) {
+		runMessageSearchContract(t, s.messages, s.advanceClock)
+	})
+}
+
+func runMessageSearchContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+
+	mk := func(cid, sender, recipient, body string, scope message.Scope, uuidSuffix string, atts []string) message.Message {
+		t.Helper()
+		m, _, err := msgStore.Create(message.CreateInput{
+			ClientMsgID:       "cccccccc-0000-4000-8000-" + uuidSuffix,
+			Scope:             scope,
+			ChannelID:         cid,
+			SenderIdentity:    sender,
+			RecipientIdentity: recipient,
+			Body:              body,
+			AttachmentIDs:     atts,
+		})
+		if err != nil {
+			t.Fatalf("Create %q failed: %v", body, err)
+		}
+		return m
+	}
+
+	const chA = "search-room-a"
+	const chB = "search-room-b"
+
+	// Expired message (before cutoff later).
+	expiredMsg := mk(chA, "alice", "", "old expired 关键词 needle", message.ScopeChannel, "000000000001", nil)
+	advanceClock(10 * time.Second)
+
+	// Same timestamp group to verify deterministic seq DESC pagination tie-breaking.
+	m1 := mk(chA, "alice", "", "Hello world 你好世界", message.ScopeChannel, "000000000002", nil)
+	m2 := mk(chA, "bob", "", "HELLO 中文测试 Mixed", message.ScopeChannel, "000000000003", []string{"att-img-1"})
+	m3 := mk(chA, "alice", "", "折扣 100% 保证", message.ScopeChannel, "000000000004", nil)
+	_ = mk(chA, "alice", "", "折扣 1000 保证", message.ScopeChannel, "000000000005", nil)
+	m5 := mk(chA, "bob", "", `foo_bar path C:\tmp\log`, message.ScopeChannel, "000000000006", nil)
+	_ = mk(chA, "bob", "", `fooXbar path C:tmplog`, message.ScopeChannel, "000000000007", nil)
+	delMsg := mk(chA, "alice", "", "deleted hello secret_pic", message.ScopeChannel, "000000000008", []string{"att-img-del"})
+	// Tree broadcast targeting chA must be included.
+	treeMsgs, _, err := msgStore.CreateTreeBroadcast(message.TreeBroadcastInput{
+		ClientMsgID:      "cccccccc-0000-4000-8000-000000000009",
+		RootChannelID:    "search-root",
+		TargetChannelIDs: []string{chA, chB},
+		SenderIdentity:   "bob",
+		Body:             "hello from tree broadcast 你好",
+	})
+	if err != nil {
+		t.Fatalf("CreateTreeBroadcast failed: %v", err)
+	}
+	var treeInA message.Message
+	for _, tm := range treeMsgs {
+		if tm.ChannelID == chA {
+			treeInA = tm
+		}
+	}
+	// Other channel message must NEVER leak into chA.
+	chBMsg := mk(chB, "alice", "", "hello only in room B", message.ScopeChannel, "000000000010", nil)
+
+	// Delete delMsg (must be excluded from text search and has=image).
+	if _, err := msgStore.Delete(message.DeleteInput{ID: delMsg.ID, Scope: message.ScopeChannel, ChannelID: chA}); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	// Direct messages between alice and bob, plus isolated third-party DM.
+	dmExpired := mk("", "alice", "bob", "dm expired hello", message.ScopeDirect, "000000000011", nil)
+	if !dmExpired.CreatedAt.IsZero() {
+		// Advance clock so non-expired DMs are strictly newer.
+		advanceClock(5 * time.Second)
+	}
+	dm1 := mk("", "alice", "bob", "DM Hello 中文 50%_ok\\end", message.ScopeDirect, "000000000012", nil)
+	dm2 := mk("", "bob", "alice", "dm hello image", message.ScopeDirect, "000000000013", []string{"att-dm-1"})
+	dmDel := mk("", "alice", "bob", "dm hello deleted", message.ScopeDirect, "000000000014", nil)
+	if _, err := msgStore.Delete(message.DeleteInput{ID: dmDel.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob"}); err != nil {
+		t.Fatalf("Delete dmDel failed: %v", err)
+	}
+	dmOther := mk("", "charlie", "alice", "dm hello third party", message.ScopeDirect, "000000000015", nil)
+
+	// 1. Validation: empty, whitespace, >100 runes rejected without echoing raw query.
+	secretBad := strings.Repeat("密", message.MaxSearchQueryRunes+1)
+	for _, badQ := range []string{"", "   ", "\t\n", secretBad} {
+		_, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: badQ})
+		if !errors.Is(err, message.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for bad query len=%d, got %v", len(badQ), err)
+		}
+		if badQ != "" && strings.TrimSpace(badQ) != "" && strings.Contains(err.Error(), badQ) {
+			t.Fatalf("error echoed raw search query: %v", err)
+		}
+	}
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Has: "video"}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unsupported has filter, got %v", err)
+	}
+	// Exactly 100 Chinese runes must succeed.
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: strings.Repeat("中", message.MaxSearchQueryRunes)}); err != nil {
+		t.Fatalf("expected 100-rune Chinese query to succeed, got %v", err)
+	}
+
+	// 2. Case-insensitive English + tree broadcast + deleted excluded + cross-channel excluded.
+	res, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello"})
+	if err != nil {
+		t.Fatalf("SearchChannelMessages hello failed: %v", err)
+	}
+	wantIDs := []string{treeInA.ID, m2.ID, m1.ID}
+	if len(res.Messages) != len(wantIDs) {
+		t.Fatalf("hello matches=%d want %d (%+v)", len(res.Messages), len(wantIDs), res.Messages)
+	}
+	for i, want := range wantIDs {
+		if res.Messages[i].ID != want {
+			t.Fatalf("hello[%d]=%s want %s", i, res.Messages[i].ID, want)
+		}
+	}
+
+	// 3. Stable pagination (limit=1 across tied timestamps).
+	p1, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Limit: 1})
+	if err != nil || !p1.HasMore || p1.NextCursor == "" || len(p1.Messages) != 1 || p1.Messages[0].ID != treeInA.ID {
+		t.Fatalf("page 1 mismatch: res=%+v err=%v", p1, err)
+	}
+	p2, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: p1.NextCursor, Limit: 1})
+	if err != nil || !p2.HasMore || p2.NextCursor == "" || len(p2.Messages) != 1 || p2.Messages[0].ID != m2.ID {
+		t.Fatalf("page 2 mismatch: res=%+v err=%v", p2, err)
+	}
+	p3, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: p2.NextCursor, Limit: 1})
+	if err != nil || p3.HasMore || len(p3.Messages) != 1 || p3.Messages[0].ID != m1.ID {
+		t.Fatalf("page 3 mismatch: res=%+v err=%v", p3, err)
+	}
+	// Cross-channel cursor rejected.
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: chBMsg.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for cross-channel before cursor, got %v", err)
+	}
+
+	// 4. Chinese and mixed queries.
+	zhRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "中文测试"})
+	if err != nil || len(zhRes.Messages) != 1 || zhRes.Messages[0].ID != m2.ID {
+		t.Fatalf("Chinese search mismatch: res=%+v err=%v", zhRes, err)
+	}
+	mixRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "world 你好"})
+	if err != nil || len(mixRes.Messages) != 1 || mixRes.Messages[0].ID != m1.ID {
+		t.Fatalf("Mixed search mismatch: res=%+v err=%v", mixRes, err)
+	}
+
+	// 5. Literal %, _, \ matching (wildcards must NOT match unrelated chars).
+	pctRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "100%"})
+	if err != nil || len(pctRes.Messages) != 1 || pctRes.Messages[0].ID != m3.ID {
+		t.Fatalf("literal %% search mismatch: res=%+v err=%v", pctRes, err)
+	}
+	undRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "foo_bar"})
+	if err != nil || len(undRes.Messages) != 1 || undRes.Messages[0].ID != m5.ID {
+		t.Fatalf("literal _ search mismatch: res=%+v err=%v", undRes, err)
+	}
+	bsRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: `C:\tmp\`})
+	if err != nil || len(bsRes.Messages) != 1 || bsRes.Messages[0].ID != m5.ID {
+		t.Fatalf(`literal \ search mismatch: res=%+v err=%v`, bsRes, err)
+	}
+
+	// 6. from filter & has=image filter (deleted image message excluded).
+	fromRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", From: "bob"})
+	if err != nil || len(fromRes.Messages) != 2 || fromRes.Messages[0].ID != treeInA.ID || fromRes.Messages[1].ID != m2.ID {
+		t.Fatalf("from=bob search mismatch: res=%+v err=%v", fromRes, err)
+	}
+	imgRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Has: "image"})
+	if err != nil || len(imgRes.Messages) != 1 || imgRes.Messages[0].ID != m2.ID {
+		t.Fatalf("has=image search mismatch: res=%+v err=%v", imgRes, err)
+	}
+
+	// 7. Expiration filter (NotBefore excludes expiredMsg even before PruneExpired runs).
+	expRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "needle", NotBefore: expiredMsg.CreatedAt.Add(time.Millisecond)})
+	if err != nil || len(expRes.Messages) != 0 {
+		t.Fatalf("expected expired message excluded, got res=%+v err=%v", expRes, err)
+	}
+	// Exact cutoff boundary keeps message created at NotBefore.
+	keepRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "needle", NotBefore: expiredMsg.CreatedAt})
+	if err != nil || len(keepRes.Messages) != 1 || keepRes.Messages[0].ID != expiredMsg.ID {
+		t.Fatalf("expected message at exact NotBefore kept, got res=%+v err=%v", keepRes, err)
+	}
+
+	// 8. Direct message search: symmetric, isolated, deleted/expired excluded, from filter, literal special chars.
+	dmResA, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", NotBefore: dm1.CreatedAt})
+	if err != nil {
+		t.Fatalf("SearchDirectMessages alice-bob failed: %v", err)
+	}
+	if len(dmResA.Messages) != 2 || dmResA.Messages[0].ID != dm2.ID || dmResA.Messages[1].ID != dm1.ID {
+		t.Fatalf("DM search mismatch: %+v", dmResA.Messages)
+	}
+	dmResB, err := msgStore.SearchDirectMessages("bob", "alice", message.SearchOptions{Query: "hello", NotBefore: dm1.CreatedAt})
+	if err != nil || len(dmResB.Messages) != 2 || dmResB.Messages[0].ID != dm2.ID || dmResB.Messages[1].ID != dm1.ID {
+		t.Fatalf("symmetric DM search mismatch: res=%+v err=%v", dmResB, err)
+	}
+	dmLiteral, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: `50%_ok\`})
+	if err != nil || len(dmLiteral.Messages) != 1 || dmLiteral.Messages[0].ID != dm1.ID {
+		t.Fatalf("DM literal special char search mismatch: res=%+v err=%v", dmLiteral, err)
+	}
+	dmFromBob, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", From: "bob", Has: "image"})
+	if err != nil || len(dmFromBob.Messages) != 1 || dmFromBob.Messages[0].ID != dm2.ID {
+		t.Fatalf("DM from=bob has=image mismatch: res=%+v err=%v", dmFromBob, err)
+	}
+	dmThirdFrom, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", From: "charlie"})
+	if err != nil || len(dmThirdFrom.Messages) != 0 {
+		t.Fatalf("expected empty result for third-party from in DM store search, got %+v err=%v", dmThirdFrom, err)
+	}
+	if _, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", Before: dmOther.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for cross-DM before cursor, got %v", err)
+	}
+	if _, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", Before: m1.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for channel cursor in DM search, got %v", err)
+	}
+}
+
+func runMessageReactionsContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+
+	msg1, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb1-1111-4111-8111-111111111111",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "react target 1",
+	})
+	if err != nil {
+		t.Fatalf("Create msg1 failed: %v", err)
+	}
+	msg2, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb2-2222-4222-8222-222222222222",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "bob",
+		Body:           "react target 2",
+	})
+	if err != nil {
+		t.Fatalf("Create msg2 failed: %v", err)
+	}
+	dmMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "bbbbbbb3-3333-4333-8333-333333333333",
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "alice",
+		RecipientIdentity: "bob",
+		Body:              "dm react target",
+	})
+	if err != nil {
+		t.Fatalf("Create dmMsg failed: %v", err)
+	}
+
+	// Idempotent add: adding twice changes only once and keeps count == 1.
+	r1, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	})
+	if err != nil || !r1.Changed || r1.Count != 1 {
+		t.Fatalf("first AddReaction failed: %+v err=%v", r1, err)
+	}
+	r2, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	})
+	if err != nil || r2.Changed || r2.Count != 1 {
+		t.Fatalf("duplicate AddReaction should be idempotent: %+v err=%v", r2, err)
+	}
+
+	// Wrong channel / scope returns ErrNotFound.
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "wrong-room",
+		Identity: "bob", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong channel, got %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "carol",
+		Identity: "carol", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for third-party DM reaction, got %v", err)
+	}
+
+	// Invalid emoji returns ErrInvalidInput.
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "not-emoji",
+	}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for plain text, got %v", err)
+	}
+
+	// Batch loading across multiple messages with viewer-specific reacted_by_me and deterministic ordering.
+	advanceClock(time.Second)
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "🔥",
+	}); err != nil {
+		t.Fatalf("AddReaction 🔥 failed: %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg2.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "❤️",
+	}); err != nil {
+		t.Fatalf("AddReaction ❤️ on msg2 failed: %v", err)
+	}
+	batchAlice, err := msgStore.GetReactionsBatch([]string{msg1.ID, msg2.ID, "missing-id"}, "alice")
+	if err != nil {
+		t.Fatalf("GetReactionsBatch alice failed: %v", err)
+	}
+	if len(batchAlice[msg1.ID]) != 2 ||
+		batchAlice[msg1.ID][0].Emoji != "👍" || batchAlice[msg1.ID][0].Count != 1 || !batchAlice[msg1.ID][0].ReactedByMe ||
+		batchAlice[msg1.ID][1].Emoji != "🔥" || batchAlice[msg1.ID][1].Count != 1 || batchAlice[msg1.ID][1].ReactedByMe {
+		t.Fatalf("unexpected batchAlice[msg1]: %+v", batchAlice[msg1.ID])
+	}
+	if len(batchAlice[msg2.ID]) != 1 || batchAlice[msg2.ID][0].ReactedByMe {
+		t.Fatalf("unexpected batchAlice[msg2]: %+v", batchAlice[msg2.ID])
+	}
+
+	// Concurrent double-add: exactly one caller wins (Changed == true), final count == 1.
+	const workers = 6
+	addResCh := make(chan message.ReactionResult, workers)
+	addErrCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			r, e := msgStore.AddReaction(message.ReactionInput{
+				MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+				Identity: "carol", Emoji: "🎉",
+			})
+			addResCh <- r
+			addErrCh <- e
+		}()
+	}
+	changedCount := 0
+	for i := range workers {
+		if e := <-addErrCh; e != nil {
+			t.Fatalf("concurrent AddReaction[%d] failed: %v", i, e)
+		}
+		if (<-addResCh).Changed {
+			changedCount++
+		}
+	}
+	if changedCount != 1 {
+		t.Fatalf("expected exactly 1 Changed=true across concurrent adds, got %d", changedCount)
+	}
+
+	// Concurrent double-remove: exactly one caller wins (Changed == true), final count == 0.
+	remResCh := make(chan message.ReactionResult, workers)
+	remErrCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			r, e := msgStore.RemoveReaction(message.ReactionInput{
+				MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+				Identity: "carol", Emoji: "🎉",
+			})
+			remResCh <- r
+			remErrCh <- e
+		}()
+	}
+	remChangedCount := 0
+	for i := range workers {
+		if e := <-remErrCh; e != nil {
+			t.Fatalf("concurrent RemoveReaction[%d] failed: %v", i, e)
+		}
+		if (<-remResCh).Changed {
+			remChangedCount++
+		}
+	}
+	if remChangedCount != 1 {
+		t.Fatalf("expected exactly 1 Changed=true across concurrent removes, got %d", remChangedCount)
+	}
+
+	// Distinct emoji cap: 20 distinct emoji allowed; 21st rejected; adding another user to existing emoji succeeds!
+	capMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb4-4444-4444-8444-444444444444",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "cap target",
+	})
+	if err != nil {
+		t.Fatalf("Create capMsg failed: %v", err)
+	}
+	capEmojis := []string{
+		"😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉",
+		"😊", "😇", "🥰", "😍", "🤩", "😘", "😗", "😚", "😙", "😋",
+	}
+	for _, em := range capEmojis {
+		if _, err := msgStore.AddReaction(message.ReactionInput{
+			MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+			Identity: "alice", Emoji: em,
+		}); err != nil {
+			t.Fatalf("AddReaction(%s) within cap failed: %v", em, err)
+		}
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: "😛",
+	}); !errors.Is(err, message.ErrReactionLimitExceeded) {
+		t.Fatalf("expected ErrReactionLimitExceeded for 21st emoji, got %v", err)
+	}
+	existingRes, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: capMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "bob", Emoji: capEmojis[0],
+	})
+	if err != nil || !existingRes.Changed || existingRes.Count != 2 {
+		t.Fatalf("adding existing emoji at 20-distinct cap must succeed: %+v err=%v", existingRes, err)
+	}
+
+	// Deleting a message removes its reactions and subsequent reactions return ErrNotFound.
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+	}); err != nil {
+		t.Fatalf("Delete msg1 failed: %v", err)
+	}
+	afterDel, err := msgStore.GetReactionsBatch([]string{msg1.ID}, "alice")
+	if err != nil || len(afterDel[msg1.ID]) != 0 {
+		t.Fatalf("expected deleted message reactions cleared, got %+v err=%v", afterDel, err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound reacting to deleted msg, got %v", err)
+	}
+	if _, err := msgStore.RemoveReaction(message.ReactionInput{
+		MessageID: msg1.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "👍",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound removing reaction on deleted msg, got %v", err)
+	}
+
+	// Retention cleanup removes reactions along with pruned messages.
+	advanceClock(2 * time.Hour)
+	time.Sleep(5 * time.Millisecond)
+	keptMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "bbbbbbb5-5555-4555-8555-555555555555",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "react-room",
+		SenderIdentity: "alice",
+		Body:           "fresh msg",
+	})
+	if err != nil {
+		t.Fatalf("Create keptMsg failed: %v", err)
+	}
+	if _, err := msgStore.AddReaction(message.ReactionInput{
+		MessageID: keptMsg.ID, Scope: message.ScopeChannel, ChannelID: "react-room",
+		Identity: "alice", Emoji: "⭐",
+	}); err != nil {
+		t.Fatalf("AddReaction keptMsg failed: %v", err)
+	}
+	pruned, err := msgStore.PruneExpired(keptMsg.CreatedAt)
+	if err != nil || pruned == 0 {
+		t.Fatalf("PruneExpired failed: pruned=%d err=%v", pruned, err)
+	}
+	afterPrune, err := msgStore.GetReactionsBatch([]string{msg2.ID, capMsg.ID, keptMsg.ID}, "alice")
+	if err != nil {
+		t.Fatalf("GetReactionsBatch after prune failed: %v", err)
+	}
+	if len(afterPrune[msg2.ID]) != 0 || len(afterPrune[capMsg.ID]) != 0 {
+		t.Fatalf("expected pruned message reactions removed, got %+v", afterPrune)
+	}
+	if len(afterPrune[keptMsg.ID]) != 1 || afterPrune[keptMsg.ID][0].Emoji != "⭐" {
+		t.Fatalf("expected keptMsg reaction preserved, got %+v", afterPrune[keptMsg.ID])
+	}
+}
+
+func runMessageEditDeleteContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+	chMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "aaaaaaa1-1111-4111-8111-111111111111",
+		Scope:             message.ScopeChannel,
+		ChannelID:         "edit-room",
+		SenderIdentity:    "alice",
+		Body:              "original body",
+		AttachmentIDs:     []string{"att_shared_1"},
+		MentionIdentities: []string{"bob"},
+		MentionAll:        true,
+	})
+	if err != nil {
+		t.Fatalf("Create chMsg failed: %v", err)
+	}
+	treeMsgs, _, err := msgStore.CreateTreeBroadcast(message.TreeBroadcastInput{
+		ClientMsgID:      "aaaaaaa2-2222-4222-8222-222222222222",
+		RootChannelID:    "edit-room",
+		TargetChannelIDs: []string{"edit-room", "edit-child"},
+		SenderIdentity:   "alice",
+		Body:             "tree body",
+		AttachmentIDs:    []string{"att_shared_1"},
+	})
+	if err != nil || len(treeMsgs) != 2 {
+		t.Fatalf("CreateTreeBroadcast failed: len=%d err=%v", len(treeMsgs), err)
+	}
+	dmMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "aaaaaaa3-3333-4333-8333-333333333333",
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "alice",
+		RecipientIdentity: "bob",
+		Body:              "dm before edit",
+	})
+	if err != nil {
+		t.Fatalf("Create dmMsg failed: %v", err)
+	}
+
+	// Get returns exact message; missing returns ErrNotFound.
+	got, err := msgStore.Get(chMsg.ID)
+	if err != nil || got.Body != "original body" || got.EditedAt != nil || got.DeletedAt != nil {
+		t.Fatalf("Get chMsg unexpected: %+v err=%v", got, err)
+	}
+	if _, err := msgStore.Get("msg-does-not-exist"); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing message, got %v", err)
+	}
+
+	// Wrong channel / wrong conversation returns ErrNotFound.
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "wrong-room", Body: "x",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong channel Update, got %v", err)
+	}
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "charlie",
+	}); !errors.Is(err, message.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong DM pair Delete, got %v", err)
+	}
+
+	// Edit preserves seq/attachments and sets edited_at; clearing mentions works.
+	advanceClock(time.Second)
+	clearMentions := []string{}
+	clearAll := false
+	edited, err := msgStore.Update(message.UpdateInput{
+		ID:                chMsg.ID,
+		Scope:             message.ScopeChannel,
+		ChannelID:         "edit-room",
+		Body:              "edited body",
+		MentionIdentities: &clearMentions,
+		MentionAll:        &clearAll,
+	})
+	if err != nil {
+		t.Fatalf("Update chMsg failed: %v", err)
+	}
+	if edited.Body != "edited body" || edited.Seq != chMsg.Seq || edited.EditedAt == nil || edited.MentionAll || len(edited.MentionIdentities) != 0 || len(edited.AttachmentIDs) != 1 {
+		t.Fatalf("unexpected edited chMsg: %+v", edited)
+	}
+
+	// DM mention_all=true rejected on Update.
+	trueVal := true
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob", Body: "bad dm", MentionAll: &trueVal,
+	}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for DM Update mention_all=true, got %v", err)
+	}
+
+	// Valid DM Update updates body and conversation preview.
+	dmEdited, err := msgStore.Update(message.UpdateInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob", Body: "dm after edit",
+	})
+	if err != nil || dmEdited.Body != "dm after edit" || dmEdited.EditedAt == nil {
+		t.Fatalf("Update dmMsg failed: %+v err=%v", dmEdited, err)
+	}
+
+	// Read cursor before deletion stays valid after deletion.
+	if _, err := msgStore.SetReadCursor("bob", "edit-room", chMsg.ID); err != nil {
+		t.Fatalf("SetReadCursor before delete failed: %v", err)
+	}
+
+	// Delete chMsg: leaves tombstone, clears body/mentions/attachments, keeps shared attachment ref alive via treeMsgs.
+	delRes, err := msgStore.Delete(message.DeleteInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+	})
+	if err != nil || delRes.AlreadyDeleted || delRes.Message.DeletedAt == nil || delRes.Message.Body != "" ||
+		len(delRes.Message.AttachmentIDs) != 0 || len(delRes.ClearedAttachmentIDs) != 1 || delRes.ClearedAttachmentIDs[0] != "att_shared_1" {
+		t.Fatalf("Delete chMsg unexpected: %+v err=%v", delRes, err)
+	}
+	if ref, err := msgStore.HasAttachmentReference("att_shared_1"); err != nil || !ref {
+		t.Fatalf("expected shared attachment still referenced by tree copies, ref=%v err=%v", ref, err)
+	}
+
+	// Repeat delete is idempotent.
+	delRes2, err := msgStore.Delete(message.DeleteInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+	})
+	if err != nil || !delRes2.AlreadyDeleted || len(delRes2.ClearedAttachmentIDs) != 0 || !delRes2.Message.DeletedAt.Equal(*delRes.Message.DeletedAt) {
+		t.Fatalf("repeat Delete chMsg unexpected: %+v err=%v", delRes2, err)
+	}
+
+	// Editing a deleted message returns ErrMessageDeleted.
+	if _, err := msgStore.Update(message.UpdateInput{
+		ID: chMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room", Body: "resurrect",
+	}); !errors.Is(err, message.ErrMessageDeleted) {
+		t.Fatalf("expected ErrMessageDeleted, got %v", err)
+	}
+
+	// Deleting both tree copies releases the shared attachment reference.
+	for _, tm := range treeMsgs {
+		if _, err := msgStore.Delete(message.DeleteInput{
+			ID: tm.ID, Scope: message.ScopeChannel, ChannelID: tm.ChannelID,
+		}); err != nil {
+			t.Fatalf("delete tree copy %s failed: %v", tm.ID, err)
+		}
+	}
+	if ref, err := msgStore.HasAttachmentReference("att_shared_1"); err != nil || ref {
+		t.Fatalf("expected shared attachment unreferenced after all deletes, ref=%v err=%v", ref, err)
+	}
+
+	// Read cursor and unread count remain consistent around tombstones.
+	rcAfter, err := msgStore.GetReadCursor("bob", "edit-room")
+	if err != nil || rcAfter.LastReadMessageID != chMsg.ID || rcAfter.LastReadSeq != chMsg.Seq || rcAfter.UnreadCount != 1 {
+		t.Fatalf("read cursor inconsistent after delete: %+v err=%v", rcAfter, err)
+	}
+
+	// Delete DM clears preview and preserves seq/id.
+	if _, err := msgStore.Delete(message.DeleteInput{
+		ID: dmMsg.ID, Scope: message.ScopeDirect, IdentityA: "bob", IdentityB: "alice",
+	}); err != nil {
+		t.Fatalf("Delete dmMsg failed: %v", err)
+	}
+	dmReloaded, err := msgStore.Get(dmMsg.ID)
+	if err != nil || dmReloaded.Body != "" || dmReloaded.DeletedAt == nil || message.FormatDirectMessagePreview(dmReloaded) != "" {
+		t.Fatalf("reloaded deleted DM unexpected: %+v err=%v", dmReloaded, err)
+	}
+
+	// Concurrent double-Delete: exactly one returns AlreadyDeleted=false with cleared attachments,
+	// both succeed and agree on DeletedAt (guarding against READ COMMITTED duplicate events).
+	raceDelMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "aaaaaaa4-4444-4444-8444-444444444444",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "edit-room",
+		SenderIdentity: "alice",
+		Body:           "race delete body",
+		AttachmentIDs:  []string{"att_race_1"},
+	})
+	if err != nil {
+		t.Fatalf("Create raceDelMsg failed: %v", err)
+	}
+	delResCh := make(chan message.DeleteResult, 2)
+	delErrCh := make(chan error, 2)
+	for range 2 {
+		go func() {
+			r, e := msgStore.Delete(message.DeleteInput{
+				ID: raceDelMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+			})
+			delResCh <- r
+			delErrCh <- e
+		}()
+	}
+	var firstDel, secondDel message.DeleteResult
+	for i := range 2 {
+		if e := <-delErrCh; e != nil {
+			t.Fatalf("concurrent Delete[%d] failed: %v", i, e)
+		}
+		if i == 0 {
+			firstDel = <-delResCh
+		} else {
+			secondDel = <-delResCh
+		}
+	}
+	if firstDel.AlreadyDeleted == secondDel.AlreadyDeleted {
+		t.Fatalf("expected exactly one concurrent Delete to win: first=%+v second=%+v", firstDel, secondDel)
+	}
+	if firstDel.Message.DeletedAt == nil || secondDel.Message.DeletedAt == nil || !firstDel.Message.DeletedAt.Equal(*secondDel.Message.DeletedAt) {
+		t.Fatalf("concurrent Deletes disagreed on deleted_at: first=%+v second=%+v", firstDel, secondDel)
+	}
+	winner, loser := firstDel, secondDel
+	if winner.AlreadyDeleted {
+		winner, loser = loser, winner
+	}
+	if len(winner.ClearedAttachmentIDs) != 1 || winner.ClearedAttachmentIDs[0] != "att_race_1" || len(loser.ClearedAttachmentIDs) != 0 {
+		t.Fatalf("unexpected ClearedAttachmentIDs across concurrent Deletes: winner=%+v loser=%+v", winner, loser)
+	}
+
+	// Concurrent Update + Delete: final persisted state must always be a clean tombstone.
+	raceUpdMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "aaaaaaa5-5555-4555-8555-555555555555",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "edit-room",
+		SenderIdentity: "alice",
+		Body:           "race update body",
+	})
+	if err != nil {
+		t.Fatalf("Create raceUpdMsg failed: %v", err)
+	}
+	done := make(chan error, 2)
+	go func() {
+		_, e := msgStore.Delete(message.DeleteInput{
+			ID: raceUpdMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room",
+		})
+		done <- e
+	}()
+	go func() {
+		_, e := msgStore.Update(message.UpdateInput{
+			ID: raceUpdMsg.ID, Scope: message.ScopeChannel, ChannelID: "edit-room", Body: "concurrent edit",
+		})
+		if errors.Is(e, message.ErrMessageDeleted) {
+			e = nil
+		}
+		done <- e
+	}()
+	for i := range 2 {
+		if e := <-done; e != nil {
+			t.Fatalf("concurrent Update+Delete op[%d] failed: %v", i, e)
+		}
+	}
+	finalState, err := msgStore.Get(raceUpdMsg.ID)
+	if err != nil || finalState.DeletedAt == nil || finalState.Body != "" || finalState.EditedAt != nil {
+		t.Fatalf("final state after concurrent Update+Delete must be clean tombstone: %+v err=%v", finalState, err)
+	}
 }
 
 func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
@@ -629,6 +1332,23 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 	// Simulate a pre-v3 schema (messages table without mention_identities_json / mention_all).
 	stmts := []string{
 		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE channels (
+			id TEXT PRIMARY KEY,
+			parent_id TEXT NULL REFERENCES channels(id),
+			name TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			position INTEGER NOT NULL DEFAULT 0,
+			max_users INTEGER NOT NULL DEFAULT 0,
+			temporary INTEGER NOT NULL DEFAULT 0,
+			password_hash TEXT NOT NULL DEFAULT '',
+			audio_profile TEXT NOT NULL DEFAULT 'voice',
+			allow_screen_share INTEGER NOT NULL DEFAULT 0,
+			allow_video INTEGER NOT NULL DEFAULT 0,
+			room_name TEXT NOT NULL,
+			e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+			e2ee_mode TEXT NOT NULL DEFAULT 'none',
+			created_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE messages (
 			seq INTEGER PRIMARY KEY,
 			id TEXT NOT NULL UNIQUE,
@@ -691,6 +1411,13 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 	}
 }
 
+func TestStoreContracts_Memory(t *testing.T) {
+	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(time.Duration) {})
+	runMessageReactionsContract(t, message.NewMemoryStore(), func(time.Duration) {})
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	runMessageSearchContract(t, message.NewMemoryStore(), func(d time.Duration) { now = now.Add(d) })
+}
+
 func TestStoreContracts_JSON(t *testing.T) {
 	runStoreContractSuite(t, newJSONSuite(t))
 }
@@ -713,6 +1440,7 @@ func TestStoreContracts_Postgres(t *testing.T) {
 
 	// Clean tables before running contract test so re-runs are isolated.
 	for _, table := range []string{
+		"message_reactions",
 		"dm_read_cursors",
 		"message_read_cursors",
 		"messages",

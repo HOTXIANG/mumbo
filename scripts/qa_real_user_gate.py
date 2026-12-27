@@ -241,9 +241,9 @@ def _parse_sse_block(block: str) -> tuple[str, str]:
     return event_type, data_text
 
 
-def gate_realtime_channel_sync(server_url: str, mcp_token: str | None) -> GateResult:
+def gate_realtime_channel_sync(server_url: str, admin_url: str, admin_token: str | None) -> GateResult:
     events_url = f"{server_url.rstrip('/')}/api/v1/events"
-    channels_url = f"{server_url.rstrip('/')}/api/v1/channels"
+    channels_url = f"{admin_url.rstrip('/')}/api/v1/admin/channels"
     conn = None
     resp = None
     try:
@@ -325,7 +325,7 @@ def gate_realtime_channel_sync(server_url: str, mcp_token: str | None) -> GateRe
         connected_evt.wait(timeout=1.5)
 
         created_id: str | None = None
-        req_headers = {"Authorization": f"Bearer {mcp_token}"} if mcp_token else None
+        req_headers = {"Authorization": f"Bearer {admin_token}"} if admin_token else None
         try:
             st, body = http_json(
                 "POST",
@@ -882,6 +882,16 @@ def main() -> int:
     parser.add_argument("--livekit-secret", default="secret", help="LiveKit API secret for Twirp admin checks")
     parser.add_argument("--macos-app", default=None, help="Path to packaged Mumbo.app for launch gate")
     parser.add_argument("--linux-tarball", default=None, help="Path to mumbo-linux-x64.tar.gz for GLIBC check")
+    parser.add_argument(
+        "--admin-url",
+        default="http://127.0.0.1:8090",
+        help="Admin API base URL (MUMBO_ADMIN_LISTEN_ADDR)",
+    )
+    parser.add_argument(
+        "--admin-token",
+        default=os.environ.get("MUMBO_ADMIN_BOOTSTRAP_TOKEN"),
+        help="Admin bearer token used to create and delete the throwaway channel",
+    )
     parser.add_argument("--mcp-token", default=None, help="Optional MCP Bearer token")
     parser.add_argument("--repo-root", default=None, help="Path to mumbo repo root for media pipeline audit")
     parser.add_argument("--check-room", default=None, help="Optional LiveKit room name to verify ACTIVE mic tracks")
@@ -893,7 +903,7 @@ def main() -> int:
 
     results = [
         gate_macos_launch(args.macos_app, args.skip_release_binaries),
-        gate_realtime_channel_sync(args.server_url, args.mcp_token),
+        gate_realtime_channel_sync(args.server_url, args.admin_url, args.admin_token),
         gate_presence_and_readyz(args.server_url),
         gate_remote_audio_playback(repo_root, lk, args.check_room),
         gate_livekit_sfu_ready(lk),

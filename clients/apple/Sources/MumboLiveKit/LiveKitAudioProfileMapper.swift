@@ -18,50 +18,68 @@ extension AudioProcessingConfig {
 ///   Opus encoding (`256 kbps`, ceiling `510 kbps`), enables RED, and bypasses
 ///   voice NS/AGC to remain safe alongside a DAW AUv3 rack.
 public enum LiveKitAudioProfileMapper {
+    private static func processingModes(
+        preferNonDuckingVoiceMode: Bool
+    ) -> (
+        echoCancellation: EchoCancellationMode,
+        autoGainControl: AutoGainControlMode,
+        noiseSuppression: NoiseSuppressionMode,
+        highpassFilter: HighpassFilterMode
+    ) {
+        if preferNonDuckingVoiceMode {
+            return (.software, .software, .software, .software)
+        }
+        return (.automatic, .automatic, .automatic, .automatic)
+    }
+
     public static func makeAudioProcessingOptions(from config: AudioProcessingConfig) -> AudioProcessingOptions {
-        AudioProcessingOptions(
+        let modes = processingModes(preferNonDuckingVoiceMode: config.preferNonDuckingVoiceMode)
+        return AudioProcessingOptions(
             echoCancellation: config.echoCancellation,
             autoGainControl: false,
             noiseSuppression: config.effectiveWebRTCNoiseSuppression,
             highpassFilter: config.highpassFilter,
-            echoCancellationMode: .automatic,
-            autoGainControlMode: .automatic,
-            noiseSuppressionMode: .automatic,
-            highpassFilterMode: .automatic
+            echoCancellationMode: modes.echoCancellation,
+            autoGainControlMode: modes.autoGainControl,
+            noiseSuppressionMode: modes.noiseSuppression,
+            highpassFilterMode: modes.highpassFilter
         )
     }
 
     public static func makeCaptureOptions(from config: AudioProcessingConfig) -> AudioCaptureOptions {
-        AudioCaptureOptions(
+        let modes = processingModes(preferNonDuckingVoiceMode: config.preferNonDuckingVoiceMode)
+        return AudioCaptureOptions(
             echoCancellation: config.echoCancellation,
             autoGainControl: false,
             noiseSuppression: config.effectiveWebRTCNoiseSuppression,
             highpassFilter: config.highpassFilter,
             typingNoiseDetection: false,
-            echoCancellationMode: .automatic,
-            autoGainControlMode: .automatic,
-            noiseSuppressionMode: .automatic,
-            highpassFilterMode: .automatic
+            echoCancellationMode: modes.echoCancellation,
+            autoGainControlMode: modes.autoGainControl,
+            noiseSuppressionMode: modes.noiseSuppression,
+            highpassFilterMode: modes.highpassFilter
         )
     }
 
     /// Hybrid Apple `VoiceProcessingIO` (VPIO) capture options for ADR 0006 neural 3A / BVC tiers.
     /// Keeps linear AEC active for non-Hi-Res voice tiers, disables WebRTC NS when a neural NS tier
-    /// is active (`.pluginOptional`), and unconditionally keeps WebRTC pre-VAD capture AGC `false`.
+    /// is active (`.pluginOptional`), selects `.software` when non-ducking mode is preferred, and
+    /// unconditionally keeps WebRTC pre-VAD capture AGC `false`.
     public static func makeHybridVPIOCaptureOptions(from config: AudioProcessingConfig) -> AudioCaptureOptions {
         let isBypassed = config.profile == .musicHiFi || config.voiceEnhancementTier == .off
         let linearAEC = !isBypassed && config.echoCancellation && config.voiceEnhancementTier.usesLinearAEC
         let webRTCNS = !isBypassed && config.effectiveWebRTCNoiseSuppression && config.voiceEnhancementTier.usesWebRTCNoiseSuppression
+        let modes = processingModes(preferNonDuckingVoiceMode: config.preferNonDuckingVoiceMode)
         return AudioCaptureOptions(
             echoCancellation: linearAEC,
             autoGainControl: false,
             noiseSuppression: webRTCNS,
             highpassFilter: !isBypassed && config.highpassFilter,
             typingNoiseDetection: false,
-            echoCancellationMode: .automatic,
-            autoGainControlMode: .automatic,
-            noiseSuppressionMode: .automatic,
-            highpassFilterMode: .automatic
+            echoCancellationMode: modes.echoCancellation,
+            autoGainControlMode: modes.autoGainControl,
+            noiseSuppressionMode: modes.noiseSuppression,
+            highpassFilterMode: modes.highpassFilter
         )
     }
 

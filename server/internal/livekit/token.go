@@ -427,6 +427,32 @@ func (m *Minter) VerifyActiveJoinToken(rawToken string) (string, string, error) 
 	return identity, strings.TrimSpace(claims.Video.Room), nil
 }
 
+// PeekWebhookAPIKey extracts the unverified JWT issuer (LiveKit API key) from
+// a webhook Authorization header so a multi-node registry can select the unique
+// verifier for signature checking. Callers MUST NOT trust any claim from the
+// header until the selected Minter's Verify succeeds.
+func PeekWebhookAPIKey(authHeader string) (string, error) {
+	raw := strings.TrimSpace(authHeader)
+	if raw == "" {
+		return "", ErrInvalidWebhookAuth
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		raw = strings.TrimSpace(raw[len("bearer "):])
+	}
+	if raw == "" {
+		return "", ErrInvalidWebhookAuth
+	}
+	verifier, err := auth.ParseAPIToken(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidWebhookAuth, err)
+	}
+	apiKey := strings.TrimSpace(verifier.APIKey())
+	if apiKey == "" {
+		return "", ErrInvalidWebhookAuth
+	}
+	return apiKey, nil
+}
+
 // Verify checks a LiveKit webhook Authorization header JWT against the configured
 // API key and secret, and validates the optional SHA-256 request body hash claim.
 func (m *Minter) Verify(authHeader string, body []byte) error {
