@@ -439,6 +439,7 @@ interface ChannelTreePaneProps {
   onOpenGoLive?: (channelId: string) => void;
   onWatchLive?: (channelId: string) => void;
   onCopyChannelInvite?: (channelId: string) => void;
+  onOpenChannelNodes?: (channelId: string) => void;
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onToggleDirectSection?: () => void;
   onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
@@ -461,6 +462,7 @@ export function ChannelTreePane({
   onOpenGoLive,
   onWatchLive,
   onCopyChannelInvite,
+  onOpenChannelNodes,
   onOpenDirectMessage,
   onToggleDirectSection,
   onToggleIgnoreUser,
@@ -1350,8 +1352,9 @@ export function ChannelTreePane({
         const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]).length;
         const canGoLive = isCurrentChannel && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
         const showWatchLive = activeCount > 0 && Boolean(onWatchLive);
+        const canEditNodes = state.canModerateParticipants && Boolean(onOpenChannelNodes);
         const hasPrimaryActions = presentation.showsJoinAction || canGoLive || showWatchLive;
-        if (!hasPrimaryActions && !onCopyChannelInvite) return null;
+        if (!hasPrimaryActions && !onCopyChannelInvite && !canEditNodes) return null;
         return (
           <div
             class="channel-context-menu"
@@ -1401,6 +1404,23 @@ export function ChannelTreePane({
                 <IconPlay size={12} />
                 <span>Watch Live{activeCount > 1 ? ` (${activeCount})` : ""}</span>
               </button>
+            )}
+            {canEditNodes && (
+              <>
+                <div class="toolbar-more-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onOpenChannelNodes?.(ch.id);
+                  }}
+                >
+                  <IconSliders size={13} />
+                  <span>Media Nodes…</span>
+                </button>
+              </>
             )}
             {onCopyChannelInvite && (
               <>

@@ -16,6 +16,8 @@ import type {
   LiveStream,
   LiveStreamPreset,
   MediaConnectionQuality,
+  MediaNodeHealthStatus,
+  MediaNodeSummary,
   MediaQoSSnapshot,
   OriginalDownloadState,
   PeerReadReceipt,
@@ -25,6 +27,7 @@ import type {
   ReadCursorUpdatedPayload,
   ScreenSharePreset,
   ServerInfo,
+  SplitStreamRoomStatus,
   TypingUpdatedPayload,
   VideoQoSSnapshot,
   WebConnectionState,
@@ -74,6 +77,37 @@ export interface LiveChannelConfig {
   e2eeEnabled: boolean;
   whipAvailable: boolean;
   maxConcurrentStreams: number;
+  voiceNodeId?: string;
+  streamNodeId?: string;
+  streamNodeRegion?: string;
+  streamSplit?: boolean;
+}
+
+/**
+ * Formats the compact static badge label replicating Apple `SplitNodeRoutingBadge`
+ * (`docs/ui-reference/distributed-media-nodes/README.md`).
+ */
+export function formatSplitNodeBadgeLabel(streamNodeRegion?: string | null): string {
+  const region = typeof streamNodeRegion === "string" ? streamNodeRegion.trim() : "";
+  return region ? `Stream · ${region}` : "Split Live";
+}
+
+export function formatMediaNodeHealthLabel(status: MediaNodeHealthStatus): string {
+  switch (status) {
+    case "healthy":
+      return "Healthy";
+    case "degraded":
+      return "Degraded";
+    case "unhealthy":
+      return "Unhealthy";
+    default:
+      return "Unknown";
+  }
+}
+
+export function formatMediaNodeOptionLabel(node: Pick<MediaNodeSummary, "name" | "region">): string {
+  const region = typeof node.region === "string" ? node.region.trim() : "";
+  return region ? `${node.name} · ${region}` : node.name;
 }
 
 export interface StreamAudioState {
@@ -384,6 +418,17 @@ export interface WebAppViewState {
   liveStreamsByChannel: Record<string, LiveStream[]>;
   liveConfigByChannel: Record<string, LiveChannelConfig>;
   canModerateParticipants: boolean;
+  activeVoiceNodeId: string | null;
+  activeVoiceNodeRegion: string | null;
+  activeStreamNodeId: string | null;
+  activeStreamNodeRegion: string | null;
+  activeLiveRoomName: string | null;
+  isStreamRoomSplit: boolean;
+  splitStreamStatus: SplitStreamRoomStatus;
+  splitStreamError: string | null;
+  mediaNodes: MediaNodeSummary[];
+  mediaNodesLoading: boolean;
+  mediaNodesError: string | null;
   watchedStreamId: string | null;
   subscribedStreamIds: string[];
   autoWatchLive: boolean;
@@ -785,6 +830,17 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   liveStreamsByChannel: {},
   liveConfigByChannel: {},
   canModerateParticipants: false,
+  activeVoiceNodeId: null,
+  activeVoiceNodeRegion: null,
+  activeStreamNodeId: null,
+  activeStreamNodeRegion: null,
+  activeLiveRoomName: null,
+  isStreamRoomSplit: false,
+  splitStreamStatus: "disconnected",
+  splitStreamError: null,
+  mediaNodes: [],
+  mediaNodesLoading: false,
+  mediaNodesError: null,
   watchedStreamId: null,
   subscribedStreamIds: [],
   autoWatchLive: false,

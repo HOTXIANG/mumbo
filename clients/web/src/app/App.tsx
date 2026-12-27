@@ -27,6 +27,7 @@ import { FloatingPttButton } from "./FloatingPttButton.tsx";
 import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
+import { ChannelNodeSettingsModal } from "./ChannelNodeSettingsModal.tsx";
 import { UpdatePromptPill } from "./UpdatePromptPill.tsx";
 import {
   buildAllLiquidGlassFilterConfigs,
@@ -163,6 +164,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
   const [movePickerUser, setMovePickerUser] = useState<PresenceParticipant | null>(null);
+  const [nodeSettingsChannelId, setNodeSettingsChannelId] = useState<string | null>(null);
   const [pendingMovePassword, setPendingMovePassword] = useState<{
     sourceChannelId: string;
     targetChannelId: string;
@@ -930,6 +932,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   controller.selectChannel(channelId);
                   void handleCopyInvite();
                 }}
+                onOpenChannelNodes={(channelId) => {
+                  setNodeSettingsChannelId(channelId);
+                  void controller.refreshMediaNodes();
+                }}
                 onOpenDirectMessage={handleOpenDirectMessage}
                 onToggleDirectSection={handleToggleDirectSection}
                 onToggleIgnoreUser={handleToggleIgnoreUser}
@@ -952,6 +958,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                       controller.setStreamAudio(streamId, vol, muted)
                     }
                     onStopScreenShare={() => void controller.stopScreenShare()}
+                    onRetrySplitStream={() => void controller.retrySplitStreamConnection()}
                     onAttachVideo={(trackSid, el) => controller.attachVideoTrack(trackSid, el)}
                     onDetachVideo={(trackSid, el) => controller.detachVideoTrack(trackSid, el)}
                     resolveTrackSid={(streamId) => controller.resolveStreamTrackSid(streamId)}
@@ -1130,6 +1137,24 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onClose={() => controller.closeGoLiveModal()}
         />
       )}
+
+      {nodeSettingsChannelId && (() => {
+        const targetChannel = state.channels.find((c) => c.id === nodeSettingsChannelId);
+        if (!targetChannel) return null;
+        return (
+          <ChannelNodeSettingsModal
+            channel={targetChannel}
+            mediaNodes={state.mediaNodes}
+            loading={state.mediaNodesLoading}
+            error={state.mediaNodesError}
+            onRefresh={() => void controller.refreshMediaNodes()}
+            onSave={(voiceNodeId, streamNodeId) =>
+              controller.updateChannelMediaNodes(targetChannel.id, voiceNodeId, streamNodeId)
+            }
+            onClose={() => setNodeSettingsChannelId(null)}
+          />
+        );
+      })()}
 
       {renderToasts()}
       <UpdatePromptPill

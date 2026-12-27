@@ -549,3 +549,15 @@ export function IconClockHistory({ size = 22, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconBranch({ size = 12, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
+      <circle cx="6" cy="5" r="2.5" />
+      <circle cx="18" cy="5" r="2.5" />
+      <circle cx="12" cy="19" r="2.5" />
+      <path d="M6 7.5v1a4.5 4.5 0 0 0 4.5 4.5h3A4.5 4.5 0 0 0 18 8.5v-1" />
+      <line x1="12" y1="13" x2="12" y2="16.5" />
+    </svg>
+  );
+}
