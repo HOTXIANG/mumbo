@@ -57,7 +57,7 @@ Source: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboMacToolbarLay
 | `buttonSlotWidth` | **`36 pt`** | `pillRadius * 2` |
 | `buttonCenterSpacing` | **`36 pt`** | `pillRadius * 2` |
 | Primary item order | **`Deafen \| Mute \| Leave`** | `Leave` visible only when `isVoiceActive == true` |
-| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS (`15 pt` `.semibold` on compact iOS/iPadOS); zero filled red capsule background |
+| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS, iOS and iPadOS; zero filled red capsule background |
 
 ### 1.3 Sidebar Pull-to-Reveal Search & Scrollbar Suppression (`MumboRootView.swift`, `ChannelTreeView.swift`)
 
@@ -116,7 +116,7 @@ Concentric sender pill invariant: `H = max(contentHeight, 2 * p + 12)`, `R = H /
 - Unread badge overlay (`.topTrailing`, `.offset(x: 5, y: -5)`): `10 pt` bold monospaced/tabular white digits, `minWidth/minHeight = 18 pt`, horizontal padding `0 pt` (`< 10`) / `5 pt` (`>= 10`), capped at `99+`. Apple uses SwiftUI semantic `Color.red`; cross-platform hex tokens use **`#D70015`** Light (`5.38:1` vs `#FFFFFF`) and contrast-verified red Dark (`#C62828` Android / `#D70015` Windows & Web; `>= 4.5:1` vs `#FFFFFF`).
 
 **Timeline Height Stability & Delayed Auto-Fold (`#612` Contract #6, `AttachmentPrefetchCache.swift:1824-1878`, `IMessagePhotoStackView.swift:1250-1272`, `MessagesView.swift:475-499, 775-815`):**
-- `MumboAttachmentDimensionCache` (bounded LRU, `defaultMaxEntries = 512`, cleared on iOS memory warning) preserves known/measured attachment pixel dimensions across off-screen scrolling so upward scrolling never teleports or jitters the scrollbar thumb. Precedence order: `attachmentsByID` metadata → `prefetchCache.cachedOriginalPixelSize` → `MumboAttachmentDimensionCache.shared.size` → decoded image `pixelSize`.
+- `MumboAttachmentDimensionCache` (bounded LRU, `defaultMaxEntries = 512`, kept on iOS memory warnings, cleared on session change) preserves known/measured attachment pixel dimensions across off-screen scrolling so upward scrolling never teleports or jitters the scrollbar thumb. Precedence order: `attachmentsByID` metadata → `prefetchCache.cachedOriginalPixelSize` → `MumboAttachmentDimensionCache.shared.size` → decoded image `pixelSize`.
 - On macOS, `MessagesView` preserves a bounded non-lazy `VStack` (`MessagesView.swift:796`) for a fixed-length, unclipped trailing scrollbar (iOS/iPadOS uses `LazyVStack` for ProMotion 120 Hz recycling).
 - After settling at the bottom (`isLockedToBottom == true && !isQuickLookOpen`) with expanded history (`visibleWindowLimit > 50 && filteredMessages.count > 50`), waits `15.0 s` (`autoFoldIdleDelaySeconds`) before folding `visibleWindowLimit` back to `50` (`autoFoldMessageWindow`). Canceled immediately when scrolling up or switching channels/DMs.
 
@@ -236,6 +236,19 @@ Source: `clients/apple/Sources/MumboUI/ToastView.swift`
 | Shape / corner radius | `Capsule()` (`cornerRadius = 24`) | `ToastGlassCapsuleModifier`: `.glassEffect(.regular.interactive(), in: Capsule())` on OS 26+, `.regularMaterial` + `1 pt` `primary@0.08` border fallback |
 | Max banner width | **`620 pt`** (macOS / iPad), `.infinity` (compact iPhone) | Outer padding `16 h / 8 top`; inner padding `16 h / 10 v`, icon `16 pt` `.semibold`, spacing `10 pt` |
 | Shadow | Light: `black@0.14 r=14 y=4`; Dark: `black@0.30 r=14 y=4` | Fallback uses `black@0.14 r=12 y=4` |
+
+### 1.14 iOS / iPadOS Adaptation (`#702`)
+
+Sources: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboAdaptiveWorkspaceLayout`, `adaptiveSplitView`), `WelcomeView.swift`, `MessagesView.swift` (`MessageHoverTimestampPolicy`), `AttachmentPrefetchCache.swift` (`MumboPhotoStackPresentationCache`), `NativeQuickLookPresenter.swift`
+
+| Surface | Regular width (iPad) | Compact width (iPhone, narrow iPad window) |
+| --- | --- | --- |
+| Workspace | One `NavigationSplitView` stays mounted across login and logout; sidebar `min: 240, ideal: 280, max: 400` | Single-column Welcome screen until connected, then the collapsed split view |
+| `Deafen \| Mute \| Leave` pill (section 1.2 geometry) | On the detail column, next to the More menu | On the channel list, next to the More menu |
+| Pill material | `.glassEffect(.regular.interactive(), in: Capsule())` on iOS 26+; `.regularMaterial` + `1 pt` `primary@0.08` border on iOS 17–25 | Same |
+| Hover timestamp | Trackpad / mouse: `80 ms` dwell, `90%` bubble width | Swipe-to-reveal only (touch never hovers) |
+| Row heights | Dimension cache plus the last Stack / Grid mode and active photo of each stack (LRU `128`) survive `LazyVStack` recycling | Same |
+| Quick Look | `QLPreviewController` is presented directly, so its zoom starts from and returns to the thumbnail | Same |
 
 ---
 

@@ -11,6 +11,47 @@ import AppKit
 import UIKit
 #endif
 
+/// Pure, offline-testable rules for the inline timestamp shown while a pointer rests on a row.
+enum MessageHoverTimestampPolicy {
+    static let dwellNanoseconds: UInt64 = 80_000_000
+    static let hoveredBubbleWidthFraction: CGFloat = 0.90
+    static let maxSwipeRevealProgress: CGFloat = 0.05
+
+    /// The swipe-to-reveal timestamp wins, so the same time is never shown twice.
+    static func showsTimestamp(isHoveringRow: Bool, swipeRevealProgress: CGFloat) -> Bool {
+        isHoveringRow && swipeRevealProgress < maxSwipeRevealProgress
+    }
+}
+
+#if os(iOS)
+/// Caps the width proposed to a bubble without stretching short messages to that width,
+/// which `.frame(maxWidth:)` would do.
+private struct MaxWidthCapModifier: ViewModifier {
+    let maxWidth: CGFloat?
+
+    func body(content: Content) -> some View {
+        MaxWidthCapLayout(maxWidth: maxWidth) { content }
+    }
+}
+
+private struct MaxWidthCapLayout: Layout {
+    let maxWidth: CGFloat?
+
+    private func capped(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        guard let maxWidth else { return proposal }
+        return ProposedViewSize(width: min(proposal.width ?? maxWidth, maxWidth), height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(capped(proposal)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+#endif
+
 /// Design tokens and layout metrics for the NeoMumble rounded Liquid Glass chat UI.
 /// Referenced by both `MessagesView` and offline unit tests / `docs/ui-reference/`.
 public enum MumboChatStyle {
@@ -1091,6 +1132,17 @@ public struct MessagesView: View {
                             knownMessageIDs.formUnion(currentIDs)
                         }
                     }
+                    #if os(iOS)
+                    .onChange(of: visibleWindowLimit) { oldLimit, newLimit in
+                        // Folding removes rows above a lazy viewport; stay pinned to the newest message.
+                        guard newLimit < oldLimit, isLockedToBottom else { return }
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                        }
+                    }
+                    #endif
                     .onChange(of: hasActiveTypingIndicator) { _, isActive in
                         if isActive && isLockedToBottom {
                             withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
@@ -1246,18 +1298,19 @@ public struct MessagesView: View {
             selectedPhotoItems = []
             ingestPhotoPickerItems(newItems)
         }
-        .fullScreenCover(item: $quickLookSession, onDismiss: {
-            cleanupIOSQuickLookSession()
-        }) { session in
-            NativeQuickLookSheet(
-                items: session.items,
-                initialIndex: session.initialIndex,
+        .background {
+            NativeQuickLookPresenter(
+                session: quickLookSession,
                 frameStore: quickLookFrameStore,
-                onDismiss: {
+                onDismiss: { sessionID in
+                    // A newer session may already be open when an old one finishes closing.
+                    guard quickLookSession == nil || quickLookSession?.id == sessionID else { return }
                     quickLookSession = nil
+                    cleanupIOSQuickLookSession()
                 }
             )
-            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         #endif
         .fileImporter(
@@ -1387,8 +1440,8 @@ public struct MessagesView: View {
             timelineMemoizer.clearAll()
             interactionStore.resetForConversationChange()
             #if os(iOS)
-            // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
-            // view while QuickLook is still open; only clean up when no cover is active.
+            // Presenting QuickLook full screen can trigger `onDisappear` on the underlying
+            // view while QuickLook is still open; only clean up when no session is active.
             if quickLookSession == nil {
                 cleanupIOSQuickLookSession()
             }
@@ -1908,16 +1961,27 @@ public struct MessagesView: View {
         let isHoveringRow = (hoveredMessageID == message.id)
         let swipeRevealProgress = min(1.0, max(0.0, abs(swipeRevealOffset) / IMessageBubbleMetrics.swipeTimestampRevealMax))
         let timestampLabel = IMessageTimeSeparatorHelper.formattedHoverTimestamp(for: message.sentAt)
-        #if os(macOS)
-        let isHoveredWithTimestamp = isHoveringRow && swipeRevealProgress < 0.05
-        #else
-        let isHoveredWithTimestamp = false
-        #endif
+        let isHoveredWithTimestamp = MessageHoverTimestampPolicy.showsTimestamp(
+            isHoveringRow: isHoveringRow,
+            swipeRevealProgress: swipeRevealProgress
+        )
         let normalMaxBubbleWidth: CGFloat? = scrollViewportWidth > 0
             ? max(180, scrollViewportWidth - (MumboChatStyle.timelineHorizontalPadding * 2) - MumboChatStyle.oppositeBubbleMinSpacer - IMessageBubbleMetrics.tailWidth - 16)
             : nil
-        let hoverMaxBubbleWidth: CGFloat? = normalMaxBubbleWidth.map { $0 * 0.90 }
+        let hoverMaxBubbleWidth: CGFloat? = normalMaxBubbleWidth.map {
+            $0 * MessageHoverTimestampPolicy.hoveredBubbleWidthFraction
+        }
         let effectiveMaxBubbleWidth: CGFloat? = isHoveredWithTimestamp ? hoverMaxBubbleWidth : normalMaxBubbleWidth
+
+        #if os(iOS)
+        let restoredStackState = MumboPhotoStackPresentationCache.shared.state(for: message.attachmentIDs)
+        let onStackStateChange: ((IMessagePhotoStackState) -> Void)? = { state in
+            MumboPhotoStackPresentationCache.shared.record(state, for: message.attachmentIDs)
+        }
+        #else
+        let restoredStackState: IMessagePhotoStackState? = nil
+        let onStackStateChange: ((IMessagePhotoStackState) -> Void)? = nil
+        #endif
 
         return ZStack(alignment: .trailing) {
             HStack(alignment: .bottom, spacing: isHoveredWithTimestamp ? 4 : 6) {
@@ -1927,7 +1991,6 @@ public struct MessagesView: View {
                         .onTapGesture { dismissComposerFocus() }
                 }
 
-                #if os(macOS)
                 if isOutgoingSide && isHoveredWithTimestamp {
                     Text(timestampLabel)
                         .font(.caption2.monospacedDigit())
@@ -1936,7 +1999,6 @@ public struct MessagesView: View {
                         .padding(.bottom, 6)
                         .transition(.opacity)
                 }
-                #endif
 
                 VStack(alignment: isOutgoingSide ? .trailing : .leading, spacing: 4) {
                     if !message.isDeleted, let replyToID = message.replyToID, !replyToID.isEmpty {
@@ -1981,6 +2043,8 @@ public struct MessagesView: View {
                             openingAttachmentID: activeOpeningAttachmentID,
                             frameStore: quickLookFrameStore,
                             prefetchCache: prefetchCache,
+                            initialMode: restoredStackState?.mode ?? .stack,
+                            initialActiveIndex: restoredStackState?.activeIndex ?? 0,
                             onHoverChange: { attID, hovering in
                                 #if os(macOS)
                                 if hovering {
@@ -1999,6 +2063,7 @@ public struct MessagesView: View {
                             onInteractionLockChange: { locked in
                                 interactionStore.setPhotoStackHovered(message.id, locked)
                             },
+                            onStackStateChange: onStackStateChange,
                             loadData: onLoadAttachmentData,
                             onLoadLivePhotoVideo: onLoadLivePhotoVideo,
                             isVoiceCallActive: isVoiceCallActive,
@@ -2065,6 +2130,9 @@ public struct MessagesView: View {
                                     )
                                 }
                             )
+                            #if os(iOS)
+                            .modifier(MaxWidthCapModifier(maxWidth: isHoveredWithTimestamp ? hoverMaxBubbleWidth : nil))
+                            #endif
                             .padding(
                                 .leading,
                                 (mentionHighlight.isHighlighted && side == .leading) ? 6 : 0
@@ -2265,7 +2333,6 @@ public struct MessagesView: View {
                     .frame(maxHeight: MumboReadReceiptUIStyle.popoverMaxHeight)
                 }
 
-                #if os(macOS)
                 if !isOutgoingSide && isHoveredWithTimestamp {
                     Text(timestampLabel)
                         .font(.caption2.monospacedDigit())
@@ -2274,7 +2341,6 @@ public struct MessagesView: View {
                         .padding(.bottom, 6)
                         .transition(.opacity)
                 }
-                #endif
 
                 if !isOutgoingSide {
                     Spacer(minLength: isHoveredWithTimestamp ? 8 : MumboChatStyle.oppositeBubbleMinSpacer)
@@ -2294,14 +2360,14 @@ public struct MessagesView: View {
                     .allowsHitTesting(false)
             }
         }
-        #if os(macOS)
+        // Also covers iPadOS trackpads and mice; touch input never triggers `onHover`.
         .onHover { hovering in
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
             if hovering {
                 let targetID = message.id
                 hoverDelayTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    try? await Task.sleep(nanoseconds: MessageHoverTimestampPolicy.dwellNanoseconds)
                     guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.14)) {
                         hoveredMessageID = targetID
@@ -2311,6 +2377,13 @@ public struct MessagesView: View {
                 withAnimation(.easeOut(duration: 0.14)) {
                     hoveredMessageID = nil
                 }
+            }
+        }
+        #if os(iOS)
+        .onDisappear {
+            // A recycled lazy row never receives the hover-ended event.
+            if hoveredMessageID == message.id {
+                hoveredMessageID = nil
             }
         }
         #endif
@@ -3154,7 +3227,8 @@ public struct MessagesView: View {
             openingAttachmentID = nil
             quickLookSession = NativeQuickLookSession(
                 items: items,
-                initialIndex: resolvedIndex
+                initialIndex: resolvedIndex,
+                fillsSourceFrame: attachmentIDs.count > 1
             )
             return
         }
@@ -3216,7 +3290,8 @@ public struct MessagesView: View {
                 }
                 quickLookSession = NativeQuickLookSession(
                     items: items.isEmpty ? [NativeQuickLookItem(attachmentID: targetID, fileURL: fileURL)] : items,
-                    initialIndex: resolvedIndex
+                    initialIndex: resolvedIndex,
+                    fillsSourceFrame: attachmentIDs.count > 1
                 )
             } catch {
                 guard quickLookState.shouldApplyAsyncResult(for: generation) else {
