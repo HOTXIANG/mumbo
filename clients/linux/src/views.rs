@@ -133,6 +133,7 @@ use crate::state::{
     VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
     SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
+use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
 use crate::voice::{
     default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
     ReconnectPolicy, TransmitMode,
@@ -1923,6 +1924,7 @@ struct PreferencesWidgets {
     window: adw::PreferencesWindow,
     general_page: adw::PreferencesPage,
     audio_page: adw::PreferencesPage,
+    about_page: adw::PreferencesPage,
     chat_mention_row: adw::SwitchRow,
     agc_row: adw::SwitchRow,
     vad_meter: gtk::DrawingArea,
@@ -2157,6 +2159,7 @@ struct UiContext {
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
     static_glass_surfaces: RefCell<Vec<MumboGlassSurface>>,
     prefs_window: RefCell<Option<glib::WeakRef<adw::PreferencesWindow>>>,
+    updater_controller: Rc<UpdaterController>,
 }
 
 #[derive(Clone, Copy)]
@@ -2524,6 +2527,8 @@ pub fn build_main_window(app: &adw::Application) {
     go_live_menu_button.set_sensitive(false);
     let preferences_menu_button = make_overflow_menu_button("Preferences…", false);
     preferences_menu_button.set_tooltip_text(Some("Preferences (Ctrl+,)"));
+    let reader_locale = ReaderLocale::detect_system();
+    let about_menu_button = make_overflow_menu_button(about_menu_label(reader_locale), false);
     let server_info_button = make_overflow_menu_button("Connection Stats & Server Info", false);
     let create_channel_menu_button = make_overflow_menu_button("Create Channel", false);
     create_channel_menu_button.set_sensitive(false);
@@ -2541,6 +2546,7 @@ pub fn build_main_window(app: &adw::Application) {
     more_menu_box.append(&mixer_menu_button);
     more_menu_box.append(&go_live_menu_button);
     more_menu_box.append(&preferences_menu_button);
+    more_menu_box.append(&about_menu_button);
     more_menu_box.append(&server_info_button);
     more_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     more_menu_box.append(&create_channel_menu_button);
@@ -3118,7 +3124,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_cursor_refresh_token: RefCell::new(None),
         last_cursor_refresh_channel: RefCell::new(None),
         was_joined: Cell::new(false),
-        reader_locale: ReaderLocale::detect_system(),
+        reader_locale,
         avatar_cache: Arc::new(AvatarCache::new()),
         avatar_in_flight: Rc::new(RefCell::new(HashSet::new())),
         inspected_message: Rc::new(RefCell::new(None)),
@@ -3179,6 +3185,7 @@ pub fn build_main_window(app: &adw::Application) {
             mention_glass,
         ]),
         prefs_window: RefCell::new(None),
+        updater_controller: UpdaterController::new(reader_locale),
     });
 
     // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
@@ -3366,6 +3373,7 @@ pub fn build_main_window(app: &adw::Application) {
         &search_entry,
         &mixer_menu_button,
         &preferences_menu_button,
+        &about_menu_button,
         &server_info_button,
         &more_popover,
         &plus_go_live_item,
@@ -3373,6 +3381,18 @@ pub fn build_main_window(app: &adw::Application) {
         &plus_send_file_item,
         &plus_popover,
     );
+
+    // Wire updater clean-quit callback using a Weak reference to avoid an Rc cycle.
+    {
+        let ctx_weak = Rc::downgrade(&ctx);
+        let app_quit = app.clone();
+        ctx.updater_controller.set_quit_callback(move || {
+            if let Some(ctx) = ctx_weak.upgrade() {
+                ctx.quitting.set(true);
+            }
+            app_quit.quit();
+        });
+    }
 
     // Initial render.
     apply_snapshot(&ctx, initial_snapshot);
@@ -3767,7 +3787,7 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
 fn install_css_provider() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&format!(
-        "{NEOMUMBLE_CSS}\n{LIVE_STAGE_CSS}\n{LIQUID_GLASS_CSS}"
+        "{NEOMUMBLE_CSS}\n{LIVE_STAGE_CSS}\n{LIQUID_GLASS_CSS}\n{UPDATE_VIEW_CSS}"
     ));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -4074,6 +4094,7 @@ fn wire_signals(
     search_entry: &gtk::SearchEntry,
     mixer_menu_button: &gtk::Button,
     preferences_menu_button: &gtk::Button,
+    about_menu_button: &gtk::Button,
     server_info_button: &gtk::Button,
     more_popover: &gtk::Popover,
     plus_go_live_item: &gtk::Button,
@@ -4103,6 +4124,14 @@ fn wire_signals(
     preferences_menu_button.connect_clicked(move |_| {
         pop_pref.popdown();
         present_preferences_window(&ctx_p, PreferencesTab::General);
+    });
+
+    // About & Updates action inside the titlebar overflow menu.
+    let ctx_about = Rc::clone(ctx);
+    let pop_about = more_popover.clone();
+    about_menu_button.connect_clicked(move |_| {
+        pop_about.popdown();
+        present_preferences_window(&ctx_about, PreferencesTab::About);
     });
 
     // Create Channel action inside the titlebar overflow menu.
@@ -4930,6 +4959,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         match initial_tab {
             PreferencesTab::General => existing.window.set_visible_page(&existing.general_page),
             PreferencesTab::Audio => existing.window.set_visible_page(&existing.audio_page),
+            PreferencesTab::About => existing.window.set_visible_page(&existing.about_page),
         }
         if let Ok(mut guard) = ctx.session.lock() {
             guard.open_preferences(initial_tab);
@@ -4992,6 +5022,9 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         if let Some(pw) = prefs_app_weak.upgrade() {
             sync_appearance_class(&pw, mode);
         }
+        ctx_app
+            .updater_controller
+            .sync_appearance_dark(ctx_app.widgets.window.has_css_class("mumbo-dark"));
     });
     general_group.add(&appearance_row);
 
@@ -5683,10 +5716,16 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     prefs.add(&audio_page);
 
+    let about_page = ctx
+        .updater_controller
+        .build_about_page(&prefs, prefs.has_css_class("mumbo-dark"));
+    prefs.add(&about_page);
+
     let prefs_widgets = PreferencesWidgets {
         window: prefs.clone(),
         general_page: general_page.clone(),
         audio_page: audio_page.clone(),
+        about_page: about_page.clone(),
         chat_mention_row,
         agc_row,
         vad_meter,
@@ -5711,8 +5750,10 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     };
     *ctx.prefs_widgets.borrow_mut() = Some(prefs_widgets);
 
-    if initial_tab == PreferencesTab::Audio {
-        prefs.set_visible_page(&audio_page);
+    match initial_tab {
+        PreferencesTab::General => {}
+        PreferencesTab::Audio => prefs.set_visible_page(&audio_page),
+        PreferencesTab::About => prefs.set_visible_page(&about_page),
     }
     if let Ok(mut guard) = ctx.session.lock() {
         guard.open_preferences(initial_tab);
@@ -5723,10 +5764,12 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     let ctx_tab = Rc::clone(ctx);
     prefs.connect_visible_page_notify(move |win| {
-        let is_audio = win
+        let next_tab = if win.visible_page_name().as_deref() == Some("about") {
+            PreferencesTab::About
+        } else if win
             .visible_page()
-            .is_some_and(|p| p.title() == "Audio & VAD");
-        let next_tab = if is_audio {
+            .is_some_and(|p| p.title() == "Audio & VAD")
+        {
             PreferencesTab::Audio
         } else {
             PreferencesTab::General
@@ -5741,6 +5784,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     let ctx_close = Rc::clone(ctx);
     prefs.connect_close_request(move |_| {
+        ctx_close.updater_controller.detach_about_page();
         *ctx_close.prefs_widgets.borrow_mut() = None;
         if let Ok(mut guard) = ctx_close.session.lock() {
             guard.close_preferences();
@@ -6678,6 +6722,10 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
     sync_reduced_motion_class(&ctx.widgets.window, anim_on);
     sync_static_glass_surfaces(ctx, anim_on);
+    ctx.updater_controller
+        .sync_appearance_dark(ctx.widgets.window.has_css_class("mumbo-dark"));
+    ctx.updater_controller
+        .sync_voice_active(crate::updater::is_voice_active(&snapshot.voice_state));
     if !snapshot.is_connected {
         cancel_typing_timers(ctx);
         ctx.typing_emitter.borrow_mut().on_disconnect();

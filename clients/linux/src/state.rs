@@ -75,6 +75,7 @@ pub enum PreferencesTab {
     #[default]
     General,
     Audio,
+    About,
 }
 
 /// Track strip descriptor for the standalone Audio Mixer workspace page
@@ -7521,6 +7522,22 @@ mod tests {
 
         // Idempotent re-selection of Audio must not leak extra leases.
         session.set_preferences_tab(PreferencesTab::Audio);
+        assert!(session.is_local_mic_preview_active());
+
+        // Switching to About releases the Audio tab preview lease (count = 0).
+        session.set_preferences_tab(PreferencesTab::About);
+        assert_eq!(session.preferences_tab(), Some(PreferencesTab::About));
+        assert!(!session.is_local_mic_preview_active());
+
+        // Opening Preferences directly on About keeps mic preview idle.
+        session.close_preferences();
+        session.open_preferences(PreferencesTab::About);
+        assert_eq!(session.preferences_tab(), Some(PreferencesTab::About));
+        assert!(!session.is_local_mic_preview_active());
+
+        // Re-entering Audio reacquires the preview lease (count = 1).
+        session.set_preferences_tab(PreferencesTab::Audio);
+        assert_eq!(session.preferences_tab(), Some(PreferencesTab::Audio));
         assert!(session.is_local_mic_preview_active());
 
         // Opening standalone Audio Mixer while Audio tab is open adds lease (count = 2).
