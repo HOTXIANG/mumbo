@@ -91,6 +91,44 @@ public sealed partial class MainWindow
             MessagesPane.SetConnected(true);
 
             var now = new DateTimeOffset(DateTime.Today.AddHours(7).AddMinutes(46));
+
+            // Same content as the macOS chat captures (macos-612-chat-*.png), for side-by-side review.
+            const string lobby = "Studio-Lobby";
+            ChannelNode[] demoTree = [new(ChannelFor("Mumbo Demo", null), [
+                new(ChannelFor(lobby, "Mumbo Demo"), []),
+                new(ChannelFor("Design-Sync", "Mumbo Demo"), []),
+                new(ChannelFor("Music-Lounge", "Mumbo Demo", 8), []),
+                new(ChannelFor("AFK", "Mumbo Demo"), [])])];
+            var demoPeople = new Dictionary<string, IReadOnlyList<ParticipantState>>
+            {
+                ["Music-Lounge"] = [new("lin", "Lin", false, false, false, false), new("pat", "Pat", true, false, false, false)]
+            };
+            ChatMessage[] demoMessages = [
+                new("d1", lobby, "sam", "Sam", "Embedded send button sits at exact 4pt concentric inset.", now),
+                new("d2", lobby, "alex", "Alex", "Image heights stay locked when scrolling upward too.", now.AddSeconds(5)),
+                new("d3", lobby, "alex", "Alex", "Mixed the studio acoustics curve for today's session.", now.AddSeconds(10)),
+                new("d4", lobby, "maya", "Maya", "@Alex 新的圆角很好看 https://example.test/mix", now.AddSeconds(15), MentionIdentities: ["alex"])];
+            MessagesPane.LocalIdentity = "alex";
+            MessagesPane.SetHeader(lobby);
+            BottomChannelNameText.Text = "#" + lobby;
+            foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
+            {
+                RootGrid.RequestedTheme = theme;
+                await Task.Delay(250);
+                ChannelTreePane.UpdateTree(demoTree, demoPeople, lobby, lobby, unreadCountsByChannel: new Dictionary<string, int> { [lobby] = 3, ["Design-Sync"] = 12 });
+                ChannelTreePane.UpdateDirectMessages(
+                    [new("maya", "m1", 1, "Love the new corner radius.", "maya", DateTimeOffset.UtcNow.ToString("O"), 2, "Maya"),
+                     new("lin", "m2", 2, "See you in the lounge.", "lin", DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O"), 0, "Lin")],
+                    "lin", "alex", onlineIdentities: new HashSet<string> { "maya" });
+                MessagesPane.SetMessages(demoMessages, "alex");
+                await Frame($"demo-{theme}");
+            }
+
+            ChannelTreePane.UpdateDirectMessages([], null, "guest");
+            MessagesPane.LocalIdentity = "guest";
+            MessagesPane.SetHeader(voice);
+            BottomChannelNameText.Text = "#Voice Test";
+
             ChatMessage[] messages = [
                 new("1", voice, "guest", "Guest", "12" + new string('3', 146), now.AddMinutes(-7)),
                 new("2", voice, "guest", "Guest", "111111111", now.AddSeconds(-5)),

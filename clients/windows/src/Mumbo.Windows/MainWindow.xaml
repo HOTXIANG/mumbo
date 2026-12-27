@@ -17,11 +17,13 @@
                 <ResourceDictionary.ThemeDictionaries>
                     <ResourceDictionary x:Key="Light">
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FFFFFFFF" />
-                        <SolidColorBrush x:Key="SidebarSurface" Color="#FFEAEAEC" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FFEEEEEE" />
+                        <SolidColorBrush x:Key="SidebarDivider" Color="#FFD3D3D3" />
                     </ResourceDictionary>
                     <ResourceDictionary x:Key="Default">
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FF1E1E1E" />
-                        <SolidColorBrush x:Key="SidebarSurface" Color="#FF262628" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FF424242" />
+                        <SolidColorBrush x:Key="SidebarDivider" Color="#FF000000" />
                     </ResourceDictionary>
                 </ResourceDictionary.ThemeDictionaries>
             </ResourceDictionary>
@@ -435,7 +437,7 @@
                     <Border x:Name="SplitDivider"
                             Grid.Column="1"
                             Width="1"
-                            Background="{ThemeResource NeoSubtleBorderBrush}" />
+                            Background="{ThemeResource SidebarDivider}" />
 
                     <Grid x:Name="DetailPaneGrid"
                           Grid.Column="2">

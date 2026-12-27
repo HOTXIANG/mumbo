@@ -176,7 +176,7 @@ public sealed class ChannelTreeCategoryPresentationTests
         Assert.False(folderExpanded.ShowsJoinMenuAction);
         Assert.Equal(1.0, folderExpanded.RestingRowOpacity);
         Assert.Equal(2.0, folderExpanded.TopMargin);
-        Assert.Equal(13.5, folderExpanded.TitleFontSize);
+        Assert.Equal(13.0, folderExpanded.TitleFontSize);
         Assert.Equal("Category folder", folderExpanded.LeadingIconAccessibilityLabel);
 
         ChannelRowPresentation restricted = ChannelRowPresentation.Resolve(
