@@ -852,6 +852,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var splitStreamDisconnectCallCount: Int = 0
     public private(set) var lastSplitStreamToken: LiveStreamTokenResponse?
     public var nextSplitStreamConnectError: Error?
+    public var simulatedSplitStreamConnectDelayNs: UInt64 = 0
+    private var splitStreamGeneration: UInt64 = 0
     public private(set) var loopbackMode: MumboLoopbackMode = .off {
         didSet { onStateChange?() }
     }
@@ -1189,6 +1191,8 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {
+        splitStreamGeneration &+= 1
+        let expectedGen = splitStreamGeneration
         splitStreamConnectCallCount += 1
         lastSplitStreamToken = liveToken
         splitStreamState = SplitStreamRoomState(
@@ -1197,6 +1201,12 @@ public final class MockVoiceTransport: VoiceTransport {
             streamNodeRegion: liveToken.streamNodeRegion,
             liveRoomName: liveToken.roomName
         )
+        if simulatedSplitStreamConnectDelayNs > 0 {
+            try await Task.sleep(nanoseconds: simulatedSplitStreamConnectDelayNs)
+            guard expectedGen == splitStreamGeneration else {
+                return
+            }
+        }
         if let error = nextSplitStreamConnectError {
             nextSplitStreamConnectError = nil
             splitStreamState = SplitStreamRoomState(
@@ -1208,6 +1218,9 @@ public final class MockVoiceTransport: VoiceTransport {
             )
             throw error
         }
+        guard expectedGen == splitStreamGeneration else {
+            return
+        }
         activeStreamServerURL = liveToken.url
         splitStreamState = SplitStreamRoomState(
             status: .connected,
@@ -1218,12 +1231,29 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func disconnectSplitStreamRoom() async {
+        splitStreamGeneration &+= 1
         splitStreamDisconnectCallCount += 1
         lastSplitStreamToken = nil
         activeStreamServerURL = nil
         if splitStreamState != .disconnected {
             splitStreamState = .disconnected
         }
+    }
+
+    /// Simulates a mid-session Node B disconnect emitting `.failed` through `onMediaStateChange`.
+    public func simulateSplitStreamDisconnect(errorMessage: String?) {
+        splitStreamGeneration &+= 1
+        let priorNodeID = splitStreamState.streamNodeID
+        let priorRegion = splitStreamState.streamNodeRegion
+        let priorRoom = splitStreamState.liveRoomName
+        activeStreamServerURL = nil
+        splitStreamState = SplitStreamRoomState(
+            status: .failed,
+            streamNodeID: priorNodeID,
+            streamNodeRegion: priorRegion,
+            liveRoomName: priorRoom,
+            errorMessage: errorMessage
+        )
     }
 
     // MARK: - Audio Loopback Monitoring (Mock)

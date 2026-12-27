@@ -512,7 +512,7 @@ public struct MumboAPIClient: Sendable {
         guard !trimmed.isEmpty else {
             throw MumboAPIError.invalidURL("channelID must not be empty")
         }
-        let encodedID = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        let encodedID = Self.encodePathSegment(trimmed)
         let bodyData = try encoder.encode(LiveStreamTokenRequest(role: role))
         let data = try await perform(
             method: "POST",
@@ -1270,7 +1270,8 @@ public struct MumboAPIClient: Sendable {
         let encodedID = Self.encodePathSegment(trimmed)
         var params: [String] = []
         if let reassign = reassignTo?.trimmingCharacters(in: .whitespacesAndNewlines), !reassign.isEmpty {
-            let encoded = reassign.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? reassign
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let encoded = reassign.addingPercentEncoding(withAllowedCharacters: allowed) ?? reassign
             params.append("reassign_to=\(encoded)")
         }
         if force {

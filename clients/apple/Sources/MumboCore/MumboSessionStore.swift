@@ -5800,6 +5800,10 @@ public final class MumboSessionStore: ObservableObject {
         }
         if transportSplit.status == .connected {
             splitStreamError = nil
+        } else if transportSplit.status == .failed {
+            let trimmed = transportSplit.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallback = "Live-Stream node disconnected."
+            splitStreamError = Self.redactErrorMessage(trimmed.isEmpty ? fallback : trimmed)
         }
         let presentIDs = Set(remoteVideoTracks.map(\.id))
         // Do NOT union transport-side `isSubscribed` unconditionally into `activeWatchedTrackIDs`;
@@ -5961,6 +5965,11 @@ public final class MumboSessionStore: ObservableObject {
             activeStreamNodeRegion = liveToken.streamNodeRegion
             activeLiveRoomName = liveToken.roomName
             try await voiceTransport.connectSplitStreamRoom(using: liveToken)
+            guard expectedMediaGeneration == mediaOperationGeneration,
+                  splitGen == activeSplitStreamGeneration,
+                  voiceTransport.splitStreamState.status == .connected else {
+                throw CancellationError()
+            }
             activeLiveTokenRole = .broadcaster
             splitStreamError = nil
             splitStreamState = voiceTransport.splitStreamState

@@ -206,6 +206,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var screenShareCaptureControllerStorage: AnyObject?
     #endif
     private let splitStreamManager = SplitNodeStreamRoomManager()
+    private var splitConnectRequestGeneration: UInt64 = 0
     private var activeVoiceStreamSplit: Bool = false
     private var activeVoiceStreamNodeID: String?
     private var activeVoiceLiveRoomName: String?
@@ -227,6 +228,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {
+        splitConnectRequestGeneration &+= 1
+        let expectedSplitGen = splitConnectRequestGeneration
         splitStreamManager.onStateChange = { [weak self] _ in
             self?.onMediaStateChange?()
             self?.onStateChange?()
@@ -240,6 +243,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             videoPublishDefaults: videoPublishDefaults,
             connectionOptions: connectionOptions
         )
+        guard expectedSplitGen == splitConnectRequestGeneration,
+              splitStreamManager.isConnected,
+              splitStreamManager.state.liveRoomName == liveToken.roomName,
+              splitStreamManager.state.streamNodeID == liveToken.streamNodeID else {
+            return
+        }
         activeVoiceStreamSplit = true
         activeVoiceStreamNodeID = liveToken.streamNodeID
         activeVoiceLiveRoomName = liveToken.roomName
@@ -247,6 +256,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func disconnectSplitStreamRoom() async {
+        splitConnectRequestGeneration &+= 1
         await splitStreamManager.disconnect()
         if isScreenShareEnabled && activeVoiceStreamSplit {
             isScreenShareEnabled = false
@@ -1420,6 +1430,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         switchTask?.cancel()
         switchTask = nil
         await stopLoopback()
+        splitConnectRequestGeneration &+= 1
         await splitStreamManager.disconnect()
         activeVoiceStreamSplit = false
         activeVoiceStreamNodeID = nil

@@ -512,4 +512,199 @@ final class DistributedNodesModelsTests: XCTestCase {
         await store.leaveChannel()
         XCTAssertGreaterThan(transport.splitStreamDisconnectCallCount, disconnectsBefore)
     }
+
+    @MainActor
+    func testMidSessionSplitStreamDisconnectPropagatesErrorAndRetryClears() async throws {
+        let baseURL = URL(string: "https://control.example.invalid")!
+        let channelA = MumboChannel(
+            id: "ch-a",
+            parentID: "root",
+            name: "Alpha",
+            roomName: "mumbo-ch-a",
+            allowScreenShare: true,
+            createdAt: "2026-01-01T00:00:00Z",
+            voiceNodeID: "node-a",
+            streamNodeID: "egress-b"
+        )
+        let encoder = JSONEncoder()
+        DistributedNodesMockURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/server" {
+                let info = MumboServerInfo(
+                    name: "Synth",
+                    version: "1.0.0",
+                    protocolVersion: "1",
+                    livekitURL: "wss://node-a.example.invalid",
+                    rootChannelID: "root",
+                    channelCount: 1,
+                    serverID: "srv-synth"
+                )
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, try encoder.encode(info))
+            }
+            if path == "/api/v1/channels" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, try encoder.encode(ChannelsResponse(channels: [channelA])))
+            }
+            if path == "/api/v1/presence" {
+                return self.jsonResponse(url: request.url!, body: #"{"participants":[]}"#)
+            }
+            if path == "/api/v1/channels/ch-a/token" {
+                return self.jsonResponse(url: request.url!, body: """
+                {"url":"wss://node-a.example.invalid","token":"tok-a","channel_id":"ch-a","room_name":"mumbo-ch-a","identity":"alice","display_name":"Alice","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"egress-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-ch-a","expires_at":"2030-01-01T00:00:00Z"}
+                """)
+            }
+            if path == "/api/v1/channels/ch-a/live/token" {
+                return self.jsonResponse(url: request.url!, body: """
+                {"url":"wss://egress-b.example.invalid","token":"live-tok-b","channel_id":"ch-a","room_name":"mumbo-live-ch-a","stream_node_id":"egress-b","stream_node_region":"eu-central","role":"viewer","identity":"alice","display_name":"Alice","expires_at":"2030-01-01T00:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-27T00:00:00Z"}
+                """)
+            }
+            if path.hasSuffix("/live") {
+                return self.jsonResponse(url: request.url!, body: #"{"channel_id":"ch-a","room_name":"mumbo-ch-a","e2ee_enabled":false,"whip_available":true,"max_concurrent_streams":2,"active_count":0,"streams":[]}"#)
+            }
+            return self.jsonResponse(url: request.url!, body: #"{}"#)
+        }
+
+        let transport = MockVoiceTransport()
+        let defaults = UserDefaults(suiteName: "DistributedNodesModelsTests.mid.\(UUID().uuidString)")!
+        let session = makeSession()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            presencePollInterval: .seconds(3600),
+            eventStreamFactory: { _, _ in AsyncThrowingStream { $0.finish() } },
+            apiClientFactory: { _ in MumboAPIClient(baseURL: baseURL, session: session) }
+        )
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Synth", baseURLString: baseURL.absoluteString, identity: "alice", displayName: "Alice"),
+            autoJoinRoot: false
+        )
+        await store.joinChannel(channelA, isUserInitiated: true)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(store.splitStreamState.status, .connected)
+        XCTAssertNil(store.splitStreamError)
+
+        // Mid-session disconnect with sensitive query string & JWT -> propagated & redacted!
+        transport.simulateSplitStreamDisconnect(
+            errorMessage: "Lost wss://egress-b.example.invalid/rtc?access_token=secret123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"
+        )
+        XCTAssertEqual(store.connectionState, .connected(roomName: "mumbo-ch-a"))
+        XCTAssertEqual(store.splitStreamState.status, .failed)
+        XCTAssertNotNil(store.splitStreamError)
+        XCTAssertFalse(store.splitStreamError?.contains("secret123") ?? true)
+        XCTAssertFalse(store.splitStreamError?.contains("eyJhbGciOiJIUzI1NiJ9") ?? true)
+        XCTAssertTrue(store.splitStreamError?.contains("[REDACTED_JWT]") ?? false)
+
+        // Nil error message falls back to non-empty message so banner still shows.
+        transport.simulateSplitStreamDisconnect(errorMessage: nil)
+        XCTAssertEqual(store.splitStreamError, "Live-Stream node disconnected.")
+
+        // Retry recovers and clears splitStreamError.
+        await store.retrySplitStreamConnection()
+        XCTAssertEqual(store.splitStreamState.status, .connected)
+        XCTAssertNil(store.splitStreamError)
+    }
+
+    @MainActor
+    func testBroadcasterUpgradePreemptedByLeaveDoesNotResurrectSplitState() async throws {
+        let baseURL = URL(string: "https://control.example.invalid")!
+        let channelA = MumboChannel(
+            id: "ch-a",
+            parentID: "root",
+            name: "Alpha",
+            roomName: "mumbo-ch-a",
+            allowScreenShare: true,
+            createdAt: "2026-01-01T00:00:00Z",
+            voiceNodeID: "node-a",
+            streamNodeID: "egress-b"
+        )
+        let encoder = JSONEncoder()
+        DistributedNodesMockURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/server" {
+                let info = MumboServerInfo(
+                    name: "Synth",
+                    version: "1.0.0",
+                    protocolVersion: "1",
+                    livekitURL: "wss://node-a.example.invalid",
+                    rootChannelID: "root",
+                    channelCount: 1,
+                    serverID: "srv-synth"
+                )
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, try encoder.encode(info))
+            }
+            if path == "/api/v1/channels" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, try encoder.encode(ChannelsResponse(channels: [channelA])))
+            }
+            if path == "/api/v1/presence" {
+                return self.jsonResponse(url: request.url!, body: #"{"participants":[]}"#)
+            }
+            if path == "/api/v1/channels/ch-a/token" {
+                return self.jsonResponse(url: request.url!, body: """
+                {"url":"wss://node-a.example.invalid","token":"tok-a","channel_id":"ch-a","room_name":"mumbo-ch-a","identity":"alice","display_name":"Alice","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"egress-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-ch-a","expires_at":"2030-01-01T00:00:00Z"}
+                """)
+            }
+            if path == "/api/v1/channels/ch-a/live/token" {
+                let rawBody: Data = {
+                    if let body = request.httpBody { return body }
+                    guard let stream = request.httpBodyStream else { return Data() }
+                    stream.open()
+                    defer { stream.close() }
+                    var collected = Data()
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read <= 0 { break }
+                        collected.append(buffer, count: read)
+                    }
+                    return collected
+                }()
+                let bodyText = String(data: rawBody, encoding: .utf8) ?? ""
+                let role = bodyText.contains("broadcaster") ? "broadcaster" : "viewer"
+                return self.jsonResponse(url: request.url!, body: """
+                {"url":"wss://egress-b.example.invalid","token":"live-tok-b-\(role)","channel_id":"ch-a","room_name":"mumbo-live-ch-a","stream_node_id":"egress-b","stream_node_region":"eu-central","role":"\(role)","identity":"alice","display_name":"Alice","expires_at":"2030-01-01T00:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-27T00:00:00Z"}
+                """)
+            }
+            if path.hasSuffix("/live") {
+                return self.jsonResponse(url: request.url!, body: #"{"channel_id":"ch-a","room_name":"mumbo-ch-a","e2ee_enabled":false,"whip_available":true,"max_concurrent_streams":2,"active_count":0,"streams":[]}"#)
+            }
+            return self.jsonResponse(url: request.url!, body: #"{}"#)
+        }
+
+        let transport = MockVoiceTransport()
+        let defaults = UserDefaults(suiteName: "DistributedNodesModelsTests.preempt.\(UUID().uuidString)")!
+        let session = makeSession()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            presencePollInterval: .seconds(3600),
+            eventStreamFactory: { _, _ in AsyncThrowingStream { $0.finish() } },
+            apiClientFactory: { _ in MumboAPIClient(baseURL: baseURL, session: session) }
+        )
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Synth", baseURLString: baseURL.absoluteString, identity: "alice", displayName: "Alice"),
+            autoJoinRoot: false
+        )
+        await store.joinChannel(channelA, isUserInitiated: true)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(store.splitStreamState.status, .connected)
+
+        // Start a delayed broadcaster upgrade and leave while in-flight.
+        transport.simulatedSplitStreamConnectDelayNs = 200_000_000
+        let shareTask = Task { @MainActor in
+            await store.setScreenShareEnabled(true)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await store.leaveChannel()
+        let started = await shareTask.value
+        XCTAssertFalse(started)
+        XCTAssertEqual(store.splitStreamState.status, .disconnected)
+        XCTAssertFalse(store.isActiveChannelStreamSplit)
+        XCTAssertFalse(store.isScreenShareEnabled)
+        XCTAssertEqual(store.connectionState, .disconnected)
+    }
 }
