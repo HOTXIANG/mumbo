@@ -60,6 +60,8 @@ import {
   TYPING_UI_TOKENS,
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
+  clipRectToViewport,
+  createThumbnailFrameRegistry,
   formatTypingSummary,
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
@@ -70,7 +72,12 @@ import {
   sliceTypingAvatarStack,
   validateSendFileSelection,
 } from "./imessage.ts";
-import type { RectLike, TypingStopReason } from "./imessage.ts";
+import type {
+  RectLike,
+  ThumbnailFrameRegistry,
+  ThumbnailFrameResult,
+  TypingStopReason,
+} from "./imessage.ts";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
@@ -149,6 +156,7 @@ interface GalleryState {
   attachmentIds: string[];
   initialIndex: number;
   originRect: RectLike | null;
+  originFillsBounds: boolean;
 }
 
 interface AnchorRect {
@@ -222,6 +230,7 @@ interface ChatGroupRowProps extends ChatGroupRowComparable {
   onDownloadAttachment?: ChatPaneProps["onDownloadAttachment"];
   onNotify?: ChatPaneProps["onNotify"];
   onOpenGallery: (payload: PhotoOpenPayload) => void;
+  thumbnailFrameRegistry?: ThumbnailFrameRegistry | null;
   onStackDragChange: (dragging: boolean) => void;
   onStackInteractionLockChange: (locked: boolean) => void;
   getCachedUserAvatarUrl?: ChatPaneProps["getCachedUserAvatarUrl"];
@@ -332,6 +341,7 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
       onDownloadAttachment,
       onNotify,
       onOpenGallery,
+      thumbnailFrameRegistry,
       onStackDragChange,
       onStackInteractionLockChange,
       getCachedUserAvatarUrl,
@@ -567,6 +577,7 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                       isVoiceCallActive={isVoiceCallActive}
                       isDeafened={isDeafened}
                       locale={locale}
+                      thumbnailFrameRegistry={thumbnailFrameRegistry}
                       onLoadAttachmentUrl={onLoadAttachmentUrl}
                       onLoadLiveVideoUrl={onLoadLiveVideoUrl}
                       onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
@@ -837,6 +848,32 @@ export function ChatPane({
   const swipeRafRef = useRef<ReturnType<typeof createRafCoalescer> | null>(null);
   const blankDownRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const lastGalleryTriggerRef = useRef<HTMLElement | null>(null);
+  const thumbnailFrameRegistryRef = useRef<ThumbnailFrameRegistry | null>(null);
+  if (!thumbnailFrameRegistryRef.current) {
+    thumbnailFrameRegistryRef.current = createThumbnailFrameRegistry({
+      getViewportRect: () => {
+        const winRect: RectLike | null =
+          typeof window !== "undefined"
+            ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+            : null;
+        const container = scrollRef.current;
+        if (!container) return winRect;
+        const r = container.getBoundingClientRect();
+        const containerRect: RectLike = {
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: r.height,
+        };
+        return clipRectToViewport(containerRect, winRect);
+      },
+    });
+  }
+  const resolveGalleryOriginFrame = useCallback(
+    (attachmentId: string): ThumbnailFrameResult | null =>
+      thumbnailFrameRegistryRef.current?.resolve(attachmentId) ?? null,
+    [],
+  );
 
   const locale = detectPreferredLocale();
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
@@ -1052,6 +1089,8 @@ export function ChatPane({
   useEffect(() => {
     setIntakeError(null);
     setGalleryState(null);
+    // Individual mounted image/stack cards unregister themselves by owner on unmount;
+    // clearing the whole registry here would wipe newly mounted target-channel refs.
     setPlusMenuOpen(false);
     setInspectedMessageId(null);
     setInspectorAnchorRect(null);
@@ -1488,10 +1527,12 @@ export function ChatPane({
         readyIds.unshift(payload.attachmentId);
       }
       const idx = Math.max(0, readyIds.indexOf(payload.attachmentId));
+      const liveFrame = thumbnailFrameRegistryRef.current?.resolve(payload.attachmentId) ?? null;
       setGalleryState({
         attachmentIds: readyIds,
         initialIndex: idx,
-        originRect: payload.originRect,
+        originRect: liveFrame?.rect ?? payload.originRect,
+        originFillsBounds: liveFrame?.fillsBounds ?? (payload.fillsBounds ?? false),
       });
     },
     [
@@ -1907,6 +1948,7 @@ export function ChatPane({
               onDownloadAttachment={onDownloadAttachment}
               onNotify={onNotify}
               onOpenGallery={handleOpenGallery}
+              thumbnailFrameRegistry={thumbnailFrameRegistryRef.current}
               onStackDragChange={handleStackDragChange}
               onStackInteractionLockChange={handleStackInteractionLockChange}
               getCachedUserAvatarUrl={getCachedUserAvatarUrl}
@@ -2501,6 +2543,8 @@ export function ChatPane({
           isDeafened={state.isDeafened}
           locale={locale}
           originRect={galleryState.originRect}
+          originFillsBounds={galleryState.originFillsBounds}
+          resolveOriginFrame={resolveGalleryOriginFrame}
           onRequestRestoreFocus={handleRestoreGalleryFocus}
           getCachedAttachmentUrl={getCachedAttachmentUrl}
           getPrefetchedDimensions={getPrefetchedDimensions}
