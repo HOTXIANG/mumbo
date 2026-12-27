@@ -86,6 +86,6 @@ python3 -B scripts/mcp_agent_e2e.py --skip-apple --json-report /tmp/mcp-e2e.json
 ## 4. Security Rules
 
 - Never set `MUMBO_MCP_DEBUG_TOOLS=true` or `MUMBO_MCP_ADMIN_TOOLS=true` in untrusted production deployments (`MUMBO_MCP_ADMIN_TOOLS` defaults to `false`, fail-closed).
-- Always set `MUMBO_MCP_AUTH_TOKEN` when exposing `/mcp` beyond localhost.
+- Set `MUMBO_MCP_AUTH_TOKEN` to use `/mcp` from another host, a container host, or through a reverse proxy. Without it, `/mcp` answers only direct requests from the same machine (`401` otherwise).
 - Never log or return `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, `MUMBO_ADMIN_BOOTSTRAP_TOKEN`, S3 credentials, Ingress stream keys, or raw minted JWTs inside diagnostic event buffers, audit logs, or redacted config outputs.
 - Keep client MCP debug bridges bound strictly to loopback (`127.0.0.1`, `localhost`, or `::1`) and disabled in store/production release builds.

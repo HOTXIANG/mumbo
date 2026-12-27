@@ -32,7 +32,9 @@ public sealed record AttachmentGalleryRequest(
     IReadOnlyList<string> AttachmentIds,
     int InitialIndex,
     global::Windows.Foundation.Rect? OriginBounds = null,
-    Control? OriginElement = null);
+    Control? OriginElement = null,
+    bool OriginFillsBounds = false,
+    Func<string, QuickLookFrameEntry?>? OriginFrameResolver = null);
 
 /// <summary>User-visible composer feedback payload (never contains raw clipboard file paths or secrets).</summary>
 public sealed record ComposerFeedbackEventArgs(
@@ -129,6 +131,7 @@ public sealed partial class MessagesPane : UserControl
     private readonly List<ChatMessage> _messages = new();
     private readonly List<PendingAttachmentItem> _pendingAttachments = new();
     private readonly List<PhotoStackControl> _activePhotoStacks = new();
+    private readonly QuickLookFrameStore _quickLookFrameStore = new();
     private readonly Dictionary<string, (ChatMessageDeliveryState State, string? ErrorReason)> _deliveryOverrides =
         new(StringComparer.Ordinal);
     private readonly List<string> _typingUsers = new();
@@ -1641,6 +1644,7 @@ public sealed partial class MessagesPane : UserControl
                     LoadLiveVideoFileAsync,
                     ShouldMuteLivePhotoByDefault,
                     RetentionPolicyProvider);
+                photoStack.AttachQuickLookFrameStore(_quickLookFrameStore, ResolveMessagesScrollViewportRect);
                 bool showSingleImageTail = attachmentIds!.Count == 1
                     && string.IsNullOrEmpty(message.Body)
                     && position is BubbleGroupPosition.Single or BubbleGroupPosition.Last;
@@ -3157,11 +3161,43 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    /// <summary>Resolves the owner-scoped live viewport-clipped frame entry for an attachment.</summary>
+    public QuickLookFrameEntry? ResolveQuickLookFrame(string attachmentId) =>
+        _quickLookFrameStore.ResolveEntry(attachmentId);
+
+    private QuickLookSourceRect? ResolveMessagesScrollViewportRect()
+    {
+        try
+        {
+            if (MessagesScrollViewer.XamlRoot is null
+                || MessagesScrollViewer.ActualWidth <= 0
+                || MessagesScrollViewer.ActualHeight <= 0)
+            {
+                return null;
+            }
+
+            GeneralTransform transform = MessagesScrollViewer.TransformToVisual(null);
+            global::Windows.Foundation.Rect bounds = transform.TransformBounds(
+                new global::Windows.Foundation.Rect(0, 0, MessagesScrollViewer.ActualWidth, MessagesScrollViewer.ActualHeight));
+            return new QuickLookSourceRect(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void PhotoStack_GalleryRequested(object? sender, PhotoStackGalleryEventArgs e)
     {
         AttachmentGalleryRequested?.Invoke(
             this,
-            new AttachmentGalleryRequest(e.AttachmentIds, e.InitialIndex, e.OriginBounds, e.OriginElement));
+            new AttachmentGalleryRequest(
+                e.AttachmentIds,
+                e.InitialIndex,
+                e.OriginBounds,
+                e.OriginElement,
+                e.OriginFillsBounds,
+                _quickLookFrameStore.ResolveEntry));
     }
 
     private void PhotoStack_MediaFocusChanged(object? sender, bool isFocused)

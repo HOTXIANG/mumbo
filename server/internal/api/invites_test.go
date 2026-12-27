@@ -255,7 +255,11 @@ func TestDeletingChannelRevokesInvites(t *testing.T) {
 	_, token := e.account("alice")
 	ch, other := e.channel("Lobby"), e.channel("Other")
 	inv, kept := e.create(ch, token, ""), e.create(other, token, "")
-	e.do(http.StatusNoContent, http.MethodDelete, "/api/v1/channels/"+ch, "", "")
+	managerID, manager := e.account("manager")
+	if _, err := e.users.Create(context.Background(), users.CreateInput{ID: managerID, Identity: managerID, DisplayName: "Manager", Roles: []string{"admin"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.do(http.StatusNoContent, http.MethodDelete, "/api/v1/channels/"+ch, manager, "")
 	e.join(http.StatusForbidden, inv.Code)
 	e.join(http.StatusCreated, kept.Code)
 

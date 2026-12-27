@@ -495,6 +495,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
+	mux.HandleFunc("PATCH /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_update", s.messageLimiter, s.handleUpdateChannelMessage))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_delete", s.messageLimiter, s.handleDeleteChannelMessage))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
@@ -503,6 +505,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/direct-messages", s.handleListDirectConversations)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("PATCH /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_update", s.messageLimiter, s.handleUpdateDirectMessage))
+	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_delete", s.messageLimiter, s.handleDeleteDirectMessage))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}/typing", s.handleSetDirectTyping)
@@ -550,6 +554,16 @@ func NewHandlerWithOptions(
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
 					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+				}
+			},
+			OnMessageUpdated: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageUpdated(msg, ch.RoomName())
+				}
+			},
+			OnMessageDeleted: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageDeleted(msg, ch.RoomName())
 				}
 			},
 			WebhookDiag: webhookDiagFn,
@@ -876,12 +890,29 @@ func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+
 	var req channel.CreateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID == "" {
+		parentID = channel.RootChannelID
+	}
+	if !s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+		return
+	}
+	s.createChannel(w, r, req, "http")
+}
+
+// createChannel performs an already authorized channel creation.
+func (s *Server) createChannel(w http.ResponseWriter, r *http.Request, req channel.CreateRequest, source string) {
 	ch, err := s.channels.Create(req)
 	if err != nil {
 		switch {
@@ -918,7 +949,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		"has_password": ch.HasPassword,
 		"e2ee_enabled": ch.E2EEEnabled,
 		"e2ee_mode":    string(ch.E2EEMode),
-		"source":       "http",
+		"source":       source,
 	})
 	writeJSON(w, http.StatusCreated, ch)
 }
@@ -968,10 +999,25 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+
 	var req channel.UpdateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+
+	if req.ParentID != nil {
+		if parentID := strings.TrimSpace(*req.ParentID); parentID != "" &&
+			!s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+			return
+		}
 	}
 
 	updated, err := s.channels.Update(id, req)
@@ -1017,6 +1063,18 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+	s.deleteChannel(w, r, id, "http")
+}
+
+// deleteChannel performs an already authorized channel deletion.
+func (s *Server) deleteChannel(w http.ResponseWriter, r *http.Request, id, source string) {
 	existing, lookupErr := s.channels.Get(id)
 	if err := s.channels.Delete(id); err != nil {
 		switch {
@@ -1055,7 +1113,7 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 
 	s.eventLog.Record("channel_deleted", id, map[string]any{
 		"channel_id": id,
-		"source":     "http",
+		"source":     source,
 	})
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -1,0 +1,27 @@
+# Local benchmark LiveKit SFU configuration for Mumbo (Issue #689).
+# WARNING: devkey/secret are strictly for local benchmarking. Never use in production.
+#
+# Usage (separate from deploy/livekit.dev.yaml so dev defaults stay unchanged):
+#   docker run --rm --name mumbo-livekit-bench \
+#     -p 7880:7880 -p 7881:7881 -p 50000-50300:50000-50300/udp -p 127.0.0.1:6789:6789 \
+#     -v "$(pwd)/deploy/livekit.bench.yaml:/etc/livekit.yaml:ro" \
+#     livekit/livekit-server:v1.14.1 --config /etc/livekit.yaml --bind 0.0.0.0
+
+port: 7880
+log_level: warn
+prometheus_port: 6789
+
+rtc:
+  port_range_start: 50000
+  port_range_end: 50300
+  tcp_port: 7881
+  use_external_ip: false
+
+keys:
+  devkey: secret
+
+room:
+  auto_create: true
+  empty_timeout: 300
+  departure_timeout: 20
+  max_participants: 120

@@ -70,6 +70,8 @@ pub struct EffectivePermissions {
     #[serde(default)]
     pub write_acl: bool,
     #[serde(default)]
+    pub manage_messages: bool,
+    #[serde(default)]
     pub create_invite: bool,
 }
 
@@ -273,8 +275,20 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// SSE event type name for public channel message edits.
+pub const MESSAGE_UPDATED_EVENT_TYPE: &str = "message_updated";
+
+/// SSE event type name for public channel message deletions.
+pub const MESSAGE_DELETED_EVENT_TYPE: &str = "message_deleted";
+
 /// SSE event type name for ephemeral private direct-message delivery.
 pub const DIRECT_MESSAGE_CREATED_EVENT_TYPE: &str = "direct_message_created";
+
+/// SSE event type name for ephemeral private direct-message edits.
+pub const DIRECT_MESSAGE_UPDATED_EVENT_TYPE: &str = "direct_message_updated";
+
+/// SSE event type name for ephemeral private direct-message deletions.
+pub const DIRECT_MESSAGE_DELETED_EVENT_TYPE: &str = "direct_message_deleted";
 
 /// SSE event type name for ephemeral typing-indicator updates.
 pub const TYPING_UPDATED_EVENT_TYPE: &str = "typing_updated";
@@ -307,6 +321,30 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "is_false")]
     pub mention_all: bool,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
+/// Request payload for `PATCH` edit routes on channel and direct messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMessageRequest {
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<MessageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_identities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_all: Option<bool>,
+}
+
+/// Response payload from `DELETE` message tombstone routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDeleteResponse {
+    pub message: ChatMessage,
+    pub deleted: bool,
+    pub already_deleted: bool,
 }
 
 /// Request payload for channel, tree broadcast, and direct message POST routes.
@@ -3951,6 +3989,8 @@ mod tests {
                 mention_identities: Vec::new(),
                 mention_all: false,
                 created_at: "2026-12-26T01:05:00Z".to_string(),
+                edited_at: None,
+                deleted_at: None,
             },
         };
         let ev_val = serde_json::to_value(&dm_event).expect("serialize dm_event");
@@ -3986,6 +4026,8 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-25T00:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         }
     }
 
@@ -4947,6 +4989,8 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-26T08:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
         }
     }
 

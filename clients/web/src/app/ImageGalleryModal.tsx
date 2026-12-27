@@ -18,7 +18,7 @@ import {
   computeQuickLookMorphOrigin,
   shouldHandleGalleryKey,
 } from "./imessage.ts";
-import type { RectLike } from "./imessage.ts";
+import type { RectLike, ThumbnailFrameResult } from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
@@ -46,6 +46,8 @@ export interface ImageGalleryModalProps {
   isDeafened?: boolean;
   locale?: string;
   originRect?: RectLike | null;
+  originFillsBounds?: boolean;
+  resolveOriginFrame?: (attachmentId: string) => ThumbnailFrameResult | null;
   onRequestRestoreFocus?: () => void;
   getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
   getPrefetchedDimensions?: (attachmentId: string) => { width: number; height: number } | null;
@@ -73,6 +75,8 @@ export function ImageGalleryModal({
   isDeafened = false,
   locale,
   originRect,
+  originFillsBounds = false,
+  resolveOriginFrame,
   onRequestRestoreFocus,
   getCachedAttachmentUrl,
   getPrefetchedDimensions,
@@ -105,6 +109,10 @@ export function ImageGalleryModal({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [morphPhase, setMorphPhase] = useState<"opening" | "open" | "closing">("opening");
+  const [closingOrigin, setClosingOrigin] = useState<{
+    resolved: boolean;
+    frame: ThumbnailFrameResult | null;
+  }>({ resolved: false, frame: null });
   const [copySupported] = useState(
     () =>
       typeof navigator !== "undefined" &&
@@ -154,9 +162,15 @@ export function ImageGalleryModal({
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const morphOrigin = !prefersReducedMotion
-    ? computeQuickLookMorphOrigin(originRect, viewportSize)
+  const liveOpenFrame = currentId && resolveOriginFrame
+    ? resolveOriginFrame(currentId)
     : null;
+  const activeOriginFrame: ThumbnailFrameResult | null = closingOrigin.resolved
+    ? closingOrigin.frame
+    : (liveOpenFrame ??
+        (originRect ? { rect: originRect, fillsBounds: originFillsBounds } : null));
+  const activeOriginRect = activeOriginFrame?.rect ?? null;
+  const activeFillsBounds = activeOriginFrame?.fillsBounds ?? false;
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -255,12 +269,19 @@ export function ImageGalleryModal({
       onClose();
       return;
     }
+    const closeTargetId = currentIdRef.current;
+    const liveCloseFrame = closeTargetId && resolveOriginFrame
+      ? resolveOriginFrame(closeTargetId)
+      : originRect
+        ? { rect: originRect, fillsBounds: originFillsBounds }
+        : null;
+    setClosingOrigin({ resolved: true, frame: liveCloseFrame });
     setMorphPhase("closing");
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
     }, 180);
-  }, [onClose, prefersReducedMotion, revokeAllTempUrls, stopLivePlayback]);
+  }, [onClose, originFillsBounds, originRect, prefersReducedMotion, resolveOriginFrame, revokeAllTempUrls, stopLivePlayback]);
 
   // Clamp index smoothly if attachmentIds shrinks while open.
   useEffect(() => {
@@ -563,6 +584,12 @@ export function ImageGalleryModal({
   const sizeLabel = currentMeta ? formatAttachmentBytes(currentMeta.size_bytes) : "";
 
   const isMorphedOut = morphPhase === "opening" || morphPhase === "closing";
+  const morphOrigin = !prefersReducedMotion
+    ? computeQuickLookMorphOrigin(activeOriginRect, viewportSize, {
+        fillsBounds: activeFillsBounds,
+        targetFrame: quickLookFrame,
+      })
+    : null;
   const imageTransform = isMorphedOut && morphOrigin && zoom <= 1.05
     ? `translate3d(${morphOrigin.translateX}px, ${morphOrigin.translateY}px, 0) scale(${morphOrigin.scale})`
     : `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${zoom})`;
@@ -780,7 +807,8 @@ export function ImageGalleryModal({
                 alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
                 width={knownWidth > 0 ? knownWidth : undefined}
                 height={knownHeight > 0 ? knownHeight : undefined}
-                class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
+                data-morph-fit={activeFillsBounds ? "cover" : "contain"}
+                class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${isMorphedOut && activeFillsBounds ? " morph-cover" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
                 draggable={false}
               />
               {isLivePhoto && (

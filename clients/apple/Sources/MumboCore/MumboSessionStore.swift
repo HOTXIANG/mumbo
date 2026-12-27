@@ -1,6 +1,14 @@
 import Combine
 import Foundation
 
+// MARK: - Notification Navigation Destination
+
+/// Target conversation activated when the user clicks/taps a system notification.
+public enum MumboNotificationDestination: Equatable, Sendable {
+    case channel(channelID: String)
+    case directMessage(peerIdentity: String, displayName: String)
+}
+
 // MARK: - Priority Speaker Ducking Engine (Pure Logic, Injectable Clock)
 
 /// Configuration for client-side Priority Speaker ducking.
@@ -259,12 +267,20 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var directUnreadCountsByPeer: [String: Int] = [:]
     /// Optional hook invoked when an incoming channel message mentions the local user or `@all`,
     /// gated by `preferences.notificationsEnabled && preferences.notificationPreferences.chatMention`,
-    /// self-suppression, and `ignoredParticipantIDs`.
+    /// active-window focus, self-suppression, replay suppression, and `ignoredParticipantIDs`.
     public var onMentionNotification: ((MumboChatMessage, String) -> Void)?
     /// Optional hook invoked when an incoming 1:1 direct message arrives while unfocused,
     /// gated by `preferences.notificationsEnabled && preferences.notificationPreferences.directMessage`,
-    /// self-suppression, and `ignoredParticipantIDs`.
+    /// active-window focus, self-suppression, replay suppression, and `ignoredParticipantIDs`.
     public var onDirectMessageNotification: ((MumboChatMessage, String) -> Void)?
+    /// Optional hook invoked when a channel conversation is marked read (focused in an active window).
+    public var onChannelConversationRead: ((String) -> Void)?
+    /// Optional hook invoked when a direct-message conversation is marked read (focused in an active window).
+    public var onDirectConversationRead: ((String) -> Void)?
+    /// Pending conversation destination requested by clicking/activating a system notification.
+    @Published public private(set) var pendingNotificationDestination: MumboNotificationDestination?
+    /// Tracks whether the app's main conversation window is currently active/visible in the foreground.
+    @Published public private(set) var isApplicationActive: Bool = true
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
     @Published public private(set) var directReadCursorsByPeer: [String: MumboDirectReadCursor] = [:]
     @Published public private(set) var directPeerReceiptsByPeer: [String: MumboPeerReadReceipt] = [:]
@@ -533,6 +549,7 @@ public final class MumboSessionStore: ObservableObject {
     private var eventStreamTask: Task<Void, Never>?
     private var controlStreamGeneration: UInt64 = 0
     private var lastEventID: String?
+    private var lastSeenPublicEventID: UInt64 = 0
     private var presencePollTask: Task<Void, Never>?
     private var loopbackTelemetryTask: Task<Void, Never>?
     private var loopbackOperationGeneration: UInt64 = 0
@@ -1504,14 +1521,52 @@ public final class MumboSessionStore: ObservableObject {
         unreadTracker.totalCount
     }
 
+    /// Total unread channel mentions plus unread direct messages (for Dock/app icon badge).
+    public var totalUnreadBadgeCount: Int {
+        unreadMentionCountsByChannel.values.reduce(0, +) + directUnreadCountsByPeer.values.reduce(0, +)
+    }
+
+    public func isChannelFocusedForNotifications(_ channelID: String) -> Bool {
+        isApplicationActive && focusedDirectPeerID == nil && focusedChannelID == channelID
+    }
+
+    public func isDirectPeerFocusedForNotifications(_ peerIdentity: String) -> Bool {
+        isApplicationActive && focusedDirectPeerID == peerIdentity
+    }
+
+    public func setApplicationActive(_ isActive: Bool) {
+        guard isApplicationActive != isActive else { return }
+        isApplicationActive = isActive
+        guard isActive else { return }
+        if let peerIdentity = focusedDirectPeerID {
+            unreadTracker.clearDirectPeer(peerIdentity)
+            syncUnreadCounts()
+            onDirectConversationRead?(peerIdentity)
+        } else if let channelID = focusedChannelID {
+            unreadTracker.clearChannel(channelID)
+            syncUnreadCounts()
+            onChannelConversationRead?(channelID)
+        }
+    }
+
+    public func requestOpenNotificationDestination(_ destination: MumboNotificationDestination) {
+        pendingNotificationDestination = destination
+    }
+
+    public func consumePendingNotificationDestination() -> MumboNotificationDestination? {
+        defer { pendingNotificationDestination = nil }
+        return pendingNotificationDestination
+    }
+
     public func setFocusedChannel(_ channelID: String?) {
         if case let .channel(activeID) = activeOutboundTypingTarget, activeID != channelID {
             stopOutboundTyping()
         }
         focusedChannelID = channelID
-        if let channelID {
+        if let channelID, isApplicationActive, focusedDirectPeerID == nil {
             unreadTracker.clearChannel(channelID)
             syncUnreadCounts()
+            onChannelConversationRead?(channelID)
         }
     }
 
@@ -1521,8 +1576,15 @@ public final class MumboSessionStore: ObservableObject {
         }
         focusedDirectPeerID = peerIdentity
         if let peerIdentity {
-            unreadTracker.clearDirectPeer(peerIdentity)
+            if isApplicationActive {
+                unreadTracker.clearDirectPeer(peerIdentity)
+                syncUnreadCounts()
+                onDirectConversationRead?(peerIdentity)
+            }
+        } else if isApplicationActive, let focusedChannelID {
+            unreadTracker.clearChannel(focusedChannelID)
             syncUnreadCounts()
+            onChannelConversationRead?(focusedChannelID)
         }
     }
 
@@ -2513,6 +2575,7 @@ public final class MumboSessionStore: ObservableObject {
             stopEventStream()
             apiClient = client
             lastEventID = nil
+            lastSeenPublicEventID = 0
             activeBookmark = normalizedBookmark
             serverInfo = info
             channels = fetchedChannels
@@ -2629,6 +2692,7 @@ public final class MumboSessionStore: ObservableObject {
         await voiceTransport.disconnect()
         apiClient = nil
         lastEventID = nil
+        lastSeenPublicEventID = 0
         activeBookmark = nil
         serverInfo = nil
         channels = []
@@ -2678,6 +2742,8 @@ public final class MumboSessionStore: ObservableObject {
         ignoredParticipantIDs = []
         focusedChannelID = nil
         focusedDirectPeerID = nil
+        pendingNotificationDestination = nil
+        lastSeenPublicEventID = 0
         attachmentsByID = [:]
         attachmentCache.clearAll()
         userProfilesByID = [:]
@@ -3460,6 +3526,20 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Channel Management
 
+    /// Login session access token for the connected server, or `nil` when signed out
+    /// or when the stored session belongs to a different server.
+    private var currentServerSessionToken: String? {
+        guard let session = activeAuthSession,
+              let token = session.accessToken,
+              !token.isEmpty,
+              let activeBookmark,
+              let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+              session.canonicalServerURL == canonical else {
+            return nil
+        }
+        return token
+    }
+
     public func createChannel(
         parentID: String,
         name: String,
@@ -3494,7 +3574,8 @@ public final class MumboSessionStore: ObservableObject {
                     maxUsers: max(0, maxUsers),
                     temporary: temporary ? true : nil,
                     password: cleanPassword
-                )
+                ),
+                bearerToken: currentServerSessionToken
             )
             await refreshChannelsAndPresence()
             showToast("Created channel \"\(created.name)\"", type: .success)
@@ -3546,7 +3627,11 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         do {
-            let updated = try await apiClient.updateChannel(id: id, request: request)
+            let updated = try await apiClient.updateChannel(
+                id: id,
+                request: request,
+                bearerToken: currentServerSessionToken
+            )
             if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
                 channels[idx] = updated
             } else {
@@ -3578,7 +3663,7 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         do {
-            try await apiClient.deleteChannel(id: id)
+            try await apiClient.deleteChannel(id: id, bearerToken: currentServerSessionToken)
             await refreshChannelsAndPresence()
             showToast("Channel deleted", type: .info)
             return true
@@ -5572,7 +5657,7 @@ public final class MumboSessionStore: ObservableObject {
         upsertChannelMessage(message, fromHistory: false)
     }
 
-    private func upsertChannelMessage(_ message: MumboChatMessage, fromHistory: Bool) {
+    private func upsertChannelMessage(_ message: MumboChatMessage, fromHistory: Bool, isReplayed: Bool = false) {
         let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
         let idKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
         let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: targetChannelID, clientMsgID: message.clientMsgID)
@@ -5632,11 +5717,11 @@ public final class MumboSessionStore: ObservableObject {
         }
         chatMessagesByChannel[targetChannelID] = list
 
-        if !fromHistory && message.kind != .systemEvent {
+        if !fromHistory && !isReplayed && message.kind != .systemEvent {
             clearTypingParticipant(channelID: targetChannelID, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
-            let isFocused = (focusedChannelID == targetChannelID)
-            let isIgnored = ignoredParticipantIDs.contains(message.senderID)
+            let isFocused = isChannelFocusedForNotifications(targetChannelID)
+            let isIgnored = isParticipantIgnored(message.senderID)
             let isMentioningMe = MumboMentionParser.isMentioning(
                 message: message,
                 localIdentity: activeBookmark?.identity
@@ -5665,7 +5750,8 @@ public final class MumboSessionStore: ObservableObject {
                         chatMentionEnabled: preferences.notificationPreferences.chatMention,
                         isFromSelf: isFromSelf,
                         isIgnored: isIgnored,
-                        isMentioningSelf: isMentioningMe
+                        isMentioningSelf: isMentioningMe,
+                        isFocused: isFocused
                     ) {
                         onMentionNotification?(message, targetChannelID)
                         ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
@@ -5773,7 +5859,7 @@ public final class MumboSessionStore: ObservableObject {
         directConversations = MumboDirectMessagePolicy.sortConversations(next)
     }
 
-    private func upsertDirectMessage(_ message: MumboChatMessage, peerIdentity: String, fromHistory: Bool) {
+    private func upsertDirectMessage(_ message: MumboChatMessage, peerIdentity: String, fromHistory: Bool, isReplayed: Bool = false) {
         let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: "pm:\(peerIdentity)", clientMsgID: message.clientMsgID)
         var list = directMessagesByPeer[peerIdentity] ?? []
         if let existingIdx = list.firstIndex(where: {
@@ -5822,25 +5908,28 @@ public final class MumboSessionStore: ObservableObject {
         if !fromHistory {
             clearDirectTypingParticipant(peerIdentity: peerIdentity, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
-            let isFocused = (focusedDirectPeerID == peerIdentity)
-            let isIgnored = ignoredParticipantIDs.contains(message.senderID)
-            unreadTracker.recordDirectMessage(
-                peerID: peerIdentity,
-                isFocused: isFocused,
-                isFromSelf: isFromSelf,
-                isIgnored: isIgnored
-            )
+            let isFocused = isDirectPeerFocusedForNotifications(peerIdentity)
+            let isIgnored = isParticipantIgnored(message.senderID)
+            if !isReplayed {
+                unreadTracker.recordDirectMessage(
+                    peerID: peerIdentity,
+                    isFocused: isFocused,
+                    isFromSelf: isFromSelf,
+                    isIgnored: isIgnored
+                )
+            }
             if !isIgnored || isFromSelf {
                 upsertDirectConversation(from: message, peerIdentity: peerIdentity)
             }
             syncUnreadCounts()
-            if MumboDirectMessagePolicy.shouldNotifyDirectMessage(
-                notificationsEnabled: preferences.notificationsEnabled,
-                directMessageEnabled: preferences.notificationPreferences.directMessage,
-                isFromSelf: isFromSelf || message.senderID == "local",
-                isIgnored: isIgnored,
-                isFocused: isFocused
-            ) {
+            if !isReplayed,
+               MumboDirectMessagePolicy.shouldNotifyDirectMessage(
+                   notificationsEnabled: preferences.notificationsEnabled,
+                   directMessageEnabled: preferences.notificationPreferences.directMessage,
+                   isFromSelf: isFromSelf || message.senderID == "local",
+                   isIgnored: isIgnored,
+                   isFocused: isFocused
+               ) {
                 onDirectMessageNotification?(message, peerIdentity)
                 ttsAnnouncer.announce(.chatMessageReceived, text: "New direct message")
             }
@@ -6771,8 +6860,18 @@ public final class MumboSessionStore: ObservableObject {
                         if self.controlPlaneState != .connected {
                             self.controlPlaneState = .connected
                         }
+                        var isReplayed = false
                         if MumboDirectMessagePolicy.shouldAdvancePublicEventID(event),
                            let eventID = event.id {
+                            let cursorBaseline = max(
+                                self.lastSeenPublicEventID,
+                                self.lastEventID.flatMap(UInt64.init) ?? 0
+                            )
+                            if eventID <= cursorBaseline {
+                                isReplayed = true
+                            } else {
+                                self.lastSeenPublicEventID = eventID
+                            }
                             self.lastEventID = String(eventID)
                         }
                         if event.type == "lag" {
@@ -6782,7 +6881,7 @@ public final class MumboSessionStore: ObservableObject {
                             }
                             continue
                         }
-                        await self.applyServerEvent(event)
+                        await self.applyServerEvent(event, isReplayed: isReplayed)
                     }
                     needsFallbackRefresh = true
                 } catch is CancellationError {
@@ -6835,7 +6934,7 @@ public final class MumboSessionStore: ObservableObject {
         resumeNetworkWaiters()
     }
 
-    private func applyServerEvent(_ event: MumboServerEvent) async {
+    private func applyServerEvent(_ event: MumboServerEvent, isReplayed: Bool = false) async {
         switch event.type {
         case "channel_created", "channel_updated":
             if let channel = event.channel {
@@ -6870,7 +6969,7 @@ public final class MumboSessionStore: ObservableObject {
                 eventSequenceApplied &+= 1
                 let targetChannelID = event.channelID ?? message.channelID ?? activeChannelID ?? "root"
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
-                upsertChannelMessage(converted, fromHistory: false)
+                upsertChannelMessage(converted, fromHistory: false, isReplayed: isReplayed)
             }
         case "direct_message_created":
             guard let message = event.message,
@@ -6886,7 +6985,7 @@ public final class MumboSessionStore: ObservableObject {
                 defaultChannelID: activeChannelID ?? "root",
                 recipientName: peerDisplayName
             )
-            upsertDirectMessage(converted, peerIdentity: peer, fromHistory: false)
+            upsertDirectMessage(converted, peerIdentity: peer, fromHistory: false, isReplayed: isReplayed)
         case "read_cursor_updated":
             eventSequenceApplied &+= 1
             applyReadCursorUpdatedEvent(event)

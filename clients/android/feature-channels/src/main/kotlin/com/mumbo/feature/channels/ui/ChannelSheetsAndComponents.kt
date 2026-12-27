@@ -660,6 +660,7 @@ private data class GallerySelection(
     val attachmentIds: List<String>,
     val initialIndex: Int,
     val originBounds: Rect? = null,
+    val originFillsBounds: Boolean = false,
 )
 
 private enum class ChatBubbleTone {
@@ -911,8 +912,16 @@ fun RoomChatPane(
     var isPhotoStackDragging by remember { mutableStateOf(false) }
     var isPhotoStackLocked by remember { mutableStateOf(false) }
     var timelineRootOffset by remember { mutableStateOf(Offset.Zero) }
+    val timelineViewportBoundsRef = remember { MutableBoundsRef() }
+    val galleryBoundsRegistry = remember { GalleryThumbnailBoundsRegistry() }
     val photoStackBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
     val bubbleBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
+    DisposableEffect(galleryBoundsRegistry, timelineViewportBoundsRef) {
+        galleryBoundsRegistry.setViewportProvider { timelineViewportBoundsRef.value }
+        onDispose {
+            galleryBoundsRegistry.setViewportProvider(null)
+        }
+    }
     var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
     var selectedMentionIdentities by remember(channelName, isDirectChat, directPeerIdentity) {
         mutableStateOf<List<String>>(emptyList())
@@ -930,8 +939,8 @@ fun RoomChatPane(
     }
 
     LaunchedEffect(effectiveConversationKey) {
-        photoStackBoundsByMsgId.clear()
-        bubbleBoundsByMsgId.clear()
+        // Individual message/photo owners unregister themselves in `DisposableEffect` on dispose;
+        // bulk-clearing here on channel switch can wipe newly mounted target-channel entries (#707/#710).
         if (!hasAnchoredInitialHistory && messages.isNotEmpty()) {
             if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
                 listState.scrollToItem(messages.lastIndex)
@@ -1318,7 +1327,15 @@ fun RoomChatPane(
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        timelineViewportBoundsRef.value = if (coords.isAttached) {
+                            coords.boundsInRoot().toThumbnailBoundsRect()
+                        } else {
+                            null
+                        }
+                    },
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
@@ -1459,9 +1476,18 @@ fun RoomChatPane(
                                 isDeafened = isDeafened,
                                 attachmentRetentionSeconds = attachmentRetentionSeconds,
                                 onAttachmentExpired = onAttachmentExpired,
+                                boundsRegistry = galleryBoundsRegistry,
                                 onOpenGallery = { ids, initialIndex, originBounds ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
-                                        gallerySelection = GallerySelection(ids, initialIndex, originBounds)
+                                        val safeIdx = IMessageChatPresentation.clampPagerIndex(initialIndex, ids.size)
+                                        val activeId = ids[safeIdx]
+                                        val liveEntry = galleryBoundsRegistry.resolveEntry(activeId)
+                                        gallerySelection = GallerySelection(
+                                            attachmentIds = ids,
+                                            initialIndex = safeIdx,
+                                            originBounds = liveEntry?.rect?.toComposeRect() ?: originBounds,
+                                            originFillsBounds = liveEntry?.fillsBounds ?: false,
+                                        )
                                     }
                                 },
                             )
@@ -1983,6 +2009,8 @@ fun RoomChatPane(
             metadataById = attachmentMetadataById,
             loadAttachmentBytes = loadAttachmentBytes,
             originBounds = activeGallery.originBounds,
+            originFillsBounds = activeGallery.originFillsBounds,
+            resolveOriginBounds = { id -> galleryBoundsRegistry.resolveEntry(id) },
             reducedMotion = reducedMotion,
             readyOriginalFilesById = readyOriginalFilesById,
             originalStatesById = originalStatesById,
@@ -2516,6 +2544,7 @@ private fun ChatBubbleGroupItem(
     isDeafened: Boolean = false,
     attachmentRetentionSeconds: Long? = null,
     onAttachmentExpired: ((String) -> Unit)? = null,
+    boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
@@ -3036,6 +3065,7 @@ private fun ChatBubbleGroupItem(
                     isOutgoing = message.isLocal,
                     bubblePosition = position,
                     showsTail = singleImageShowsTail,
+                    boundsRegistry = boundsRegistry,
                     onOpenGallery = onOpenGallery,
                     onDragActiveChange = onPhotoStackDragActiveChange,
                     onInteractionLockChange = onPhotoStackInteractionLockChange,
@@ -4022,6 +4052,17 @@ fun AudioSettingsSheet(
 }
 
 /**
+ * Rounds a raw slider value to `0.01` increments before clamping and snapping near `1.0f`
+ * (matching Apple `#707` / `#712`).
+ */
+internal fun roundAndSnapUserVolume(rawVolume: Float): Float {
+    if (!rawVolume.isFinite()) return UserAudioOverride.DEFAULT_VOLUME
+    val clamped = rawVolume.coerceIn(UserAudioOverride.MIN_VOLUME, UserAudioOverride.MAX_VOLUME)
+    val rounded = (clamped * 100f).roundToInt() / 100f
+    return UserAudioOverride.snapVolume(rounded)
+}
+
+/**
  * Per-user local audio sheet replicated from `UserAudioSettingsView.swift` (`design-tokens.md` §5):
  * `0%–300%` gain slider with magnetic snap to `100%` within `±0.025`, local mute toggle, and reset.
  */
@@ -4129,9 +4170,12 @@ fun UserAudioSheet(
                         )
                     }
                 }
+                // Tick-free continuous slider (no `steps`); round to 0.01 before 100% snap (#707/#710).
                 Slider(
                     value = override.volume,
-                    onValueChange = onVolumeChange,
+                    onValueChange = { rawValue ->
+                        onVolumeChange(roundAndSnapUserVolume(rawValue))
+                    },
                     valueRange = UserAudioOverride.MIN_VOLUME..UserAudioOverride.MAX_VOLUME,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,

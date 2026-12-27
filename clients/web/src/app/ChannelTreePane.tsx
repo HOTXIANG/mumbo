@@ -978,6 +978,7 @@ export function ChannelTreePane({
         </div>
       </div>
 
+      {/* No horizontal divider beneath revealed search bar when no hidden-channels bar is present (#707 / #711). */}
       <div class="scroll-edge-host channel-list-scroll-host">
         <div
           ref={channelListRef}

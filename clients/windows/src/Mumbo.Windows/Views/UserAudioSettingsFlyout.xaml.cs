@@ -67,10 +67,7 @@ public sealed class UserLocalMuteChangedEventArgs : EventArgs
 /// </summary>
 public sealed partial class UserAudioSettingsFlyout : UserControl
 {
-    private const double MinVolumePercent = 0.0;
-    private const double MaxVolumePercent = 200.0;
-    private const double DefaultVolumePercent = 100.0;
-    private const double UnitySnapDeltaPercent = 2.5;
+    private const double DefaultVolumePercent = VolumeSliderMath.DefaultUnityPercent;
 
     private static readonly SolidColorBrush BrushAppleOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
     private static readonly SolidColorBrush BrushAppleRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
@@ -272,13 +269,8 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
         return new SolidColorBrush(Colors.Transparent);
     }
 
-    private static double SnapVolumePercent(double rawPercent)
-    {
-        double clamped = Math.Clamp(rawPercent, MinVolumePercent, MaxVolumePercent);
-        return Math.Abs(clamped - DefaultVolumePercent) <= UnitySnapDeltaPercent
-            ? DefaultVolumePercent
-            : Math.Round(clamped);
-    }
+    private static double SnapVolumePercent(double rawPercent) =>
+        VolumeSliderMath.SnapPercent(rawPercent);
 
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
         new(global::Windows.UI.Color.FromArgb(a, r, g, b));
