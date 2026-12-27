@@ -23,21 +23,22 @@ import (
 // Dependencies wires optional live control-plane backends into mcp.Server
 // without introducing import cycles with server/internal/api.
 type Dependencies struct {
-	Rooms            livekit.RoomManager
-	Egress           livekit.EgressManager
-	Ingress          livekit.IngressManager
-	Agents           livekit.AgentDispatcher
-	Policy           policy.Store
-	ACL              acl.Store
-	Audit            audit.Store
-	Health           observability.HealthChecker
-	PresenceTracker  *presence.Tracker
-	Messages         message.MessageStore
-	OnMessageCreated func(msg message.Message)
-	OnMessageUpdated func(msg message.Message)
-	OnMessageDeleted func(msg message.Message)
-	WebhookDiag      func() any
-	StartedAt        time.Time
+	Rooms                     livekit.RoomManager
+	Egress                    livekit.EgressManager
+	Ingress                   livekit.IngressManager
+	Agents                    livekit.AgentDispatcher
+	Policy                    policy.Store
+	ACL                       acl.Store
+	Audit                     audit.Store
+	Health                    observability.HealthChecker
+	PresenceTracker           *presence.Tracker
+	Messages                  message.MessageStore
+	OnMessageCreated          func(msg message.Message)
+	OnMessageUpdated          func(msg message.Message)
+	OnMessageDeleted          func(msg message.Message)
+	OnMessageReactionsUpdated func(msg message.Message, emoji string, count int, actor, action string)
+	WebhookDiag               func() any
+	StartedAt                 time.Time
 }
 
 // ToolHandler executes a registered MCP tool.

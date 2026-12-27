@@ -1477,6 +1477,7 @@ impl SessionSnapshot {
             created_at: msg.timestamp_label.clone(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         })
     }
 
@@ -9517,6 +9518,7 @@ mod join_latency_tests {
                     created_at: "2026-12-26T10:00:00Z".to_string(),
                     edited_at: None,
                     deleted_at: None,
+                    reactions: Vec::new(),
                 },
             },
         };
@@ -9579,6 +9581,7 @@ mod join_latency_tests {
                     created_at: "2026-12-26T10:02:00Z".to_string(),
                     edited_at: None,
                     deleted_at: None,
+                    reactions: Vec::new(),
                 },
             },
         };
@@ -10124,6 +10127,7 @@ mod join_latency_tests {
                         created_at: "2026-12-26T09:00:01Z".to_string(),
                         edited_at: None,
                         deleted_at: None,
+                        reactions: Vec::new(),
                     },
                 },
             })

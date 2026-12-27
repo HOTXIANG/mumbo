@@ -379,14 +379,15 @@ func TestDirectMessageEditDeletePrivacyAndNoManageMessagesBypass(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
-		ListenAddr:       ":0",
-		LiveKitURL:       "ws://localhost:7880",
-		LiveKitAPIKey:    "devkey",
-		LiveKitAPISecret: "secret-test-key",
-		ServerName:       "Mumbo",
-		ServerVersion:    "0.1.0",
-		ProtocolVersion:  "1",
-		TokenTTL:         time.Hour,
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       "devkey",
+		LiveKitAPISecret:    "secret-test-key",
+		ServerName:          "Mumbo",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
+		GuestDirectMessages: true,
 	}
 	chStore := channel.NewStore()
 	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)

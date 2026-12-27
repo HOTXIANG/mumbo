@@ -676,6 +676,142 @@ func registerMumboTools(
 	})
 
 	srv.RegisterTool(Tool{
+		Name:        "add_channel_reaction",
+		Description: "Add a single Unicode emoji reaction to a public channel or tree broadcast message (max 20 distinct emoji per message). Direct messages are forbidden via this tool.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "message_id", "identity", "emoji"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"message_id": map[string]any{"type": "string", "minLength": 1},
+				"identity":   map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
+				"emoji":      map[string]any{"type": "string", "minLength": 1, "maxLength": message.MaxReactionEmojiBytes},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+			MessageID string `json:"message_id"`
+			Identity  string `json:"identity"`
+			Emoji     string `json:"emoji"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		mid := strings.TrimSpace(in.MessageID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		res, err := deps.Messages.AddReaction(message.ReactionInput{
+			MessageID: mid,
+			Scope:     message.ScopeChannel,
+			ChannelID: cid,
+			Identity:  in.Identity,
+			Emoji:     in.Emoji,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if res.Changed {
+			if deps.OnMessageReactionsUpdated != nil {
+				deps.OnMessageReactionsUpdated(res.Message, res.Emoji, res.Count, strings.TrimSpace(in.Identity), "added")
+			}
+			eventLog.Record("message_reactions_updated", cid, map[string]any{
+				"message_id": res.Message.ID,
+				"channel_id": cid,
+				"scope":      "channel",
+				"emoji":      res.Emoji,
+				"count":      res.Count,
+				"actor":      strings.TrimSpace(in.Identity),
+				"action":     "added",
+				"source":     "mcp",
+			})
+		}
+		return ToolJSONResult(map[string]any{
+			"message_id": res.Message.ID,
+			"channel_id": cid,
+			"emoji":      res.Emoji,
+			"count":      res.Count,
+			"action":     "added",
+			"changed":    res.Changed,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "remove_channel_reaction",
+		Description: "Remove a user's emoji reaction from a public channel or tree broadcast message. Direct messages are forbidden via this tool.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "message_id", "identity", "emoji"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"message_id": map[string]any{"type": "string", "minLength": 1},
+				"identity":   map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
+				"emoji":      map[string]any{"type": "string", "minLength": 1, "maxLength": message.MaxReactionEmojiBytes},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+			MessageID string `json:"message_id"`
+			Identity  string `json:"identity"`
+			Emoji     string `json:"emoji"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		mid := strings.TrimSpace(in.MessageID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		res, err := deps.Messages.RemoveReaction(message.ReactionInput{
+			MessageID: mid,
+			Scope:     message.ScopeChannel,
+			ChannelID: cid,
+			Identity:  in.Identity,
+			Emoji:     in.Emoji,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if res.Changed {
+			if deps.OnMessageReactionsUpdated != nil {
+				deps.OnMessageReactionsUpdated(res.Message, res.Emoji, res.Count, strings.TrimSpace(in.Identity), "removed")
+			}
+			eventLog.Record("message_reactions_updated", cid, map[string]any{
+				"message_id": res.Message.ID,
+				"channel_id": cid,
+				"scope":      "channel",
+				"emoji":      res.Emoji,
+				"count":      res.Count,
+				"actor":      strings.TrimSpace(in.Identity),
+				"action":     "removed",
+				"source":     "mcp",
+			})
+		}
+		return ToolJSONResult(map[string]any{
+			"message_id": res.Message.ID,
+			"channel_id": cid,
+			"emoji":      res.Emoji,
+			"count":      res.Count,
+			"action":     "removed",
+			"changed":    res.Changed,
+		})
+	})
+
+	srv.RegisterTool(Tool{
 		Name:        "list_presence",
 		Description: "Inspect active LiveKit rooms and participants reconciled from webhooks.",
 		InputSchema: map[string]any{
@@ -1036,6 +1172,8 @@ func registerMumboResources(
 				{"method": "POST", "path": "/api/v1/channels/{id}/messages", "summary": "Post idempotent channel message"},
 				{"method": "PATCH", "path": "/api/v1/channels/{id}/messages/{messageId}", "summary": "Edit author's channel or tree message"},
 				{"method": "DELETE", "path": "/api/v1/channels/{id}/messages/{messageId}", "summary": "Delete channel or tree message as tombstone"},
+				{"method": "PUT", "path": "/api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", "summary": "Add emoji reaction to channel or tree message"},
+				{"method": "DELETE", "path": "/api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", "summary": "Remove emoji reaction from channel or tree message"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/messages/tree", "summary": "Broadcast message to channel subtree"},
 				{"method": "GET", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Get caller channel read cursor and unread count"},
 				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
@@ -1046,6 +1184,8 @@ func registerMumboResources(
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
 				{"method": "PATCH", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}", "summary": "Edit author's direct message (strict bidirectional auth)"},
 				{"method": "DELETE", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}", "summary": "Delete author's direct message as tombstone (strict bidirectional auth)"},
+				{"method": "PUT", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", "summary": "Add emoji reaction to direct message (strict bidirectional auth)"},
+				{"method": "DELETE", "path": "/api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", "summary": "Remove emoji reaction from direct message (strict bidirectional auth)"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}/read-cursor", "summary": "Get DM read cursor and peer receipt (strict bidirectional auth)"},
 				{"method": "PUT", "path": "/api/v1/direct-messages/{identity}/read-cursor", "summary": "Persist DM read cursor monotonically (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}/typing", "summary": "Send ephemeral typing indicator to DM peer (strict bidirectional auth)"},

@@ -575,6 +575,7 @@ impl MessageDto {
             created_at: self.created_at.clone(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 

@@ -1476,12 +1476,7 @@ func (s *MessageStore) Delete(in message.DeleteInput) (message.DeleteResult, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
-		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
-		FROM messages
-		WHERE id = ?
-	`), msgID))
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.messageByIDForUpdateSQL(), msgID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return message.DeleteResult{}, message.ErrNotFound
 	}
@@ -1542,6 +1537,13 @@ func (s *MessageStore) Delete(in message.DeleteInput) (message.DeleteResult, err
 			Message:        current,
 			AlreadyDeleted: true,
 		}, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		DELETE FROM message_reactions
+		WHERE message_id = ?
+	`), msgID); err != nil {
+		return message.DeleteResult{}, fmt.Errorf("delete message reactions on tombstone: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1683,6 +1685,14 @@ func (s *MessageStore) PruneExpired(before time.Time) (int, error) {
 			placeholders[i-start] = "?"
 			args[i-start] = expired[i].seq
 		}
+		delReactionsQuery := `DELETE FROM message_reactions WHERE message_id IN (` + strings.Join(placeholders, ",") + `)`
+		rxArgs := make([]any, end-start)
+		for i := start; i < end; i++ {
+			rxArgs[i-start] = expired[i].id
+		}
+		if _, err := tx.ExecContext(ctx, s.dialect.Rebind(delReactionsQuery), rxArgs...); err != nil {
+			return 0, fmt.Errorf("delete expired message reactions: %w", err)
+		}
 		delQuery := `DELETE FROM messages WHERE seq IN (` + strings.Join(placeholders, ",") + `)`
 		if _, err := tx.ExecContext(ctx, s.dialect.Rebind(delQuery), args...); err != nil {
 			return 0, fmt.Errorf("delete expired messages: %w", err)
@@ -1693,6 +1703,316 @@ func (s *MessageStore) PruneExpired(before time.Time) (int, error) {
 		return 0, fmt.Errorf("commit prune expired messages tx: %w", err)
 	}
 	return len(expired), nil
+}
+
+func (s *MessageStore) messageByIDForUpdateSQL() string {
+	query := `
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at, edited_at, deleted_at
+		FROM messages
+		WHERE id = ?`
+	if s.dialect == DialectPostgres {
+		query += ` FOR UPDATE`
+	}
+	return s.dialect.Rebind(query)
+}
+
+// AddReaction idempotently records identity's emoji reaction on the target message.
+func (s *MessageStore) AddReaction(in message.ReactionInput) (message.ReactionResult, error) {
+	msgID, err := validateMsgOptionalID("message_id", in.MessageID)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+	if msgID == "" {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	identity, err := validateMsgIdentity("identity", in.Identity, true)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+	emoji, err := message.ValidateReactionEmoji(in.Emoji)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("begin add reaction tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.messageByIDForUpdateSQL(), msgID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("lookup message for add reaction: %w", err)
+	}
+	if !sqlMessageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+
+	// Check distinct emoji cap before inserting a new distinct emoji.
+	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
+		SELECT DISTINCT emoji
+		FROM message_reactions
+		WHERE message_id = ?
+	`), msgID)
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("query distinct reactions: %w", err)
+	}
+	distinctCount := 0
+	emojiExists := false
+	for rows.Next() {
+		var existingEmoji string
+		if err := rows.Scan(&existingEmoji); err != nil {
+			_ = rows.Close()
+			return message.ReactionResult{}, fmt.Errorf("scan distinct reaction emoji: %w", err)
+		}
+		distinctCount++
+		if existingEmoji == emoji {
+			emojiExists = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return message.ReactionResult{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return message.ReactionResult{}, fmt.Errorf("iterate distinct reactions: %w", err)
+	}
+	if !emojiExists && distinctCount >= message.MaxDistinctReactionsPerMessage {
+		return message.ReactionResult{}, fmt.Errorf("%w: limit is %d distinct emoji", message.ErrReactionLimitExceeded, message.MaxDistinctReactionsPerMessage)
+	}
+
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		INSERT INTO message_reactions (message_id, emoji, identity, created_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (message_id, emoji, identity) DO NOTHING
+	`), msgID, emoji, identity, formatTime(s.now()))
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("insert reaction: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("check inserted reaction rows: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT COUNT(*)
+		FROM message_reactions
+		WHERE message_id = ? AND emoji = ?
+	`), msgID, emoji).Scan(&count); err != nil {
+		return message.ReactionResult{}, fmt.Errorf("count reactions: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return message.ReactionResult{}, fmt.Errorf("commit add reaction tx: %w", err)
+	}
+	return message.ReactionResult{
+		Message: existing,
+		Emoji:   emoji,
+		Count:   count,
+		Changed: affected > 0,
+	}, nil
+}
+
+// RemoveReaction idempotently removes identity's emoji reaction on the target message.
+func (s *MessageStore) RemoveReaction(in message.ReactionInput) (message.ReactionResult, error) {
+	msgID, err := validateMsgOptionalID("message_id", in.MessageID)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+	if msgID == "" {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	identity, err := validateMsgIdentity("identity", in.Identity, true)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+	emoji, err := message.ValidateReactionEmoji(in.Emoji)
+	if err != nil {
+		return message.ReactionResult{}, err
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("begin remove reaction tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.messageByIDForUpdateSQL(), msgID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("lookup message for remove reaction: %w", err)
+	}
+	if !sqlMessageMatchesTarget(existing, in.Scope, strings.TrimSpace(in.ChannelID), strings.TrimSpace(in.IdentityA), strings.TrimSpace(in.IdentityB)) {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+	if existing.DeletedAt != nil {
+		return message.ReactionResult{}, message.ErrNotFound
+	}
+
+	res, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		DELETE FROM message_reactions
+		WHERE message_id = ? AND emoji = ? AND identity = ?
+	`), msgID, emoji, identity)
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("delete reaction: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return message.ReactionResult{}, fmt.Errorf("check deleted reaction rows: %w", err)
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT COUNT(*)
+		FROM message_reactions
+		WHERE message_id = ? AND emoji = ?
+	`), msgID, emoji).Scan(&count); err != nil {
+		return message.ReactionResult{}, fmt.Errorf("count reactions after remove: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return message.ReactionResult{}, fmt.Errorf("commit remove reaction tx: %w", err)
+	}
+	return message.ReactionResult{
+		Message: existing,
+		Emoji:   emoji,
+		Count:   count,
+		Changed: affected > 0,
+	}, nil
+}
+
+// GetReactionsBatch loads aggregated reaction summaries for the requested message IDs
+// in batched IN-clause queries (a single query for typical pages <= 500 IDs), sorted
+// deterministically by first-added timestamp ASC then emoji ASC.
+func (s *MessageStore) GetReactionsBatch(messageIDs []string, viewerIdentity string) (map[string][]message.ReactionSummary, error) {
+	out := make(map[string][]message.ReactionSummary)
+	if len(messageIDs) == 0 {
+		return out, nil
+	}
+	viewer := strings.TrimSpace(viewerIdentity)
+
+	seen := make(map[string]struct{}, len(messageIDs))
+	unique := make([]string, 0, len(messageIDs))
+	for _, rawID := range messageIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	type aggItem struct {
+		emoji      string
+		count      int
+		reacted    bool
+		firstAdded time.Time
+	}
+	agg := make(map[string]map[string]*aggItem)
+
+	ctx := context.Background()
+	const batchSize = 500
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		placeholders := make([]string, end-start)
+		args := make([]any, end-start)
+		for i := start; i < end; i++ {
+			placeholders[i-start] = "?"
+			args[i-start] = unique[i]
+		}
+		query := `
+			SELECT message_id, emoji, identity, created_at
+			FROM message_reactions
+			WHERE message_id IN (` + strings.Join(placeholders, ",") + `)
+		`
+		rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+		if err != nil {
+			return nil, fmt.Errorf("batch query message reactions: %w", err)
+		}
+		for rows.Next() {
+			var (
+				msgID      string
+				emoji      string
+				identity   string
+				createdRaw string
+			)
+			if err := rows.Scan(&msgID, &emoji, &identity, &createdRaw); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan message reaction: %w", err)
+			}
+			ts, err := parseTime(createdRaw)
+			if err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("parse reaction created_at: %w", err)
+			}
+			byEmoji := agg[msgID]
+			if byEmoji == nil {
+				byEmoji = make(map[string]*aggItem)
+				agg[msgID] = byEmoji
+			}
+			item := byEmoji[emoji]
+			if item == nil {
+				item = &aggItem{
+					emoji:      emoji,
+					firstAdded: ts,
+				}
+				byEmoji[emoji] = item
+			} else if ts.Before(item.firstAdded) {
+				item.firstAdded = ts
+			}
+			item.count++
+			if viewer != "" && identity == viewer {
+				item.reacted = true
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("iterate message reactions: %w", err)
+		}
+	}
+
+	for msgID, byEmoji := range agg {
+		items := make([]*aggItem, 0, len(byEmoji))
+		for _, item := range byEmoji {
+			items = append(items, item)
+		}
+		sort.Slice(items, func(i, j int) bool {
+			ti, tj := items[i].firstAdded.UTC(), items[j].firstAdded.UTC()
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return items[i].emoji < items[j].emoji
+		})
+		summaries := make([]message.ReactionSummary, len(items))
+		for i, item := range items {
+			summaries[i] = message.ReactionSummary{
+				Emoji:       item.emoji,
+				Count:       item.count,
+				ReactedByMe: item.reacted,
+			}
+		}
+		out[msgID] = summaries
+	}
+	return out, nil
 }
 
 type queryRower interface {

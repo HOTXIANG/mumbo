@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -74,6 +75,17 @@ type messageDeleteResponse struct {
 	Message        message.Message `json:"message"`
 	Deleted        bool            `json:"deleted"`
 	AlreadyDeleted bool            `json:"already_deleted"`
+}
+
+type messageReactionResponse struct {
+	MessageID string                    `json:"message_id"`
+	Scope     message.Scope             `json:"scope"`
+	ChannelID string                    `json:"channel_id,omitempty"`
+	Emoji     string                    `json:"emoji"`
+	Count     int                       `json:"count"`
+	Action    string                    `json:"action"`
+	Changed   bool                      `json:"changed"`
+	Reactions []message.ReactionSummary `json:"reactions"`
 }
 
 type messageMutationResponse struct {
@@ -384,6 +396,8 @@ func (s *Server) writeMessageError(w http.ResponseWriter, err error, op string) 
 		writeError(w, http.StatusConflict, "client_msg_id_conflict", err.Error())
 	case errors.Is(err, message.ErrMessageDeleted):
 		writeError(w, http.StatusConflict, "message_deleted", err.Error())
+	case errors.Is(err, message.ErrReactionLimitExceeded):
+		writeError(w, http.StatusConflict, "reaction_limit_exceeded", err.Error())
 	case errors.Is(err, message.ErrNotFound):
 		writeError(w, http.StatusNotFound, "message_not_found", err.Error())
 	default:
@@ -421,6 +435,50 @@ func (s *Server) checkMentionAllRateLimit(w http.ResponseWriter, r *http.Request
 	return false
 }
 
+func (s *Server) attachReactions(msgs []message.Message, viewerIdentity string) error {
+	if s.messages == nil || len(msgs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(msgs))
+	for i := range msgs {
+		ids[i] = msgs[i].ID
+	}
+	byMsg, err := s.messages.GetReactionsBatch(ids, viewerIdentity)
+	if err != nil {
+		return err
+	}
+	for i := range msgs {
+		if rxs := byMsg[msgs[i].ID]; len(rxs) > 0 {
+			msgs[i].Reactions = rxs
+		}
+	}
+	return nil
+}
+
+func extractReactionEmojiParam(r *http.Request) (string, error) {
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	const marker = "/reactions/"
+	idx := strings.LastIndex(rawPath, marker)
+	if idx < 0 {
+		return "", message.ErrInvalidInput
+	}
+	segment := rawPath[idx+len(marker):]
+	if segment == "" || strings.Contains(segment, "/") {
+		return "", message.ErrInvalidInput
+	}
+	decoded, err := url.PathUnescape(segment)
+	if err != nil {
+		return "", message.ErrInvalidInput
+	}
+	if strings.ContainsAny(decoded, `/\`) {
+		return "", message.ErrInvalidInput
+	}
+	return message.ValidateReactionEmoji(decoded)
+}
+
 func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
 	ch, err := s.channels.Get(channelID)
@@ -451,6 +509,10 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 	res, err := s.messages.ListChannelMessages(channelID, opts)
 	if err != nil {
 		s.writeMessageError(w, err, "list channel messages")
+		return
+	}
+	if err := s.attachReactions(res.Messages, callerID); err != nil {
+		s.writeMessageError(w, err, "load channel message reactions")
 		return
 	}
 
@@ -745,6 +807,10 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 		s.writeMessageError(w, err, "list direct messages")
 		return
 	}
+	if err := s.attachReactions(res.Messages, authIdentity); err != nil {
+		s.writeMessageError(w, err, "load direct message reactions")
+		return
+	}
 	resp := directMessageListResponse{
 		Messages:   res.Messages,
 		NextCursor: res.NextCursor,
@@ -940,6 +1006,9 @@ func (s *Server) handleUpdateChannelMessage(w http.ResponseWriter, r *http.Reque
 		"format":          string(updated.Format),
 		"source":          "http",
 	})
+	if rxs, rxErr := s.messages.GetReactionsBatch([]string{updated.ID}, authIdentity); rxErr == nil {
+		updated.Reactions = rxs[updated.ID]
+	}
 	writeJSON(w, http.StatusOK, messageMutationResponse{Message: updated, Deduplicated: false})
 }
 
@@ -1087,6 +1156,9 @@ func (s *Server) handleUpdateDirectMessage(w http.ResponseWriter, r *http.Reques
 
 	// Strictly private SSE fan-out; never log DM content or metadata.
 	s.publicEvents.PublishDirectMessageUpdated(updated)
+	if rxs, rxErr := s.messages.GetReactionsBatch([]string{updated.ID}, authIdentity); rxErr == nil {
+		updated.Reactions = rxs[updated.ID]
+	}
 	writeJSON(w, http.StatusOK, messageMutationResponse{Message: updated, Deduplicated: false})
 }
 
@@ -1146,6 +1218,185 @@ func (s *Server) handleDeleteDirectMessage(w http.ResponseWriter, r *http.Reques
 		Message:        res.Message,
 		Deleted:        true,
 		AlreadyDeleted: res.AlreadyDeleted,
+	})
+}
+
+func (s *Server) handleAddChannelReaction(w http.ResponseWriter, r *http.Request) {
+	s.handleChannelReaction(w, r, true)
+}
+
+func (s *Server) handleRemoveChannelReaction(w http.ResponseWriter, r *http.Request) {
+	s.handleChannelReaction(w, r, false)
+}
+
+func (s *Server) handleChannelReaction(w http.ResponseWriter, r *http.Request, add bool) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
+	if !ok {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, true) {
+		return
+	}
+
+	emoji, err := extractReactionEmojiParam(r)
+	if err != nil {
+		s.writeMessageError(w, err, "validate reaction emoji")
+		return
+	}
+
+	in := message.ReactionInput{
+		MessageID: messageID,
+		Scope:     message.ScopeChannel,
+		ChannelID: ch.ID,
+		Identity:  authIdentity,
+		Emoji:     emoji,
+	}
+	var (
+		res    message.ReactionResult
+		action string
+	)
+	if add {
+		action = "added"
+		res, err = s.messages.AddReaction(in)
+	} else {
+		action = "removed"
+		res, err = s.messages.RemoveReaction(in)
+	}
+	if err != nil {
+		s.writeMessageError(w, err, "update channel reaction")
+		return
+	}
+
+	if res.Changed {
+		s.publicEvents.PublishChannelMessageReactionsUpdated(res.Message, ch.RoomName(), res.Emoji, res.Count, authIdentity, action)
+		s.eventLog.Record("message_reactions_updated", ch.ID, map[string]any{
+			"message_id": res.Message.ID,
+			"channel_id": ch.ID,
+			"scope":      "channel",
+			"emoji":      res.Emoji,
+			"count":      res.Count,
+			"actor":      authIdentity,
+			"action":     action,
+			"source":     "http",
+		})
+	}
+
+	byMsg, err := s.messages.GetReactionsBatch([]string{res.Message.ID}, authIdentity)
+	if err != nil {
+		s.writeMessageError(w, err, "load channel message reactions")
+		return
+	}
+	reactions := byMsg[res.Message.ID]
+	if reactions == nil {
+		reactions = []message.ReactionSummary{}
+	}
+	writeJSON(w, http.StatusOK, messageReactionResponse{
+		MessageID: res.Message.ID,
+		Scope:     message.ScopeChannel,
+		ChannelID: ch.ID,
+		Emoji:     res.Emoji,
+		Count:     res.Count,
+		Action:    action,
+		Changed:   res.Changed,
+		Reactions: reactions,
+	})
+}
+
+func (s *Server) handleAddDirectReaction(w http.ResponseWriter, r *http.Request) {
+	s.handleDirectReaction(w, r, true)
+}
+
+func (s *Server) handleRemoveDirectReaction(w http.ResponseWriter, r *http.Request) {
+	s.handleDirectReaction(w, r, false)
+}
+
+func (s *Server) handleDirectReaction(w http.ResponseWriter, r *http.Request, add bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	messageID := strings.TrimSpace(r.PathValue("messageId"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	emoji, err := extractReactionEmojiParam(r)
+	if err != nil {
+		s.writeMessageError(w, err, "validate reaction emoji")
+		return
+	}
+
+	in := message.ReactionInput{
+		MessageID: messageID,
+		Scope:     message.ScopeDirect,
+		IdentityA: authIdentity,
+		IdentityB: peerIdentity,
+		Identity:  authIdentity,
+		Emoji:     emoji,
+	}
+	var (
+		res    message.ReactionResult
+		action string
+	)
+	if add {
+		action = "added"
+		res, err = s.messages.AddReaction(in)
+	} else {
+		action = "removed"
+		res, err = s.messages.RemoveReaction(in)
+	}
+	if err != nil {
+		s.writeMessageError(w, err, "update direct reaction")
+		return
+	}
+
+	// Strictly private SSE fan-out; never log DM metadata, emoji, or participant IDs.
+	if res.Changed {
+		s.publicEvents.PublishDirectMessageReactionsUpdated(res.Message, res.Emoji, res.Count, authIdentity, action)
+	}
+
+	byMsg, err := s.messages.GetReactionsBatch([]string{res.Message.ID}, authIdentity)
+	if err != nil {
+		s.writeMessageError(w, err, "load direct message reactions")
+		return
+	}
+	reactions := byMsg[res.Message.ID]
+	if reactions == nil {
+		reactions = []message.ReactionSummary{}
+	}
+	writeJSON(w, http.StatusOK, messageReactionResponse{
+		MessageID: res.Message.ID,
+		Scope:     message.ScopeDirect,
+		Emoji:     res.Emoji,
+		Count:     res.Count,
+		Action:    action,
+		Changed:   res.Changed,
+		Reactions: reactions,
 	})
 }
 
