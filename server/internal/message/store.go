@@ -42,6 +42,8 @@ const (
 	MaxDirectPreviewRunes = 120
 	// MaxDistinctReactionsPerMessage caps how many distinct emoji reactions a single message may hold.
 	MaxDistinctReactionsPerMessage = 20
+	// MaxSearchQueryRunes caps the UTF-8 rune length of message search queries.
+	MaxSearchQueryRunes = 100
 
 	snapshotSchemaVersion = 1
 )
@@ -222,6 +224,17 @@ type ListOptions struct {
 	Limit  int
 }
 
+// SearchOptions configures case-insensitive literal substring search within a
+// single conversation. Results are returned newest-first (descending Seq).
+type SearchOptions struct {
+	Query     string
+	From      string
+	Has       string
+	Before    string
+	Limit     int
+	NotBefore time.Time
+}
+
 // ListResult holds a page of message history and pagination metadata.
 type ListResult struct {
 	Messages   []Message `json:"messages"`
@@ -318,6 +331,16 @@ type MessageStore interface {
 	// conversation between identityA and identityB.
 	ListDirectMessages(identityA, identityB string, opts ListOptions) (ListResult, error)
 
+	// SearchChannelMessages searches non-deleted, non-expired messages inside channelID
+	// (including ScopeChannel and ScopeTree messages targeting channelID), returning
+	// newest-first paginated matches (descending Seq).
+	SearchChannelMessages(channelID string, opts SearchOptions) (ListResult, error)
+
+	// SearchDirectMessages searches non-deleted, non-expired messages inside the
+	// symmetric conversation between identityA and identityB, returning newest-first
+	// paginated matches (descending Seq).
+	SearchDirectMessages(identityA, identityB string, opts SearchOptions) (ListResult, error)
+
 	// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
 	// the updated cursor with recomputed UnreadCount. Advances monotonically.
 	SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error)
@@ -399,6 +422,37 @@ func NormalizeFormat(raw Format) (Format, error) {
 		return "", fmt.Errorf("%w: format must be %q or %q", ErrInvalidInput, FormatPlain, FormatMarkdown)
 	}
 	return cleaned, nil
+}
+
+// NormalizeSearchQuery trims surrounding whitespace, validates UTF-8, rejects NUL
+// bytes, and bounds length to 1..MaxSearchQueryRunes runes. Error messages never
+// echo the raw query string.
+func NormalizeSearchQuery(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: search query q must be valid UTF-8", ErrInvalidInput)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: search query q contains invalid NUL byte", ErrInvalidInput)
+	}
+	trimmed := strings.TrimSpace(raw)
+	runes := utf8.RuneCountInString(trimmed)
+	if runes == 0 {
+		return "", fmt.Errorf("%w: search query q must not be empty", ErrInvalidInput)
+	}
+	if runes > MaxSearchQueryRunes {
+		return "", fmt.Errorf("%w: search query q exceeds maximum length of %d characters", ErrInvalidInput, MaxSearchQueryRunes)
+	}
+	return trimmed, nil
+}
+
+// NormalizeSearchHas validates the optional "has" search filter.
+// Only empty and "image" are accepted.
+func NormalizeSearchHas(raw string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" || cleaned == "image" {
+		return cleaned, nil
+	}
+	return "", fmt.Errorf("%w: unsupported has filter (supported: image)", ErrInvalidInput)
 }
 
 // SanitizeAndValidateBody strips NUL and non-whitespace control characters,
@@ -1198,6 +1252,164 @@ func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListO
 			continue
 		}
 		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		matched = append(matched, cloneStoredMessage(m))
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+// SearchChannelMessages searches non-deleted, non-expired messages inside channelID
+// using case-insensitive literal substring matching, ordered newest-first (descending Seq).
+func (s *MemoryStore) SearchChannelMessages(channelID string, opts SearchOptions) (ListResult, error) {
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	query, err := NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return ListResult{}, err
+	}
+	from, err := validateIdentityField("from", opts.From, false)
+	if err != nil {
+		return ListResult{}, err
+	}
+	has, err := NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	lowerQuery := strings.ToLower(query)
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	matched := make([]Message, 0, min(limit+1, 64))
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeChannel && m.Scope != ScopeTree {
+			continue
+		}
+		if m.ChannelID != cid {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		if from != "" && m.SenderIdentity != from {
+			continue
+		}
+		if has == "image" && len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(m.Body), lowerQuery) {
+			continue
+		}
+		matched = append(matched, cloneStoredMessage(m))
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+// SearchDirectMessages searches non-deleted, non-expired messages inside the symmetric
+// direct conversation between identityA and identityB using case-insensitive literal
+// substring matching, ordered newest-first (descending Seq).
+func (s *MemoryStore) SearchDirectMessages(identityA, identityB string, opts SearchOptions) (ListResult, error) {
+	a, err := validateIdentityField("identity", identityA, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	b, err := validateIdentityField("peer_identity", identityB, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	query, err := NormalizeSearchQuery(opts.Query)
+	if err != nil {
+		return ListResult{}, err
+	}
+	from, err := validateIdentityField("from", opts.From, false)
+	if err != nil {
+		return ListResult{}, err
+	}
+	has, err := NormalizeSearchHas(opts.Has)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	pairKey := directConversationKey(a, b)
+	lowerQuery := strings.ToLower(query)
+	hasNotBefore := !opts.NotBefore.IsZero()
+	notBefore := opts.NotBefore.UTC()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return m.Scope == ScopeDirect && directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	if from != "" && from != a && from != b {
+		return buildListResult(nil, limit), nil
+	}
+
+	matched := make([]Message, 0, min(limit+1, 64))
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeDirect {
+			continue
+		}
+		if directConversationKey(m.SenderIdentity, m.RecipientIdentity) != pairKey {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		if m.DeletedAt != nil {
+			continue
+		}
+		if hasNotBefore && m.CreatedAt.UTC().Before(notBefore) {
+			continue
+		}
+		if from != "" && m.SenderIdentity != from {
+			continue
+		}
+		if has == "image" && len(m.AttachmentIDs) == 0 {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(m.Body), lowerQuery) {
 			continue
 		}
 		matched = append(matched, cloneStoredMessage(m))

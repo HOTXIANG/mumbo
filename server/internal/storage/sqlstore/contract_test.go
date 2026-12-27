@@ -623,6 +623,213 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 	t.Run("messages_reactions", func(t *testing.T) {
 		runMessageReactionsContract(t, s.messages, s.advanceClock)
 	})
+
+	t.Run("messages_search", func(t *testing.T) {
+		runMessageSearchContract(t, s.messages, s.advanceClock)
+	})
+}
+
+func runMessageSearchContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
+	t.Helper()
+
+	mk := func(cid, sender, recipient, body string, scope message.Scope, uuidSuffix string, atts []string) message.Message {
+		t.Helper()
+		m, _, err := msgStore.Create(message.CreateInput{
+			ClientMsgID:       "cccccccc-0000-4000-8000-" + uuidSuffix,
+			Scope:             scope,
+			ChannelID:         cid,
+			SenderIdentity:    sender,
+			RecipientIdentity: recipient,
+			Body:              body,
+			AttachmentIDs:     atts,
+		})
+		if err != nil {
+			t.Fatalf("Create %q failed: %v", body, err)
+		}
+		return m
+	}
+
+	const chA = "search-room-a"
+	const chB = "search-room-b"
+
+	// Expired message (before cutoff later).
+	expiredMsg := mk(chA, "alice", "", "old expired 关键词 needle", message.ScopeChannel, "000000000001", nil)
+	advanceClock(10 * time.Second)
+
+	// Same timestamp group to verify deterministic seq DESC pagination tie-breaking.
+	m1 := mk(chA, "alice", "", "Hello world 你好世界", message.ScopeChannel, "000000000002", nil)
+	m2 := mk(chA, "bob", "", "HELLO 中文测试 Mixed", message.ScopeChannel, "000000000003", []string{"att-img-1"})
+	m3 := mk(chA, "alice", "", "折扣 100% 保证", message.ScopeChannel, "000000000004", nil)
+	_ = mk(chA, "alice", "", "折扣 1000 保证", message.ScopeChannel, "000000000005", nil)
+	m5 := mk(chA, "bob", "", `foo_bar path C:\tmp\log`, message.ScopeChannel, "000000000006", nil)
+	_ = mk(chA, "bob", "", `fooXbar path C:tmplog`, message.ScopeChannel, "000000000007", nil)
+	delMsg := mk(chA, "alice", "", "deleted hello secret_pic", message.ScopeChannel, "000000000008", []string{"att-img-del"})
+	// Tree broadcast targeting chA must be included.
+	treeMsgs, _, err := msgStore.CreateTreeBroadcast(message.TreeBroadcastInput{
+		ClientMsgID:      "cccccccc-0000-4000-8000-000000000009",
+		RootChannelID:    "search-root",
+		TargetChannelIDs: []string{chA, chB},
+		SenderIdentity:   "bob",
+		Body:             "hello from tree broadcast 你好",
+	})
+	if err != nil {
+		t.Fatalf("CreateTreeBroadcast failed: %v", err)
+	}
+	var treeInA message.Message
+	for _, tm := range treeMsgs {
+		if tm.ChannelID == chA {
+			treeInA = tm
+		}
+	}
+	// Other channel message must NEVER leak into chA.
+	chBMsg := mk(chB, "alice", "", "hello only in room B", message.ScopeChannel, "000000000010", nil)
+
+	// Delete delMsg (must be excluded from text search and has=image).
+	if _, err := msgStore.Delete(message.DeleteInput{ID: delMsg.ID, Scope: message.ScopeChannel, ChannelID: chA}); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	// Direct messages between alice and bob, plus isolated third-party DM.
+	dmExpired := mk("", "alice", "bob", "dm expired hello", message.ScopeDirect, "000000000011", nil)
+	if !dmExpired.CreatedAt.IsZero() {
+		// Advance clock so non-expired DMs are strictly newer.
+		advanceClock(5 * time.Second)
+	}
+	dm1 := mk("", "alice", "bob", "DM Hello 中文 50%_ok\\end", message.ScopeDirect, "000000000012", nil)
+	dm2 := mk("", "bob", "alice", "dm hello image", message.ScopeDirect, "000000000013", []string{"att-dm-1"})
+	dmDel := mk("", "alice", "bob", "dm hello deleted", message.ScopeDirect, "000000000014", nil)
+	if _, err := msgStore.Delete(message.DeleteInput{ID: dmDel.ID, Scope: message.ScopeDirect, IdentityA: "alice", IdentityB: "bob"}); err != nil {
+		t.Fatalf("Delete dmDel failed: %v", err)
+	}
+	dmOther := mk("", "charlie", "alice", "dm hello third party", message.ScopeDirect, "000000000015", nil)
+
+	// 1. Validation: empty, whitespace, >100 runes rejected without echoing raw query.
+	secretBad := strings.Repeat("密", message.MaxSearchQueryRunes+1)
+	for _, badQ := range []string{"", "   ", "\t\n", secretBad} {
+		_, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: badQ})
+		if !errors.Is(err, message.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for bad query len=%d, got %v", len(badQ), err)
+		}
+		if badQ != "" && strings.TrimSpace(badQ) != "" && strings.Contains(err.Error(), badQ) {
+			t.Fatalf("error echoed raw search query: %v", err)
+		}
+	}
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Has: "video"}); !errors.Is(err, message.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unsupported has filter, got %v", err)
+	}
+	// Exactly 100 Chinese runes must succeed.
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: strings.Repeat("中", message.MaxSearchQueryRunes)}); err != nil {
+		t.Fatalf("expected 100-rune Chinese query to succeed, got %v", err)
+	}
+
+	// 2. Case-insensitive English + tree broadcast + deleted excluded + cross-channel excluded.
+	res, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello"})
+	if err != nil {
+		t.Fatalf("SearchChannelMessages hello failed: %v", err)
+	}
+	wantIDs := []string{treeInA.ID, m2.ID, m1.ID}
+	if len(res.Messages) != len(wantIDs) {
+		t.Fatalf("hello matches=%d want %d (%+v)", len(res.Messages), len(wantIDs), res.Messages)
+	}
+	for i, want := range wantIDs {
+		if res.Messages[i].ID != want {
+			t.Fatalf("hello[%d]=%s want %s", i, res.Messages[i].ID, want)
+		}
+	}
+
+	// 3. Stable pagination (limit=1 across tied timestamps).
+	p1, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Limit: 1})
+	if err != nil || !p1.HasMore || p1.NextCursor == "" || len(p1.Messages) != 1 || p1.Messages[0].ID != treeInA.ID {
+		t.Fatalf("page 1 mismatch: res=%+v err=%v", p1, err)
+	}
+	p2, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: p1.NextCursor, Limit: 1})
+	if err != nil || !p2.HasMore || p2.NextCursor == "" || len(p2.Messages) != 1 || p2.Messages[0].ID != m2.ID {
+		t.Fatalf("page 2 mismatch: res=%+v err=%v", p2, err)
+	}
+	p3, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: p2.NextCursor, Limit: 1})
+	if err != nil || p3.HasMore || len(p3.Messages) != 1 || p3.Messages[0].ID != m1.ID {
+		t.Fatalf("page 3 mismatch: res=%+v err=%v", p3, err)
+	}
+	// Cross-channel cursor rejected.
+	if _, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Before: chBMsg.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for cross-channel before cursor, got %v", err)
+	}
+
+	// 4. Chinese and mixed queries.
+	zhRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "中文测试"})
+	if err != nil || len(zhRes.Messages) != 1 || zhRes.Messages[0].ID != m2.ID {
+		t.Fatalf("Chinese search mismatch: res=%+v err=%v", zhRes, err)
+	}
+	mixRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "world 你好"})
+	if err != nil || len(mixRes.Messages) != 1 || mixRes.Messages[0].ID != m1.ID {
+		t.Fatalf("Mixed search mismatch: res=%+v err=%v", mixRes, err)
+	}
+
+	// 5. Literal %, _, \ matching (wildcards must NOT match unrelated chars).
+	pctRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "100%"})
+	if err != nil || len(pctRes.Messages) != 1 || pctRes.Messages[0].ID != m3.ID {
+		t.Fatalf("literal %% search mismatch: res=%+v err=%v", pctRes, err)
+	}
+	undRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "foo_bar"})
+	if err != nil || len(undRes.Messages) != 1 || undRes.Messages[0].ID != m5.ID {
+		t.Fatalf("literal _ search mismatch: res=%+v err=%v", undRes, err)
+	}
+	bsRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: `C:\tmp\`})
+	if err != nil || len(bsRes.Messages) != 1 || bsRes.Messages[0].ID != m5.ID {
+		t.Fatalf(`literal \ search mismatch: res=%+v err=%v`, bsRes, err)
+	}
+
+	// 6. from filter & has=image filter (deleted image message excluded).
+	fromRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", From: "bob"})
+	if err != nil || len(fromRes.Messages) != 2 || fromRes.Messages[0].ID != treeInA.ID || fromRes.Messages[1].ID != m2.ID {
+		t.Fatalf("from=bob search mismatch: res=%+v err=%v", fromRes, err)
+	}
+	imgRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "hello", Has: "image"})
+	if err != nil || len(imgRes.Messages) != 1 || imgRes.Messages[0].ID != m2.ID {
+		t.Fatalf("has=image search mismatch: res=%+v err=%v", imgRes, err)
+	}
+
+	// 7. Expiration filter (NotBefore excludes expiredMsg even before PruneExpired runs).
+	expRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "needle", NotBefore: expiredMsg.CreatedAt.Add(time.Millisecond)})
+	if err != nil || len(expRes.Messages) != 0 {
+		t.Fatalf("expected expired message excluded, got res=%+v err=%v", expRes, err)
+	}
+	// Exact cutoff boundary keeps message created at NotBefore.
+	keepRes, err := msgStore.SearchChannelMessages(chA, message.SearchOptions{Query: "needle", NotBefore: expiredMsg.CreatedAt})
+	if err != nil || len(keepRes.Messages) != 1 || keepRes.Messages[0].ID != expiredMsg.ID {
+		t.Fatalf("expected message at exact NotBefore kept, got res=%+v err=%v", keepRes, err)
+	}
+
+	// 8. Direct message search: symmetric, isolated, deleted/expired excluded, from filter, literal special chars.
+	dmResA, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", NotBefore: dm1.CreatedAt})
+	if err != nil {
+		t.Fatalf("SearchDirectMessages alice-bob failed: %v", err)
+	}
+	if len(dmResA.Messages) != 2 || dmResA.Messages[0].ID != dm2.ID || dmResA.Messages[1].ID != dm1.ID {
+		t.Fatalf("DM search mismatch: %+v", dmResA.Messages)
+	}
+	dmResB, err := msgStore.SearchDirectMessages("bob", "alice", message.SearchOptions{Query: "hello", NotBefore: dm1.CreatedAt})
+	if err != nil || len(dmResB.Messages) != 2 || dmResB.Messages[0].ID != dm2.ID || dmResB.Messages[1].ID != dm1.ID {
+		t.Fatalf("symmetric DM search mismatch: res=%+v err=%v", dmResB, err)
+	}
+	dmLiteral, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: `50%_ok\`})
+	if err != nil || len(dmLiteral.Messages) != 1 || dmLiteral.Messages[0].ID != dm1.ID {
+		t.Fatalf("DM literal special char search mismatch: res=%+v err=%v", dmLiteral, err)
+	}
+	dmFromBob, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", From: "bob", Has: "image"})
+	if err != nil || len(dmFromBob.Messages) != 1 || dmFromBob.Messages[0].ID != dm2.ID {
+		t.Fatalf("DM from=bob has=image mismatch: res=%+v err=%v", dmFromBob, err)
+	}
+	dmThirdFrom, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", From: "charlie"})
+	if err != nil || len(dmThirdFrom.Messages) != 0 {
+		t.Fatalf("expected empty result for third-party from in DM store search, got %+v err=%v", dmThirdFrom, err)
+	}
+	if _, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", Before: dmOther.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for cross-DM before cursor, got %v", err)
+	}
+	if _, err := msgStore.SearchDirectMessages("alice", "bob", message.SearchOptions{Query: "hello", Before: m1.ID}); !errors.Is(err, message.ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor for channel cursor in DM search, got %v", err)
+	}
 }
 
 func runMessageReactionsContract(t *testing.T, msgStore message.MessageStore, advanceClock func(time.Duration)) {
@@ -1190,6 +1397,8 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 func TestStoreContracts_Memory(t *testing.T) {
 	runMessageEditDeleteContract(t, message.NewMemoryStore(), func(time.Duration) {})
 	runMessageReactionsContract(t, message.NewMemoryStore(), func(time.Duration) {})
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	runMessageSearchContract(t, message.NewMemoryStore(), func(d time.Duration) { now = now.Add(d) })
 }
 
 func TestStoreContracts_JSON(t *testing.T) {

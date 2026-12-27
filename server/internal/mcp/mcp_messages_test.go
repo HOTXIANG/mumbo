@@ -223,4 +223,39 @@ func TestChannelMessageMCPToolsAndNoDMLeak(t *testing.T) {
 			}
 		}
 	}
+
+	// Search channel messages via MCP: literal matching, deleted exclusion, and no DM leak.
+	if _, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "00000000-0000-4000-8000-000000000099",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "root",
+		SenderIdentity: "alice",
+		Body:           `MCP 中文 100% foo_bar C:\ok`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	searchReq := `{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"search_channel_messages","arguments":{"channel_id":"root","q":"中文 100%"}}}`
+	resp, ok = callRPC(t, srv, searchReq)
+	if !ok || resp.Error != nil {
+		t.Fatalf("search_channel_messages failed: %+v", resp)
+	}
+	raw, _ = json.Marshal(resp.Result)
+	if !strings.Contains(string(raw), `100%`) || strings.Contains(string(raw), secretDM) {
+		t.Fatalf("unexpected search_channel_messages result: %s", raw)
+	}
+	searchDMReq := `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"search_channel_messages","arguments":{"channel_id":"root","q":"private-dm-never-leak"}}}`
+	resp, ok = callRPC(t, srv, searchDMReq)
+	if !ok || resp.Error != nil {
+		t.Fatalf("search_channel_messages DM leak check failed: %+v", resp)
+	}
+	raw, _ = json.Marshal(resp.Result)
+	if strings.Contains(string(raw), secretDM) {
+		t.Fatalf("search_channel_messages leaked private DM: %s", raw)
+	}
+	for _, entry := range evLog.List("", 100) {
+		eb, _ := json.Marshal(entry)
+		if strings.Contains(string(eb), "private-dm-never-leak") {
+			t.Fatalf("event log leaked search query: %s", eb)
+		}
+	}
 }

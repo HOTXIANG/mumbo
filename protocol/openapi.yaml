@@ -1222,6 +1222,97 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/messages/search:
+    get:
+      tags: [messages]
+      operationId: searchChannelMessages
+      summary: Search messages inside a single channel (newest-first)
+      description: |
+        Performs an escaped, case-insensitive literal substring search strictly
+        within one channel (`scope` in `channel`, `tree`). Supports Chinese,
+        English, and mixed queries. `%`, `_`, and `\` are matched literally.
+        Deleted and expired messages (per effective message retention TTL) are
+        excluded. Requires a valid `Authorization: Bearer <join JWT>` header,
+        channel enter permission (or channel-scoped token for password-protected
+        channels), and enforces message rate limiting. Search query text `q` is
+        never written to logs, metrics, or audit entries.
+      security:
+        - joinBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          description: Literal search text (1-100 Unicode characters; whitespace-only rejected with 400).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: from
+          in: query
+          description: Optional sender identity filter.
+          schema:
+            type: string
+            maxLength: 128
+        - name: has
+          in: query
+          description: Optional attachment filter (only `image` is supported).
+          schema:
+            type: string
+            enum: [image]
+        - name: before
+          in: query
+          description: Pagination cursor returned as `next_cursor` by the previous page (or positive integer sequence).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated matching channel messages (newest-first with reactions attached)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageListResponse"
+        "400":
+          description: Empty or overlong `q`, unsupported `has`, invalid `from`, invalid `limit`, or invalid `before` cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Channel access denied or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded (`rate_limited`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/channels/{id}/messages/{messageId}:
     patch:
       tags: [messages]
@@ -1980,6 +2071,91 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/direct-messages/{identity}/search:
+    get:
+      tags: [messages]
+      operationId: searchDirectMessages
+      summary: Search messages inside a direct-message conversation (newest-first)
+      description: |
+        Performs an escaped, case-insensitive literal substring search strictly
+        within the direct-message conversation between the authenticated caller
+        and `{identity}`. Supports Chinese, English, and mixed queries. `%`, `_`,
+        and `\` are matched literally. Deleted and expired messages (per
+        effective message retention TTL) are excluded. `from` is permitted only
+        for one of the two conversation participants; third-party values return
+        HTTP `403`. Always sets `Cache-Control: no-store`. Search query text `q`
+        is never written to logs, metrics, or audit entries.
+      security:
+        - joinBearerAuth: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          description: Literal search text (1-100 Unicode characters; whitespace-only rejected with 400).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: from
+          in: query
+          description: Optional sender identity filter (must be either the caller or `{identity}`).
+          schema:
+            type: string
+            maxLength: 128
+        - name: has
+          in: query
+          description: Optional attachment filter (only `image` is supported).
+          schema:
+            type: string
+            enum: [image]
+        - name: before
+          in: query
+          description: Pagination cursor returned as `next_cursor` by the previous page (or positive integer sequence).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated matching direct messages (newest-first with reactions attached)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectMessageListResponse"
+        "400":
+          description: Empty or overlong `q`, unsupported `has`, invalid `from`, invalid `limit`, or invalid `before` cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party identity/sender filter, `account_required`, or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded (`rate_limited`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/direct-messages/{identity}/messages/{messageId}:
     patch:
       tags: [messages]
