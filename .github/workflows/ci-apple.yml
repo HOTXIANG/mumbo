@@ -45,3 +45,7 @@ jobs:
       - name: Build MumboLiveKit (iOS Simulator)
         working-directory: clients/apple
         run: xcodebuild build -scheme MumboLiveKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Mumbo iOS app (iOS Simulator)
+        working-directory: clients/apple/iOSApp
+        run: xcodebuild build -project Mumbo.xcodeproj -scheme Mumbo -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO

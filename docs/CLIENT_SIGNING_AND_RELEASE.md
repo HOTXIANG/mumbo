@@ -95,10 +95,25 @@ bash -n scripts/package-macos-dmg.sh
 - Target: iOS 17+ (`clients/apple`), `CFBundleIdentifier = io.github.mumboorg.mumbo`, App Group `group.io.github.mumboorg.mumbo`.
 - Required Info.plist keys: `NSMicrophoneUsageDescription`, `UIBackgroundModes` (`audio` / `voip` as applicable), and Apple Privacy Manifest (`PrivacyInfo.xcprivacy`).
 
+### App Project
+
+- Project: `clients/apple/iOSApp/Mumbo.xcodeproj`, scheme `Mumbo`. It compiles `Sources/MumboApp/MumboApp.swift` and links the local Swift package.
+- Bundle ID: `io.github.mumboorg.mumbo`. The app does not use the App Group yet, so no profile needs that capability.
+- To run on your own iPhone, open the project in Xcode, choose your team under Signing & Capabilities and, for a personal team, a unique bundle ID. Do not commit either change.
+- `MUMBO_CALLKIT_ENABLED` (default `YES`) turns the system call screen on. With `NO`, voice still runs in the background through the `audio` mode. Apple removes apps with active CallKit from the China mainland App Store, so build that version with `MUMBO_CALLKIT_ENABLED=NO`.
+
+Test these on a physical iPhone before a release, because the Simulator has no CallKit audio:
+
+1. Two-way voice for 30 minutes with the screen locked, and again with another app open.
+2. Mute, unmute and end from the system call screen.
+3. An incoming phone call, both declined and answered, and voice after it ends.
+4. Speaker, receiver and Bluetooth changes during a background call.
+5. The first check again with `MUMBO_CALLKIT_ENABLED=NO`.
+
 ### Release Pipeline Steps
 
 1. Import `Apple Distribution` certificate (`.p12`) into an ephemeral CI keychain and install the App Store provisioning profile into `~/Library/MobileDevice/Provisioning Profiles/`.
-2. Archive with `xcodebuild archive -scheme MumboApp -destination 'generic/platform=iOS' -archivePath build/Mumbo.xcarchive`.
+2. Archive with `xcodebuild archive -project clients/apple/iOSApp/Mumbo.xcodeproj -scheme Mumbo -destination 'generic/platform=iOS' -archivePath build/Mumbo.xcarchive`.
 3. Export signed `.ipa` with `xcodebuild -exportArchive` using an `ExportOptions.plist` with `method = app-store-connect` and `signingStyle = manual` (injecting the Team ID at runtime from secrets—never committed).
 4. Upload to TestFlight / App Store Connect using `xcrun altool --upload-app` or `xcrun notarytool` / App Store Connect API with the `.p8` key (`APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`).
 
