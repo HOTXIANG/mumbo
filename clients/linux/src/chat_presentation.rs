@@ -1583,7 +1583,7 @@ pub fn extract_submitted_mentions(
     (identities, mention_all)
 }
 
-/// Keyboard precedence actions for the composer while `@` autocomplete is active.
+/// Keyboard precedence actions for the composer (IME > `@mention` > quick edit / cancel edit > caret).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerKeyAction {
     PassThrough,
@@ -1592,6 +1592,106 @@ pub enum ComposerKeyAction {
     AcceptCandidate,
     InsertNewline,
     DismissPopover,
+    EditLastMessage,
+    CancelEdit,
+}
+
+/// Scans `messages` newest-to-oldest and returns the latest own, non-system,
+/// non-deleted server-persisted message with non-whitespace text body.
+/// Works identically for channels and 1:1 DMs.
+pub fn resolve_latest_editable_message<'a>(
+    messages: &'a [ChannelMessage],
+    local_identity: Option<&str>,
+) -> Option<&'a ChannelMessage> {
+    let local_id = local_identity.map(str::trim).filter(|s| !s.is_empty())?;
+    messages.iter().rev().find(|m| {
+        m.sender_identity.trim() == local_id
+            && !m.is_system
+            && m.server_id
+                .as_deref()
+                .is_some_and(|sid| !sid.trim().is_empty())
+            && m.deleted_at.is_none()
+            && !m.body.trim().is_empty()
+    })
+}
+
+/// Returns `true` when submitting `draft_text` while editing `target` would be
+/// a trimmed no-op (must exit edit mode without sending a `PATCH` request).
+pub fn is_no_op_edit(target: &ChannelMessage, draft_text: &str) -> bool {
+    target.body.trim() == draft_text.trim()
+}
+
+/// Arbitrates composer key events enforcing strict precedence:
+/// `IME (preedit) > @mention popover > quick edit / cancel edit > caret movement`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_composer_key_with_quick_edit(
+    key_name: &str,
+    has_modifiers: bool,
+    has_shift_or_alt: bool,
+    is_ime_preedit_active: bool,
+    is_mention_popover_open: bool,
+    candidate_count: usize,
+    is_composer_empty: bool,
+    has_pending_attachments: bool,
+    is_replying: bool,
+    is_editing: bool,
+    has_editable_message: bool,
+) -> ComposerKeyAction {
+    if is_ime_preedit_active {
+        return ComposerKeyAction::PassThrough;
+    }
+    if is_mention_popover_open && candidate_count > 0 {
+        return decide_composer_mention_key(key_name, has_shift_or_alt, true, candidate_count);
+    }
+    match key_name {
+        "Up" | "KP_Up"
+            if !has_modifiers
+                && !has_shift_or_alt
+                && is_composer_empty
+                && !has_pending_attachments
+                && !is_replying
+                && !is_editing
+                && has_editable_message =>
+        {
+            ComposerKeyAction::EditLastMessage
+        }
+        "Escape" if !has_modifiers && !has_shift_or_alt && is_editing => {
+            ComposerKeyAction::CancelEdit
+        }
+        _ => ComposerKeyAction::PassThrough,
+    }
+}
+
+/// Localized `(edited)` indicator caption matching Apple `message-actions` spec.
+pub fn edited_caption_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "(edited)",
+        ReaderLocale::ZhHans => "(已编辑)",
+    }
+}
+
+/// Localized Edit Banner title matching Apple `message-actions` spec.
+pub fn edit_banner_title_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Editing message",
+        ReaderLocale::ZhHans => "正在编辑消息",
+    }
+}
+
+/// Localized Edit Banner cancel button accessibility label.
+pub fn edit_banner_cancel_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Cancel edit",
+        ReaderLocale::ZhHans => "取消编辑",
+    }
+}
+
+/// Localized context menu item label for message editing.
+pub fn menu_edit_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Edit",
+        ReaderLocale::ZhHans => "编辑",
+    }
 }
 
 /// Arbitrates composer key events according to `docs/ui-reference/mentions-and-direct-messages/README.md` §4.
@@ -2626,6 +2726,8 @@ pub struct TimelineRowStructuralKey {
     pub timestamp_label: String,
     pub show_header: bool,
     pub show_time_separator: bool,
+    pub edited_at: Option<String>,
+    pub deleted_at: Option<String>,
 }
 
 /// Leaf-patchable state of a rendered timeline message row.
@@ -2965,6 +3067,8 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         }
     }
 
@@ -2986,6 +3090,8 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            edited_at: None,
+            deleted_at: None,
         }
     }
 
@@ -3864,6 +3970,8 @@ mod tests {
                 timestamp_label: "10:00".to_string(),
                 show_header: false,
                 show_time_separator: false,
+                edited_at: None,
+                deleted_at: None,
             },
             position: pos,
             shows_tail: pos.shows_tail(),
@@ -4200,5 +4308,156 @@ mod tests {
         assert!((snapped - 1.0).abs() < 1e-9);
         let unsnapped = crate::state::snap_user_volume(round_to_centi(1.026));
         assert!((unsnapped - 1.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolve_latest_editable_message_filters_channels_and_dms() {
+        let mut own_img_only = msg(1, "alice", "   ", "10:00", true);
+        own_img_only.server_id = Some("srv-1".to_string());
+        own_img_only.attachment_ids = vec!["att-1".to_string()];
+
+        let mut own_unsent = msg(2, "alice", "pending echo", "10:01", true);
+        own_unsent.server_id = None;
+
+        let mut own_valid = msg(3, "alice", "editable text", "10:02", true);
+        own_valid.server_id = Some("srv-3".to_string());
+
+        let mut own_deleted = msg(4, "alice", "gone", "10:03", true);
+        own_deleted.server_id = Some("srv-4".to_string());
+        own_deleted.deleted_at = Some("2026-12-27T10:03:30Z".to_string());
+
+        let mut other_msg = msg(5, "bob", "hi", "10:04", false);
+        other_msg.server_id = Some("srv-5".to_string());
+
+        let sys = sys_msg(6, "Alice joined");
+        let timeline = vec![
+            own_img_only,
+            own_unsent,
+            own_valid.clone(),
+            own_deleted,
+            other_msg,
+            sys,
+        ];
+        let found = resolve_latest_editable_message(&timeline, Some("alice"));
+        assert_eq!(found.map(|m| m.id), Some(3));
+        assert_eq!(resolve_latest_editable_message(&timeline, None), None);
+        assert_eq!(resolve_latest_editable_message(&timeline, Some("  ")), None);
+
+        let mut dm_own = own_valid;
+        dm_own.id = 7;
+        dm_own.is_direct = true;
+        dm_own.direct_peer = Some("bob".to_string());
+        dm_own.channel_id = String::new();
+        dm_own.server_id = Some("dm-7".to_string());
+        assert_eq!(
+            resolve_latest_editable_message(&[dm_own], Some("alice")).map(|m| m.id),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn is_no_op_edit_compares_trimmed_body() {
+        let mut target = msg(1, "alice", "hello world", "10:00", true);
+        target.server_id = Some("srv-1".to_string());
+        assert!(is_no_op_edit(&target, "hello world"));
+        assert!(is_no_op_edit(&target, "  hello world \n"));
+        assert!(!is_no_op_edit(&target, "hello mumbo"));
+    }
+
+    #[test]
+    fn decide_composer_key_with_quick_edit_precedence_matrix() {
+        // 1. IME preedit always wins over mention popover, quick edit, and Escape cancel.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, true, true, 3, true, false, false, true, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, true, false, 0, true, false, false, true, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        // 2. @mention popover beats quick edit and Escape cancel.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, false, true, 2, true, false, false, false, true
+            ),
+            ComposerKeyAction::MoveSelectionUp
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, true, 2, true, false, false, true, true
+            ),
+            ComposerKeyAction::DismissPopover
+        );
+        // 3. Up-Arrow triggers quick edit only when all guards hold.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Up", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::EditLastMessage
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "KP_Up", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::EditLastMessage
+        );
+        // Down arrow never triggers quick edit.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Down", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+        // Modifiers, non-empty draft, attachments, replying, already editing, or no message -> PassThrough.
+        for (mods, shift_alt, empty, att, reply, edit, has_msg) in [
+            (true, false, true, false, false, false, true),
+            (false, true, true, false, false, false, true),
+            (false, false, false, false, false, false, true),
+            (false, false, true, true, false, false, true),
+            (false, false, true, false, true, false, true),
+            (false, false, true, false, false, true, true),
+            (false, false, true, false, false, false, false),
+        ] {
+            assert_eq!(
+                decide_composer_key_with_quick_edit(
+                    "Up", mods, shift_alt, false, false, 0, empty, att, reply, edit, has_msg
+                ),
+                ComposerKeyAction::PassThrough
+            );
+        }
+        // 4. Escape cancels active edit (without modifiers) and passes through when not editing.
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, false, 0, false, false, false, true, true
+            ),
+            ComposerKeyAction::CancelEdit
+        );
+        assert_eq!(
+            decide_composer_key_with_quick_edit(
+                "Escape", false, false, false, false, 0, true, false, false, false, true
+            ),
+            ComposerKeyAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn timeline_structural_key_invalidates_on_edited_at_and_deleted_at() {
+        let base = render_key(1, "same body", BubblePosition::Single, "");
+        let mut edited = base.clone();
+        edited.structural.edited_at = Some("2026-12-27T10:05:00Z".to_string());
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&base), &[edited]),
+            TimelineDiffOp::Reset
+        );
+        let mut deleted = base.clone();
+        deleted.structural.deleted_at = Some("2026-12-27T10:06:00Z".to_string());
+        assert_eq!(
+            plan_timeline_diff(&[base], &[deleted]),
+            TimelineDiffOp::Reset
+        );
     }
 }
