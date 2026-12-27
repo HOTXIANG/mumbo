@@ -376,7 +376,6 @@ public struct IMessagePhotoStackView: View {
             onInteractionLockChange?(false)
             for attID in attachmentIDs {
                 onHoverChange?(attID, false)
-                frameStore?.unregister(attachmentID: attID)
             }
         }
     }
@@ -496,8 +495,10 @@ public struct IMessagePhotoStackView: View {
                 if !expired, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
-                        frameStore: frameStore
+                        frameStore: frameStore,
+                        fillsBounds: false
                     )
+                    .id("single-probe-\(attachmentID)")
                     .allowsHitTesting(false)
                 }
             }
@@ -916,7 +917,8 @@ public struct IMessagePhotoStackView: View {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
                         frameStore: frameStore,
-                        additionalAttachmentIDs: attachmentIDs.filter { $0 != attachmentID }
+                        additionalAttachmentIDs: attachmentIDs.filter { $0 != attachmentID },
+                        fillsBounds: true
                     )
                     .id("stack-probe-\(attachmentID)")
                     .allowsHitTesting(false)
@@ -1063,7 +1065,8 @@ public struct IMessagePhotoStackView: View {
                 if !expired, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
-                        frameStore: frameStore
+                        frameStore: frameStore,
+                        fillsBounds: true
                     )
                     .id("grid-probe-\(attachmentID)")
                     .allowsHitTesting(false)

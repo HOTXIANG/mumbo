@@ -15,9 +15,15 @@ import UIKit
 /// images keyed by `attachmentID`, enabling native Quick Look zoom/morph transitions.
 @MainActor
 public final class MumboQuickLookFrameStore: ObservableObject {
+    private struct FrameResolverEntry {
+        let owner: ObjectIdentifier?
+        let fillsBounds: Bool
+        let resolver: () -> CGRect?
+    }
+
     private var frames: [String: CGRect] = [:]
-    private var frameResolvers: [String: () -> CGRect] = [:]
-    private var fallbackFrameResolvers: [String: () -> CGRect] = [:]
+    private var frameResolvers: [String: [FrameResolverEntry]] = [:]
+    private var fallbackFrameResolvers: [String: [FrameResolverEntry]] = [:]
     private var images: [String: PlatformImage] = [:]
 
     public init() {}
@@ -40,19 +46,61 @@ public final class MumboQuickLookFrameStore: ObservableObject {
     }
 
     public func setFrameResolver(attachmentID: String, resolver: (() -> CGRect)?) {
+        var entries = frameResolvers[attachmentID] ?? []
+        entries.removeAll { $0.owner == nil }
         if let resolver {
-            frameResolvers[attachmentID] = resolver
-        } else {
+            entries.append(
+                FrameResolverEntry(owner: nil, fillsBounds: false, resolver: { resolver() })
+            )
+        }
+        if entries.isEmpty {
             frameResolvers.removeValue(forKey: attachmentID)
+        } else {
+            frameResolvers[attachmentID] = entries
         }
     }
 
+    public func setFrameResolver(
+        attachmentID: String,
+        owner: ObjectIdentifier,
+        fillsBounds: Bool = false,
+        resolver: @escaping () -> CGRect?
+    ) {
+        var entries = frameResolvers[attachmentID] ?? []
+        entries.removeAll { $0.owner == owner }
+        entries.append(
+            FrameResolverEntry(owner: owner, fillsBounds: fillsBounds, resolver: resolver)
+        )
+        frameResolvers[attachmentID] = entries
+    }
+
     public func setFallbackFrameResolver(attachmentID: String, resolver: (() -> CGRect)?) {
+        var entries = fallbackFrameResolvers[attachmentID] ?? []
+        entries.removeAll { $0.owner == nil }
         if let resolver {
-            fallbackFrameResolvers[attachmentID] = resolver
-        } else {
-            fallbackFrameResolvers.removeValue(forKey: attachmentID)
+            entries.append(
+                FrameResolverEntry(owner: nil, fillsBounds: false, resolver: { resolver() })
+            )
         }
+        if entries.isEmpty {
+            fallbackFrameResolvers.removeValue(forKey: attachmentID)
+        } else {
+            fallbackFrameResolvers[attachmentID] = entries
+        }
+    }
+
+    public func setFallbackFrameResolver(
+        attachmentID: String,
+        owner: ObjectIdentifier,
+        fillsBounds: Bool = false,
+        resolver: @escaping () -> CGRect?
+    ) {
+        var entries = fallbackFrameResolvers[attachmentID] ?? []
+        entries.removeAll { $0.owner == owner }
+        entries.append(
+            FrameResolverEntry(owner: owner, fillsBounds: fillsBounds, resolver: resolver)
+        )
+        fallbackFrameResolvers[attachmentID] = entries
     }
 
     public func updateImage(attachmentID: String, image: PlatformImage?) {
@@ -63,6 +111,25 @@ public final class MumboQuickLookFrameStore: ObservableObject {
         }
     }
 
+    public func unregister(owner: ObjectIdentifier) {
+        for key in Array(frameResolvers.keys) {
+            let hadOwner = frameResolvers[key]?.contains(where: { $0.owner == owner }) ?? false
+            frameResolvers[key]?.removeAll { $0.owner == owner }
+            if frameResolvers[key]?.isEmpty == true {
+                frameResolvers.removeValue(forKey: key)
+                if hadOwner {
+                    frames.removeValue(forKey: key)
+                }
+            }
+        }
+        for key in Array(fallbackFrameResolvers.keys) {
+            fallbackFrameResolvers[key]?.removeAll { $0.owner == owner }
+            if fallbackFrameResolvers[key]?.isEmpty == true {
+                fallbackFrameResolvers.removeValue(forKey: key)
+            }
+        }
+    }
+
     public func unregister(attachmentID: String) {
         frames.removeValue(forKey: attachmentID)
         frameResolvers.removeValue(forKey: attachmentID)
@@ -70,26 +137,44 @@ public final class MumboQuickLookFrameStore: ObservableObject {
         images.removeValue(forKey: attachmentID)
     }
 
-    public func frame(for attachmentID: String) -> CGRect {
-        if let resolver = frameResolvers[attachmentID] {
-            let live = resolver()
-            if Self.isValidFrame(live) {
-                return live
+    public func frameEntry(for attachmentID: String) -> (rect: CGRect, fillsBounds: Bool) {
+        var sawAlivePrimary = false
+        var primaryFillsBounds = false
+
+        if let primaries = frameResolvers[attachmentID] {
+            for entry in primaries.reversed() {
+                guard let live = entry.resolver() else { continue }
+                if !sawAlivePrimary {
+                    sawAlivePrimary = true
+                    primaryFillsBounds = entry.fillsBounds
+                }
+                if Self.isValidFrame(live) {
+                    return (live, entry.fillsBounds)
+                }
             }
         }
-        if let fallback = fallbackFrameResolvers[attachmentID] {
-            let live = fallback()
-            if Self.isValidFrame(live) {
-                return live
+
+        if let fallbacks = fallbackFrameResolvers[attachmentID] {
+            for entry in fallbacks.reversed() {
+                guard let live = entry.resolver() else { continue }
+                if Self.isValidFrame(live) {
+                    return (live, entry.fillsBounds)
+                }
             }
         }
-        if frameResolvers[attachmentID] != nil {
-            return .zero
+
+        if sawAlivePrimary {
+            return (.zero, primaryFillsBounds)
         }
+
         guard let rect = frames[attachmentID], Self.isValidFrame(rect) else {
-            return .zero
+            return (.zero, false)
         }
-        return rect
+        return (rect, false)
+    }
+
+    public func frame(for attachmentID: String) -> CGRect {
+        frameEntry(for: attachmentID).rect
     }
 
     public func image(for attachmentID: String) -> PlatformImage? {
@@ -242,50 +327,68 @@ struct QuickLookThumbnailFrameProbe {
     let attachmentID: String
     let frameStore: MumboQuickLookFrameStore
     var additionalAttachmentIDs: [String] = []
+    var fillsBounds: Bool = false
 }
 
 #if os(macOS)
 extension QuickLookThumbnailFrameProbe: NSViewRepresentable {
     func makeNSView(context: Context) -> FrameProbeNSView {
         let view = FrameProbeNSView()
-        let currentID = attachmentID
-        let store = frameStore
-        view.onFrameChange = { [weak store] rect in
-            store?.updateFrame(attachmentID: currentID, frame: rect)
-        }
-        let resolver: () -> CGRect = { [weak view] in
-            view?.currentScreenRect() ?? .zero
-        }
-        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
-        for extraID in additionalAttachmentIDs {
-            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
-        }
+        bind(view)
         return view
     }
 
     func updateNSView(_ nsView: FrameProbeNSView, context: Context) {
+        bind(nsView)
+        nsView.reportFrame()
+    }
+
+    @MainActor
+    private func bind(_ nsView: FrameProbeNSView) {
+        if let previousStore = nsView.frameStore, previousStore !== frameStore {
+            previousStore.unregister(owner: nsView.ownerID)
+        }
+        nsView.frameStore = frameStore
+        frameStore.unregister(owner: nsView.ownerID)
+
         let currentID = attachmentID
         let store = frameStore
         nsView.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        let resolver: () -> CGRect = { [weak nsView] in
-            nsView?.currentScreenRect() ?? .zero
+        let resolver: () -> CGRect? = { [weak nsView] in
+            nsView?.liveScreenRect()
         }
-        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        frameStore.setFrameResolver(
+            attachmentID: currentID,
+            owner: nsView.ownerID,
+            fillsBounds: fillsBounds,
+            resolver: resolver
+        )
         for extraID in additionalAttachmentIDs {
-            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
+            frameStore.setFallbackFrameResolver(
+                attachmentID: extraID,
+                owner: nsView.ownerID,
+                fillsBounds: fillsBounds,
+                resolver: resolver
+            )
         }
-        nsView.reportFrame()
     }
 
     static func dismantleNSView(_ nsView: FrameProbeNSView, coordinator: ()) {
         nsView.onFrameChange = nil
+        nsView.frameStore?.unregister(owner: nsView.ownerID)
+        nsView.frameStore = nil
     }
 }
 
 final class FrameProbeNSView: NSView {
+    weak var frameStore: MumboQuickLookFrameStore?
     var onFrameChange: ((CGRect) -> Void)?
+
+    var ownerID: ObjectIdentifier {
+        ObjectIdentifier(self)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -301,16 +404,30 @@ final class FrameProbeNSView: NSView {
         reportFrame()
     }
 
-    func currentScreenRect() -> CGRect {
-        guard let window, window.isVisible, bounds.width > 0, bounds.height > 0 else {
-            return .zero
+    func liveScreenRect() -> CGRect? {
+        guard let window else {
+            return nil
         }
-        let visible = visibleRect
-        guard visible.width > 1, visible.height > 1 else {
+        guard window.isVisible, bounds.width > 0, bounds.height > 0 else {
             return .zero
         }
         let windowRect = convert(bounds, to: nil)
+        var clipWindowRect = window.contentLayoutRect
+        if let clipView = enclosingScrollView?.contentView {
+            let clipInWindow = clipView.convert(clipView.bounds, to: nil)
+            if !clipInWindow.isNull && clipInWindow.width > 0 && clipInWindow.height > 0 {
+                clipWindowRect = clipWindowRect.intersection(clipInWindow)
+            }
+        }
+        let visibleInWindow = windowRect.intersection(clipWindowRect)
+        guard !visibleInWindow.isNull, visibleInWindow.width > 1, visibleInWindow.height > 1 else {
+            return .zero
+        }
         return window.convertToScreen(windowRect)
+    }
+
+    func currentScreenRect() -> CGRect {
+        liveScreenRect() ?? .zero
     }
 
     func reportFrame() {
@@ -322,44 +439,61 @@ extension QuickLookThumbnailFrameProbe: UIViewRepresentable {
     func makeUIView(context: Context) -> FrameProbeUIView {
         let view = FrameProbeUIView()
         view.isUserInteractionEnabled = false
-        let currentID = attachmentID
-        let store = frameStore
-        view.onFrameChange = { [weak store] rect in
-            store?.updateFrame(attachmentID: currentID, frame: rect)
-        }
-        let resolver: () -> CGRect = { [weak view] in
-            view?.currentWindowRect() ?? .zero
-        }
-        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
-        for extraID in additionalAttachmentIDs {
-            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
-        }
+        bind(view)
         return view
     }
 
     func updateUIView(_ uiView: FrameProbeUIView, context: Context) {
+        bind(uiView)
+        uiView.reportFrame()
+    }
+
+    @MainActor
+    private func bind(_ uiView: FrameProbeUIView) {
+        if let previousStore = uiView.frameStore, previousStore !== frameStore {
+            previousStore.unregister(owner: uiView.ownerID)
+        }
+        uiView.frameStore = frameStore
+        frameStore.unregister(owner: uiView.ownerID)
+
         let currentID = attachmentID
         let store = frameStore
         uiView.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        let resolver: () -> CGRect = { [weak uiView] in
-            uiView?.currentWindowRect() ?? .zero
+        let resolver: () -> CGRect? = { [weak uiView] in
+            uiView?.liveWindowRect()
         }
-        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        frameStore.setFrameResolver(
+            attachmentID: currentID,
+            owner: uiView.ownerID,
+            fillsBounds: fillsBounds,
+            resolver: resolver
+        )
         for extraID in additionalAttachmentIDs {
-            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
+            frameStore.setFallbackFrameResolver(
+                attachmentID: extraID,
+                owner: uiView.ownerID,
+                fillsBounds: fillsBounds,
+                resolver: resolver
+            )
         }
-        uiView.reportFrame()
     }
 
     static func dismantleUIView(_ uiView: FrameProbeUIView, coordinator: ()) {
         uiView.onFrameChange = nil
+        uiView.frameStore?.unregister(owner: uiView.ownerID)
+        uiView.frameStore = nil
     }
 }
 
 final class FrameProbeUIView: UIView {
+    weak var frameStore: MumboQuickLookFrameStore?
     var onFrameChange: ((CGRect) -> Void)?
+
+    var ownerID: ObjectIdentifier {
+        ObjectIdentifier(self)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -371,8 +505,11 @@ final class FrameProbeUIView: UIView {
         reportFrame()
     }
 
-    func currentWindowRect() -> CGRect {
-        guard let window, !isHidden, bounds.width > 0, bounds.height > 0 else {
+    func liveWindowRect() -> CGRect? {
+        guard let window else {
+            return nil
+        }
+        guard !isHidden, bounds.width > 0, bounds.height > 0 else {
             return .zero
         }
         let rect = convert(bounds, to: window)
@@ -380,6 +517,10 @@ final class FrameProbeUIView: UIView {
             return .zero
         }
         return rect
+    }
+
+    func currentWindowRect() -> CGRect {
+        liveWindowRect() ?? .zero
     }
 
     func reportFrame() {
@@ -1043,13 +1184,21 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         if let panelCloseObserver {
             NotificationCenter.default.removeObserver(panelCloseObserver)
         }
+        let closeGeneration = stateMachine.requestGeneration
         panelCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: panel,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.cleanupSession(closePanelIfOwned: false)
+            // Defer teardown by one turn so AppKit's trailing `sourceFrameOnScreenFor` queries
+            // during the close zoom animation still see live delegate pointers and previewItems.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.stateMachine.requestGeneration == closeGeneration else {
+                        return
+                    }
+                    self.cleanupSession(closePanelIfOwned: false)
+                }
             }
         }
     }
@@ -1429,6 +1578,40 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
+    static func aspectFillCroppedImage(_ image: NSImage, targetSize: CGSize) -> NSImage {
+        guard targetSize.width.isFinite,
+              targetSize.height.isFinite,
+              targetSize.width > 0,
+              targetSize.height > 0,
+              image.size.width.isFinite,
+              image.size.height.isFinite,
+              image.size.width > 0,
+              image.size.height > 0 else {
+            return image
+        }
+        let srcW = image.size.width
+        let srcH = image.size.height
+        let scale = max(targetSize.width / srcW, targetSize.height / srcH)
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawRect = NSRect(
+            x: (targetSize.width - drawW) / 2,
+            y: (targetSize.height - drawH) / 2,
+            width: drawW,
+            height: drawH
+        )
+        let result = NSImage(size: targetSize)
+        result.lockFocus()
+        defer { result.unlockFocus() }
+        image.draw(
+            in: drawRect,
+            from: NSRect(origin: .zero, size: image.size),
+            operation: .copy,
+            fraction: 1.0
+        )
+        return result
+    }
+
     // MARK: - QLPreviewPanelDelegate
 
     nonisolated public func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {
@@ -1437,15 +1620,18 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
                   let frameStore else {
                 return .zero
             }
-            let rawFrame = frameStore.frame(for: qlItem.attachmentID)
-            guard rawFrame.width > 0 && rawFrame.height > 0 else {
+            let entry = frameStore.frameEntry(for: qlItem.attachmentID)
+            guard entry.rect.width > 0 && entry.rect.height > 0 else {
                 return .zero
+            }
+            if entry.fillsBounds {
+                return entry.rect
             }
             let image = qlItem.transitionImage ?? frameStore.image(for: qlItem.attachmentID)
             return Self.fittedScreenRect(
                 pixelSize: qlItem.pixelSize,
                 transitionImage: image,
-                within: rawFrame
+                within: entry.rect
             )
         }
     }
@@ -1460,18 +1646,26 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
                 return nil
             }
             let image = qlItem.transitionImage ?? frameStore?.image(for: qlItem.attachmentID)
-            let sourceFrame = frameStore?.frame(for: qlItem.attachmentID) ?? .zero
-            if sourceFrame.width > 0 && sourceFrame.height > 0 {
-                let screenRect = Self.fittedScreenRect(
-                    pixelSize: qlItem.pixelSize,
-                    transitionImage: image,
-                    within: sourceFrame
-                )
-                let targetSize = screenRect.size
+            let entry = frameStore?.frameEntry(for: qlItem.attachmentID) ?? (rect: .zero, fillsBounds: false)
+            if entry.rect.width > 0 && entry.rect.height > 0 {
+                let targetRect: NSRect
+                if entry.fillsBounds {
+                    targetRect = entry.rect
+                } else {
+                    targetRect = Self.fittedScreenRect(
+                        pixelSize: qlItem.pixelSize,
+                        transitionImage: image,
+                        within: entry.rect
+                    )
+                }
+                let targetSize = targetRect.size
                 if let contentRect, targetSize.width > 0 && targetSize.height > 0 {
                     contentRect.pointee = NSRect(origin: .zero, size: targetSize)
                 }
                 if let image, targetSize.width > 0 && targetSize.height > 0 {
+                    if entry.fillsBounds {
+                        return Self.aspectFillCroppedImage(image, targetSize: targetSize)
+                    }
                     let sized = NSImage(size: targetSize)
                     for rep in image.representations {
                         sized.addRepresentation(rep)

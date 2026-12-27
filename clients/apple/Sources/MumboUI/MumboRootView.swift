@@ -800,8 +800,6 @@ public struct MumboWorkspaceView: View {
                 }
                 if store.hiddenChannelCount > 0 || store.showHiddenChannels {
                     hiddenChannelsBar
-                }
-                if searchState.shouldShowBar || store.hiddenChannelCount > 0 || store.showHiddenChannels {
                     Divider()
                 }
                 ChannelTreeView(
