@@ -2865,6 +2865,54 @@
       }
     }
   },
+  "Hide Message Text in Notifications" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Hide Message Text in Notifications"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "在通知中隐藏消息内容"
+        }
+      }
+    }
+  },
+  "Sent an attachment" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Sent an attachment"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "发送了一个附件"
+        }
+      }
+    }
+  },
+  "Shows only the sender and conversation name in system notifications." : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Shows only the sender and conversation name in system notifications."
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "在系统通知中仅显示发送者和会话名称。"
+        }
+      }
+    }
+  },
   "Unmute Live Photo" : {
     "localizations" : {
       "en" : {
