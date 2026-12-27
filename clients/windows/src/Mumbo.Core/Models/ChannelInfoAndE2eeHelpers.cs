@@ -703,6 +703,8 @@ public sealed record ChannelRowPresentation(
     /// <summary>
     /// Resolves single/double-tap behavior for a channel tree row.
     /// Category folders always toggle collapse and never join; restricted leaves only select and never join.
+    /// <paramref name="isSystemDoubleTap"/> marks a tap that the platform already recognized as the second
+    /// click of a double-click, so it joins an enterable channel whatever the tracked timing says.
     /// </summary>
     public static ChannelRowTapDecision ResolveTap(
         ChannelPresentationKind kind,
@@ -710,7 +712,8 @@ public sealed record ChannelRowPresentation(
         string? lastTapChannelId,
         long lastTapTimestampMs,
         long timestampMs,
-        long systemIntervalMs)
+        long systemIntervalMs,
+        bool isSystemDoubleTap = false)
     {
         switch (kind)
         {
@@ -720,9 +723,10 @@ public sealed record ChannelRowPresentation(
                 return new ChannelRowTapDecision(ChannelRowTapAction.Select, null, 0);
             default:
                 long clampedInterval = Math.Clamp(systemIntervalMs, 250, 600);
-                bool shouldJoin = string.Equals(lastTapChannelId, channelId, StringComparison.Ordinal)
-                    && timestampMs >= lastTapTimestampMs
-                    && (timestampMs - lastTapTimestampMs) <= clampedInterval;
+                bool shouldJoin = isSystemDoubleTap
+                    || (string.Equals(lastTapChannelId, channelId, StringComparison.Ordinal)
+                        && timestampMs >= lastTapTimestampMs
+                        && (timestampMs - lastTapTimestampMs) <= clampedInterval);
                 return shouldJoin
                     ? new ChannelRowTapDecision(ChannelRowTapAction.SelectAndJoin, null, timestampMs)
                     : new ChannelRowTapDecision(ChannelRowTapAction.Select, channelId, timestampMs);
