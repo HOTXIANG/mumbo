@@ -1353,6 +1353,8 @@ public struct RestrictedMessageBodyView: View {
     public let mentionDisplayNames: [String: String]
     public let isDirectMessage: Bool
     public let onTapMention: ((String) -> Void)?
+    public let messageID: UUID?
+    public let bubbleMenu: MumboMessageBubbleMenuDescriptor?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1368,7 +1370,9 @@ public struct RestrictedMessageBodyView: View {
         localIdentity: String? = nil,
         mentionDisplayNames: [String: String] = [:],
         isDirectMessage: Bool = false,
-        onTapMention: ((String) -> Void)? = nil
+        onTapMention: ((String) -> Void)? = nil,
+        messageID: UUID? = nil,
+        bubbleMenu: MumboMessageBubbleMenuDescriptor? = nil
     ) {
         self.text = text
         self.isMarkdown = isMarkdown
@@ -1382,6 +1386,8 @@ public struct RestrictedMessageBodyView: View {
         self.mentionDisplayNames = mentionDisplayNames
         self.isDirectMessage = isDirectMessage
         self.onTapMention = onTapMention
+        self.messageID = messageID
+        self.bubbleMenu = bubbleMenu
     }
 
     /// Builds a styled `AttributedString` with high-contrast legible links and inline code
@@ -1490,9 +1496,23 @@ public struct RestrictedMessageBodyView: View {
         )
     }
 
+    #if !os(macOS)
+    @ViewBuilder
+    private func applyStandaloneTextSelection<V: View>(_ view: V) -> some View {
+        // Inside a message bubble participating in the unified .contextMenu, disable inner
+        // SwiftUI .textSelection(.enabled) so iOS/iPadOS long-press / secondary-click never
+        // hijacks bubble actions with the generic Copy / Share bar.
+        if bubbleMenu == nil {
+            view.textSelection(.enabled)
+        } else {
+            view
+        }
+    }
+    #endif
+
     public var body: some View {
         #if os(macOS)
-        MacSelectableLinkTextView(
+        MumboSelectableMessageTextView(
             text: text,
             isMarkdown: isMarkdown,
             isOutgoing: isOutgoing,
@@ -1504,7 +1524,9 @@ public struct RestrictedMessageBodyView: View {
             localIdentity: localIdentity,
             mentionDisplayNames: mentionDisplayNames,
             isDirectMessage: isDirectMessage,
-            onTapMention: onTapMention
+            onTapMention: onTapMention,
+            messageID: messageID ?? bubbleMenu?.messageID,
+            bubbleMenu: bubbleMenu
         )
         #else
         let cacheKey = MumboRestrictedMessageBodyCache.CacheKey(
@@ -1547,47 +1569,52 @@ public struct RestrictedMessageBodyView: View {
                     ForEach(Array(cachedBlocks.enumerated()), id: \.offset) { _, block in
                         switch block {
                         case let .heading(level, attributed):
-                            Text(attributed)
-                                .font(level == 1 ? .headline : .subheadline.weight(.semibold))
-                                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                                .tint(isOutgoing ? Color.white : Color.accentColor)
-                                .textSelection(.enabled)
+                            applyStandaloneTextSelection(
+                                Text(attributed)
+                                    .font(level == 1 ? .headline : .subheadline.weight(.semibold))
+                                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                                    .tint(isOutgoing ? Color.white : Color.accentColor)
+                            )
                         case let .bullet(attributed):
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("•")
                                     .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
-                                Text(attributed)
-                                    .font(.body)
-                                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                                    .tint(isOutgoing ? Color.white : Color.accentColor)
-                                    .textSelection(.enabled)
+                                applyStandaloneTextSelection(
+                                    Text(attributed)
+                                        .font(.body)
+                                        .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                                        .tint(isOutgoing ? Color.white : Color.accentColor)
+                                )
                             }
                         case let .quote(attributed):
                             HStack(spacing: 6) {
                                 RoundedRectangle(cornerRadius: 1.5)
                                     .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
                                     .frame(width: 2.5)
-                                Text(attributed)
-                                    .font(.callout)
-                                    .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
-                                    .tint(isOutgoing ? Color.white : Color.accentColor)
-                                    .textSelection(.enabled)
+                                applyStandaloneTextSelection(
+                                    Text(attributed)
+                                        .font(.callout)
+                                        .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
+                                        .tint(isOutgoing ? Color.white : Color.accentColor)
+                                )
                             }
                         case let .paragraph(attributed):
-                            Text(attributed)
-                                .font(.body)
-                                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                                .tint(isOutgoing ? Color.white : Color.accentColor)
-                                .textSelection(.enabled)
+                            applyStandaloneTextSelection(
+                                Text(attributed)
+                                    .font(.body)
+                                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                                    .tint(isOutgoing ? Color.white : Color.accentColor)
+                            )
                         }
                     }
                 }
             } else if case let .paragraph(attributed)? = cachedBlocks.first {
-                Text(attributed)
-                    .font(.body)
-                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                    .tint(isOutgoing ? Color.white : Color.accentColor)
-                    .textSelection(.enabled)
+                applyStandaloneTextSelection(
+                    Text(attributed)
+                        .font(.body)
+                        .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                        .tint(isOutgoing ? Color.white : Color.accentColor)
+                )
             }
         }
         .padding(.horizontal, horizontalPadding)
@@ -1602,377 +1629,6 @@ public struct RestrictedMessageBodyView: View {
         #endif
     }
 }
-
-#if os(macOS)
-/// Native AppKit `NSTextView` renderer providing true system hyperlinks with
-/// pointing-hand hover cursors, click-to-open browser routing, and crisp text selection.
-private struct MacSelectableLinkTextView: NSViewRepresentable {
-    let text: String
-    let isMarkdown: Bool
-    let isOutgoing: Bool
-    let horizontalPadding: CGFloat
-    let verticalPadding: CGFloat
-    let maxWidth: CGFloat?
-    let mentionIdentities: [String]
-    let mentionAll: Bool
-    let localIdentity: String?
-    let mentionDisplayNames: [String: String]
-    let isDirectMessage: Bool
-    let onTapMention: ((String) -> Void)?
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> LinkCursorNSTextView {
-        let textView = LinkCursorNSTextView(frame: .zero)
-        textView.delegate = context.coordinator
-        context.coordinator.onTapMention = onTapMention
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isRichText = false
-        textView.drawsBackground = false
-        textView.backgroundColor = .clear
-        textView.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.isAutomaticLinkDetectionEnabled = false
-        textView.isAutomaticDataDetectionEnabled = false
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.usesFindBar = false
-        if let container = textView.textContainer {
-            container.lineFragmentPadding = 0
-            container.widthTracksTextView = true
-            container.heightTracksTextView = false
-        }
-        applyContent(to: textView, coordinator: context.coordinator)
-        return textView
-    }
-
-    func updateNSView(_ nsView: LinkCursorNSTextView, context: Context) {
-        context.coordinator.onTapMention = onTapMention
-        let targetInset = NSSize(width: horizontalPadding, height: verticalPadding)
-        if nsView.textContainerInset != targetInset {
-            nsView.textContainerInset = targetInset
-            nsView.window?.invalidateCursorRects(for: nsView)
-        }
-        applyContent(to: nsView, coordinator: context.coordinator)
-    }
-
-    func sizeThatFits(
-        _ proposal: ProposedViewSize,
-        nsView: LinkCursorNSTextView,
-        context: Context
-    ) -> CGSize? {
-        let key = cacheKey
-        let padW = horizontalPadding * 2
-        let padH = verticalPadding * 2
-        let isMinProbe = (proposal.width == 0)
-        let capWidth: CGFloat
-        if isMinProbe {
-            capWidth = (maxWidth.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }) ?? 240
-        } else {
-            let proposedWidth = proposal.width.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-            let validMaxWidth = maxWidth.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-            if let validMaxWidth {
-                capWidth = proposedWidth.map { min($0, validMaxWidth) } ?? validMaxWidth
-            } else {
-                capWidth = proposedWidth ?? 520
-            }
-        }
-        return context.coordinator.measureSize(
-            key: key,
-            isMinProbe: isMinProbe,
-            capWidth: capWidth,
-            padW: padW,
-            padH: padH,
-            builder: { buildNSAttributedString() }
-        )
-    }
-
-    private var cacheKey: ContentKey {
-        ContentKey(
-            text: text,
-            isMarkdown: isMarkdown,
-            isOutgoing: isOutgoing,
-            colorScheme: colorScheme,
-            mentionIdentities: mentionIdentities,
-            mentionAll: mentionAll,
-            localIdentity: localIdentity,
-            mentionDisplayNames: mentionDisplayNames,
-            isDirectMessage: isDirectMessage
-        )
-    }
-
-    struct ContentKey: Equatable {
-        let text: String
-        let isMarkdown: Bool
-        let isOutgoing: Bool
-        let colorScheme: ColorScheme
-        let mentionIdentities: [String]
-        let mentionAll: Bool
-        let localIdentity: String?
-        let mentionDisplayNames: [String: String]
-        let isDirectMessage: Bool
-    }
-
-    private func applyContent(to textView: LinkCursorNSTextView, coordinator: Coordinator) {
-        let key = cacheKey
-        guard key != coordinator.cachedKey else { return }
-        textView.linkTextAttributes = [
-            .cursor: NSCursor.pointingHand
-        ]
-        let built = coordinator.ensureAttributedString(key: key, builder: { buildNSAttributedString() })
-        if let storage = textView.textStorage {
-            storage.setAttributedString(built)
-        }
-        textView.window?.invalidateCursorRects(for: textView)
-    }
-
-    private func buildNSAttributedString() -> NSAttributedString {
-        let baseFont = NSFont.preferredFont(forTextStyle: .body)
-        let baseColor: NSColor = isOutgoing ? .white : .labelColor
-        let hasMentions = !mentionIdentities.isEmpty || (mentionAll && !isDirectMessage)
-        let result = NSMutableAttributedString()
-
-        func appendRuns(_ runs: [MumboRestrictedMarkdown.InlineRun], font: NSFont, color: NSColor) {
-            for run in runs {
-                switch run {
-                case let .text(value):
-                    guard hasMentions else {
-                        result.append(NSAttributedString(string: value, attributes: [
-                            .font: font,
-                            .foregroundColor: color
-                        ]))
-                        continue
-                    }
-                    let segments = MumboMentionParser.segments(
-                        for: value,
-                        mentionIdentities: mentionIdentities,
-                        mentionAll: mentionAll,
-                        localIdentity: localIdentity,
-                        candidateNamesByID: mentionDisplayNames,
-                        isDirectMessage: isDirectMessage,
-                        allDisplayLabel: MumboMentionUIStyle.localizedAllTokenLabel
-                    )
-                    let pillFont = NSFont.systemFont(ofSize: font.pointSize, weight: .semibold)
-                    for segment in segments {
-                        switch segment {
-                        case let .text(plain):
-                            result.append(NSAttributedString(string: plain, attributes: [
-                                .font: font,
-                                .foregroundColor: color
-                            ]))
-                        case let .mentionAll(label):
-                            result.append(NSAttributedString(string: " \(label) ", attributes: [
-                                .font: pillFont,
-                                .foregroundColor: NSColor(MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)),
-                                .backgroundColor: NSColor(MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing))
-                            ]))
-                        case let .mentionUser(identity, label, isSelf):
-                            let fg = isSelf
-                                ? MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
-                                : MumboMentionPalette.userPillForeground(for: colorScheme, isOutgoing: isOutgoing)
-                            let bg = isSelf
-                                ? MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
-                                : MumboMentionPalette.userPillBackground(for: colorScheme, isOutgoing: isOutgoing)
-                            var attrs: [NSAttributedString.Key: Any] = [
-                                .font: pillFont,
-                                .foregroundColor: NSColor(fg),
-                                .backgroundColor: NSColor(bg)
-                            ]
-                            if let encodedID = identity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                               let url = URL(string: "\(RestrictedMessageBodyView.mentionLinkScheme)://user/\(encodedID)") {
-                                attrs[.link] = url
-                                attrs[.cursor] = NSCursor.pointingHand
-                            }
-                            result.append(NSAttributedString(string: " \(label) ", attributes: attrs))
-                        }
-                    }
-                case let .bold(value):
-                    let boldFont = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-                    result.append(NSAttributedString(string: value, attributes: [
-                        .font: boldFont,
-                        .foregroundColor: color
-                    ]))
-                case let .italic(value):
-                    let italicFont = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-                    result.append(NSAttributedString(string: value, attributes: [
-                        .font: italicFont,
-                        .foregroundColor: color
-                    ]))
-                case let .code(value):
-                    let codeFont = NSFont.monospacedSystemFont(ofSize: max(11, font.pointSize - 0.5), weight: .regular)
-                    let bg: NSColor = isOutgoing
-                        ? NSColor.white.withAlphaComponent(0.22)
-                        : NSColor.labelColor.withAlphaComponent(colorScheme == .light ? 0.08 : 0.14)
-                    result.append(NSAttributedString(string: value, attributes: [
-                        .font: codeFont,
-                        .foregroundColor: isOutgoing ? NSColor.white : color,
-                        .backgroundColor: bg
-                    ]))
-                case let .strikethrough(value):
-                    result.append(NSAttributedString(string: value, attributes: [
-                        .font: font,
-                        .foregroundColor: color,
-                        .strikethroughStyle: NSUnderlineStyle.single.rawValue
-                    ]))
-                case let .link(label, url):
-                    result.append(NSAttributedString(string: label, attributes: [
-                        .font: font,
-                        .foregroundColor: isOutgoing ? NSColor.white : NSColor.controlAccentColor,
-                        .underlineStyle: NSUnderlineStyle.single.rawValue,
-                        .link: url,
-                        .cursor: NSCursor.pointingHand
-                    ]))
-                }
-            }
-        }
-
-        if isMarkdown {
-            let blocks = MumboRestrictedMarkdown.parse(text, detectAutoLinks: true)
-            for (idx, block) in blocks.enumerated() {
-                if idx > 0 {
-                    result.append(NSAttributedString(string: "\n", attributes: [.font: baseFont]))
-                }
-                switch block {
-                case let .heading(level, runs):
-                    let headingFont = level == 1
-                        ? NSFont.preferredFont(forTextStyle: .headline)
-                        : NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .semibold)
-                    appendRuns(runs, font: headingFont, color: baseColor)
-                case let .bullet(runs):
-                    result.append(NSAttributedString(string: "• ", attributes: [
-                        .font: baseFont,
-                        .foregroundColor: isOutgoing ? NSColor.white.withAlphaComponent(0.8) : NSColor.secondaryLabelColor
-                    ]))
-                    appendRuns(runs, font: baseFont, color: baseColor)
-                case let .quote(runs):
-                    let calloutFont = NSFont.preferredFont(forTextStyle: .callout)
-                    let quoteColor = isOutgoing ? NSColor.white.withAlphaComponent(0.88) : NSColor.secondaryLabelColor
-                    result.append(NSAttributedString(string: "│ ", attributes: [
-                        .font: calloutFont,
-                        .foregroundColor: isOutgoing ? NSColor.white.withAlphaComponent(0.7) : NSColor.controlAccentColor.withAlphaComponent(0.6)
-                    ]))
-                    appendRuns(runs, font: calloutFont, color: quoteColor)
-                case let .paragraph(runs):
-                    appendRuns(runs, font: baseFont, color: baseColor)
-                }
-            }
-        } else {
-            let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
-            appendRuns(runs, font: baseFont, color: baseColor)
-        }
-
-        return result
-    }
-
-    final class LinkCursorNSTextView: NSTextView {
-        override func resetCursorRects() {
-            super.resetCursorRects()
-            guard let textStorage, let layoutManager, let textContainer else { return }
-            let origin = textContainerOrigin
-            let fullRange = NSRange(location: 0, length: textStorage.length)
-            textStorage.enumerateAttribute(.link, in: fullRange) { value, range, _ in
-                guard value != nil else { return }
-                let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-                layoutManager.enumerateEnclosingRects(
-                    forGlyphRange: glyphRange,
-                    withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
-                    in: textContainer
-                ) { rect, _ in
-                    self.addCursorRect(rect.offsetBy(dx: origin.x, dy: origin.y), cursor: .pointingHand)
-                }
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        struct MeasureKey: Hashable {
-            let isMinProbe: Bool
-            let capWidthTenths: Int
-            let padWTenths: Int
-            let padHTenths: Int
-        }
-
-        var onTapMention: ((String) -> Void)?
-        var cachedKey: ContentKey?
-        private var cachedAttributed: NSAttributedString?
-        private var measuredSizes: [MeasureKey: CGSize] = [:]
-
-        func ensureAttributedString(key: ContentKey, builder: () -> NSAttributedString) -> NSAttributedString {
-            if key == cachedKey, let cachedAttributed {
-                return cachedAttributed
-            }
-            let built = builder()
-            cachedKey = key
-            cachedAttributed = built
-            measuredSizes.removeAll(keepingCapacity: true)
-            return built
-        }
-
-        func measureSize(
-            key: ContentKey,
-            isMinProbe: Bool,
-            capWidth: CGFloat,
-            padW: CGFloat,
-            padH: CGFloat,
-            builder: () -> NSAttributedString
-        ) -> CGSize {
-            let attributed = ensureAttributedString(key: key, builder: builder)
-            let mKey = MeasureKey(
-                isMinProbe: isMinProbe,
-                capWidthTenths: Int((capWidth * 10).rounded()),
-                padWTenths: Int((padW * 10).rounded()),
-                padHTenths: Int((padH * 10).rounded())
-            )
-            if let hit = measuredSizes[mKey] {
-                return hit
-            }
-            let innerMaxWidth = max(1, capWidth - padW)
-            let rect = attributed.boundingRect(
-                with: NSSize(width: innerMaxWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            )
-            let naturalWidth = ceil(max(1, rect.width + 2) + padW)
-            let measured = CGSize(
-                width: isMinProbe ? min(naturalWidth, padW + 1) : min(capWidth, naturalWidth),
-                height: ceil(max(1, rect.height) + padH)
-            )
-            if measuredSizes.count > 12 {
-                measuredSizes.removeAll(keepingCapacity: true)
-            }
-            measuredSizes[mKey] = measured
-            return measured
-        }
-
-        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            let url: URL?
-            if let directURL = link as? URL {
-                url = directURL
-            } else if let str = link as? String {
-                url = URL(string: str)
-            } else {
-                url = nil
-            }
-            guard let url else { return false }
-            if let mentionID = RestrictedMessageBodyView.mentionIdentity(from: url) {
-                onTapMention?(mentionID)
-                return true
-            }
-            guard let scheme = url.scheme?.lowercased(),
-                  MumboRestrictedMarkdown.allowedLinkSchemes.contains(scheme) else {
-                return false
-            }
-            NSWorkspace.shared.open(url)
-            return true
-        }
-    }
-}
-#endif
 
 // MARK: - Shared Apple-Native Original Download / Retry Badge
 
