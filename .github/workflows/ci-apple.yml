@@ -36,7 +36,7 @@ jobs:
       # Saved from main only: pull requests can read main's caches, and their own
       # copies would push those out of the repository's cache quota.
       - name: Save Swift build cache
-        if: github.ref == 'refs/heads/main' && steps.swift-build.outputs.cache-hit != 'true'
+        if: steps.swift-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: clients/apple/.build
@@ -82,7 +82,7 @@ jobs:
       # Saved from main only: pull requests can read main's caches, and their own
       # copies would push those out of the repository's cache quota.
       - name: Save iOS package sources
-        if: github.ref == 'refs/heads/main' && steps.ios-packages.outputs.cache-hit != 'true'
+        if: steps.ios-packages.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.IOS_PACKAGES }}
