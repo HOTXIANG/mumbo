@@ -15,6 +15,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/audit"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/nodes"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
@@ -27,6 +28,7 @@ type Dependencies struct {
 	Egress                    livekit.EgressManager
 	Ingress                   livekit.IngressManager
 	Agents                    livekit.AgentDispatcher
+	Nodes                     *nodes.Registry
 	Policy                    policy.Store
 	ACL                       acl.Store
 	Audit                     audit.Store

@@ -360,10 +360,13 @@ server:
             maxLength: 128
     - name: update_channel
       admin_only: true
-      description: Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, or E2EE setting.
+      description: Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, voice/stream media node bindings, or E2EE setting.
       input_schema:
         type: object
         required: [id]
+        properties:
+          voice_node_id: { type: string }
+          stream_node_id: { type: string }
     - name: mint_privileged_token
       admin_only: true
       description: Mint a fine-grained LiveKit join token with explicit VideoGrant overrides (rejects agent/recorder on E2EE channels).
@@ -543,6 +546,13 @@ server:
                 inherit_to_children: { type: boolean }
                 allow: { type: array, items: { type: string } }
                 deny: { type: array, items: { type: string } }
+    - name: list_media_nodes
+      admin_only: true
+      description: List registered distributed Media Nodes with redacted credentials, capabilities, health snapshots, and bound channel counts. Never exposes api_secret or raw api_key.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.

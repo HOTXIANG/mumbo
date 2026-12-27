@@ -27,6 +27,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/mcp"
 	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/nodes"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
@@ -78,6 +79,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var (
 		store             *channel.Store
+		nodePersistence   nodes.Persistence
 		messageStore      message.MessageStore
 		retentionStore    retention.Store
 		policyStore       policy.Store
@@ -130,6 +132,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		if err != nil {
 			return err
 		}
+		nodePersistence = bundle.MediaNodePersistence()
 		messageStore = bundle.MessageStore()
 		retentionStore = bundle.RetentionStore(retention.StoreOptions{
 			MaxTTL: cfg.RetentionMaxTTL,
@@ -158,6 +161,21 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		} else {
 			store = channel.NewStore()
 			logger.Info("channel persistence disabled; using in-memory store")
+		}
+
+		nodesPath := strings.TrimSpace(cfg.NodesPath)
+		if nodesPath == "" && cfg.DataPath != "" {
+			nodesPath = filepath.Join(filepath.Dir(cfg.DataPath), "media_nodes.json")
+		}
+		if nodesPath != "" {
+			jsonNodes, err := nodes.NewJSONFilePersistence(nodesPath)
+			if err != nil {
+				return err
+			}
+			nodePersistence = jsonNodes
+			logger.Info("media node persistence enabled", "nodes_path", nodesPath)
+		} else {
+			logger.Info("media node persistence disabled; using in-memory registry")
 		}
 
 		messagePath := strings.TrimSpace(cfg.MessagePath)
@@ -395,6 +413,26 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 	webhookDiag := api.NewWebhookDiagnostics()
 
+	nodeRegistry, err := nodes.NewRegistry(nodePersistence, nodes.RegistryOptions{
+		TokenTTL:       cfg.TokenTTL,
+		RPCTimeout:     cfg.LiveKitRPCTimeout,
+		RPCMaxAttempts: cfg.LiveKitRPCMaxAttempts,
+		RPCRetryBase:   cfg.LiveKitRPCRetryBaseDelay,
+		RPCRetryMax:    cfg.LiveKitRPCRetryMaxDelay,
+	})
+	if err != nil {
+		return err
+	}
+	if err := nodeRegistry.EnsureDefaultNode(nodes.DefaultNodeConfig{
+		WSURL:         cfg.LiveKitURL,
+		PublicWHIPURL: cfg.IngressPublicWHIPURL,
+		APIKey:        cfg.LiveKitAPIKey,
+		APISecret:     cfg.LiveKitAPISecret,
+	}); err != nil {
+		return err
+	}
+	logger.Info("media node registry initialized", "node_count", len(nodeRegistry.List()))
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -406,6 +444,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		})
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
+			Nodes:           nodeRegistry,
 			Policy:          policyStore,
 			ACL:             aclStore,
 			Audit:           auditStore,
@@ -510,14 +549,15 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	whipReaper := api.NewWHIPReaper(api.WHIPReaperOptions{
-		LiveSessions: liveSessions,
-		Presence:     tracker,
-		Ingress:      roomManager,
-		Channels:     store,
-		PublicEvents: publicEvents,
-		EventLog:     eventLog,
-		IdleTTL:      cfg.LiveWHIPIdleTTL,
-		Logger:       logger,
+		LiveSessions:   liveSessions,
+		Presence:       tracker,
+		Ingress:        roomManager,
+		IngressForNode: nodeRegistry.IngressForNode,
+		Channels:       store,
+		PublicEvents:   publicEvents,
+		EventLog:       eventLog,
+		IdleTTL:        cfg.LiveWHIPIdleTTL,
+		Logger:         logger,
 	})
 	if cfg.LiveWHIPIdleTTL > 0 {
 		whipCtx, cancelWHIP := context.WithCancel(ctx)
@@ -604,6 +644,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Egress:          roomManager,
 			Ingress:         roomManager,
 			Agents:          roomManager,
+			Nodes:           nodeRegistry,
 			Policy:          policyStore,
 			ACL:             aclStore,
 			Audit:           auditStore,
@@ -626,6 +667,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
+		api.WithNodeRegistry(nodeRegistry),
 		api.WithPresenceTracker(tracker),
 		api.WithPresenceReconciler(reconciler),
 		api.WithEventLog(eventLog),

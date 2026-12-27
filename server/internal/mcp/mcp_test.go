@@ -88,15 +88,15 @@ func TestInitializePingNotificationsAndTools(t *testing.T) {
 		t.Fatalf("ping failed: %+v", resp)
 	}
 
-	// Tools list has 20 base tools + 33 admin tools = 53 when debug & admin tools enabled.
+	// Tools list has 20 base tools + 34 admin tools = 54 when debug & admin tools enabled.
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	rawTools, _ := json.Marshal(resp.Result)
 	var toolList ToolsListResult
 	if err := json.Unmarshal(rawTools, &toolList); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(toolList.Tools) != 53 {
-		t.Fatalf("expected 53 tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 54 {
+		t.Fatalf("expected 54 tools, got %d", len(toolList.Tools))
 	}
 
 	// Create channel, get it, mint token, check events redact token & secrets.
@@ -179,8 +179,8 @@ func TestDebugToolsGatingAndResourcesPrompts(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var toolList ToolsListResult
 	_ = json.Unmarshal(raw, &toolList)
-	if len(toolList.Tools) != 51 {
-		t.Fatalf("expected 51 tools when debug tools disabled, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 52 {
+		t.Fatalf("expected 52 tools when debug tools disabled, got %d", len(toolList.Tools))
 	}
 
 	// simulate_webhook should return method not found.

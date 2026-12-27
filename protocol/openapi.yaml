@@ -876,6 +876,72 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/live/token:
+    post:
+      tags: [live]
+      operationId: createChannelLiveToken
+      summary: Mint a scoped LiveKit token for a split channel live-stream room
+      description: |
+        Authenticates via the caller's active voice-room join token (`mumbo-<id>`),
+        rejects unsplit channels with `409 stream_not_split`, enforces E2EE and
+        `screen_share` ACL checks for broadcasters, and mints a scoped JWT for
+        `mumbo-live-<id>` on the channel's resolved stream node.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LiveTokenRequest"
+      responses:
+        "200":
+          description: Minted split live-room join token
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveTokenResponse"
+        "400":
+          description: Invalid channel ID or role (`invalid_channel_id`, `invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired voice join token (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden (`forbidden`, `screen_share_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or node not found (`channel_not_found`, `node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Unsplit channel or E2EE split broadcast policy (`stream_not_split`, `e2ee_live_split_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels/{id}/live:
     get:
       tags: [live]
@@ -5362,6 +5428,231 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/nodes:
+    get:
+      tags: [admin]
+      operationId: adminListMediaNodes
+      summary: List registered distributed media nodes (redacted)
+      description: Requires `viewer` role or higher. Returns redacted credentials (`has_api_key`, `api_key_hint`, `has_api_secret`); never returns `api_secret` or raw `api_key`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Media node list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaNodeListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Media node registry unavailable (`nodes_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [admin]
+      operationId: adminCreateMediaNode
+      summary: Register a new distributed media node
+      description: Requires `admin` role. `api_secret` is strictly write-only.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMediaNodeRequest"
+      responses:
+        "201":
+          description: Media node created (redacted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaNode"
+        "400":
+          description: Invalid node payload (`invalid_node`, `invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate node ID or API key (`node_already_exists`, `duplicate_api_key`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/nodes/{id}:
+    get:
+      tags: [admin]
+      operationId: adminGetMediaNode
+      summary: Fetch a single media node (redacted)
+      description: Requires `viewer` role or higher.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Redacted media node
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaNode"
+        "404":
+          description: Node not found (`node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [admin]
+      operationId: adminUpdateMediaNode
+      summary: Partially update a media node
+      description: Requires `admin` role. Omitted `api_secret` preserves the existing secret; non-empty rotates it atomically.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: force
+          in: query
+          required: false
+          schema:
+            type: boolean
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMediaNodeRequest"
+      responses:
+        "200":
+          description: Updated media node (redacted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaNode"
+        "400":
+          description: Invalid update (`invalid_node`, `default_node_protected`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Node not found (`node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Node in use or duplicate api_key (`node_in_use`, `duplicate_api_key`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: adminDeleteMediaNode
+      summary: Delete a non-default media node
+      description: Requires `admin` role. Default node is protected (`400 default_node_protected`). Bound nodes return `409 node_in_use` unless `reassign_to` or `force=true` is supplied.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: reassign_to
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: force
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Node deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, node_id, reassigned_channels]
+                properties:
+                  deleted: { type: boolean }
+                  node_id: { type: string }
+                  reassigned_channels: { type: integer }
+                  reassigned_to: { type: string }
+        "400":
+          description: Default node protected or invalid reassign_to (`default_node_protected`, `node_capability_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Node not found (`node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Node still referenced (`node_in_use`, `node_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/nodes/{id}/probe:
+    post:
+      tags: [admin]
+      operationId: adminProbeMediaNode
+      summary: Probe a media node via bounded Twirp ListRooms
+      description: Requires `admin` role. Updates cached health snapshot and returns a sanitized probe result.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Probe result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaNodeProbeResponse"
+        "404":
+          description: Node not found (`node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/admin/roles:
     get:
       tags: [admin]
@@ -7717,6 +8008,12 @@ components:
           type: boolean
           default: false
           description: Whether participants may publish `screen_share` and `screen_share_audio` tracks (default audio-only `false`)
+        voice_node_id:
+          type: string
+          description: Optional bound media node ID hosting voice room `mumbo-<id>` (defaults to default node when empty)
+        stream_node_id:
+          type: string
+          description: Optional bound media node ID hosting live stream room `mumbo-live-<id>` when split from voice node
         allow_video:
           type: boolean
           default: false
@@ -8011,6 +8308,12 @@ components:
           type: boolean
           default: false
           description: Optional flag enabling `camera` publishing (defaults to `false`)
+        voice_node_id:
+          type: string
+          description: Optional bound media node ID hosting voice room `mumbo-<id>`
+        stream_node_id:
+          type: string
+          description: Optional bound media node ID hosting live stream room `mumbo-live-<id>` when split from voice node
         e2ee_enabled:
           type: boolean
           default: false
@@ -8132,6 +8435,24 @@ components:
           description: Whether the joined channel requires client-side SFrame E2EE.
         e2ee_mode:
           $ref: "#/components/schemas/E2EEMode"
+        voice_node_id:
+          type: string
+          description: Effective media node ID hosting voice room `mumbo-<id>`
+        voice_node_region:
+          type: string
+          description: Region label of the resolved voice media node
+        stream_node_id:
+          type: string
+          description: Effective media node ID hosting live streams for this channel
+        stream_node_region:
+          type: string
+          description: Region label of the resolved stream media node
+        stream_split:
+          type: boolean
+          description: True when voice and live stream resolve to different media nodes
+        live_room_name:
+          type: string
+          description: Populated as `mumbo-live-<id>` when `stream_split` is true
         expires_at:
           type: string
           format: date-time
@@ -9187,6 +9508,12 @@ components:
         allow_video:
           type: boolean
           description: Optional toggle enabling `camera` publishing
+        voice_node_id:
+          type: string
+          description: Optional media node ID for voice routing (empty string clears back to default)
+        stream_node_id:
+          type: string
+          description: Optional media node ID for live stream routing (empty string clears back to voice/default)
 
     ChannelAudioProfile:
       type: string
@@ -10148,6 +10475,14 @@ components:
           type: string
         room_name:
           type: string
+        voice_node_id:
+          type: string
+        stream_node_id:
+          type: string
+        stream_node_region:
+          type: string
+        stream_split:
+          type: boolean
         e2ee_enabled:
           type: boolean
         whip_available:
@@ -10162,6 +10497,161 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ChannelLiveStream"
+
+    MediaNode:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - ws_url
+        - has_api_key
+        - has_api_secret
+        - capabilities
+        - enabled
+        - is_default
+        - priority
+        - max_rooms
+        - health_status
+        - health_latency_ms
+        - created_at
+        - updated_at
+      properties:
+        id: { type: string }
+        name: { type: string }
+        region: { type: string }
+        ws_url: { type: string, format: uri }
+        api_url: { type: string, format: uri }
+        public_whip_url: { type: string, format: uri }
+        has_api_key: { type: boolean }
+        api_key_hint: { type: string }
+        has_api_secret: { type: boolean }
+        capabilities:
+          type: array
+          items:
+            type: string
+            enum: [voice, stream]
+        enabled: { type: boolean }
+        is_default: { type: boolean }
+        priority: { type: integer }
+        max_rooms: { type: integer, minimum: 0 }
+        health_status:
+          type: string
+          enum: [unknown, healthy, degraded, unhealthy]
+        health_latency_ms: { type: integer }
+        last_probe_at: { type: string, format: date-time }
+        voice_channel_count: { type: integer, minimum: 0 }
+        stream_channel_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    MediaNodeListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/MediaNode"
+
+    CreateMediaNodeRequest:
+      type: object
+      additionalProperties: false
+      required: [id, name, ws_url, api_key, api_secret, capabilities]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        region: { type: string }
+        ws_url: { type: string, format: uri }
+        api_url: { type: string, format: uri }
+        public_whip_url: { type: string, format: uri }
+        api_key: { type: string, writeOnly: true }
+        api_secret: { type: string, format: password, writeOnly: true }
+        capabilities:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [voice, stream]
+        enabled: { type: boolean }
+        priority: { type: integer }
+        max_rooms: { type: integer, minimum: 0 }
+
+    UpdateMediaNodeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        region: { type: string }
+        ws_url: { type: string, format: uri }
+        api_url: { type: string, format: uri }
+        public_whip_url: { type: string, format: uri }
+        api_key: { type: string, writeOnly: true }
+        api_secret: { type: string, format: password, writeOnly: true }
+        capabilities:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [voice, stream]
+        enabled: { type: boolean }
+        priority: { type: integer }
+        max_rooms: { type: integer, minimum: 0 }
+
+    MediaNodeProbeResponse:
+      type: object
+      additionalProperties: false
+      required: [node_id, status, latency_ms, room_count, probed_at]
+      properties:
+        node_id: { type: string }
+        status:
+          type: string
+          enum: [unknown, healthy, degraded, unhealthy]
+        latency_ms: { type: integer }
+        room_count: { type: integer, minimum: 0 }
+        error_message: { type: string }
+        probed_at: { type: string, format: date-time }
+
+    LiveTokenRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [broadcaster, viewer]
+          default: viewer
+
+    LiveTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - token
+        - channel_id
+        - room_name
+        - stream_node_id
+        - role
+        - identity
+        - display_name
+        - expires_at
+        - token_ttl_seconds
+        - server_time
+      properties:
+        url: { type: string, format: uri }
+        token: { type: string }
+        channel_id: { type: string }
+        room_name: { type: string }
+        stream_node_id: { type: string }
+        stream_node_region: { type: string }
+        role:
+          type: string
+          enum: [broadcaster, viewer]
+        identity: { type: string }
+        display_name: { type: string }
+        expires_at: { type: string, format: date-time }
+        token_ttl_seconds: { type: integer, minimum: 1 }
+        server_time: { type: string, format: date-time }
 
     DeleteWHIPResponse:
       type: object
