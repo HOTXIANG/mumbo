@@ -201,29 +201,6 @@ class StdioMcpClient:
         self.proc.stdin.write(json.dumps(payload) + "\n")
         self.proc.stdin.flush()
 
-    def rpc_expect_error(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        *,
-        expected_code: int,
-    ) -> dict[str, Any]:
-        req_id = self.next_id
-        self.next_id += 1
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        status, _, raw = self.raw_post(payload)
-        assert_true(status == 200, f"HTTP {status} for {method}: {raw}")
-        obj = json.loads(raw)
-        err = obj.get("error")
-        assert_true(isinstance(err, dict), f"Expected RPC error {expected_code} for {method}, got: {obj}")
-        assert_true(
-            err.get("code") == expected_code,
-            f"Expected RPC error code {expected_code} for {method}, got {err}",
-        )
-        return err
-
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.rpc("tools/call", {"name": name, "arguments": args or {}})
 
