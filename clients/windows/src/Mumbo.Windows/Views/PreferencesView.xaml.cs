@@ -155,6 +155,9 @@ public sealed partial class PreferencesView : UserControl
     private bool _profileBioPreviewMode;
     private bool _isSavingProfile;
     private int _profileLoadGeneration;
+    private bool _isSyncingUpdateControls;
+    private AppUpdateState? _lastUpdateState;
+    private AppUpdatePreferences _updatePreferences = AppUpdatePreferences.CreateDefault();
 
     public PreferencesView()
     {
@@ -188,6 +191,9 @@ public sealed partial class PreferencesView : UserControl
         VadLowerSlider.Value = Math.Round(_vadLowerThreshold * 100.0);
         VadUpperSlider.Value = Math.Round(_vadUpperThreshold * 100.0);
         UpdateVadNumericReadouts();
+        ApplyUpdateLocalization();
+        UpdateChannelComboBox.SelectedIndex = 0;
+        RenderUpdateChannelBadge(UpdateChannel.Stable);
         UpdateVadMeterVisuals();
 
         ActualThemeChanged += PreferencesView_ActualThemeChanged;
@@ -608,6 +614,9 @@ public sealed partial class PreferencesView : UserControl
             VadHoldSlider.Value = safeHold;
 
             UpdateVadNumericReadouts();
+        ApplyUpdateLocalization();
+        UpdateChannelComboBox.SelectedIndex = 0;
+        RenderUpdateChannelBadge(UpdateChannel.Stable);
             UpdateVadDetectionModeVisuals();
             UpdateVadMeterVisuals();
         }
@@ -1563,6 +1572,12 @@ public sealed partial class PreferencesView : UserControl
         _refreshCts?.Cancel();
         _refreshCts?.Dispose();
         _refreshCts = null;
+        UpdateCheckRequested = null;
+        UpdateDownloadRequested = null;
+        UpdateApplyRequested = null;
+        UpdateSkipVersionRequested = null;
+        UpdateClearSkippedVersionRequested = null;
+        UpdatePreferencesChanged = null;
     }
 
     private void PopulateDefaultDevicePickers()
@@ -1910,6 +1925,9 @@ public sealed partial class PreferencesView : UserControl
         }
 
         UpdateVadNumericReadouts();
+        ApplyUpdateLocalization();
+        UpdateChannelComboBox.SelectedIndex = 0;
+        RenderUpdateChannelBadge(UpdateChannel.Stable);
         UpdateVadMeterVisuals();
         RaiseVadThresholdsChanged();
     }
@@ -1939,6 +1957,9 @@ public sealed partial class PreferencesView : UserControl
         }
 
         UpdateVadNumericReadouts();
+        ApplyUpdateLocalization();
+        UpdateChannelComboBox.SelectedIndex = 0;
+        RenderUpdateChannelBadge(UpdateChannel.Stable);
         UpdateVadMeterVisuals();
         RaiseVadThresholdsChanged();
     }
@@ -1952,6 +1973,9 @@ public sealed partial class PreferencesView : UserControl
 
         _vadHoldMilliseconds = Math.Clamp((int)Math.Round(e.NewValue), 0, 300);
         UpdateVadNumericReadouts();
+        ApplyUpdateLocalization();
+        UpdateChannelComboBox.SelectedIndex = 0;
+        RenderUpdateChannelBadge(UpdateChannel.Stable);
         RaiseVadThresholdsChanged();
     }
 
@@ -2751,6 +2775,401 @@ public sealed partial class PreferencesView : UserControl
         }
 
         return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // About Tab — In-App Updates UI (Apple-parity)
+    // -------------------------------------------------------------------------
+
+    public event EventHandler? UpdateCheckRequested;
+    public event EventHandler? UpdateDownloadRequested;
+    public event EventHandler<bool>? UpdateApplyRequested;
+    public event EventHandler<string>? UpdateSkipVersionRequested;
+    public event EventHandler? UpdateClearSkippedVersionRequested;
+    public event EventHandler<AppUpdatePreferences>? UpdatePreferencesChanged;
+
+    /// <summary>Applies persisted update preferences without raising change events.</summary>
+    public void SetUpdatePreferences(AppUpdatePreferences preferences)
+    {
+        ArgumentNullException.ThrowIfNull(preferences);
+        _updatePreferences = preferences;
+        _isSyncingUpdateControls = true;
+        try
+        {
+            AutoCheckUpdatesToggle.IsOn = preferences.AutoCheckEnabled;
+            SelectComboItemByTag(UpdateChannelComboBox, preferences.Channel.ToWireString());
+            CustomManifestUrlTextBox.Text = preferences.CustomManifestUrl;
+            CustomManifestUrlErrorText.Visibility = Visibility.Collapsed;
+            CustomManifestUrlErrorText.Text = string.Empty;
+            ResetCustomManifestUrlButton.Visibility = string.IsNullOrEmpty(preferences.CustomManifestUrl)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+            RenderUpdateChannelBadge(_lastUpdateState?.Manifest?.Channel ?? preferences.Channel);
+            UpdateSkippedVersionRow(preferences.SkippedVersion);
+        }
+        finally
+        {
+            _isSyncingUpdateControls = false;
+        }
+    }
+
+    /// <summary>Renders the current in-app update state on the About tab.</summary>
+    public void SetUpdateState(AppUpdateState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        _lastUpdateState = state;
+
+        UpdateChannel badgeChannel = state.Manifest?.Channel ?? state.ActiveChannel;
+        RenderUpdateChannelBadge(badgeChannel);
+
+        UpdateRequiredBadgeBorder.Visibility = state.IsMandatory ? Visibility.Visible : Visibility.Collapsed;
+        UpdateActiveCallBanner.Visibility =
+            state.IsDeferredForActiveCall && state.Kind is UpdateStateKind.UpdateAvailable or UpdateStateKind.Downloading or UpdateStateKind.ReadyToInstall
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        bool hasTransition = state.Manifest is not null
+            && state.Kind is UpdateStateKind.UpdateAvailable
+                or UpdateStateKind.Downloading
+                or UpdateStateKind.Verifying
+                or UpdateStateKind.ReadyToInstall
+                or UpdateStateKind.FallbackReady;
+        UpdateVersionTransitionText.Visibility = hasTransition ? Visibility.Visible : Visibility.Collapsed;
+        if (hasTransition && state.Manifest is not null)
+        {
+            UpdateVersionTransitionText.Text = $"{state.CurrentVersion} → {state.Manifest.Version}";
+        }
+
+        string? shortSha = state.VerifiedSha256 is { Length: >= 12 }
+            ? string.Concat(state.VerifiedSha256.AsSpan(0, 12), "…")
+            : state.Artifact?.GetShortSha256();
+        if (!string.IsNullOrEmpty(shortSha)
+            && state.Kind is UpdateStateKind.Verifying or UpdateStateKind.ReadyToInstall or UpdateStateKind.FallbackReady)
+        {
+            UpdateSha256Text.Text = $"{AppUpdateLocalization.Get("UpdateSha256VerifiedPrefix")}: {shortSha}";
+            UpdateSha256Text.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            UpdateSha256Text.Visibility = Visibility.Collapsed;
+            UpdateSha256Text.Text = string.Empty;
+        }
+
+        bool isBusy = state.IsBusy;
+        CheckForUpdatesButton.IsEnabled = !isBusy;
+        CheckForUpdatesRing.IsActive = state.Kind == UpdateStateKind.Checking;
+        CheckForUpdatesRing.Visibility = state.Kind == UpdateStateKind.Checking ? Visibility.Visible : Visibility.Collapsed;
+        CheckForUpdatesButtonText.Text = state.Kind == UpdateStateKind.Checking
+            ? AppUpdateLocalization.Get("UpdateCheckingButton")
+            : AppUpdateLocalization.Get("UpdateCheckButton");
+
+        UpdateProgressPanel.Visibility = state.Kind is UpdateStateKind.Downloading or UpdateStateKind.Verifying
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (state.Kind == UpdateStateKind.Downloading)
+        {
+            double pct = Math.Clamp(state.DownloadProgress * 100.0, 0.0, 100.0);
+            UpdateProgressBar.IsIndeterminate = false;
+            UpdateProgressBar.Value = pct;
+            UpdateProgressBytesText.Text = $"{AppUpdateService.FormatByteCount(state.BytesReceived)} / {AppUpdateService.FormatByteCount(state.TotalBytes)}";
+            UpdateProgressPercentText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(pct)}%");
+        }
+        else if (state.Kind == UpdateStateKind.Verifying)
+        {
+            UpdateProgressBar.IsIndeterminate = true;
+            UpdateProgressBytesText.Text = AppUpdateLocalization.Get("UpdateVerifying");
+            UpdateProgressPercentText.Text = string.Empty;
+        }
+
+        UpdateFallbackBanner.Visibility = state.Kind == UpdateStateKind.FallbackReady ? Visibility.Visible : Visibility.Collapsed;
+        OpenUpdateReleaseNotesButton.Visibility = !string.IsNullOrWhiteSpace(state.Manifest?.ReleaseNotesUrl)
+            && AppUpdateManifestValidator.IsValidHttpsUrl(state.Manifest.ReleaseNotesUrl)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        string? notes = state.Manifest?.ReleaseNotesMarkdown;
+        bool showNotes = state.Kind == UpdateStateKind.UpdateAvailable && !string.IsNullOrWhiteSpace(notes);
+        UpdateReleaseNotesSection.Visibility = showNotes ? Visibility.Visible : Visibility.Collapsed;
+        if (showNotes)
+        {
+            UpdateReleaseNotesText.Text = notes!.Trim();
+        }
+
+        DownloadUpdateButton.Visibility = state.Kind == UpdateStateKind.UpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+        DownloadUpdateButton.Content = state.IsDeferredForActiveCall
+            ? AppUpdateLocalization.Get("UpdateDownloadButton")
+            : AppUpdateLocalization.Get("UpdateDownloadInstallButton");
+
+        RestartToUpdateButton.Visibility = state.Kind == UpdateStateKind.ReadyToInstall ? Visibility.Visible : Visibility.Collapsed;
+        RestartToUpdateButton.Content = state.IsDeferredForActiveCall
+            ? AppUpdateLocalization.Get("UpdateRestartInterruptButton")
+            : AppUpdateLocalization.Get("UpdateRestartButton");
+
+        SkipUpdateButton.Visibility = state.Kind == UpdateStateKind.UpdateAvailable && !state.IsMandatory
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        (string summary, Brush foreground) = FormatUpdateStatus(state);
+        UpdateStatusSummaryText.Text = summary;
+        UpdateStatusSummaryText.Foreground = foreground;
+    }
+
+    private void ApplyUpdateLocalization()
+    {
+        UpdateSectionTitleText.Text = AppUpdateLocalization.Get("UpdateSectionTitle");
+        UpdateStatusLabelText.Text = AppUpdateLocalization.Get("UpdateStatusLabel");
+        UpdateRequiredBadgeText.Text = AppUpdateLocalization.Get("UpdateRequiredBadge");
+        UpdateActiveCallBannerText.Text = AppUpdateLocalization.Get("UpdateActiveCallBanner");
+        UpdateFallbackBannerText.Text = AppUpdateLocalization.Get("UpdateReadOnlyFallbackBanner");
+        OpenUpdateDownloadFolderButton.Content = AppUpdateLocalization.Get("UpdateOpenDownloadFolderButton");
+        OpenUpdateReleaseNotesButton.Content = AppUpdateLocalization.Get("UpdateOpenReleaseNotesButton");
+        UpdateReleaseNotesHeaderText.Text = AppUpdateLocalization.Get("UpdateReleaseNotesHeader");
+        CheckForUpdatesButtonText.Text = AppUpdateLocalization.Get("UpdateCheckButton");
+        DownloadUpdateButton.Content = AppUpdateLocalization.Get("UpdateDownloadInstallButton");
+        RestartToUpdateButton.Content = AppUpdateLocalization.Get("UpdateRestartButton");
+        SkipUpdateButton.Content = AppUpdateLocalization.Get("UpdateSkipVersionButton");
+        AutoCheckUpdatesLabelText.Text = AppUpdateLocalization.Get("UpdateAutoCheckToggle");
+        UpdateChannelLabelText.Text = AppUpdateLocalization.Get("UpdateChannelLabel");
+        UpdateChannelStableItem.Content = AppUpdateLocalization.Get("UpdateChannelStable");
+        UpdateChannelPreviewItem.Content = AppUpdateLocalization.Get("UpdateChannelPreview");
+        CustomManifestUrlLabelText.Text = AppUpdateLocalization.Get("UpdateCustomMirrorLabel");
+        CustomManifestUrlTextBox.PlaceholderText = AppUpdateLocalization.Get("UpdateCustomMirrorPlaceholder");
+        ApplyCustomManifestUrlButton.Content = AppUpdateLocalization.Get("UpdateApplyButton");
+        ResetCustomManifestUrlButton.Content = AppUpdateLocalization.Get("UpdateResetButton");
+        ClearSkippedVersionButton.Content = AppUpdateLocalization.Get("UpdateClearButton");
+        UpdateStatusSummaryText.Text = AppUpdateLocalization.Get("UpdateReadyToCheck");
+    }
+
+    private void RenderUpdateChannelBadge(UpdateChannel channel)
+    {
+        bool isPreview = channel == UpdateChannel.Preview;
+        UpdateChannelBadgeText.Text = isPreview
+            ? AppUpdateLocalization.Get("UpdateChannelPreview")
+            : AppUpdateLocalization.Get("UpdateChannelStable");
+
+        if (isPreview)
+        {
+            UpdateChannelBadgeBorder.Background = BrushFromArgb(0x24, 0xFF, 0x9F, 0x0A);
+            UpdateChannelBadgeBorder.BorderBrush = BrushFromArgb(0x47, 0xFF, 0x9F, 0x0A);
+            UpdateChannelBadgeText.Foreground = ResolveBrush("PrefOrangeBrush", BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A));
+        }
+        else
+        {
+            UpdateChannelBadgeBorder.Background = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
+            UpdateChannelBadgeBorder.BorderBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
+            UpdateChannelBadgeText.Foreground = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        }
+    }
+
+    private void UpdateSkippedVersionRow(string? skippedVersion)
+    {
+        if (string.IsNullOrWhiteSpace(skippedVersion))
+        {
+            SkippedVersionRow.Visibility = Visibility.Collapsed;
+            SkippedVersionText.Text = string.Empty;
+        }
+        else
+        {
+            SkippedVersionText.Text = $"{AppUpdateLocalization.Get("UpdateSkippedVersionPrefix")}: {skippedVersion}";
+            SkippedVersionRow.Visibility = Visibility.Visible;
+        }
+    }
+
+    private (string Summary, Brush Foreground) FormatUpdateStatus(AppUpdateState state)
+    {
+        Brush secondary = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xFF, 0xA6, 0xA6, 0xAA));
+        Brush green = ResolveBrush("PrefGreenBrush", BrushFromArgb(0xFF, 0x30, 0xD1, 0x58));
+        Brush accent = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        Brush red = ResolveBrush("PrefRedBrush", BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A));
+
+        return state.Kind switch
+        {
+            UpdateStateKind.Idle when state.LastCheckedAtUtc is DateTimeOffset last =>
+                ($"{AppUpdateLocalization.Get("UpdateLastCheckedPrefix")}: {last.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}", secondary),
+            UpdateStateKind.Idle =>
+                (AppUpdateLocalization.Get("UpdateReadyToCheck"), secondary),
+            UpdateStateKind.Checking =>
+                (AppUpdateLocalization.Get("UpdateChecking"), secondary),
+            UpdateStateKind.UpToDate =>
+                ($"{AppUpdateLocalization.Get("UpdateUpToDate")} ({state.CurrentVersion})", green),
+            UpdateStateKind.UpdateAvailable =>
+                (state.IsMandatory
+                    ? $"{AppUpdateLocalization.Get("UpdateRequired")}: {state.Manifest?.Version}"
+                    : $"{AppUpdateLocalization.Get("UpdateAvailable")}: {state.Manifest?.Version}", accent),
+            UpdateStateKind.Downloading =>
+                ($"{AppUpdateLocalization.Get("UpdateDownloading")} {(int)Math.Round(Math.Clamp(state.DownloadProgress * 100.0, 0.0, 100.0))}%", accent),
+            UpdateStateKind.Verifying =>
+                (AppUpdateLocalization.Get("UpdateVerifying"), accent),
+            UpdateStateKind.ReadyToInstall =>
+                (state.IsDeferredForActiveCall
+                    ? $"{AppUpdateLocalization.Get("UpdateReadyPausedForCall")}: {state.Manifest?.Version}"
+                    : $"{AppUpdateLocalization.Get("UpdateReadyToInstall")}: {state.Manifest?.Version}", accent),
+            UpdateStateKind.FallbackReady =>
+                (AppUpdateLocalization.Get("UpdateFallbackReady"), accent),
+            UpdateStateKind.Error =>
+                (AppUpdateRedaction.SanitizeMessage(state.ErrorMessage ?? AppUpdateLocalization.Get("UpdateFailed")), red),
+            _ => (AppUpdateLocalization.Get("UpdateReadyToCheck"), secondary),
+        };
+    }
+
+    private void CheckForUpdatesButton_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateCheckRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void DownloadUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateDownloadRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private async void RestartToUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastUpdateState?.IsDeferredForActiveCall == true)
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                Title = AppUpdateLocalization.Get("UpdateRestartInterruptButton"),
+                Content = AppUpdateLocalization.Get("UpdateActiveCallBanner"),
+                PrimaryButtonText = AppUpdateLocalization.Get("UpdateRestartInterruptButton"),
+                CloseButtonText = AppUpdateLocalization.Get("UpdateRestartAfterCallButton"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result != ContentDialogResult.Primary)
+            {
+                return;
+            }
+
+            UpdateApplyRequested?.Invoke(this, true);
+            return;
+        }
+
+        UpdateApplyRequested?.Invoke(this, false);
+    }
+
+    private void SkipUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? version = _lastUpdateState?.Manifest?.Version;
+        if (!string.IsNullOrWhiteSpace(version))
+        {
+            UpdateSkipVersionRequested?.Invoke(this, version);
+        }
+    }
+
+    private void ClearSkippedVersionButton_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateClearSkippedVersionRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void AutoCheckUpdatesToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUpdateControls || _isUpdatingControls)
+        {
+            return;
+        }
+
+        _updatePreferences = _updatePreferences with { AutoCheckEnabled = AutoCheckUpdatesToggle.IsOn };
+        UpdatePreferencesChanged?.Invoke(this, _updatePreferences);
+    }
+
+    private void UpdateChannelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isSyncingUpdateControls || _isUpdatingControls)
+        {
+            return;
+        }
+
+        if (UpdateChannelComboBox.SelectedItem is ComboBoxItem { Tag: string tag }
+            && UpdateChannelExtensions.TryParseWire(tag, out UpdateChannel channel))
+        {
+            _updatePreferences = _updatePreferences with { Channel = channel };
+            RenderUpdateChannelBadge(channel);
+            UpdatePreferencesChanged?.Invoke(this, _updatePreferences);
+        }
+    }
+
+    private void ApplyCustomManifestUrlButton_Click(object sender, RoutedEventArgs e)
+    {
+        string trimmed = (CustomManifestUrlTextBox.Text ?? string.Empty).Trim();
+        if (trimmed.Length > 0 && !AppUpdateManifestValidator.IsValidHttpsUrl(trimmed))
+        {
+            CustomManifestUrlErrorText.Text = AppUpdateLocalization.Get("UpdateCustomMirrorError");
+            CustomManifestUrlErrorText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        CustomManifestUrlErrorText.Text = string.Empty;
+        CustomManifestUrlErrorText.Visibility = Visibility.Collapsed;
+        ResetCustomManifestUrlButton.Visibility = trimmed.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _updatePreferences = _updatePreferences with { CustomManifestUrl = trimmed };
+        UpdatePreferencesChanged?.Invoke(this, _updatePreferences);
+    }
+
+    private void ResetCustomManifestUrlButton_Click(object sender, RoutedEventArgs e)
+    {
+        _isSyncingUpdateControls = true;
+        try
+        {
+            CustomManifestUrlTextBox.Text = string.Empty;
+            CustomManifestUrlErrorText.Text = string.Empty;
+            CustomManifestUrlErrorText.Visibility = Visibility.Collapsed;
+            ResetCustomManifestUrlButton.Visibility = Visibility.Collapsed;
+        }
+        finally
+        {
+            _isSyncingUpdateControls = false;
+        }
+
+        _updatePreferences = _updatePreferences with { CustomManifestUrl = string.Empty };
+        UpdatePreferencesChanged?.Invoke(this, _updatePreferences);
+    }
+
+    private void OpenUpdateDownloadFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? folder = _lastUpdateState?.FallbackDownloadPath;
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        {
+            return;
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = false,
+            };
+            startInfo.ArgumentList.Add(folder);
+            using Process? _ = Process.Start(startInfo);
+        }
+        catch
+        {
+            // Ignore shell launch errors on constrained hosts.
+        }
+    }
+
+    private void OpenUpdateReleaseNotesButton_Click(object sender, RoutedEventArgs e)
+    {
+        string? url = _lastUpdateState?.Manifest?.ReleaseNotesUrl;
+        if (string.IsNullOrWhiteSpace(url) || !AppUpdateManifestValidator.IsValidHttpsUrl(url))
+        {
+            return;
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            };
+            using Process? _ = Process.Start(startInfo);
+        }
+        catch
+        {
+            // Ignore browser launch errors on constrained hosts.
+        }
     }
 
     private static string FormatDeviceCount(int count, string singular, string plural) =>

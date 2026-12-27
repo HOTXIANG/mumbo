@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
@@ -96,7 +97,10 @@ public sealed partial class MainWindow : Window
         ConnectionLost: true,
         PushToTalkSoundCue: false);
     private ToastMessage? _lastShownToast;
+    private string _appVersionDisplay = "0.1.0";
     private string _coreVersionDisplay = "0.1.0";
+    private readonly AppUpdateService _updateService;
+    private readonly HttpAppUpdateTransport _updateTransport;
 
     public MainWindow(MumboSessionStore session)
         : this(session, audioDeviceService: null)
@@ -126,6 +130,13 @@ public sealed partial class MainWindow : Window
         ConfigureLiquidGlassChrome();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
+        _updateTransport = new HttpAppUpdateTransport();
+        _updateService = new AppUpdateService(
+            new JsonAppUpdatePreferenceStore(),
+            _updateTransport,
+            new WindowsUpdateInstaller(),
+            _appVersionDisplay);
+        _updateService.StateChanged += UpdateService_StateChanged;
         ApplyBrandLogos();
         LoadNotificationPreferences();
         SeedWelcomeDefaults();
@@ -152,6 +163,10 @@ public sealed partial class MainWindow : Window
         UpdateCompactLayoutState(DefaultWindowWidth);
         UpdateUi();
         _ = RestoreAudioDevicePreferencesSafeAsync();
+        if (_updateService.ShouldRunAutomaticCheck())
+        {
+            _ = RunDeferredAutoUpdateCheckSafeAsync();
+        }
     }
 
     private void ConfigureWindowBounds()
@@ -199,6 +214,14 @@ public sealed partial class MainWindow : Window
 
     private void LoadCoreVersionBadge()
     {
+        string? informationalVersion = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        string rawAppVersion = string.IsNullOrWhiteSpace(informationalVersion)
+            ? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0"
+            : informationalVersion.Split('+')[0].TrimStart('v', 'V');
+        _appVersionDisplay = SemanticVersion.TryParse(rawAppVersion, out _) ? rawAppVersion : "0.1.0";
+
         try
         {
             string version = MumboCoreNative.GetVersion();
@@ -416,6 +439,9 @@ public sealed partial class MainWindow : Window
         _isClosed = true;
 
         _session.PropertyChanged -= OnSessionPropertyChanged;
+        _updateService.StateChanged -= UpdateService_StateChanged;
+        _updateService.CancelActiveOperation();
+        _updateTransport.Dispose();
         Activated -= MainWindow_Activated;
         RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
@@ -1039,6 +1065,7 @@ public sealed partial class MainWindow : Window
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));
 
         bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        _updateService.UpdateActiveCallState(AppUpdateService.IsVoiceCallActive(_session.VoiceState));
         LeaveVoiceButton.Visibility = inVoice ? Visibility.Visible : Visibility.Collapsed;
         LeaveVoiceButton.IsEnabled = inVoice && !_session.IsBusy;
 
@@ -1407,6 +1434,7 @@ public sealed partial class MainWindow : Window
     {
         ElementTheme theme = RootGrid.ActualTheme;
         bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        _updateService.UpdateActiveCallState(AppUpdateService.IsVoiceCallActive(_session.VoiceState));
         Channel? activeChannel = _session.ActiveChannel;
         Channel? selectedChannel = _session.SelectedChannel;
 
@@ -3023,7 +3051,9 @@ public sealed partial class MainWindow : Window
         var window = new PreferencesWindow(initialTab);
         PreferencesView view = window.View;
 
-        view.SetVersionInfo(_coreVersionDisplay);
+        view.SetVersionInfo(_appVersionDisplay, _coreVersionDisplay);
+        view.SetUpdatePreferences(_updateService.Preferences);
+        view.SetUpdateState(_updateService.State);
         view.SetPttHotkeyDisplay(DefaultPttHotkeyDisplay);
         view.SetTransmitMode(_session.TransmitMode);
         view.SetVadThresholds(_session.VadLowerThreshold, _session.VadUpperThreshold);
@@ -3101,6 +3131,12 @@ public sealed partial class MainWindow : Window
         view.AppearancePreferencesChanged += PreferencesView_AppearancePreferencesChanged;
         view.OpenAudioMixerRequested += PreferencesView_OpenAudioMixerRequested;
         view.ResetPreferencesRequested += PreferencesView_ResetPreferencesRequested;
+        view.UpdateCheckRequested += PreferencesView_UpdateCheckRequested;
+        view.UpdateDownloadRequested += PreferencesView_UpdateDownloadRequested;
+        view.UpdateApplyRequested += PreferencesView_UpdateApplyRequested;
+        view.UpdateSkipVersionRequested += PreferencesView_UpdateSkipVersionRequested;
+        view.UpdateClearSkippedVersionRequested += PreferencesView_UpdateClearSkippedVersionRequested;
+        view.UpdatePreferencesChanged += PreferencesView_UpdatePreferencesChanged;
 
         window.Closed += (_, _) =>
         {
@@ -3133,6 +3169,12 @@ public sealed partial class MainWindow : Window
             view.AppearancePreferencesChanged -= PreferencesView_AppearancePreferencesChanged;
             view.OpenAudioMixerRequested -= PreferencesView_OpenAudioMixerRequested;
             view.ResetPreferencesRequested -= PreferencesView_ResetPreferencesRequested;
+            view.UpdateCheckRequested -= PreferencesView_UpdateCheckRequested;
+            view.UpdateDownloadRequested -= PreferencesView_UpdateDownloadRequested;
+            view.UpdateApplyRequested -= PreferencesView_UpdateApplyRequested;
+            view.UpdateSkipVersionRequested -= PreferencesView_UpdateSkipVersionRequested;
+            view.UpdateClearSkippedVersionRequested -= PreferencesView_UpdateClearSkippedVersionRequested;
+            view.UpdatePreferencesChanged -= PreferencesView_UpdatePreferencesChanged;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -3292,6 +3334,142 @@ public sealed partial class MainWindow : Window
         }
 
         OpenAudioMixerWindow();
+    }
+
+    private void UpdateService_StateChanged(object? sender, AppUpdateState state)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed && _preferencesWindow is not null)
+            {
+                _preferencesWindow.View.SetUpdateState(state);
+            }
+        });
+    }
+
+    private async Task RunDeferredAutoUpdateCheckSafeAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (_isClosed)
+            {
+                return;
+            }
+
+            bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+            AppUpdateState result = await _updateService.CheckForUpdatesAsync(manual: false, isVoiceActive: voiceActive);
+            if (!_isClosed && result.Kind == UpdateStateKind.UpdateAvailable && result.Manifest is not null)
+            {
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(
+                            ToastKind.Info,
+                            AppUpdateLocalization.Get("UpdateAvailable"),
+                            $"{result.CurrentVersion} → {result.Manifest.Version}");
+                    }
+                });
+            }
+        }
+        catch
+        {
+            // Never crash startup on background update check failures.
+        }
+    }
+
+    private async void PreferencesView_UpdateCheckRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        await _updateService.CheckForUpdatesAsync(manual: true, isVoiceActive: voiceActive);
+    }
+
+    private async void PreferencesView_UpdateDownloadRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        await _updateService.DownloadAndStageUpdateAsync(isVoiceActive: voiceActive);
+    }
+
+    private async void PreferencesView_UpdateApplyRequested(object? sender, bool userConfirmedInterruptingCall)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+        try
+        {
+            await _updateService.ApplyPreparedUpdateAsync(voiceActive, userConfirmedInterruptingCall);
+            Close();
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
+    }
+
+    private void PreferencesView_UpdateSkipVersionRequested(object? sender, string version)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateService.SkipVersion(version);
+            _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
+    }
+
+    private void PreferencesView_UpdateClearSkippedVersionRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _updateService.ClearSkippedVersion();
+        _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+    }
+
+    private void PreferencesView_UpdatePreferencesChanged(object? sender, AppUpdatePreferences preferences)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateService.UpdatePreferences(preferences);
+            _preferencesWindow?.View.SetUpdatePreferences(_updateService.Preferences);
+        }
+        catch (AppUpdateException ex)
+        {
+            ToastBanner.Show(ToastKind.Error, AppUpdateLocalization.Get("UpdateFailed"), ex.Message);
+        }
     }
 
     private void PreferencesView_ResetPreferencesRequested(object? sender, EventArgs e)
