@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mumbo.local/protocol/update-manifest.schema.json",
+  "title": "Mumbo Client Update Manifest",
+  "description": "Canonical update-manifest.json contract (v1) for Mumbo in-app client updates published via direct GitHub Releases or user-configured HTTPS mirrors (ADR 0007). Enforces strict additionalProperties: false, HTTPS-only URLs without embedded userinfo, 64-character lowercase hex SHA-256 digests, bounded artifact sizes, path-traversal-safe filenames, and conditional rules for downloadable versus external_release_link artifacts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "channel",
+    "version",
+    "tag",
+    "generated_at",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest schema version. Fixed to 1 for this contract."
+    },
+    "channel": {
+      "type": "string",
+      "enum": [
+        "stable",
+        "preview"
+      ],
+      "description": "Release channel identifier. stable is default; preview is opt-in rolling prerelease."
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "tag": {
+      "$ref": "#/$defs/releaseTag"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp indicating when the manifest was generated."
+    },
+    "min_supported_version": {
+      "$ref": "#/$defs/semver"
+    },
+    "release_notes_url": {
+      "$ref": "#/$defs/httpsUrl"
+    },
+    "release_notes_markdown": {
+      "type": "string",
+      "maxLength": 16384,
+      "description": "Optional bounded UTF-8 release notes markdown body."
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/artifactEntry"
+      },
+      "description": "Non-empty list of platform/architecture/format update artifacts. Duplicate (platform, arch, format) tuples are rejected by generators and parsers."
+    }
+  },
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 64,
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Semantic Version 2.0.0 string without leading 'v'."
+    },
+    "releaseTag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+      "description": "Release tag slug (e.g. 'v0.2.0' or 'preview'); non-empty with no whitespace or control characters."
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 2048,
+      "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+      "description": "Absolute HTTPS-only URL without embedded userinfo (no '@' in authority component), whitespace, or insecure scheme downgrade."
+    },
+    "filename": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "not": {
+        "pattern": "\\.\\."
+      },
+      "description": "Path-traversal-safe artifact basename (no '/', '\\', or '..')."
+    },
+    "sha256Hex": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Exact 64-character lowercase hexadecimal SHA-256 digest."
+    },
+    "artifactEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "platform",
+        "arch",
+        "format",
+        "install_mode",
+        "url"
+      ],
+      "properties": {
+        "platform": {
+          "type": "string",
+          "enum": [
+            "macos",
+            "ios",
+            "windows",
+            "linux",
+            "android",
+            "web"
+          ],
+          "description": "Target client platform."
+        },
+        "arch": {
+          "type": "string",
+          "enum": [
+            "universal",
+            "arm64",
+            "x64",
+            "noarch"
+          ],
+          "description": "Target CPU architecture or platform-neutral marker."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "dmg",
+            "zip",
+            "tar_gz",
+            "apk",
+            "app_store_link",
+            "release_link",
+            "web_bundle"
+          ],
+          "description": "Artifact packaging or external link format."
+        },
+        "install_mode": {
+          "type": "string",
+          "enum": [
+            "in_app_replace",
+            "apk_package_installer",
+            "external_release_link",
+            "web_reload"
+          ],
+          "description": "Client installation strategy for this artifact."
+        },
+        "url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "mirror_urls": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/httpsUrl"
+          },
+          "description": "Optional ordered alternative HTTPS download URLs without embedded userinfo."
+        },
+        "filename": {
+          "$ref": "#/$defs/filename"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824,
+          "description": "Exact artifact size in bytes (1 byte to 1 GiB cap)."
+        },
+        "min_os_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Optional minimum OS version hint (e.g., '14.0', '24')."
+        }
+      },
+      "if": {
+        "properties": {
+          "install_mode": {
+            "const": "external_release_link"
+          }
+        },
+        "required": [
+          "install_mode"
+        ]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "filename"
+              ]
+            },
+            {
+              "required": [
+                "sha256"
+              ]
+            },
+            {
+              "required": [
+                "size_bytes"
+              ]
+            }
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "filename",
+          "sha256",
+          "size_bytes"
+        ]
+      }
+    }
+  }
+}

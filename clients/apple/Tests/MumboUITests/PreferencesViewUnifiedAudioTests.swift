@@ -90,4 +90,77 @@ final class PreferencesViewUnifiedAudioTests: XCTestCase {
             "Live input"
         )
     }
+
+    func testAudioProcessingBackendStatusLabelsAreTruthful() {
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: nil,
+                isHiResOrMusicHiFi: true,
+                preferNonDuckingVoiceMode: true
+            ),
+            "Bypassed (Hi-Res / Music Hi-Fi)"
+        )
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: nil,
+                isHiResOrMusicHiFi: false,
+                preferNonDuckingVoiceMode: true
+            ),
+            "Configured: WebRTC software AEC3 (non-ducking when connected)"
+        )
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: nil,
+                isHiResOrMusicHiFi: false,
+                preferNonDuckingVoiceMode: false
+            ),
+            "Configured: Apple system VPIO (may duck other apps when connected)"
+        )
+
+        let software = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: false,
+            echoCancellation: .software,
+            noiseSuppression: .software
+        )
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: software,
+                isHiResOrMusicHiFi: false,
+                preferNonDuckingVoiceMode: true
+            ),
+            "Active backend: WebRTC software AEC3 (non-ducking)"
+        )
+
+        // Truthfulness check: even if user prefers non-ducking, active VPIO is reported as VPIO.
+        let vpioActive = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: false,
+            echoCancellation: .software,
+            noiseSuppression: .software,
+            isPlatformVPIOActive: true,
+            isPlatformVPIOBypassed: false
+        )
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: vpioActive,
+                isHiResOrMusicHiFi: false,
+                preferNonDuckingVoiceMode: true
+            ),
+            "Active backend: Apple system VPIO (may duck other apps)"
+        )
+
+        let hybrid = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: true,
+            echoCancellation: .softwareAndPlatform,
+            noiseSuppression: .platform,
+            isPlatformVPIOActive: true
+        )
+        XCTAssertEqual(
+            PreferencesView.audioProcessingBackendStatusLabel(
+                status: hybrid,
+                isHiResOrMusicHiFi: false,
+                preferNonDuckingVoiceMode: false
+            ),
+            "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)"
+        )
+    }
 }

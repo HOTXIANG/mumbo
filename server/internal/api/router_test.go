@@ -132,7 +132,8 @@ func newTestHandler(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatalf("NewMinter: %v", err)
 	}
-	return NewHandler(cfg, store, minter, minter, nil)
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	return withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, ownerOpts...), ownerAuth)
 }
 
 func doJSON(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {
@@ -150,6 +151,9 @@ func doJSON(t *testing.T, h http.Handler, method, path string, body any) *httpte
 	req := httptest.NewRequest(method, path, reader)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if path == "/mcp" {
+		asDirectLocalRequest(req)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -611,10 +615,11 @@ func TestChannelCRUDRoomManagerAndMaxUsers(t *testing.T) {
 	}
 	tracker := presence.NewTracker()
 	rooms := &fakeRoomManager{}
-	h := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	h := withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, append(ownerOpts,
 		WithRoomManager(rooms),
 		WithPresenceTracker(tracker),
-	)
+	)...), ownerAuth)
 
 	// Create channel with max_users=1 triggers EnsureRoom.
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
@@ -690,6 +695,7 @@ func TestMCPEndpointAndWebhookPresenceIntegration(t *testing.T) {
 	// Initialize over HTTP /mcp.
 	initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"router-test","version":"1.0"}}}`)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(initBody))
+	asDirectLocalRequest(req)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -722,6 +728,7 @@ func TestMCPEndpointAndWebhookPresenceIntegration(t *testing.T) {
 
 	callBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_presence","arguments":{}}}`)
 	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(callBody))
+	asDirectLocalRequest(req)
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -1082,7 +1089,8 @@ func TestE2EEChannelContractAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMinter: %v", err)
 	}
-	h := NewHandlerWithOptions(cfg, store, minter, minter, nil)
+	ownerOpts, ownerAuth := newChannelOwnerOptions(t)
+	h := withChannelOwner(NewHandlerWithOptions(cfg, store, minter, minter, nil, ownerOpts...), ownerAuth)
 
 	// Reject unknown plaintext key fields on channel creation.
 	recBadKey := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{

@@ -993,10 +993,149 @@ export interface RectLike {
   height: number;
 }
 
+export interface ThumbnailFrameResult {
+  rect: RectLike;
+  fillsBounds: boolean;
+}
+
+export interface ThumbnailFrameRegistry {
+  setResolver: (
+    attachmentId: string,
+    owner: object,
+    options: {
+      fillsBounds: boolean;
+      resolver: () => RectLike | null;
+      isFallback?: boolean;
+    },
+  ) => void;
+  unregisterOwner: (owner: object) => void;
+  resolve: (attachmentId: string) => ThumbnailFrameResult | null;
+}
+
+interface ThumbnailFrameEntry {
+  owner: object;
+  fillsBounds: boolean;
+  resolver: () => RectLike | null;
+}
+
+export function isValidThumbnailRect(rect: RectLike | null | undefined): rect is RectLike {
+  return Boolean(
+    rect &&
+      Number.isFinite(rect.left) &&
+      Number.isFinite(rect.top) &&
+      Number.isFinite(rect.width) &&
+      Number.isFinite(rect.height) &&
+      rect.width > 1 &&
+      rect.height > 1,
+  );
+}
+
+/**
+ * Intersects a thumbnail rect with the visible scroll-container/window viewport.
+ * Returns `null` when the rect is invalid or completely scrolled out of view.
+ */
+export function clipRectToViewport(
+  rect: RectLike | null | undefined,
+  viewportRect: RectLike | null | undefined,
+): RectLike | null {
+  if (!isValidThumbnailRect(rect)) return null;
+  if (!viewportRect) return rect;
+  if (!isValidThumbnailRect(viewportRect)) return null;
+
+  const left = Math.max(rect.left, viewportRect.left);
+  const top = Math.max(rect.top, viewportRect.top);
+  const right = Math.min(rect.left + rect.width, viewportRect.left + viewportRect.width);
+  const bottom = Math.min(rect.top + rect.height, viewportRect.top + viewportRect.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 1 || height <= 1) return null;
+  return { left, top, width, height };
+}
+
+/**
+ * Owner-scoped live thumbnail frame registry (matching Apple's
+ * `MumboQuickLookFrameStore`). Individual mounted image/stack views unregister
+ * themselves by owner token on unmount so channel switches never wipe newly
+ * mounted target-channel refs.
+ */
+export function createThumbnailFrameRegistry(
+  options: { getViewportRect?: () => RectLike | null } = {},
+): ThumbnailFrameRegistry {
+  const primaryById = new Map<string, ThumbnailFrameEntry[]>();
+  const fallbackById = new Map<string, ThumbnailFrameEntry[]>();
+
+  const setEntry = (
+    map: Map<string, ThumbnailFrameEntry[]>,
+    attachmentId: string,
+    owner: object,
+    fillsBounds: boolean,
+    resolver: () => RectLike | null,
+  ) => {
+    const existing = map.get(attachmentId) ?? [];
+    const next = existing.filter((entry) => entry.owner !== owner);
+    next.push({ owner, fillsBounds, resolver });
+    map.set(attachmentId, next);
+  };
+
+  const removeOwnerFromMap = (map: Map<string, ThumbnailFrameEntry[]>, owner: object) => {
+    for (const [id, entries] of map.entries()) {
+      const next = entries.filter((entry) => entry.owner !== owner);
+      if (next.length === 0) {
+        map.delete(id);
+      } else if (next.length !== entries.length) {
+        map.set(id, next);
+      }
+    }
+  };
+
+  const resolveFromList = (
+    entries: ThumbnailFrameEntry[] | undefined,
+    viewportRect: RectLike | null,
+  ): ThumbnailFrameResult | null => {
+    if (!entries || entries.length === 0) return null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      const clipped = clipRectToViewport(entry.resolver(), viewportRect);
+      if (clipped) {
+        return { rect: clipped, fillsBounds: entry.fillsBounds };
+      }
+    }
+    return null;
+  };
+
+  return {
+    setResolver(attachmentId, owner, entryOptions) {
+      if (!attachmentId) return;
+      const targetMap = entryOptions.isFallback ? fallbackById : primaryById;
+      setEntry(targetMap, attachmentId, owner, entryOptions.fillsBounds, entryOptions.resolver);
+    },
+    unregisterOwner(owner) {
+      removeOwnerFromMap(primaryById, owner);
+      removeOwnerFromMap(fallbackById, owner);
+    },
+    resolve(attachmentId) {
+      if (!attachmentId) return null;
+      const viewportRect = options.getViewportRect ? options.getViewportRect() : null;
+      const primary = resolveFromList(primaryById.get(attachmentId), viewportRect);
+      if (primary) return primary;
+      return resolveFromList(fallbackById.get(attachmentId), viewportRect);
+    },
+  };
+}
+
 export interface QuickLookMorphOrigin {
   translateX: number;
   translateY: number;
   scale: number;
+}
+
+export interface QuickLookMorphOriginOptions {
+  /** `true` for `object-cover` stack/grid tiles; `false` for `object-contain` single images. */
+  fillsBounds?: boolean;
+  /** Target preview frame size in CSS px; falls back to viewport * maxViewportFraction. */
+  targetFrame?: { width: number; height: number } | null;
+  /** Exact resting rect of the preview image in viewport coordinates. */
+  target?: RectLike | null;
 }
 
 /**
@@ -1070,13 +1209,14 @@ export function computeQuickLookContentSize(
 
 /**
  * Transform that places the Quick Look image over the clicked thumbnail.
- * With `target` (the image's resting rect) the result lands exactly on
- * `sourceRect`; without it the scale is approximated from the viewport.
+ * With `target` (the image's resting rect, passed directly or via options)
+ * the result lands exactly on `sourceRect`; without it the scale is
+ * approximated from `targetFrame` or the viewport.
  */
 export function computeQuickLookMorphOrigin(
   sourceRect: RectLike | null | undefined,
   viewport: { width: number; height: number },
-  target?: RectLike | null,
+  targetOrOptions?: RectLike | QuickLookMorphOriginOptions | null,
 ): QuickLookMorphOrigin | null {
   if (!sourceRect) return null;
   if (
@@ -1091,21 +1231,41 @@ export function computeQuickLookMorphOrigin(
   ) {
     return null;
   }
+  const directTarget =
+    targetOrOptions && "left" in targetOrOptions ? targetOrOptions : null;
+  const options =
+    targetOrOptions && !("left" in targetOrOptions) ? targetOrOptions : undefined;
+  const target = directTarget ?? options?.target ?? null;
   const srcCenterX = sourceRect.left + sourceRect.width / 2;
   const srcCenterY = sourceRect.top + sourceRect.height / 2;
   if (target && target.width > 0 && target.height > 0) {
+    const ratioW = sourceRect.width / target.width;
+    const ratioH = sourceRect.height / target.height;
     return {
       translateX: srcCenterX - (target.left + target.width / 2),
       translateY: srcCenterY - (target.top + target.height / 2),
-      scale: Math.min(sourceRect.width / target.width, sourceRect.height / target.height),
+      scale: options?.fillsBounds ? Math.max(ratioW, ratioH) : Math.min(ratioW, ratioH),
     };
   }
   const vpCenterX = viewport.width / 2;
   const vpCenterY = viewport.height / 2;
-  const rawScale = Math.min(
-    sourceRect.width / Math.max(1, viewport.width * QUICK_LOOK_METRICS.maxViewportFraction),
-    sourceRect.height / Math.max(1, viewport.height * QUICK_LOOK_METRICS.maxViewportFraction),
-  );
+  const hasTarget =
+    options?.targetFrame &&
+    Number.isFinite(options.targetFrame.width) &&
+    Number.isFinite(options.targetFrame.height) &&
+    options.targetFrame.width > 0 &&
+    options.targetFrame.height > 0;
+  const refW = hasTarget
+    ? options.targetFrame!.width
+    : Math.max(1, viewport.width * QUICK_LOOK_METRICS.maxViewportFraction);
+  const refH = hasTarget
+    ? options.targetFrame!.height
+    : Math.max(1, viewport.height * QUICK_LOOK_METRICS.maxViewportFraction);
+  const ratioW = sourceRect.width / refW;
+  const ratioH = sourceRect.height / refH;
+  const rawScale = options?.fillsBounds
+    ? Math.max(ratioW, ratioH)
+    : Math.min(ratioW, ratioH);
   const scale = Math.max(0.18, Math.min(0.95, rawScale));
   return {
     translateX: Math.round(srcCenterX - vpCenterX),

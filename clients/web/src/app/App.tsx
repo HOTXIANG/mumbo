@@ -27,6 +27,8 @@ import { FloatingPttButton } from "./FloatingPttButton.tsx";
 import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
+import { ChannelNodeSettingsModal } from "./ChannelNodeSettingsModal.tsx";
+import { UpdatePromptPill } from "./UpdatePromptPill.tsx";
 import {
   buildAllLiquidGlassFilterConfigs,
   detectLiquidGlassCapability,
@@ -162,6 +164,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
   const [movePickerUser, setMovePickerUser] = useState<PresenceParticipant | null>(null);
+  const [nodeSettingsChannelId, setNodeSettingsChannelId] = useState<string | null>(null);
   const [pendingMovePassword, setPendingMovePassword] = useState<{
     sourceChannelId: string;
     targetChannelId: string;
@@ -367,6 +370,24 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         mentionIdentities,
       );
     },
+    [controller],
+  );
+  const handleEditMessage = useCallback(
+    (
+      channelId: string,
+      messageId: string,
+      body: string,
+      mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+    ) => controller.editChannelMessage(channelId, messageId, body, mentions),
+    [controller],
+  );
+  const handleEditDirectMessage = useCallback(
+    (
+      peerIdentity: string,
+      messageId: string,
+      body: string,
+      mentionIdentities?: string[],
+    ) => controller.editDirectMessage(peerIdentity, messageId, body, mentionIdentities),
     [controller],
   );
   const handleOpenDirectMessage = useCallback(
@@ -588,6 +609,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       )}
 
       {renderToasts()}
+      <UpdatePromptPill
+        update={state.update}
+        inVoice={false}
+        onReload={(confirmedActiveCall) =>
+          void controller.reloadForUpdate({ confirmedActiveCall })
+        }
+        onDismiss={(version) => controller.dismissUpdatePrompt(version)}
+      />
       </>
     );
   }
@@ -923,6 +952,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   controller.selectChannel(channelId);
                   void handleCopyInvite();
                 }}
+                onOpenChannelNodes={(channelId) => {
+                  setNodeSettingsChannelId(channelId);
+                  void controller.refreshMediaNodes();
+                }}
                 onOpenDirectMessage={handleOpenDirectMessage}
                 onToggleDirectSection={handleToggleDirectSection}
                 onToggleIgnoreUser={handleToggleIgnoreUser}
@@ -945,6 +978,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                       controller.setStreamAudio(streamId, vol, muted)
                     }
                     onStopScreenShare={() => void controller.stopScreenShare()}
+                    onRetrySplitStream={() => void controller.retrySplitStreamConnection()}
                     onAttachVideo={(trackSid, el) => controller.attachVideoTrack(trackSid, el)}
                     onDetachVideo={(trackSid, el) => controller.detachVideoTrack(trackSid, el)}
                     resolveTrackSid={(streamId) => controller.resolveStreamTrackSid(streamId)}
@@ -960,6 +994,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onWatchStream={(streamId) => void controller.watchStream(streamId)}
                   onSendMessage={handleSendMessage}
                   onSendDirectMessage={handleSendDirectMessage}
+                  onEditMessage={handleEditMessage}
+                  onEditDirectMessage={handleEditDirectMessage}
                   onOpenDirectMessage={handleOpenDirectMessage}
                   onCloseDirectMessage={handleCloseDirectMessage}
                   onOpenParticipantAudio={(p) => setAudioModalUser(p)}
@@ -1030,6 +1066,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             controller.closePreferences();
             controller.setWorkspacePage("mixer");
           }}
+          onCheckForUpdates={() => void controller.checkForUpdates()}
+          onUpdateChannelChange={(channel) => controller.setUpdateChannel(channel)}
+          onCustomManifestUrlApply={(url) => controller.setCustomUpdateManifestUrl(url)}
+          onAutoCheckForUpdatesChange={(enabled) => controller.setAutoCheckForUpdates(enabled)}
+          onClearDismissedUpdate={() => controller.clearDismissedUpdateVersion()}
+          onReloadForUpdate={(confirmedActiveCall) =>
+            void controller.reloadForUpdate({ confirmedActiveCall })
+          }
           onClose={() => controller.closePreferences()}
         />
       )}
@@ -1116,7 +1160,33 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         />
       )}
 
+      {nodeSettingsChannelId && (() => {
+        const targetChannel = state.channels.find((c) => c.id === nodeSettingsChannelId);
+        if (!targetChannel) return null;
+        return (
+          <ChannelNodeSettingsModal
+            channel={targetChannel}
+            mediaNodes={state.mediaNodes}
+            loading={state.mediaNodesLoading}
+            error={state.mediaNodesError}
+            onRefresh={() => void controller.refreshMediaNodes()}
+            onSave={(voiceNodeId, streamNodeId) =>
+              controller.updateChannelMediaNodes(targetChannel.id, voiceNodeId, streamNodeId)
+            }
+            onClose={() => setNodeSettingsChannelId(null)}
+          />
+        );
+      })()}
+
       {renderToasts()}
+      <UpdatePromptPill
+        update={state.update}
+        inVoice={inVoice}
+        onReload={(confirmedActiveCall) =>
+          void controller.reloadForUpdate({ confirmedActiveCall })
+        }
+        onDismiss={(version) => controller.dismissUpdatePrompt(version)}
+      />
     </div>
   );
 }

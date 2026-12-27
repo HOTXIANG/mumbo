@@ -32,7 +32,7 @@
                             TabIndex="9999"
                             UseSystemFocusVisuals="False" />
 
-            <!-- Row 0: Hidden-by-default pull-to-reveal / Ctrl+F capsule search bar (0px when collapsed) -->
+            <!-- Row 0: Hidden-by-default borderless pull-to-reveal / Ctrl+F capsule search bar (0px when collapsed; no divider below search capsule) -->
             <Border x:Name="SearchBarHost"
                     Grid.Row="0"
                     Height="0"

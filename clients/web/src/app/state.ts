@@ -16,6 +16,8 @@ import type {
   LiveStream,
   LiveStreamPreset,
   MediaConnectionQuality,
+  MediaNodeHealthStatus,
+  MediaNodeSummary,
   MediaQoSSnapshot,
   OriginalDownloadState,
   PeerReadReceipt,
@@ -25,6 +27,7 @@ import type {
   ReadCursorUpdatedPayload,
   ScreenSharePreset,
   ServerInfo,
+  SplitStreamRoomStatus,
   TypingUpdatedPayload,
   VideoQoSSnapshot,
   WebConnectionState,
@@ -48,13 +51,15 @@ import {
 import type { BubblePosition } from "./imessage.ts";
 import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
 import type { LoopbackStateSnapshot } from "../loopback.ts";
+import { createInitialWebUpdateState, getRuntimeWebVersion } from "../update-checker.ts";
+import type { WebUpdateCheckState } from "../update-checker.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type LatencyTone = "good" | "warn" | "bad" | "unknown";
 export type ToastTone = "info" | "success" | "error";
 export type CompactPane = "channels" | "chat";
 export type WorkspacePage = "channels" | "mixer";
-export type PreferencesTab = "general" | "audio";
+export type PreferencesTab = "general" | "audio" | "about";
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
@@ -72,6 +77,37 @@ export interface LiveChannelConfig {
   e2eeEnabled: boolean;
   whipAvailable: boolean;
   maxConcurrentStreams: number;
+  voiceNodeId?: string;
+  streamNodeId?: string;
+  streamNodeRegion?: string;
+  streamSplit?: boolean;
+}
+
+/**
+ * Formats the compact static badge label replicating Apple `SplitNodeRoutingBadge`
+ * (`docs/ui-reference/distributed-media-nodes/README.md`).
+ */
+export function formatSplitNodeBadgeLabel(streamNodeRegion?: string | null): string {
+  const region = typeof streamNodeRegion === "string" ? streamNodeRegion.trim() : "";
+  return region ? `Stream · ${region}` : "Split Live";
+}
+
+export function formatMediaNodeHealthLabel(status: MediaNodeHealthStatus): string {
+  switch (status) {
+    case "healthy":
+      return "Healthy";
+    case "degraded":
+      return "Degraded";
+    case "unhealthy":
+      return "Unhealthy";
+    default:
+      return "Unknown";
+  }
+}
+
+export function formatMediaNodeOptionLabel(node: Pick<MediaNodeSummary, "name" | "region">): string {
+  const region = typeof node.region === "string" ? node.region.trim() : "";
+  return region ? `${node.name} · ${region}` : node.name;
 }
 
 export interface StreamAudioState {
@@ -297,6 +333,8 @@ export interface ChatMessageEntry {
   mentionIdentities?: string[];
   mentionAll?: boolean;
   sentAtIso: string;
+  editedAt?: string;
+  deletedAt?: string;
   status: ChatDeliveryStatus;
   errorMessage?: string;
   variant?: "friend" | "pm";
@@ -398,6 +436,17 @@ export interface WebAppViewState {
   liveStreamsByChannel: Record<string, LiveStream[]>;
   liveConfigByChannel: Record<string, LiveChannelConfig>;
   canModerateParticipants: boolean;
+  activeVoiceNodeId: string | null;
+  activeVoiceNodeRegion: string | null;
+  activeStreamNodeId: string | null;
+  activeStreamNodeRegion: string | null;
+  activeLiveRoomName: string | null;
+  isStreamRoomSplit: boolean;
+  splitStreamStatus: SplitStreamRoomStatus;
+  splitStreamError: string | null;
+  mediaNodes: MediaNodeSummary[];
+  mediaNodesLoading: boolean;
+  mediaNodesError: string | null;
   watchedStreamId: string | null;
   subscribedStreamIds: string[];
   autoWatchLive: boolean;
@@ -409,6 +458,7 @@ export interface WebAppViewState {
   goLiveTab: GoLiveTab;
   ephemeralWhipSession: EphemeralWhipSession | null;
   videoQosByTrackSid: Record<string, VideoQoSSnapshot>;
+  update: WebUpdateCheckState;
   toasts: ToastNotice[];
 }
 
@@ -845,6 +895,17 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   liveStreamsByChannel: {},
   liveConfigByChannel: {},
   canModerateParticipants: false,
+  activeVoiceNodeId: null,
+  activeVoiceNodeRegion: null,
+  activeStreamNodeId: null,
+  activeStreamNodeRegion: null,
+  activeLiveRoomName: null,
+  isStreamRoomSplit: false,
+  splitStreamStatus: "disconnected",
+  splitStreamError: null,
+  mediaNodes: [],
+  mediaNodesLoading: false,
+  mediaNodesError: null,
   watchedStreamId: null,
   subscribedStreamIds: [],
   autoWatchLive: false,
@@ -856,6 +917,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   goLiveTab: "screen_share",
   ephemeralWhipSession: null,
   videoQosByTrackSid: {},
+  update: createInitialWebUpdateState(getRuntimeWebVersion()),
   toasts: [],
 };
 
@@ -1141,6 +1203,8 @@ export function dtoToChatMessageEntry(
     ...(mentions.length > 0 ? { mentionIdentities: mentions } : {}),
     ...(!isDirect && dto.mention_all === true ? { mentionAll: true } : {}),
     sentAtIso: dto.created_at || new Date().toISOString(),
+    ...(dto.edited_at ? { editedAt: dto.edited_at } : {}),
+    ...(dto.deleted_at ? { deletedAt: dto.deleted_at } : {}),
     status: "sent",
     ...(isDirect ? { variant: "pm" as const } : {}),
     ...(typeof dto.seq === "number" && Number.isFinite(dto.seq) && dto.seq > 0
@@ -1175,22 +1239,44 @@ export function dedupeAndMergeMessages(
 
     if (existingIdx !== undefined) {
       const prev = merged[existingIdx];
-      // Preserve authoritative server id/seq and delivered status when merging.
+      const prevSeq = prev.seq ?? 0;
+      const entrySeq = entry.seq ?? 0;
+      const sameSeq = entrySeq === prevSeq;
+      const entryHasNewerDeletedAt =
+        Boolean(entry.deletedAt) &&
+        (!prev.deletedAt || compareIsoTimestamps(entry.deletedAt, prev.deletedAt) > 0);
+      const entryHasNewerEditedAt =
+        Boolean(entry.editedAt) &&
+        (!prev.editedAt || compareIsoTimestamps(entry.editedAt, prev.editedAt) > 0);
+      const isNewerMutationAtSameSeq = sameSeq && (entryHasNewerDeletedAt || entryHasNewerEditedAt);
+      // Preserve authoritative server id/seq and delivered status when merging,
+      // while letting newer edits/deletes overwrite stale bodies at equal id & seq.
       const preferNew =
-        (entry.seq ?? 0) > (prev.seq ?? 0) ||
+        entrySeq > prevSeq ||
         (prev.status === "pending" && entry.status === "sent") ||
         (prev.status === "failed" && entry.status === "sent") ||
-        entry.id !== prev.id;
+        entry.id !== prev.id ||
+        isNewerMutationAtSameSeq;
       const next: ChatMessageEntry = preferNew
         ? {
             ...prev,
             ...entry,
+            ...(isNewerMutationAtSameSeq
+              ? {
+                  mentionIdentities: entry.mentionIdentities,
+                  mentionAll: entry.mentionAll,
+                  editedAt: entry.editedAt ?? prev.editedAt,
+                  deletedAt: entry.deletedAt ?? prev.deletedAt,
+                }
+              : {}),
             attachmentIds:
               entry.attachmentIds && entry.attachmentIds.length > 0
                 ? entry.attachmentIds
-                : prev.attachmentIds,
+                : entry.deletedAt
+                  ? undefined
+                  : prev.attachmentIds,
             clientMsgId: entry.clientMsgId ?? prev.clientMsgId ?? (prev.id !== entry.id ? prev.id : undefined),
-            seq: Math.max(prev.seq ?? 0, entry.seq ?? 0) || undefined,
+            seq: Math.max(prevSeq, entrySeq) || undefined,
           }
         : {
             ...entry,
@@ -1198,9 +1284,11 @@ export function dedupeAndMergeMessages(
             attachmentIds:
               prev.attachmentIds && prev.attachmentIds.length > 0
                 ? prev.attachmentIds
-                : entry.attachmentIds,
+                : prev.deletedAt
+                  ? undefined
+                  : entry.attachmentIds,
             clientMsgId: prev.clientMsgId ?? entry.clientMsgId,
-            seq: Math.max(prev.seq ?? 0, entry.seq ?? 0) || undefined,
+            seq: Math.max(prevSeq, entrySeq) || undefined,
           };
       merged[existingIdx] = next;
       indexById.set(prev.id, existingIdx);
@@ -2547,7 +2635,9 @@ export function applyPublicEvent(
   participants: PresenceParticipant[];
   liveStreamsByChannel?: Record<string, LiveStream[]>;
   messageCreated?: { channelId: string; entry: ChatMessageEntry };
+  messageUpdated?: { channelId: string; entry: ChatMessageEntry };
   directMessageCreated?: { peerIdentity: string; entry: ChatMessageEntry };
+  directMessageUpdated?: { peerIdentity: string; entry: ChatMessageEntry };
   readCursorUpdated?: ReadCursorUpdatedPayload;
   typingUpdated?: TypingUpdatedPayload;
   systemNotice?: string;
@@ -2649,6 +2739,22 @@ export function applyPublicEvent(
           : {}),
       };
     }
+    case "message_updated": {
+      const msg = event.message;
+      const isDirectLeak =
+        !msg ||
+        msg.scope === "direct" ||
+        (typeof msg.recipient_identity === "string" && msg.recipient_identity.trim().length > 0);
+      const channelId = event.channel_id ?? msg?.channel_id ?? "";
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(!isDirectLeak && channelId
+          ? { messageUpdated: { channelId, entry: dtoToChatMessageEntry(msg, channelId) } }
+          : {}),
+      };
+    }
     case "direct_message_created": {
       const msg = event.message;
       const peerIdentity = resolveDirectPeerIdentity(msg, localIdentity);
@@ -2659,6 +2765,23 @@ export function applyPublicEvent(
         ...(msg && peerIdentity
           ? {
               directMessageCreated: {
+                peerIdentity,
+                entry: dtoToChatMessageEntry({ ...msg, mention_all: undefined }),
+              },
+            }
+          : {}),
+      };
+    }
+    case "direct_message_updated": {
+      const msg = event.message;
+      const peerIdentity = resolveDirectPeerIdentity(msg, localIdentity);
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(msg && peerIdentity
+          ? {
+              directMessageUpdated: {
                 peerIdentity,
                 entry: dtoToChatMessageEntry({ ...msg, mention_all: undefined }),
               },
@@ -3276,6 +3399,147 @@ export function reduceSidebarSearchState(
     }
     default:
       return state;
+  }
+}
+
+/**
+ * Sidebar display and interaction classification derived from channel ACL permissions,
+ * password flag, and sub-channel presence.
+ * Mirrors Apple `MumboChannelPresentationKind` (docs/ui-reference/channel-tree-categories/README.md).
+ */
+export type ChannelPresentationKind =
+  | "channel"
+  | "passwordChannel"
+  | "categoryFolder"
+  | "restrictedChannel";
+
+export type ChannelRowTrigger = "click" | "dblclick" | "enter" | "space";
+export type ChannelRowAction = "select" | "join" | "toggle_collapse" | "none";
+
+export type ChannelPresentationInput = Pick<Channel, "my_permissions"> & {
+  has_password?: boolean;
+};
+
+export interface ChannelRowPresentation {
+  kind: ChannelPresentationKind;
+  isEnterable: boolean;
+  isCategoryFolder: boolean;
+  showsJoinAction: boolean;
+  usesCardSurfaceWhenUnselected: boolean;
+  showsTrailingPasswordBadge: boolean;
+  showsTrailingRestrictedBadge: boolean;
+  leadingIcon: "hash" | "folder" | "folder-fill" | "lock-slash";
+  leadingIconLabel: string;
+  restingOpacity: number;
+}
+
+/**
+ * Returns whether the caller may enter the channel based on evaluated ACL permissions.
+ * Missing `my_permissions` defaults to enterable to prevent false lockouts.
+ */
+export function isChannelEnterable(channel: Pick<Channel, "my_permissions">): boolean {
+  return channel.my_permissions?.enter !== false;
+}
+
+/**
+ * Derives the 4-state sidebar presentation role for a channel tree node.
+ * Precedence: restricted (`my_permissions.enter === false`) overrides `has_password === true`.
+ */
+export function classifyChannelPresentationKind(
+  channel: ChannelPresentationInput,
+  hasSubChannels: boolean,
+): ChannelPresentationKind {
+  if (!isChannelEnterable(channel)) {
+    return hasSubChannels ? "categoryFolder" : "restrictedChannel";
+  }
+  if (channel.has_password === true) {
+    return "passwordChannel";
+  }
+  return "channel";
+}
+
+/**
+ * Resolves visual tokens and menu visibility flags for a channel row.
+ */
+export function getChannelRowPresentation(
+  kind: ChannelPresentationKind,
+  isExpanded = true,
+): ChannelRowPresentation {
+  switch (kind) {
+    case "channel":
+      return {
+        kind,
+        isEnterable: true,
+        isCategoryFolder: false,
+        showsJoinAction: true,
+        usesCardSurfaceWhenUnselected: true,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "hash",
+        leadingIconLabel: "Channel",
+        restingOpacity: 1.0,
+      };
+    case "passwordChannel":
+      return {
+        kind,
+        isEnterable: true,
+        isCategoryFolder: false,
+        showsJoinAction: true,
+        usesCardSurfaceWhenUnselected: true,
+        showsTrailingPasswordBadge: true,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "hash",
+        leadingIconLabel: "Password-protected channel",
+        restingOpacity: 1.0,
+      };
+    case "categoryFolder":
+      return {
+        kind,
+        isEnterable: false,
+        isCategoryFolder: true,
+        showsJoinAction: false,
+        usesCardSurfaceWhenUnselected: false,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: isExpanded ? "folder" : "folder-fill",
+        leadingIconLabel: "Category folder",
+        restingOpacity: 1.0,
+      };
+    case "restrictedChannel":
+      return {
+        kind,
+        isEnterable: false,
+        isCategoryFolder: false,
+        showsJoinAction: false,
+        usesCardSurfaceWhenUnselected: false,
+        showsTrailingPasswordBadge: false,
+        showsTrailingRestrictedBadge: false,
+        leadingIcon: "lock-slash",
+        leadingIconLabel: "Restricted channel",
+        restingOpacity: 0.78,
+      };
+  }
+}
+
+/**
+ * Resolves pointer/keyboard row interaction semantics with non-enterable join gating.
+ * Double-clicking or pressing Enter on non-enterable nodes never triggers join.
+ */
+export function resolveChannelRowAction(
+  kind: ChannelPresentationKind,
+  trigger: ChannelRowTrigger,
+): ChannelRowAction {
+  switch (kind) {
+    case "categoryFolder":
+      if (trigger === "dblclick") return "none";
+      return "toggle_collapse";
+    case "restrictedChannel":
+      if (trigger === "dblclick") return "none";
+      return "select";
+    case "channel":
+    case "passwordChannel":
+      if (trigger === "dblclick" || trigger === "enter") return "join";
+      return "select";
   }
 }
 
@@ -4667,6 +4931,7 @@ export interface ChannelRowComparable {
   e2eeEnabled: boolean;
   e2eeMode?: string;
   audioProfile?: Channel["audio_profile"];
+  presentationKind?: ChannelPresentationKind;
   depth: number;
   hasChildren: boolean;
   isExpanded: boolean;
@@ -4693,6 +4958,7 @@ export function areChannelRowPropsEqual(
     prev.e2eeEnabled === next.e2eeEnabled &&
     prev.e2eeMode === next.e2eeMode &&
     prev.audioProfile === next.audioProfile &&
+    (prev.presentationKind ?? "channel") === (next.presentationKind ?? "channel") &&
     prev.depth === next.depth &&
     prev.hasChildren === next.hasChildren &&
     prev.isExpanded === next.isExpanded &&
@@ -4775,6 +5041,8 @@ function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup
       ea.senderName !== eb.senderName ||
       ea.body !== eb.body ||
       ea.sentAtIso !== eb.sentAtIso ||
+      ea.editedAt !== eb.editedAt ||
+      ea.deletedAt !== eb.deletedAt ||
       ea.status !== eb.status ||
       ea.errorMessage !== eb.errorMessage ||
       ea.variant !== eb.variant ||
@@ -4870,4 +5138,195 @@ export function areChatGroupRowPropsEqual(
   }
 
   return true;
+}
+
+function compareIsoTimestamps(a?: string, b?: string): number {
+  if (!a && !b) return 0;
+  if (a && !b) return 1;
+  if (!a && b) return -1;
+  const aMs = Date.parse(a!);
+  const bMs = Date.parse(b!);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return aMs > bMs ? 1 : -1;
+  }
+  if (a! === b!) return 0;
+  return a! > b! ? 1 : -1;
+}
+
+export const MESSAGE_EDIT_UI_STYLE = Object.freeze({
+  bannerBarWidth: 2.5,
+  bannerCornerRadius: 12,
+  bannerHorizontalPadding: 12,
+  bannerVerticalPadding: 7,
+  highlightDurationMs: 1500,
+});
+
+export interface MessageEditLabels {
+  editMenuItem: string;
+  editedBadge: string;
+  editingTitle: string;
+  cancelEditAria: string;
+  editFailedTitle: string;
+  editDeletedTitle: string;
+  editDeletedDetail: string;
+  editForbiddenDetail: string;
+  editTooLargeDetail: string;
+  editRateLimitedDetail: string;
+}
+
+export function getMessageEditLabels(locale: string = "en"): MessageEditLabels {
+  const isZh = locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return {
+      editMenuItem: "编辑",
+      editedBadge: "(已编辑)",
+      editingTitle: "编辑消息",
+      cancelEditAria: "取消编辑",
+      editFailedTitle: "无法编辑消息",
+      editDeletedTitle: "消息已删除",
+      editDeletedDetail: "此消息已被删除，无法继续编辑。",
+      editForbiddenDetail: "只能编辑自己发送的消息。",
+      editTooLargeDetail: "消息长度超过 4096 字节限制。",
+      editRateLimitedDetail: "操作过于频繁，请稍后再试。",
+    };
+  }
+  return {
+    editMenuItem: "Edit",
+    editedBadge: "(edited)",
+    editingTitle: "Editing message",
+    cancelEditAria: "Cancel edit",
+    editFailedTitle: "Could not edit message",
+    editDeletedTitle: "Message was deleted",
+    editDeletedDetail: "This message was deleted and can no longer be edited.",
+    editForbiddenDetail: "You can only edit your own messages.",
+    editTooLargeDetail: "Message exceeds the 4096-byte limit.",
+    editRateLimitedDetail: "You are editing too quickly. Please wait a moment.",
+  };
+}
+
+export interface MessageEditResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+  deleted?: boolean;
+  unchanged?: boolean;
+}
+
+/**
+ * Returns whether `entry` is eligible for author-only message editing
+ * (context menu or Telegram-style Up-Arrow quick edit) in channels and DMs.
+ */
+export function isMessageEditableByUser(
+  entry: ChatMessageEntry,
+  localIdentity: string | null | undefined,
+): boolean {
+  const selfId = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  if (!selfId) return false;
+  if (entry.kind !== "chat") return false;
+  if (entry.status !== "sent") return false;
+  if (entry.senderId !== selfId) return false;
+  if (entry.deletedAt) return false;
+  if (!entry.id || entry.id.trim().length === 0) return false;
+  if (entry.body.trim().length === 0) return false;
+  return true;
+}
+
+/**
+ * Scans `entries` newest-to-oldest and returns the latest own editable message
+ * matching the Apple `MumboMessageQuickEditResolver` contract.
+ */
+export function resolveLatestEditableMessage(
+  entries: readonly ChatMessageEntry[],
+  localIdentity: string | null | undefined,
+): ChatMessageEntry | null {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const candidate = entries[i];
+    if (isMessageEditableByUser(candidate, localIdentity)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Unchanged trimmed text exits edit mode without issuing a PATCH request.
+ */
+export function isUnchangedMessageEdit(originalBody: string, nextDraft: string): boolean {
+  return originalBody.trim() === nextDraft.trim();
+}
+
+export type ComposerQuickEditKeyAction =
+  | "ignore"
+  | "mention_up"
+  | "mention_down"
+  | "mention_accept"
+  | "mention_dismiss"
+  | "edit_last_message"
+  | "cancel_edit"
+  | "submit"
+  | "pass_through";
+
+export interface ComposerQuickEditKeyInput {
+  key: string;
+  keyCode?: number;
+  isComposing?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  isMentionPopoverOpen: boolean;
+  draftLength: number;
+  pendingAttachmentCount: number;
+  isEditing: boolean;
+  isReplying?: boolean;
+  canCompose: boolean;
+  hasEditableMessage: boolean;
+}
+
+/**
+ * Resolves composer keyboard actions with strict priority:
+ * `IME (isComposing / keyCode 229) > @mention popover > ArrowUp quick edit > normal caret`.
+ * Escape dismisses `@mention` first, then cancels active edit mode while keeping focus.
+ */
+export function resolveComposerQuickEditKeyAction(
+  input: ComposerQuickEditKeyInput,
+): ComposerQuickEditKeyAction {
+  if (input.isComposing || input.keyCode === 229) {
+    return "ignore";
+  }
+
+  if (input.isMentionPopoverOpen) {
+    if (input.key === "ArrowDown") return "mention_down";
+    if (input.key === "ArrowUp") return "mention_up";
+    if (input.key === "Tab" || (input.key === "Enter" && !input.shiftKey && !input.altKey)) {
+      return "mention_accept";
+    }
+    if (input.key === "Escape") return "mention_dismiss";
+  }
+
+  if (input.key === "Escape" && input.isEditing) {
+    return "cancel_edit";
+  }
+
+  if (
+    input.key === "ArrowUp" &&
+    !input.shiftKey &&
+    !input.altKey &&
+    !input.metaKey &&
+    !input.ctrlKey &&
+    input.canCompose &&
+    input.draftLength === 0 &&
+    input.pendingAttachmentCount === 0 &&
+    !input.isEditing &&
+    !input.isReplying &&
+    input.hasEditableMessage
+  ) {
+    return "edit_last_message";
+  }
+
+  if (input.key === "Enter" && !input.shiftKey && !input.metaKey && !input.ctrlKey) {
+    return "submit";
+  }
+
+  return "pass_through";
 }

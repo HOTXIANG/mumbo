@@ -23,7 +23,9 @@ import {
   isAllowedAttachmentMimeType,
   isAllowedLiveVideoMimeType,
   isAttachmentExpiredError,
+  isStreamNotSplitError,
   isValidAttachmentId,
+  redactMediaErrorMessage,
   redactSecretsFromError,
   resolveLocalSpeakingState,
   sanitizeUploadFilename,
@@ -39,12 +41,16 @@ import type {
   LiveKitWebVoiceTransport,
   LiveStream,
   LiveStreamPreset,
+  LiveStreamTokenRole,
+  MediaNodeSummary,
   MediaQoSSnapshot,
   MumboTextMessagePayload,
   OriginalDownloadState,
   PresenceParticipant,
   PublicEvent,
   ScreenSharePreset,
+  SplitStreamRoomState,
+  UpdateChannelRequest,
   VideoQoSSnapshot,
 } from "../index.ts";
 import {
@@ -82,14 +88,18 @@ import {
   clearMessageTokenCache,
   dedupeAndMergeMessages,
   describeMoveError,
+  detectPreferredLocale,
   dtoToChatMessageEntry,
   formatLiveStreamError,
   getActiveLiveStreams,
   getChannelMaxConcurrentStreams,
+  getMessageEditLabels,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
   isLocalMicPreviewStructuralChange,
+  isMessageEditableByUser,
   isSystemDefaultDeviceId,
+  isUnchangedMessageEdit,
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
@@ -110,6 +120,7 @@ import {
   sortDirectConversations,
   upsertDirectConversationFromMessage,
 } from "./state.ts";
+import type { MessageEditResult } from "./state.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
 import { TypingComposerEmitter } from "./imessage.ts";
 import type { TypingStopReason, TypingTarget } from "./imessage.ts";
@@ -135,6 +146,22 @@ import type {
 } from "./state.ts";
 import { LocalMicPreviewController } from "./local-mic-preview.ts";
 import type { LocalMicPreviewDeps } from "./local-mic-preview.ts";
+import {
+  checkForWebUpdate,
+  createInitialWebUpdateState,
+  getRuntimeWebVersion,
+  isValidUpdateChannel,
+  loadUpdatePreferences,
+  parseSemVer,
+  saveUpdatePreferences,
+  validateCustomManifestUrl,
+} from "../update-checker.ts";
+import type {
+  UpdateChannel,
+  UpdatePreferences,
+  WebUpdateCheckResult,
+  WebUpdateCheckState,
+} from "../update-checker.ts";
 
 export const PREFERENCES_AUDIO_LEASE = "preferences:audio";
 export const AUDIO_MIXER_LEASE = "audio-mixer";
@@ -154,6 +181,10 @@ export interface MumboWebClientControllerOptions {
   attachmentCacheMaxEntries?: number;
   maxConcurrentEagerDownloads?: number;
   readCursorDebounceMs?: number;
+  updateFetchImpl?: typeof fetch;
+  currentWebVersion?: string;
+  reloadPage?: () => void;
+  updateNow?: () => Date;
 }
 
 export interface MoveParticipantResult {
@@ -203,6 +234,9 @@ export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
   private readonly session: MumboWebSessionController;
   private readonly fetchImpl: typeof fetch;
+  private readonly updateFetchImpl: typeof fetch;
+  private readonly reloadPage: () => void;
+  private readonly updateNow: () => Date;
   private readonly mcpBridge: MumboWebClientMCPBridge;
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
@@ -300,11 +334,17 @@ export class MumboWebClientController {
   private unsubExtended?: () => void;
   private unsubMicPreview?: () => void;
   private unsubVideoTracks?: () => void;
+  private unsubSplitStream?: () => void;
   private unloadHandler?: () => void;
   private liveRefreshGen = 0;
+  private splitStreamGen = 0;
+  private activeLiveTokenRole: LiveStreamTokenRole | null = null;
   private joinTiming: JoinTimingDiagnostics | null = null;
   private speculativeToken: SpeculativeTokenEntry | null = null;
   private typingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private updateCheckAbort: AbortController | null = null;
+  private updateCheckGen = 0;
+  private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
@@ -322,6 +362,15 @@ export class MumboWebClientController {
       },
     });
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.updateFetchImpl = options.updateFetchImpl ?? this.fetchImpl;
+    this.reloadPage =
+      options.reloadPage ??
+      (() => {
+        if (typeof window !== "undefined" && typeof window.location?.reload === "function") {
+          window.location.reload();
+        }
+      });
+    this.updateNow = options.updateNow ?? (() => new Date());
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
     this.createObjectUrl =
       options.createObjectUrl ??
@@ -397,11 +446,17 @@ export class MumboWebClientController {
     this.storage = options.storage;
     const initialAudioPrefs = loadAudioPreferences(this.storage);
     const initialMentionPrefs = loadMentionPreferences(this.storage);
+    const initialUpdatePrefs = loadUpdatePreferences(this.storage);
+    const initialWebVersion =
+      options.currentWebVersion && parseSemVer(options.currentWebVersion)
+        ? options.currentWebVersion
+        : getRuntimeWebVersion();
     this.state = {
       ...this.state,
       audioPrefs: initialAudioPrefs,
       notifyChatMention: initialMentionPrefs.notifyChatMention,
       ignoredIdentities: initialMentionPrefs.ignoredIdentities,
+      update: createInitialWebUpdateState(initialWebVersion, initialUpdatePrefs),
     };
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
@@ -465,6 +520,39 @@ export class MumboWebClientController {
       this.unsubVideoTracks = this.transport.subscribeVideoTracks(() => {
         this.syncVideoQosAndAutoWatch();
       });
+    }
+    if (typeof this.transport.subscribeSplitStreamState === "function") {
+      this.unsubSplitStream = this.transport.subscribeSplitStreamState(
+        (splitSnap: SplitStreamRoomState) => {
+          if (this.disposed) return;
+          // Ignore stale secondary room callbacks when not joined to a split channel.
+          if (
+            !this.state.isStreamRoomSplit ||
+            this.state.joinedChannelId === null ||
+            this.state.connectionState.status !== "connected"
+          ) {
+            return;
+          }
+          if (splitSnap.channel_id && splitSnap.channel_id !== this.state.joinedChannelId) {
+            return;
+          }
+          const redactedErr = splitSnap.error_message
+            ? redactMediaErrorMessage(splitSnap.error_message, [this.activeJoinToken])
+            : null;
+          if (splitSnap.status === "disconnected" || splitSnap.status === "failed") {
+            this.activeLiveTokenRole = null;
+          }
+          this.patch({
+            splitStreamStatus: splitSnap.status,
+            splitStreamError: splitSnap.status === "failed" ? redactedErr : null,
+            ...(splitSnap.stream_node_id ? { activeStreamNodeId: splitSnap.stream_node_id } : {}),
+            ...(splitSnap.stream_node_region
+              ? { activeStreamNodeRegion: splitSnap.stream_node_region }
+              : {}),
+            ...(splitSnap.room_name ? { activeLiveRoomName: splitSnap.room_name } : {}),
+          });
+        },
+      );
     }
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
       const prevPreview = this.state.localMicPreview;
@@ -609,6 +697,194 @@ export class MumboWebClientController {
     if (tab === "audio" && this.state.preferencesOpen) {
       void this.localMicPreview.refreshDevices();
     }
+  }
+
+  private persistUpdatePreferences(next: WebUpdateCheckState): void {
+    const prefs: UpdatePreferences = {
+      channel: next.channel,
+      autoCheckEnabled: next.autoCheckEnabled,
+      customManifestUrl: next.customManifestUrl,
+      dismissedVersion: next.dismissedVersion,
+      lastCheckedAt: next.lastCheckedAt,
+    };
+    saveUpdatePreferences(prefs, this.storage);
+  }
+
+  private patchUpdate(partial: Partial<WebUpdateCheckState>): WebUpdateCheckState {
+    const next: WebUpdateCheckState = {
+      ...this.state.update,
+      ...partial,
+    };
+    this.patch({ update: next });
+    return next;
+  }
+
+  scheduleDeferredUpdateCheck(delayMs = 1500): void {
+    if (this.disposed || !this.state.update.autoCheckEnabled) return;
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+    }
+    const safeDelay = Math.max(0, Math.floor(delayMs));
+    this.deferredUpdateTimer = setTimeout(() => {
+      this.deferredUpdateTimer = null;
+      if (this.disposed || !this.state.update.autoCheckEnabled) return;
+      void this.checkForUpdates();
+    }, safeDelay);
+  }
+
+  async checkForUpdates(): Promise<WebUpdateCheckResult> {
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+    this.updateCheckAbort?.abort();
+    const abortController = new AbortController();
+    this.updateCheckAbort = abortController;
+    const gen = ++this.updateCheckGen;
+
+    const current = this.state.update;
+    this.patchUpdate({ status: "checking", errorMessage: null });
+
+    const result = await checkForWebUpdate({
+      currentVersion: current.currentVersion,
+      channel: current.channel,
+      customManifestUrl: current.customManifestUrl,
+      fetchImpl: this.updateFetchImpl,
+      signal: abortController.signal,
+      now: this.updateNow,
+    });
+
+    if (this.disposed || gen !== this.updateCheckGen) {
+      return result;
+    }
+    if (this.updateCheckAbort === abortController) {
+      this.updateCheckAbort = null;
+    }
+
+    if (result.status === "available") {
+      const next = this.patchUpdate({
+        status: "available",
+        latestVersion: result.manifest.version,
+        latestChannel: result.manifest.channel,
+        releaseTag: result.manifest.tag,
+        releaseNotesUrl: result.manifest.release_notes_url ?? null,
+        releaseNotesMarkdown: result.manifest.release_notes_markdown ?? null,
+        minSupportedVersion: result.manifest.min_supported_version ?? null,
+        updateRequired: result.updateRequired,
+        artifact: result.artifact,
+        lastCheckedAt: result.checkedAt,
+        errorMessage: null,
+      });
+      this.persistUpdatePreferences(next);
+      return result;
+    }
+
+    if (result.status === "up_to_date") {
+      const next = this.patchUpdate({
+        status: "up_to_date",
+        latestVersion: result.manifest.version,
+        latestChannel: result.manifest.channel,
+        releaseTag: result.manifest.tag,
+        releaseNotesUrl: result.manifest.release_notes_url ?? null,
+        releaseNotesMarkdown: result.manifest.release_notes_markdown ?? null,
+        minSupportedVersion: result.manifest.min_supported_version ?? null,
+        updateRequired: false,
+        artifact: null,
+        lastCheckedAt: result.checkedAt,
+        errorMessage: null,
+      });
+      this.persistUpdatePreferences(next);
+      return result;
+    }
+
+    const next = this.patchUpdate({
+      status: "error",
+      lastCheckedAt: result.checkedAt,
+      errorMessage: result.errorMessage,
+    });
+    this.persistUpdatePreferences(next);
+    return result;
+  }
+
+  setUpdateChannel(channel: UpdateChannel): void {
+    if (!isValidUpdateChannel(channel)) return;
+    if (this.state.update.channel === channel) return;
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
+    const next = this.patchUpdate({
+      channel,
+      status: "idle",
+      latestVersion: null,
+      latestChannel: null,
+      releaseTag: null,
+      releaseNotesUrl: null,
+      releaseNotesMarkdown: null,
+      minSupportedVersion: null,
+      updateRequired: false,
+      artifact: null,
+      errorMessage: null,
+    });
+    this.persistUpdatePreferences(next);
+  }
+
+  setAutoCheckForUpdates(enabled: boolean): void {
+    const next = this.patchUpdate({ autoCheckEnabled: Boolean(enabled) });
+    this.persistUpdatePreferences(next);
+    if (!next.autoCheckEnabled && this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+  }
+
+  setCustomUpdateManifestUrl(
+    rawUrl: string,
+  ): { ok: true; url: string } | { ok: false; message: string } {
+    const validated = validateCustomManifestUrl(rawUrl);
+    if (!validated.ok) {
+      return validated;
+    }
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
+    const next = this.patchUpdate({
+      customManifestUrl: validated.url,
+      status: "idle",
+      latestVersion: null,
+      latestChannel: null,
+      releaseTag: null,
+      releaseNotesUrl: null,
+      releaseNotesMarkdown: null,
+      minSupportedVersion: null,
+      updateRequired: false,
+      artifact: null,
+      errorMessage: null,
+    });
+    this.persistUpdatePreferences(next);
+    return { ok: true, url: validated.url };
+  }
+
+  dismissUpdatePrompt(version?: string): void {
+    const target = version ?? this.state.update.latestVersion;
+    if (!target || !parseSemVer(target)) return;
+    const next = this.patchUpdate({ dismissedVersion: target });
+    this.persistUpdatePreferences(next);
+  }
+
+  clearDismissedUpdateVersion(): void {
+    if (this.state.update.dismissedVersion === null) return;
+    const next = this.patchUpdate({ dismissedVersion: null });
+    this.persistUpdatePreferences(next);
+  }
+
+  reloadForUpdate(options: { confirmedActiveCall?: boolean } = {}): boolean {
+    const inVoice = this.state.connectionState.status === "connected";
+    if (inVoice && options.confirmedActiveCall !== true) {
+      return false;
+    }
+    this.wipeEphemeralWhipSession();
+    this.reloadPage();
+    return true;
   }
 
   setWorkspacePage(page: WorkspacePage): void {
@@ -1371,6 +1647,7 @@ export class MumboWebClientController {
       // read-receipt, and header-only Bearer SSE requests.
       const prevToken = this.activeJoinToken;
       this.activeJoinToken = join.token;
+      this.activeLiveTokenRole = null;
       if (this.state.serverUrl && (prevToken !== join.token || !this.eventStream)) {
         this.startEventStream(this.state.serverUrl, join.token);
       }
@@ -1390,10 +1667,19 @@ export class MumboWebClientController {
         timeToEnterMs,
         totalReadyMs,
       };
+      const isSplit = Boolean(join.stream_split);
       this.patch({
         joinedChannelId: join.channel_id,
         joinedRoomName: join.room_name,
         e2eeEnabled: Boolean(join.e2ee_enabled),
+        activeVoiceNodeId: join.voice_node_id?.trim() || null,
+        activeVoiceNodeRegion: join.voice_node_region?.trim() || null,
+        activeStreamNodeId: join.stream_node_id?.trim() || null,
+        activeStreamNodeRegion: join.stream_node_region?.trim() || null,
+        activeLiveRoomName: isSplit ? (join.live_room_name?.trim() || `mumbo-live-${join.channel_id}`) : null,
+        isStreamRoomSplit: isSplit,
+        splitStreamStatus: "disconnected",
+        splitStreamError: null,
         channelSwitch: {
           generation: gen,
           targetChannelId: join.channel_id,
@@ -1441,6 +1727,7 @@ export class MumboWebClientController {
           this.sessionConnectClaimGen = 0;
         }
         this.clearStreamHandlers();
+        this.clearSplitStreamSessionState();
         this.patch({
           joinedChannelId: null,
           joinedRoomName: null,
@@ -1478,6 +1765,7 @@ export class MumboWebClientController {
     await this.stopLoopback();
     const prevChannelId = this.state.joinedChannelId;
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
+    await this.teardownSplitStreamRoom();
     this.clearStreamHandlers();
     this.stopEventStream();
     this.clearReadReceiptAndSyncState(false);
@@ -1525,6 +1813,7 @@ export class MumboWebClientController {
     this.speculativeToken = null;
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
+    await this.teardownSplitStreamRoom();
     this.clearStreamHandlers();
     this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(true);
@@ -1547,6 +1836,9 @@ export class MumboWebClientController {
       channels: [],
       participants: [],
       canModerateParticipants: false,
+      mediaNodes: [],
+      mediaNodesLoading: false,
+      mediaNodesError: null,
       joinedChannelId: null,
       joinedRoomName: null,
       channelSwitch: {
@@ -3217,6 +3509,343 @@ export class MumboWebClientController {
     }
   }
 
+  async editChannelMessage(
+    channelId: string,
+    messageId: string,
+    rawBody: string,
+    explicitMentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+  ): Promise<MessageEditResult> {
+    const trimmedChannelId = channelId.trim();
+    const trimmedMessageId = messageId.trim();
+    const body = rawBody.trim();
+    const labels = getMessageEditLabels(detectPreferredLocale());
+    if (!trimmedChannelId || !trimmedMessageId) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+
+    const existingList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+      this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
+      return { ok: false, error: labels.editForbiddenDetail, status: 403 };
+    }
+    if (isUnchangedMessageEdit(prevEntry.body, body)) {
+      return { ok: true, unchanged: true };
+    }
+    const hasAttachments = Boolean(prevEntry.attachmentIds && prevEntry.attachmentIds.length > 0);
+    if (!body && !hasAttachments) {
+      return { ok: false, error: "Message body cannot be empty.", status: 400 };
+    }
+
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.editFailedTitle, "Join a channel to edit messages.");
+      return { ok: false, error: "Join a channel to edit messages.", status: 401 };
+    }
+
+    const knownIds = new Set<string>();
+    for (const p of this.state.participants) {
+      if (p.identity) knownIds.add(p.identity);
+    }
+    for (const m of existingList) {
+      if (m.senderId) knownIds.add(m.senderId);
+    }
+    if (prevEntry.mentionIdentities) {
+      for (const id of prevEntry.mentionIdentities) knownIds.add(id);
+    }
+
+    const extracted = extractMentionsFromBody(body, [...knownIds], false);
+    const mentionIdentities =
+      explicitMentions?.mentionIdentities !== undefined
+        ? sanitizeMentionIdentities(explicitMentions.mentionIdentities)
+        : extracted.mentionIdentities;
+    const mentionAll =
+      explicitMentions?.mentionAll !== undefined
+        ? explicitMentions.mentionAll === true
+        : extracted.mentionAll;
+
+    const prevMs = prevEntry.editedAt ? Date.parse(prevEntry.editedAt) : NaN;
+    const nowMs = Date.now();
+    const optimisticEditedAt = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs,
+    ).toISOString();
+
+    const optimisticEntry: ChatMessageEntry = {
+      ...prevEntry,
+      body,
+      editedAt: optimisticEditedAt,
+      mentionIdentities: mentionIdentities.length > 0 ? mentionIdentities : undefined,
+      mentionAll: mentionAll ? true : undefined,
+    };
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+
+    this.patch({
+      messagesByChannel: {
+        ...this.state.messagesByChannel,
+        [trimmedChannelId]: existingList.map((m) =>
+          m.id === trimmedMessageId ? optimisticEntry : m,
+        ),
+      },
+    });
+
+    try {
+      const res = await api.updateChannelMessage(
+        trimmedChannelId,
+        trimmedMessageId,
+        {
+          body,
+          mention_identities: mentionIdentities,
+          mention_all: mentionAll,
+        },
+        token,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry(res.message, trimmedChannelId);
+      const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+      const merged = dedupeAndMergeMessages(currentList, [canonical]).map((m) =>
+        m.id === canonical.id && m.editedAt === optimisticEditedAt
+          ? {
+              ...m,
+              ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
+              attachmentIds:
+                canonical.attachmentIds && canonical.attachmentIds.length > 0
+                  ? canonical.attachmentIds
+                  : m.attachmentIds,
+            }
+          : m,
+      );
+      this.patch({
+        messagesByChannel: {
+          ...this.state.messagesByChannel,
+          [trimmedChannelId]: merged,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const isDeleted = status === 409 || code === "message_deleted";
+      const detail =
+        isDeleted
+          ? labels.editDeletedDetail
+          : status === 403
+            ? labels.editForbiddenDetail
+            : status === 413
+              ? labels.editTooLargeDetail
+              : status === 429
+                ? labels.editRateLimitedDetail
+                : redactSecretsFromError(
+                    err instanceof Error ? err.message : String(err),
+                    [token],
+                  );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.state.identity
+      ) {
+        const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+        const rolledBack = currentList.map((m) =>
+          m.id === trimmedMessageId && m.editedAt === optimisticEditedAt ? prevEntry : m,
+        );
+        this.patch({
+          messagesByChannel: {
+            ...this.state.messagesByChannel,
+            [trimmedChannelId]: rolledBack,
+          },
+        });
+        if (isDeleted) {
+          void this.loadChannelHistory(trimmedChannelId);
+          this.pushToast("error", labels.editDeletedTitle, detail);
+        } else {
+          this.pushToast("error", labels.editFailedTitle, detail);
+        }
+      }
+      return { ok: false, error: detail, status, deleted: isDeleted };
+    }
+  }
+
+  async editDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+    rawBody: string,
+    explicitMentionIdentities?: string[],
+  ): Promise<MessageEditResult> {
+    const trimmedPeer = peerIdentity.trim();
+    const trimmedMessageId = messageId.trim();
+    const body = rawBody.trim();
+    const labels = getMessageEditLabels(detectPreferredLocale());
+    if (!trimmedPeer || !trimmedMessageId) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+
+    const existingList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.editFailedTitle };
+    }
+    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+      this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
+      return { ok: false, error: labels.editForbiddenDetail, status: 403 };
+    }
+    if (isUnchangedMessageEdit(prevEntry.body, body)) {
+      return { ok: true, unchanged: true };
+    }
+    const hasAttachments = Boolean(prevEntry.attachmentIds && prevEntry.attachmentIds.length > 0);
+    if (!body && !hasAttachments) {
+      return { ok: false, error: "Message body cannot be empty.", status: 400 };
+    }
+
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.editFailedTitle, "Join a channel to activate direct messaging.");
+      return { ok: false, error: "Direct message unavailable.", status: 401 };
+    }
+
+    const knownIds = new Set<string>([trimmedPeer]);
+    if (this.state.identity) knownIds.add(this.state.identity);
+    for (const p of this.state.participants) {
+      if (p.identity) knownIds.add(p.identity);
+    }
+    if (prevEntry.mentionIdentities) {
+      for (const id of prevEntry.mentionIdentities) knownIds.add(id);
+    }
+
+    const extracted = extractMentionsFromBody(body, [...knownIds], true);
+    const mentionIdentities =
+      explicitMentionIdentities !== undefined
+        ? sanitizeMentionIdentities(explicitMentionIdentities)
+        : extracted.mentionIdentities;
+
+    const prevMs = prevEntry.editedAt ? Date.parse(prevEntry.editedAt) : NaN;
+    const nowMs = Date.now();
+    const optimisticEditedAt = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs,
+    ).toISOString();
+
+    const optimisticEntry: ChatMessageEntry = {
+      ...prevEntry,
+      body,
+      editedAt: optimisticEditedAt,
+      mentionIdentities: mentionIdentities.length > 0 ? mentionIdentities : undefined,
+      mentionAll: undefined,
+    };
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+
+    this.patch({
+      directMessagesByPeer: {
+        ...this.state.directMessagesByPeer,
+        [trimmedPeer]: existingList.map((m) =>
+          m.id === trimmedMessageId ? optimisticEntry : m,
+        ),
+      },
+    });
+
+    try {
+      const res = await api.updateDirectMessage(
+        trimmedPeer,
+        trimmedMessageId,
+        {
+          body,
+          mention_identities: mentionIdentities,
+        },
+        token,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry({ ...res.message, mention_all: undefined });
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      const merged = dedupeAndMergeMessages(currentList, [canonical]).map((m) =>
+        m.id === canonical.id && m.editedAt === optimisticEditedAt
+          ? {
+              ...m,
+              ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
+              attachmentIds:
+                canonical.attachmentIds && canonical.attachmentIds.length > 0
+                  ? canonical.attachmentIds
+                  : m.attachmentIds,
+            }
+          : m,
+      );
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: merged,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const isDeleted = status === 409 || code === "message_deleted";
+      const detail =
+        isDeleted
+          ? labels.editDeletedDetail
+          : status === 403
+            ? labels.editForbiddenDetail
+            : status === 413
+              ? labels.editTooLargeDetail
+              : status === 429
+                ? labels.editRateLimitedDetail
+                : redactSecretsFromError(
+                    err instanceof Error ? err.message : String(err),
+                    [token],
+                  );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.state.identity
+      ) {
+        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+        const rolledBack = currentList.map((m) =>
+          m.id === trimmedMessageId && m.editedAt === optimisticEditedAt ? prevEntry : m,
+        );
+        this.patch({
+          directMessagesByPeer: {
+            ...this.state.directMessagesByPeer,
+            [trimmedPeer]: rolledBack,
+          },
+        });
+        if (isDeleted) {
+          void this.loadDirectMessages(trimmedPeer);
+          this.pushToast("error", labels.editDeletedTitle, detail);
+        } else {
+          this.pushToast("error", labels.editFailedTitle, detail);
+        }
+      }
+      return { ok: false, error: detail, status, deleted: isDeleted };
+    }
+  }
+
   async sendDirectMessage(
     peerIdentity: string,
     rawBody: string,
@@ -3900,6 +4529,243 @@ export class MumboWebClientController {
     }
   }
 
+  private clearSplitStreamSessionState(): void {
+    this.splitStreamGen += 1;
+    this.activeLiveTokenRole = null;
+    this.patch({
+      activeVoiceNodeId: null,
+      activeVoiceNodeRegion: null,
+      activeStreamNodeId: null,
+      activeStreamNodeRegion: null,
+      activeLiveRoomName: null,
+      isStreamRoomSplit: false,
+      splitStreamStatus: "disconnected",
+      splitStreamError: null,
+    });
+  }
+
+  private async teardownSplitStreamRoom(): Promise<void> {
+    this.clearSplitStreamSessionState();
+    await this.transport.disconnectStreamRoom?.().catch(() => undefined);
+  }
+
+  private async disconnectSplitStreamConnectionOnly(): Promise<void> {
+    this.splitStreamGen += 1;
+    this.activeLiveTokenRole = null;
+    this.patch({
+      splitStreamStatus: "disconnected",
+      splitStreamError: null,
+    });
+    await this.transport.disconnectStreamRoom?.().catch(() => undefined);
+  }
+
+  private async ensureSplitStreamConnection(
+    channelId: string,
+    role: LiveStreamTokenRole,
+  ): Promise<{ split: boolean; connected: boolean; stale?: boolean; error?: string }> {
+    const api = this.api;
+    const voiceToken = this.activeJoinToken;
+    if (
+      !api ||
+      !voiceToken ||
+      this.state.joinedChannelId !== channelId ||
+      this.state.connectionState.status !== "connected"
+    ) {
+      return { split: true, connected: false, stale: true };
+    }
+    if (!this.state.isStreamRoomSplit) {
+      return { split: false, connected: false };
+    }
+    const alreadyConnected = this.transport.isStreamRoomSplit?.() ?? false;
+    const roleSatisfied =
+      role === "viewer"
+        ? this.activeLiveTokenRole === "viewer" || this.activeLiveTokenRole === "broadcaster"
+        : this.activeLiveTokenRole === "broadcaster";
+    if (alreadyConnected && roleSatisfied) {
+      return { split: true, connected: true };
+    }
+
+    const splitGen = ++this.splitStreamGen;
+    const isStillValid = () =>
+      !this.disposed &&
+      splitGen === this.splitStreamGen &&
+      this.state.joinedChannelId === channelId &&
+      this.state.connectionState.status === "connected" &&
+      this.state.isStreamRoomSplit;
+
+    this.patch({
+      splitStreamStatus: "connecting",
+      splitStreamError: null,
+    });
+
+    let liveTokenUrl: string | undefined;
+    let liveTokenSecret: string | undefined;
+    try {
+      const liveToken = await api.requestLiveStreamToken(channelId, { role }, voiceToken);
+      liveTokenUrl = liveToken.url;
+      liveTokenSecret = liveToken.token;
+      if (!isStillValid()) {
+        return { split: true, connected: false, stale: true };
+      }
+      this.patch({
+        activeStreamNodeId: liveToken.stream_node_id || this.state.activeStreamNodeId,
+        activeStreamNodeRegion:
+          liveToken.stream_node_region?.trim() || this.state.activeStreamNodeRegion,
+        activeLiveRoomName: liveToken.room_name || this.state.activeLiveRoomName,
+      });
+      await this.transport.connectStreamRoom?.({
+        url: liveToken.url,
+        token: liveToken.token,
+        channel_id: liveToken.channel_id || channelId,
+        room_name: liveToken.room_name,
+        stream_node_id: liveToken.stream_node_id,
+        stream_node_region: liveToken.stream_node_region,
+        role: liveToken.role ?? role,
+      });
+      if (!isStillValid()) {
+        // Only tear down if this call is still the newest generation (avoid killing a preempting room).
+        if (splitGen === this.splitStreamGen) {
+          await this.transport.disconnectStreamRoom?.().catch(() => undefined);
+        }
+        return { split: true, connected: false, stale: true };
+      }
+      this.activeLiveTokenRole = liveToken.role ?? role;
+      this.patch({
+        splitStreamStatus: "connected",
+        splitStreamError: null,
+      });
+      return { split: true, connected: true };
+    } catch (err) {
+      if (isStreamNotSplitError(err)) {
+        if (!isStillValid()) {
+          return { split: true, connected: false, stale: true };
+        }
+        // Clean 409 stream_not_split fallback: keep Voice connected, clear split state, zero error banner.
+        this.activeLiveTokenRole = null;
+        this.patch({
+          isStreamRoomSplit: false,
+          activeLiveRoomName: null,
+          splitStreamStatus: "disconnected",
+          splitStreamError: null,
+        });
+        await this.transport.disconnectStreamRoom?.().catch(() => undefined);
+        return { split: false, connected: false };
+      }
+      if (!isStillValid()) {
+        return { split: true, connected: false, stale: true };
+      }
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const redacted = redactMediaErrorMessage(rawMessage, [
+        voiceToken,
+        liveTokenSecret,
+        liveTokenUrl && liveTokenUrl.includes("?") ? liveTokenUrl : undefined,
+      ]);
+      this.activeLiveTokenRole = null;
+      this.patch({
+        splitStreamStatus: "failed",
+        splitStreamError: redacted,
+      });
+      return { split: true, connected: false, error: redacted };
+    }
+  }
+
+  async retrySplitStreamConnection(): Promise<boolean> {
+    const channelId = this.state.joinedChannelId;
+    if (
+      !channelId ||
+      this.state.connectionState.status !== "connected" ||
+      !this.state.isStreamRoomSplit
+    ) {
+      return false;
+    }
+    const desiredRole: LiveStreamTokenRole = this.state.isScreenSharing ? "broadcaster" : "viewer";
+    const result = await this.ensureSplitStreamConnection(channelId, desiredRole);
+    if (!result.connected) {
+      return false;
+    }
+    // Re-subscribe any active watched streams on the recovered Node B room.
+    for (const streamId of this.state.subscribedStreamIds) {
+      const trackSid = this.resolveTrackSidForStream(streamId);
+      if (trackSid) {
+        await this.transport.setVideoTrackSubscribed?.(trackSid, true).catch(() => undefined);
+      }
+    }
+    return true;
+  }
+
+  async refreshMediaNodes(): Promise<MediaNodeSummary[]> {
+    const api = this.api;
+    if (!api) return [];
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedAdminToken = this.adminBearerToken;
+    this.patch({ mediaNodesLoading: true, mediaNodesError: null });
+    try {
+      const items = await api.listMediaNodes(expectedAdminToken);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedAdminToken !== this.adminBearerToken
+      ) {
+        return [];
+      }
+      this.patch({ mediaNodes: items, mediaNodesLoading: false, mediaNodesError: null });
+      return items;
+    } catch (err) {
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedAdminToken !== this.adminBearerToken
+      ) {
+        return [];
+      }
+      const message = redactMediaErrorMessage(
+        err instanceof Error ? err.message : "Failed to load media nodes.",
+        [expectedAdminToken, this.activeJoinToken],
+      );
+      this.patch({ mediaNodesLoading: false, mediaNodesError: message });
+      return [];
+    }
+  }
+
+  async updateChannelMediaNodes(
+    channelId: string,
+    voiceNodeId: string,
+    streamNodeId: string,
+  ): Promise<{ ok: boolean; error?: string; channel?: Channel }> {
+    const api = this.api;
+    if (!api) {
+      return { ok: false, error: "Not connected to a server." };
+    }
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedAdminToken = this.adminBearerToken;
+    const payload: UpdateChannelRequest = {
+      voice_node_id: voiceNodeId.trim(),
+      stream_node_id: streamNodeId.trim(),
+    };
+    try {
+      const updated = await api.adminUpdateChannel(channelId, payload, expectedAdminToken);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedAdminToken !== this.adminBearerToken
+      ) {
+        return { ok: false, error: "Session changed." };
+      }
+      const nextChannels = this.state.channels.map((ch) =>
+        ch.id === updated.id ? { ...ch, ...updated } : ch,
+      );
+      this.patch({ channels: nextChannels });
+      this.pushToast("success", "Media nodes updated", updated.name);
+      return { ok: true, channel: updated };
+    } catch (err) {
+      const message = redactMediaErrorMessage(
+        err instanceof Error ? err.message : "Failed to update media nodes.",
+        [expectedAdminToken, this.activeJoinToken],
+      );
+      return { ok: false, error: message };
+    }
+  }
+
   private async cleanupLiveStateForChannelTransition(options: {
     stopScreenShare: boolean;
     clearStreams?: boolean;
@@ -3924,6 +4790,7 @@ export class MumboWebClientController {
         // Best-effort stop screen share during teardown.
       }
     }
+    await this.disconnectSplitStreamConnectionOnly();
     const partial: Partial<WebAppViewState> = {
       watchedStreamId: null,
       subscribedStreamIds: [],
@@ -4008,6 +4875,10 @@ export class MumboWebClientController {
           res.max_concurrent_streams >= 1
             ? res.max_concurrent_streams
             : DEFAULT_MAX_CONCURRENT_STREAMS,
+        ...(res.voice_node_id ? { voiceNodeId: res.voice_node_id } : {}),
+        ...(res.stream_node_id ? { streamNodeId: res.stream_node_id } : {}),
+        ...(res.stream_node_region ? { streamNodeRegion: res.stream_node_region } : {}),
+        streamSplit: Boolean(res.stream_split),
       };
       this.patch({
         liveStreamsByChannel: {
@@ -4019,6 +4890,19 @@ export class MumboWebClientController {
           [targetId]: config,
         },
       });
+      if (targetId === this.state.joinedChannelId && this.state.connectionState.status === "connected") {
+        const flippedToUnsplit = this.state.isStreamRoomSplit && !config.streamSplit;
+        this.patch({
+          ...(config.voiceNodeId ? { activeVoiceNodeId: config.voiceNodeId } : {}),
+          ...(config.streamNodeId ? { activeStreamNodeId: config.streamNodeId } : {}),
+          ...(config.streamNodeRegion ? { activeStreamNodeRegion: config.streamNodeRegion } : {}),
+          isStreamRoomSplit: Boolean(config.streamSplit),
+          ...(flippedToUnsplit ? { activeLiveRoomName: null } : {}),
+        });
+        if (flippedToUnsplit) {
+          await this.disconnectSplitStreamConnectionOnly();
+        }
+      }
       this.syncTransportWhipIdentities();
       if (this.state.autoWatchLive && targetId === this.state.joinedChannelId) {
         this.syncVideoQosAndAutoWatch();
@@ -4054,6 +4938,26 @@ export class MumboWebClientController {
       watchedStreamId: nextWatched,
     });
 
+    if (
+      channelId &&
+      channelId === this.state.joinedChannelId &&
+      this.state.isStreamRoomSplit
+    ) {
+      const splitRes = await this.ensureSplitStreamConnection(channelId, "viewer");
+      if (
+        splitRes.stale ||
+        this.disposed ||
+        this.state.joinedChannelId !== channelId ||
+        this.state.connectionState.status !== "connected"
+      ) {
+        return;
+      }
+      if (splitRes.split && !splitRes.connected) {
+        // Keep primary Voice connected and surface non-destructive retry banner.
+        return;
+      }
+    }
+
     const trackSid = this.resolveTrackSidForStream(streamId);
     if (trackSid) {
       try {
@@ -4062,7 +4966,10 @@ export class MumboWebClientController {
         this.pushToast(
           "error",
           "Unable to watch stream",
-          err instanceof Error ? err.message : "Failed to subscribe video track.",
+          redactMediaErrorMessage(
+            err instanceof Error ? err.message : "Failed to subscribe video track.",
+            [this.activeJoinToken],
+          ),
         );
       }
     }
@@ -4087,6 +4994,9 @@ export class MumboWebClientController {
           await this.transport.setVideoTrackSubscribed?.(trackSid, false).catch(() => undefined);
         }
       }
+      if (!this.state.isScreenSharing) {
+        await this.disconnectSplitStreamConnectionOnly();
+      }
       return;
     }
 
@@ -4106,6 +5016,9 @@ export class MumboWebClientController {
     });
     if (trackSid) {
       await this.transport.setVideoTrackSubscribed?.(trackSid, false).catch(() => undefined);
+    }
+    if (nextSubscribed.length === 0 && !this.state.isScreenSharing) {
+      await this.disconnectSplitStreamConnectionOnly();
     }
   }
 
@@ -4161,12 +5074,39 @@ export class MumboWebClientController {
       this.pushToast("error", "Screen share disabled", formatLiveStreamError("screen_share_forbidden"));
       return false;
     }
+    if (this.state.isStreamRoomSplit) {
+      const splitRes = await this.ensureSplitStreamConnection(channelId, "broadcaster");
+      if (
+        splitRes.stale ||
+        this.disposed ||
+        this.state.joinedChannelId !== channelId ||
+        this.state.connectionState.status !== "connected"
+      ) {
+        return false;
+      }
+      if (splitRes.split && !splitRes.connected) {
+        this.pushToast(
+          "error",
+          "Live-Stream node unavailable",
+          splitRes.error ?? "Unable to connect to the Live-Stream node.",
+        );
+        return false;
+      }
+    }
     try {
       await this.transport.setScreenShareEnabled?.(true, {
         preset,
         includeAudio,
         showCursor,
       });
+      if (
+        this.disposed ||
+        this.state.joinedChannelId !== channelId ||
+        this.state.connectionState.status !== "connected"
+      ) {
+        await this.transport.setScreenShareEnabled?.(false).catch(() => undefined);
+        return false;
+      }
       this.patch({
         isScreenSharing: true,
         screenSharePreset: preset,
@@ -4175,7 +5115,10 @@ export class MumboWebClientController {
       this.pushToast("success", "Screen sharing started", `${preset}`);
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Screen sharing was cancelled or unavailable.";
+      const msg = redactMediaErrorMessage(
+        err instanceof Error ? err.message : "Screen sharing was cancelled or unavailable.",
+        [this.activeJoinToken],
+      );
       this.pushToast("error", "Screen share failed", msg);
       return false;
     }
@@ -4188,6 +5131,9 @@ export class MumboWebClientController {
       // Best-effort cleanup.
     }
     this.patch({ isScreenSharing: false });
+    if (this.state.subscribedStreamIds.length === 0) {
+      await this.disconnectSplitStreamConnectionOnly();
+    }
   }
 
   openGoLiveModal(tab?: GoLiveTab): void {
@@ -4370,6 +5316,13 @@ export class MumboWebClientController {
     }
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
+    if (this.deferredUpdateTimer !== null) {
+      clearTimeout(this.deferredUpdateTimer);
+      this.deferredUpdateTimer = null;
+    }
+    this.updateCheckAbort?.abort();
+    this.updateCheckAbort = null;
+    this.updateCheckGen += 1;
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -4386,6 +5339,7 @@ export class MumboWebClientController {
     this.unsubSession?.();
     this.unsubExtended?.();
     this.unsubVideoTracks?.();
+    this.unsubSplitStream?.();
     this.unsubMicPreview?.();
     this.localMicPreview.dispose();
     this.session.dispose();
@@ -4437,6 +5391,10 @@ export class MumboWebClientController {
           const activeId = this.state.selectedChannelId ?? this.state.joinedChannelId;
           if (activeId) {
             void this.loadChannelHistory(activeId);
+          }
+          const activePeer = this.state.activeDirectPeer;
+          if (activePeer) {
+            void this.loadDirectMessages(activePeer);
           }
         },
         onStateChange: (eventStreamState) => {
@@ -4569,6 +5527,48 @@ export class MumboWebClientController {
           }
         }
       }
+    }
+
+    if (next.messageUpdated) {
+      const { channelId, entry } = next.messageUpdated;
+      const existing = nextMessagesByChannel[channelId] ?? [];
+      const exists = existing.some(
+        (m) =>
+          m.id === entry.id ||
+          (entry.clientMsgId
+            ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+            : m.clientMsgId === entry.id),
+      );
+      if (exists) {
+        nextMessagesByChannel = {
+          ...nextMessagesByChannel,
+          [channelId]: dedupeAndMergeMessages(existing, [entry]),
+        };
+      }
+      // Strictly never bump unread counts, mention unread counts, or trigger notifications on edit.
+    }
+
+    if (next.directMessageUpdated) {
+      const { peerIdentity, entry } = next.directMessageUpdated;
+      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
+      if (!isIgnored) {
+        const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
+        const exists = existing.some(
+          (m) =>
+            m.id === entry.id ||
+            (entry.clientMsgId
+              ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+              : m.clientMsgId === entry.id),
+        );
+        if (exists) {
+          nextDirectMessagesByPeer = {
+            ...nextDirectMessagesByPeer,
+            [peerIdentity]: dedupeAndMergeMessages(existing, [entry]),
+          };
+        }
+      }
+      // Strictly never bump unread counts, log DM payloads, or trigger notifications on edit.
     }
 
     if (next.directMessageCreated) {

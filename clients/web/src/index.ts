@@ -21,6 +21,7 @@ import type {
   ChannelMessageDTO,
   MessageMutationResponse,
   SendChannelMessageRequest,
+  UpdateMessageRequest,
 } from "./attachments.ts";
 import { sanitizeLiveStream } from "./events.ts";
 
@@ -63,6 +64,10 @@ export interface LiveStream {
 export interface ChannelLiveResponse {
   channel_id: string;
   room_name: string;
+  voice_node_id?: string;
+  stream_node_id?: string;
+  stream_node_region?: string;
+  stream_split?: boolean;
   e2ee_enabled: boolean;
   whip_available: boolean;
   max_concurrent_streams: number;
@@ -84,6 +89,8 @@ export interface CreateWhipIngressResponse {
   ingress_id: string;
   channel_id: string;
   room_name: string;
+  stream_node_id?: string;
+  stream_node_region?: string;
   participant_identity: string;
   owner_identity: string;
   title: string;
@@ -95,6 +102,77 @@ export interface CreateWhipIngressResponse {
   status: string;
   created_at: string;
   idle_expires_at?: string;
+}
+
+export type MediaNodeCapability = "voice" | "stream";
+
+export type MediaNodeHealthStatus = "unknown" | "healthy" | "degraded" | "unhealthy";
+
+/**
+ * Redacted Media Node summary matching `MediaNode` in `protocol/openapi.yaml`.
+ * Strictly omits `api_key` and `api_secret`.
+ */
+export interface MediaNodeSummary {
+  id: string;
+  name: string;
+  region?: string;
+  ws_url?: string;
+  capabilities: MediaNodeCapability[];
+  enabled: boolean;
+  is_default: boolean;
+  priority?: number;
+  max_rooms?: number;
+  health_status: MediaNodeHealthStatus;
+  health_latency_ms?: number;
+  last_probe_at?: string;
+  voice_channel_count?: number;
+  stream_channel_count?: number;
+}
+
+export type LiveStreamTokenRole = "viewer" | "broadcaster";
+
+export interface LiveStreamTokenRequest {
+  role?: LiveStreamTokenRole;
+}
+
+/**
+ * Response payload from `POST /api/v1/channels/{id}/live/token`.
+ * `token` is sensitive and must remain strictly in volatile memory (never logged or stored in UI state).
+ */
+export interface LiveStreamTokenResponse {
+  url: string;
+  token: string;
+  channel_id: string;
+  room_name: string;
+  stream_node_id: string;
+  stream_node_region?: string;
+  role: LiveStreamTokenRole;
+  identity: string;
+  display_name: string;
+  expires_at: string;
+  token_ttl_seconds?: number;
+  server_time?: string;
+}
+
+/**
+ * Request payload for `PATCH /api/v1/channels/{id}` and `PATCH /api/v1/admin/channels/{id}`.
+ * Pass empty string `""` for `voice_node_id` / `stream_node_id` to clear back to default.
+ */
+export interface UpdateChannelRequest {
+  parent_id?: string;
+  name?: string;
+  description?: string;
+  position?: number;
+  max_users?: number;
+  temporary?: boolean;
+  password?: string;
+  clear_password?: boolean;
+  audio_profile?: ChannelAudioProfile;
+  e2ee_enabled?: boolean;
+  allow_screen_share?: boolean;
+  allow_video?: boolean;
+  voice_node_id?: string;
+  stream_node_id?: string;
 }
 
 export interface DeleteWhipIngressResponse {
@@ -158,6 +236,8 @@ export interface EffectivePermissions {
   write_acl: boolean;
   /** Optional for older servers; defaults to `false` when omitted. */
   move?: boolean;
+  /** Optional for older servers; may create invite links for the channel. */
+  create_invite?: boolean;
 }
 
 /** Normalizes server permissions so missing `move` strictly defaults to `false`. */
@@ -204,6 +284,11 @@ export interface Channel {
   allow_screen_share?: boolean;
   allow_video?: boolean;
   room_name: string;
+  voice_node_id?: string;
+  voice_node_region?: string;
+  stream_node_id?: string;
+  stream_node_region?: string;
+  stream_split?: boolean;
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   created_at: string;
@@ -389,6 +474,8 @@ export interface CreateChannelRequest {
   allow_video?: boolean;
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
+  voice_node_id?: string;
+  stream_node_id?: string;
 }
 
 export interface JoinTokenRequest {
@@ -459,7 +546,15 @@ export interface JoinTokenResponse {
   audio_preset?: AudioProfilePreset;
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
+  voice_node_id?: string;
+  voice_node_region?: string;
+  stream_node_id?: string;
+  stream_node_region?: string;
+  stream_split?: boolean;
+  live_room_name?: string;
   expires_at: string;
+  token_ttl_seconds?: number;
+  server_time?: string;
   server_timing?: JoinTokenServerTiming;
 }
 
@@ -652,6 +747,70 @@ function decodeJwtSubjectClaim(token: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function isStreamNotSplitError(err: unknown): boolean {
+  return err instanceof MumboAPIError && err.status === 409 && err.code === "stream_not_split";
+}
+
+/**
+ * Extracts a normalized `scheme//host[:port]` origin for LiveKit / media URL comparison.
+ * Strips path, query string, fragment, and userinfo. Returns `null` on invalid URLs.
+ */
+export function extractMediaOrigin(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== "ws:" && protocol !== "wss:" && protocol !== "http:" && protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    const host = parsed.hostname.toLowerCase();
+    const isDefaultPort =
+      !parsed.port ||
+      ((protocol === "ws:" || protocol === "http:") && parsed.port === "80") ||
+      ((protocol === "wss:" || protocol === "https:") && parsed.port === "443");
+    const portSuffix = isDefaultPort ? "" : `:${parsed.port}`;
+    return `${protocol}//${host}${portSuffix}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strips userinfo, query parameters, and fragments from a URL before displaying or logging.
+ */
+export function redactMediaUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const protocol = parsed.protocol.toLowerCase();
+    if (!parsed.hostname) return "[REDACTED_URL]";
+    const portSuffix = parsed.port ? `:${parsed.port}` : "";
+    const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+    return `${protocol}//${parsed.hostname}${portSuffix}${path}`;
+  } catch {
+    return "[REDACTED_URL]";
+  }
+}
+
+/**
+ * Sanitizes transport / API error text so raw JWTs, Bearer tokens, and URL query strings
+ * never appear in UI banners, toasts, or logs.
+ */
+export function redactMediaErrorMessage(
+  raw: string,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  let sanitized = raw.replace(/(?:wss?|https?):\/\/[^\s"'<>)]+/gi, (match) => {
+    const trailing = match.match(/[.,;!?]+$/)?.[0] ?? "";
+    const core = trailing ? match.slice(0, -trailing.length) : match;
+    return `${redactMediaUrl(core)}${trailing}`;
+  });
+  sanitized = redactSecretsFromError(sanitized, secrets);
+  return sanitized;
 }
 
 export class MumboAPIClient {
@@ -1253,10 +1412,179 @@ export class MumboAPIClient {
       body,
     );
     const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
+    const normalized: JoinTokenResponse = {
+      ...data,
+      stream_split: Boolean(data.stream_split),
+    };
     if (serverTiming) {
-      return { ...data, server_timing: serverTiming };
+      normalized.server_timing = serverTiming;
     }
-    return data;
+    return normalized;
+  }
+
+  /**
+   * Mints a scoped LiveKit token for a split channel's isolated Live-Stream room
+   * (`POST /api/v1/channels/{id}/live/token`). Authenticates via header-only
+   * `Authorization: Bearer <voiceJoinJwt>`. Never logs or echoes tokens.
+   */
+  async requestLiveStreamToken(
+    channelId: string,
+    body: LiveStreamTokenRequest,
+    voiceJoinJwt: string,
+  ): Promise<LiveStreamTokenResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = voiceJoinJwt.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active voice join token is required.");
+    }
+    const role: LiveStreamTokenRole = body.role === "broadcaster" ? "broadcaster" : "viewer";
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/live/token`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify({ role }),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as LiveStreamTokenResponse;
+  }
+
+  /**
+   * Fetches redacted media node summaries (`GET /api/v1/admin/nodes`).
+   * Uses header-only Bearer admin token when provided; never leaks credentials.
+   */
+  async listMediaNodes(adminToken?: string | null): Promise<MediaNodeSummary[]> {
+    const trimmedAdminToken = adminToken?.trim() ?? "";
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (trimmedAdminToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedAdminToken}`;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/admin/nodes`, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, trimmedAdminToken ? [trimmedAdminToken] : []);
+    }
+    const raw = (await res.json()) as { items?: unknown };
+    if (!Array.isArray(raw.items)) return [];
+    const out: MediaNodeSummary[] = [];
+    for (const item of raw.items) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.id !== "string" || typeof obj.name !== "string") continue;
+      const caps = Array.isArray(obj.capabilities)
+        ? obj.capabilities.filter((c): c is MediaNodeCapability => c === "voice" || c === "stream")
+        : [];
+      const health: MediaNodeHealthStatus =
+        obj.health_status === "healthy" ||
+        obj.health_status === "degraded" ||
+        obj.health_status === "unhealthy"
+          ? obj.health_status
+          : "unknown";
+      out.push({
+        id: obj.id,
+        name: obj.name,
+        ...(typeof obj.region === "string" && obj.region.trim() ? { region: obj.region.trim() } : {}),
+        ...(typeof obj.ws_url === "string" && obj.ws_url.trim() ? { ws_url: redactMediaUrl(obj.ws_url.trim()) } : {}),
+        capabilities: caps,
+        enabled: Boolean(obj.enabled),
+        is_default: Boolean(obj.is_default),
+        ...(typeof obj.priority === "number" ? { priority: obj.priority } : {}),
+        ...(typeof obj.max_rooms === "number" ? { max_rooms: obj.max_rooms } : {}),
+        health_status: health,
+        ...(typeof obj.health_latency_ms === "number" ? { health_latency_ms: obj.health_latency_ms } : {}),
+        ...(typeof obj.last_probe_at === "string" ? { last_probe_at: obj.last_probe_at } : {}),
+        ...(typeof obj.voice_channel_count === "number" ? { voice_channel_count: obj.voice_channel_count } : {}),
+        ...(typeof obj.stream_channel_count === "number" ? { stream_channel_count: obj.stream_channel_count } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Updates channel metadata (`PATCH /api/v1/channels/{id}`).
+   */
+  async updateChannel(
+    id: string,
+    body: UpdateChannelRequest,
+    options?: { bearerToken?: string | null },
+  ): Promise<Channel> {
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = options?.bearerToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    const secrets = [trimmedToken, body.password];
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedId)}`,
+      {
+        method: "PATCH",
+        headers,
+        cache: "no-store",
+        body: JSON.stringify(body),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secrets);
+    }
+    return (await res.json()) as Channel;
+  }
+
+  /**
+   * Updates channel metadata including admin-only media node bindings
+   * (`PATCH /api/v1/admin/channels/{id}`).
+   */
+  async adminUpdateChannel(
+    id: string,
+    body: UpdateChannelRequest,
+    adminToken?: string | null,
+  ): Promise<Channel> {
+    const trimmedId = id.trim();
+    if (!trimmedId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = adminToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    const secrets = [trimmedToken, body.password];
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/admin/channels/${encodeURIComponent(trimmedId)}`,
+      {
+        method: "PATCH",
+        headers,
+        cache: "no-store",
+        body: JSON.stringify(body),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secrets);
+    }
+    return (await res.json()) as Channel;
   }
 
   async listPresence(): Promise<PresenceParticipant[]> {
@@ -1421,6 +1749,16 @@ export class MumboAPIClient {
     return {
       channel_id: typeof raw.channel_id === "string" ? raw.channel_id : trimmedChannelId,
       room_name: typeof raw.room_name === "string" ? raw.room_name : "",
+      ...(typeof raw.voice_node_id === "string" && raw.voice_node_id.trim()
+        ? { voice_node_id: raw.voice_node_id.trim() }
+        : {}),
+      ...(typeof raw.stream_node_id === "string" && raw.stream_node_id.trim()
+        ? { stream_node_id: raw.stream_node_id.trim() }
+        : {}),
+      ...(typeof raw.stream_node_region === "string" && raw.stream_node_region.trim()
+        ? { stream_node_region: raw.stream_node_region.trim() }
+        : {}),
+      stream_split: Boolean(raw.stream_split),
       e2ee_enabled: Boolean(raw.e2ee_enabled),
       whip_available: Boolean(raw.whip_available),
       max_concurrent_streams:
@@ -1816,6 +2154,110 @@ export class MumboAPIClient {
     return (await res.json()) as MessageMutationResponse;
   }
 
+  async updateChannelMessage(
+    channelId: string,
+    messageId: string,
+    body: UpdateMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: UpdateMessageRequest = {
+      body: body.body,
+    };
+    if (body.format !== undefined) {
+      payload.format = body.format;
+    }
+    if (body.mention_identities !== undefined) {
+      payload.mention_identities = sanitizeMentionIdentities(body.mention_identities);
+    }
+    if (body.mention_all !== undefined) {
+      payload.mention_all = body.mention_all === true;
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
+  async updateDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+    body: UpdateMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (body.mention_all === true) {
+      throw new MumboAPIError(
+        400,
+        "invalid_message",
+        "Direct messages cannot use @all mentions.",
+      );
+    }
+    const payload: UpdateMessageRequest = {
+      body: body.body,
+    };
+    if (body.format !== undefined) {
+      payload.format = body.format;
+    }
+    if (body.mention_identities !== undefined) {
+      payload.mention_identities = sanitizeMentionIdentities(body.mention_identities);
+    }
+    delete payload.mention_all;
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
   private async parseAPIError(
     res: Response,
     secrets: readonly (string | null | undefined)[] = [],
@@ -2109,6 +2551,9 @@ export type {
   RemoteVideoTrackInfo,
   RTCStatsReportLike,
   ScreenSharePublishOptions,
+  SplitStreamRoomConnectParams,
+  SplitStreamRoomState,
+  SplitStreamRoomStatus,
   StreamAudioMixSettings,
   ValidatedE2EEMetadata,
   VideoQoSSnapshot,
@@ -2216,6 +2661,7 @@ export type {
   OriginalDownloadStateChange,
   QuickLookOpenGate,
   SendChannelMessageRequest,
+  UpdateMessageRequest,
 } from "./attachments.ts";
 
 /**

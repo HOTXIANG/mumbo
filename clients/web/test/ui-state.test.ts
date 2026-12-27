@@ -44,6 +44,7 @@ import {
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
   applyTypingUpdatedEvent,
+  areChannelRowPropsEqual,
   audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildHistorySenderNames,
@@ -52,6 +53,7 @@ import {
   buildReaderInspectorModel,
   canMoveParticipant,
   canSendComposerDraft,
+  classifyChannelPresentationKind,
   classifyLatencyTone,
   clearTypingForMessage,
   collectChannelGalleryAttachmentIds,
@@ -72,6 +74,7 @@ import {
   formattedDbfs,
   getAvatarInitialFallbackColor,
   getAvatarSingleInitial,
+  getChannelRowPresentation,
   getConcentricSenderPillMetrics,
   getInitials,
   getReadReceiptLabels,
@@ -79,6 +82,7 @@ import {
   groupChatMessages,
   hasChannelMovePermission,
   hasInFlightPendingAttachments,
+  isChannelEnterable,
   isChannelFull,
   loadAudioPreferences,
   mergeChannelReadCursors,
@@ -88,6 +92,7 @@ import {
   pruneExpiredTyping,
   readersForMessage,
   reduceSidebarSearchState,
+  resolveChannelRowAction,
   resolveParticipantDragMove,
   resolveReaderDisplayName,
   resolveSelectedDeviceId,
@@ -2671,8 +2676,23 @@ test("Issue #617: pull-up-to-hide sidebar search cooldown, toolbar pill order, r
   assert.ok(cssSrc.includes("--unread-badge-bg: #d93025;"));
   const channelBadgeRule = cssSrc.match(/\.channel-unread-badge\s*\{[^}]*\}/)?.[0] ?? "";
   const scrollBadgeRule = cssSrc.match(/\.chat-scroll-badge\s*\{[^}]*\}/)?.[0] ?? "";
+  const dmBadgeRule = cssSrc.match(/\.dm-unread-badge\s*\{[^}]*\}/)?.[0] ?? "";
   assert.ok(channelBadgeRule.includes("var(--unread-badge-bg)"));
   assert.ok(scrollBadgeRule.includes("var(--unread-badge-bg)"));
+  assert.ok(cssSrc.includes("--dm-unread-bg: var(--unread-badge-bg);"));
+  assert.ok(!cssSrc.includes("--dm-unread-bg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--dm-unread-fg: #ffffff;"));
+  assert.ok(
+    /background\s*:\s*var\(--(?:dm-unread-bg|unread-badge-bg)\)/.test(dmBadgeRule),
+    "Expected .dm-unread-badge background to bind to --dm-unread-bg or --unread-badge-bg",
+  );
+  assert.ok(dmBadgeRule.includes("var(--dm-unread-fg)"));
+  // Non-goals: keep DM back button, incoming @user pill, and amber @ unread badge untouched.
+  assert.ok(cssSrc.includes("--dm-back-fg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--dm-back-fg: #93c5fd;"));
+  assert.ok(cssSrc.includes("--mention-user-pill-fg: #1d4ed8;"));
+  assert.ok(cssSrc.includes("--mention-user-pill-fg: #93c5fd;"));
+  assert.ok(cssSrc.includes("--mention-badge-bg: #b45309;"));
 
   const contrastVsWhite = (hex: string) => {
     const ch = (v: number) => {
@@ -3052,4 +3072,150 @@ test("Issue #706: channel switch progress is monotonic and keeps moving while me
   } finally {
     controller.dispose();
   }
+});
+
+test("channel tree 4-state presentation classification and interaction gating match Apple benchmark (#758)", () => {
+  const basePerms = {
+    traverse: true,
+    enter: true,
+    speak: true,
+    text_message: true,
+    screen_share: true,
+    screen_share_audio: true,
+    camera: true,
+    write_acl: false,
+  };
+
+  // Missing my_permissions defaults to enterable to prevent false lockouts.
+  assert.equal(isChannelEnterable({ my_permissions: undefined }), true);
+  assert.equal(classifyChannelPresentationKind({ my_permissions: undefined }, false), "channel");
+  assert.equal(classifyChannelPresentationKind({ my_permissions: undefined }, true), "channel");
+  assert.equal(
+    classifyChannelPresentationKind({ my_permissions: undefined, has_password: true }, false),
+    "passwordChannel",
+  );
+
+  // Enterable open & password channels.
+  assert.equal(isChannelEnterable({ my_permissions: basePerms }), true);
+  assert.equal(classifyChannelPresentationKind({ my_permissions: basePerms }, false), "channel");
+  assert.equal(
+    classifyChannelPresentationKind({ my_permissions: basePerms, has_password: true }, false),
+    "passwordChannel",
+  );
+  assert.equal(
+    classifyChannelPresentationKind({ my_permissions: basePerms, has_password: true }, true),
+    "passwordChannel",
+  );
+
+  // Restricted (enter == false) overrides has_password and splits by sub-channels.
+  const restrictedPerms = { ...basePerms, enter: false };
+  assert.equal(isChannelEnterable({ my_permissions: restrictedPerms }), false);
+  assert.equal(
+    classifyChannelPresentationKind({ my_permissions: restrictedPerms, has_password: true }, true),
+    "categoryFolder",
+  );
+  assert.equal(
+    classifyChannelPresentationKind({ my_permissions: restrictedPerms, has_password: true }, false),
+    "restrictedChannel",
+  );
+
+  // Presentation tokens match Apple 4-state spec.
+  const channelPres = getChannelRowPresentation("channel");
+  assert.equal(channelPres.isEnterable, true);
+  assert.equal(channelPres.showsJoinAction, true);
+  assert.equal(channelPres.usesCardSurfaceWhenUnselected, true);
+  assert.equal(channelPres.showsTrailingPasswordBadge, false);
+  assert.equal(channelPres.showsTrailingRestrictedBadge, false);
+  assert.equal(channelPres.leadingIcon, "hash");
+
+  const passwordPres = getChannelRowPresentation("passwordChannel");
+  assert.equal(passwordPres.isEnterable, true);
+  assert.equal(passwordPres.showsJoinAction, true);
+  assert.equal(passwordPres.showsTrailingPasswordBadge, true);
+  assert.equal(passwordPres.showsTrailingRestrictedBadge, false);
+  assert.equal(passwordPres.leadingIcon, "hash");
+
+  const folderExpanded = getChannelRowPresentation("categoryFolder", true);
+  assert.equal(folderExpanded.isEnterable, false);
+  assert.equal(folderExpanded.isCategoryFolder, true);
+  assert.equal(folderExpanded.showsJoinAction, false);
+  assert.equal(folderExpanded.usesCardSurfaceWhenUnselected, false);
+  assert.equal(folderExpanded.showsTrailingPasswordBadge, false);
+  assert.equal(folderExpanded.showsTrailingRestrictedBadge, false);
+  assert.equal(folderExpanded.leadingIcon, "folder");
+  assert.equal(folderExpanded.restingOpacity, 1.0);
+  assert.equal(getChannelRowPresentation("categoryFolder", false).leadingIcon, "folder-fill");
+
+  const restrictedPres = getChannelRowPresentation("restrictedChannel");
+  assert.equal(restrictedPres.isEnterable, false);
+  assert.equal(restrictedPres.isCategoryFolder, false);
+  assert.equal(restrictedPres.showsJoinAction, false);
+  assert.equal(restrictedPres.usesCardSurfaceWhenUnselected, false);
+  assert.equal(restrictedPres.showsTrailingPasswordBadge, false);
+  assert.equal(restrictedPres.showsTrailingRestrictedBadge, false);
+  assert.equal(restrictedPres.leadingIcon, "lock-slash");
+  assert.equal(restrictedPres.restingOpacity, 0.78);
+
+  // Pointer & keyboard interaction gating: non-enterable nodes never join.
+  for (const kind of ["channel", "passwordChannel"] as const) {
+    assert.equal(resolveChannelRowAction(kind, "click"), "select");
+    assert.equal(resolveChannelRowAction(kind, "dblclick"), "join");
+    assert.equal(resolveChannelRowAction(kind, "enter"), "join");
+    assert.equal(resolveChannelRowAction(kind, "space"), "select");
+  }
+  assert.equal(resolveChannelRowAction("categoryFolder", "click"), "toggle_collapse");
+  assert.equal(resolveChannelRowAction("categoryFolder", "dblclick"), "none");
+  assert.equal(resolveChannelRowAction("categoryFolder", "enter"), "toggle_collapse");
+  assert.equal(resolveChannelRowAction("categoryFolder", "space"), "toggle_collapse");
+
+  assert.equal(resolveChannelRowAction("restrictedChannel", "click"), "select");
+  assert.equal(resolveChannelRowAction("restrictedChannel", "dblclick"), "none");
+  assert.equal(resolveChannelRowAction("restrictedChannel", "enter"), "select");
+  assert.equal(resolveChannelRowAction("restrictedChannel", "space"), "select");
+
+  // Memoization comparator tracks presentationKind transitions.
+  const baseRow = {
+    channelId: "c1",
+    name: "Events",
+    description: "",
+    maxUsers: 0,
+    memberCount: 0,
+    e2eeEnabled: false,
+    presentationKind: "categoryFolder" as const,
+    depth: 0,
+    hasChildren: true,
+    isExpanded: true,
+    isSelected: false,
+    isCurrent: false,
+    isSwitching: false,
+    liveCount: 0,
+    unreadCount: 0,
+    mentionUnreadCount: 0,
+    isDropTarget: false,
+    isDropDenied: false,
+  };
+  assert.equal(areChannelRowPropsEqual(baseRow, { ...baseRow }), true);
+  assert.equal(
+    areChannelRowPropsEqual(baseRow, { ...baseRow, presentationKind: "channel" }),
+    false,
+  );
+
+  // Source contract checks: inline SVG, join gating, zero per-row backdrop-filter, zero CDN.
+  const paneSrc = readFileSync(join(import.meta.dirname, "../src/app/ChannelTreePane.tsx"), "utf8");
+  assert.match(paneSrc, /InlineIconFolder/);
+  assert.match(paneSrc, /InlineIconLockSlash/);
+  assert.match(paneSrc, /presentation\.showsJoinAction && \(/);
+  assert.match(paneSrc, /presentation\.showsJoinAction && isSelected/);
+  assert.match(paneSrc, /const hasSubChannels = node\.children\.length > 0;/);
+  assert.doesNotMatch(paneSrc, /backdrop-filter/);
+  assert.doesNotMatch(paneSrc, /https?:\/\//);
+
+  const cssSrc = readFileSync(join(import.meta.dirname, "../src/styles/theme.css"), "utf8");
+  const categoryBlock = cssSrc.match(/\.channel-row\.kind-category-folder\s*\{[^}]*\}/)?.[0] ?? "";
+  const restrictedBlock = cssSrc.match(/\.channel-row\.kind-restricted\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(categoryBlock.includes("background: transparent"));
+  assert.ok(restrictedBlock.includes("background: transparent"));
+  assert.ok(restrictedBlock.includes("opacity: 0.78"));
+  assert.doesNotMatch(categoryBlock, /backdrop-filter/);
+  assert.doesNotMatch(restrictedBlock, /backdrop-filter/);
 });

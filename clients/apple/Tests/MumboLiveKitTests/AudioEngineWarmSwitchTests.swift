@@ -12,6 +12,10 @@ private final class MockAlwaysPreparedDriver: AudioEngineAlwaysPreparedDriver {
     }
 
     var isRecordingAlwaysPreparedMode: Bool = false
+    var isPlatformVoiceProcessingAllowed: Bool = true
+    var platformPolicyCalls: [Bool] = []
+    var eventOrder: [String] = []
+    var backendStatusToReturn: AudioProcessingBackendStatus?
     var calls: [Call] = []
     var setEnabledError: Error?
     var onBeforeSetMode: ((Bool) async -> Void)?
@@ -24,10 +28,21 @@ private final class MockAlwaysPreparedDriver: AudioEngineAlwaysPreparedDriver {
             await onBeforeSetMode(enabled)
         }
         calls.append(Call(enabled: enabled, options: audioProcessingOptions))
+        eventOrder.append("alwaysPrepared:\(enabled)")
         if enabled, let setEnabledError {
             throw setEnabledError
         }
         isRecordingAlwaysPreparedMode = enabled
+    }
+
+    func setPlatformVoiceProcessingAllowed(_ allowed: Bool) async throws {
+        platformPolicyCalls.append(allowed)
+        eventOrder.append("platformAllowed:\(allowed)")
+        isPlatformVoiceProcessingAllowed = allowed
+    }
+
+    func readAudioProcessingBackendStatus() -> AudioProcessingBackendStatus? {
+        backendStatusToReturn
     }
 }
 
@@ -605,6 +620,90 @@ final class AudioEngineWarmSwitchTests: XCTestCase {
         transport.prewarmConnection(url: "wss://sfu.example.com/rtc?access_token=jwt")
         transport.prewarmConnection(url: "wss://sfu.example.com:443/other")
         XCTAssertEqual(prewarmed, ["wss://sfu.example.com:443"])
+    }
+
+    func testPlatformVoiceProcessingPolicyLifecycleAndLiveToggle() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+
+        // Never invoked during initialization or while disconnected.
+        XCTAssertTrue(driver.platformPolicyCalls.isEmpty)
+        XCTAssertNil(coordinator.lastPlatformVoiceProcessingAllowed)
+
+        var nonDuckingConfig = AudioProcessingConfig.preset(.voice)
+        nonDuckingConfig.preferNonDuckingVoiceMode = true
+
+        // Cold connect applies setPlatformVoiceProcessingAllowed(false) BEFORE alwaysPrepared(true).
+        coordinator.beginGeneration(1)
+        let coldAction = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: nonDuckingConfig,
+            isWarmSwitch: false
+        )
+        XCTAssertEqual(coldAction, .enabled)
+        XCTAssertEqual(driver.platformPolicyCalls, [false])
+        XCTAssertEqual(driver.eventOrder, ["platformAllowed:false", "alwaysPrepared:true"])
+        XCTAssertEqual(coordinator.lastPlatformVoiceProcessingAllowed, false)
+        XCTAssertEqual(coordinator.platformPolicyUpdateCount, 1)
+
+        // Warm switch with unchanged policy does not call setPlatformVoiceProcessingAllowed again.
+        coordinator.beginGeneration(2)
+        let warmReused = await coordinator.prepareIfNeeded(
+            generation: 2,
+            shouldEnableMic: true,
+            config: nonDuckingConfig,
+            isWarmSwitch: true
+        )
+        XCTAssertEqual(warmReused, .reused)
+        XCTAssertEqual(driver.platformPolicyCalls, [false])
+        XCTAssertEqual(coordinator.platformPolicyUpdateCount, 1)
+
+        // User explicitly opts into Apple system VPIO while connected.
+        var vpioConfig = nonDuckingConfig
+        vpioConfig.preferNonDuckingVoiceMode = false
+        coordinator.beginGeneration(3)
+        let warmUpdated = await coordinator.prepareIfNeeded(
+            generation: 3,
+            shouldEnableMic: true,
+            config: vpioConfig,
+            isWarmSwitch: true
+        )
+        XCTAssertEqual(warmUpdated, .enabled)
+        XCTAssertEqual(driver.platformPolicyCalls, [false, true])
+        XCTAssertEqual(coordinator.lastPlatformVoiceProcessingAllowed, true)
+        XCTAssertEqual(coordinator.platformPolicyUpdateCount, 2)
+        XCTAssertEqual(coordinator.restartCount, 1)
+
+        // Same policy via applyPlatformVoiceProcessingPolicy is a no-op.
+        let noop = await coordinator.applyPlatformVoiceProcessingPolicy(
+            generation: 3,
+            allowPlatformVoiceProcessing: true
+        )
+        XCTAssertTrue(noop)
+        XCTAssertEqual(driver.platformPolicyCalls, [false, true])
+
+        // Stale generation cannot mutate policy.
+        let stale = await coordinator.applyPlatformVoiceProcessingPolicy(
+            generation: 2,
+            allowPlatformVoiceProcessing: false
+        )
+        XCTAssertFalse(stale)
+        XCTAssertEqual(driver.platformPolicyCalls, [false, true])
+
+        // Disconnect clears cached policy without touching platform VPIO driver setter.
+        _ = await coordinator.disable(generation: 3, reason: "disconnect")
+        XCTAssertNil(coordinator.lastPlatformVoiceProcessingAllowed)
+        XCTAssertEqual(driver.platformPolicyCalls, [false, true])
+
+        // Disconnected LiveKitVoiceTransport never touches driver or reports stale backend status.
+        let freshDriver = MockAlwaysPreparedDriver()
+        let transport = LiveKitVoiceTransport(audioEngineAlwaysPreparedDriver: freshDriver)
+        XCTAssertNil(transport.audioProcessingBackendStatus)
+        XCTAssertTrue(freshDriver.platformPolicyCalls.isEmpty)
+        transport.setAudioQualityPreferences(UserAudioQualityPreferences(preferNonDuckingVoiceMode: false))
+        XCTAssertTrue(freshDriver.platformPolicyCalls.isEmpty)
+        XCTAssertNil(transport.audioProcessingBackendStatus)
     }
 }
 

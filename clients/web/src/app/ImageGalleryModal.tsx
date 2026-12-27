@@ -19,7 +19,7 @@ import {
   computeQuickLookMorphOrigin,
   shouldHandleGalleryKey,
 } from "./imessage.ts";
-import type { QuickLookMorphOrigin, RectLike } from "./imessage.ts";
+import type { QuickLookMorphOrigin, RectLike, ThumbnailFrameResult } from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
@@ -50,8 +50,8 @@ export interface ImageGalleryModalProps {
   isDeafened?: boolean;
   locale?: string;
   originRect?: RectLike | null;
-  /** Current on-screen rect of an attachment's thumbnail, or null to fade instead. */
-  getOriginRect?: (attachmentId: string) => RectLike | null;
+  originFillsBounds?: boolean;
+  resolveOriginFrame?: (attachmentId: string) => ThumbnailFrameResult | null;
   onRequestRestoreFocus?: () => void;
   getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
   getPrefetchedDimensions?: (attachmentId: string) => { width: number; height: number } | null;
@@ -79,7 +79,8 @@ export function ImageGalleryModal({
   isDeafened = false,
   locale,
   originRect,
-  getOriginRect,
+  originFillsBounds = false,
+  resolveOriginFrame,
   onRequestRestoreFocus,
   getCachedAttachmentUrl,
   getPrefetchedDimensions,
@@ -112,6 +113,10 @@ export function ImageGalleryModal({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [morphPhase, setMorphPhase] = useState<"opening" | "open" | "closing">("opening");
+  const [closingOrigin, setClosingOrigin] = useState<{
+    resolved: boolean;
+    frame: ThumbnailFrameResult | null;
+  }>({ resolved: false, frame: null });
   const [copySupported] = useState(
     () =>
       typeof navigator !== "undefined" &&
@@ -179,24 +184,40 @@ export function ImageGalleryModal({
     viewportSize.height,
   );
 
+  const liveOpenFrame =
+    currentId && resolveOriginFrame ? resolveOriginFrame(currentId) : null;
+  const activeOriginFrame: ThumbnailFrameResult | null = closingOrigin.resolved
+    ? closingOrigin.frame
+    : (liveOpenFrame ??
+        (originRect ? { rect: originRect, fillsBounds: originFillsBounds } : null));
+  const activeFillsBounds = activeOriginFrame?.fillsBounds ?? false;
+
   // The frame rests centered in the viewport element, so its final rect is known
   // without waiting for the image to decode.
-  const resolveMorph = (source: RectLike | null | undefined): QuickLookMorphOrigin | null => {
+  const resolveMorph = (frame: ThumbnailFrameResult | null): QuickLookMorphOrigin | null => {
     const host = viewportRef.current?.getBoundingClientRect();
-    if (prefersReducedMotion || !host) return null;
+    if (prefersReducedMotion || !frame || !host) return null;
     const content = computeQuickLookContentSize(knownWidth, knownHeight, quickLookFrame);
-    return computeQuickLookMorphOrigin(source, viewportSize, {
-      left: host.left + (host.width - content.width) / 2,
-      top: host.top + (host.height - content.height) / 2,
-      width: content.width,
-      height: content.height,
+    return computeQuickLookMorphOrigin(frame.rect, viewportSize, {
+      fillsBounds: frame.fillsBounds,
+      targetFrame: quickLookFrame,
+      target: {
+        left: host.left + (host.width - content.width) / 2,
+        top: host.top + (host.height - content.height) / 2,
+        width: content.width,
+        height: content.height,
+      },
     });
   };
   const resolveMorphRef = useRef(resolveMorph);
   resolveMorphRef.current = resolveMorph;
 
   useLayoutEffect(() => {
-    setMorphOrigin(resolveMorphRef.current(originRect));
+    const openFrame =
+      (currentIdRef.current && resolveOriginFrame
+        ? resolveOriginFrame(currentIdRef.current)
+        : null) ?? (originRect ? { rect: originRect, fillsBounds: originFillsBounds } : null);
+    setMorphOrigin(resolveMorphRef.current(openFrame));
     // Only the opening rect matters here; closing reads the live rect.
   }, []);
 
@@ -297,16 +318,21 @@ export function ImageGalleryModal({
       onClose();
       return;
     }
-    const closingId = currentIdRef.current;
-    setMorphOrigin(
-      resolveMorphRef.current(closingId && getOriginRect ? getOriginRect(closingId) : null),
-    );
+    const closeTargetId = currentIdRef.current;
+    const liveCloseFrame =
+      closeTargetId && resolveOriginFrame
+        ? resolveOriginFrame(closeTargetId)
+        : originRect
+          ? { rect: originRect, fillsBounds: originFillsBounds }
+          : null;
+    setClosingOrigin({ resolved: true, frame: liveCloseFrame });
+    setMorphOrigin(resolveMorphRef.current(liveCloseFrame));
     setMorphPhase("closing");
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
     }, QUICK_LOOK_MORPH_MS);
-  }, [getOriginRect, onClose, prefersReducedMotion, revokeAllTempUrls, stopLivePlayback]);
+  }, [onClose, originFillsBounds, originRect, prefersReducedMotion, resolveOriginFrame, revokeAllTempUrls, stopLivePlayback]);
 
   // Clamp index smoothly if attachmentIds shrinks while open.
   useEffect(() => {
@@ -600,7 +626,7 @@ export function ImageGalleryModal({
   const sizeLabel = currentMeta ? formatAttachmentBytes(currentMeta.size_bytes) : "";
 
   const isMorphedOut = morphPhase === "opening" || morphPhase === "closing";
-  const imageTransform = isMorphedOut && morphOrigin
+  const imageTransform = isMorphedOut && morphOrigin && zoom <= 1.05
     ? `translate3d(${morphOrigin.translateX}px, ${morphOrigin.translateY}px, 0) scale(${morphOrigin.scale})`
     : `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${zoom})`;
 
@@ -817,7 +843,8 @@ export function ImageGalleryModal({
                 alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
                 width={knownWidth > 0 ? knownWidth : undefined}
                 height={knownHeight > 0 ? knownHeight : undefined}
-                class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
+                data-morph-fit={activeFillsBounds ? "cover" : "contain"}
+                class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${isMorphedOut && activeFillsBounds ? " morph-cover" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
                 draggable={false}
                 onLoad={(e) => {
                   const img = e.currentTarget as HTMLImageElement;

@@ -47,6 +47,7 @@ func newAttachmentTestEnv(t *testing.T, maxBytes int64, rateLimitPerMin int) att
 		t.Fatalf("NewLocalDiskStore: %v", err)
 	}
 	cfg := config.Config{
+		GuestDirectMessages:             true,
 		ListenAddr:                      ":0",
 		LiveKitURL:                      "ws://localhost:7880",
 		LiveKitAPIKey:                   "devkey",
@@ -398,6 +399,7 @@ func TestAttachmentQuotaErrorMappingAndRecovery(t *testing.T) {
 		t.Fatalf("NewLocalDiskStore: %v", err)
 	}
 	cfg := config.Config{
+		GuestDirectMessages:             true,
 		ListenAddr:                      ":0",
 		LiveKitURL:                      "ws://localhost:7880",
 		LiveKitAPIKey:                   "devkey",
@@ -825,6 +827,7 @@ func TestAttachmentDefaultThumbMaxDim1024RoundTrip(t *testing.T) {
 		t.Fatalf("NewLocalDiskStore: %v", err)
 	}
 	cfg := config.Config{
+		GuestDirectMessages:   true,
 		ListenAddr:            ":0",
 		LiveKitURL:            "ws://localhost:7880",
 		LiveKitAPIKey:         "devkey",

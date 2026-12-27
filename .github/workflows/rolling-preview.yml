@@ -70,12 +70,76 @@ jobs:
               -r win-x64 `
               -p:Platform=x64 `
               --self-contained true `
+              -p:DebugType=none `
+              -p:DebugSymbols=false `
+              -p:CopyOutputSymbolsToPublishDirectory=false `
               -o $outDir
             Copy-Item "core/target/release/mumbo_core.dll" -Destination $outDir -Force
             if (Test-Path "core/target/release/mumbo_voice.dll") {
               Copy-Item "core/target/release/mumbo_voice.dll" -Destination $outDir -Force
             }
-            Compress-Archive -Path "$outDir/*" -DestinationPath "dist/mumbo-windows-x64.zip" -Force
+            $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+            $pruneAndZip = @'
+          import pathlib
+          import re
+          import shutil
+          import sys
+          import zipfile
+
+          out_dir = pathlib.Path(sys.argv[1])
+          zip_path = pathlib.Path(sys.argv[2])
+
+          for dll_name in ("mumbo_core.dll", "mumbo_voice.dll"):
+              dll_path = out_dir / dll_name
+              if dll_path.is_file():
+                  print(f"Bundled {dll_name}: {dll_path.stat().st_size:,} B")
+
+          pdb_count = 0
+          pdb_bytes = 0
+          for pdb in sorted(out_dir.rglob("*.pdb")):
+              if pdb.is_file():
+                  pdb_count += 1
+                  pdb_bytes += pdb.stat().st_size
+                  pdb.unlink()
+
+          kept_langs = {"en", "en-us", "zh-cn", "zh-hans", "zh-hans-cn"}
+          lang_re = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$")
+          lang_dirs = 0
+          lang_files = 0
+          lang_bytes = 0
+          for entry in sorted(out_dir.iterdir()):
+              if not entry.is_dir():
+                  continue
+              low = entry.name.lower()
+              if low in kept_langs or low in ("assets", "runtimes"):
+                  continue
+              if not lang_re.match(entry.name):
+                  continue
+              files = [p for p in entry.rglob("*") if p.is_file()]
+              if files and all(p.suffix.lower() == ".mui" for p in files):
+                  lang_dirs += 1
+                  lang_files += len(files)
+                  lang_bytes += sum(p.stat().st_size for p in files)
+                  shutil.rmtree(entry)
+
+          print(
+              f"Pruned {pdb_count} PDB file(s) ({pdb_bytes:,} B) and "
+              f"{lang_dirs} unused locale dir(s) / {lang_files} .mui file(s) ({lang_bytes:,} B); "
+              f"kept en-US and zh-CN/zh-Hans."
+          )
+
+          if zip_path.exists():
+              zip_path.unlink()
+          file_count = 0
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for fpath in sorted(p for p in out_dir.rglob("*") if p.is_file()):
+                  arcname = fpath.relative_to(out_dir).as_posix()
+                  zf.write(fpath, arcname=arcname)
+                  file_count += 1
+          print(f"Packaged {file_count} files into {zip_path} ({zip_path.stat().st_size:,} B, DEFLATE level 9).")
+          '@
+            $pruneAndZip | & $py -B - $outDir "dist/mumbo-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Remove-Item -Recurse -Force $outDir
           } else {
             Write-Host "Mumbo.Windows.csproj not present on this branch; packaging mumbo_core.dll fallback."
@@ -89,6 +153,17 @@ jobs:
             Remove-Item -Recurse -Force $outDir
           }
           Get-ChildItem dist
+
+      - name: Check Windows package size budget
+        shell: pwsh
+        run: |
+          if (Test-Path "dist/mumbo-windows-x64.zip") {
+            $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+            & $py -B scripts/perf_budget.py size --platform windows-x64 --artifact dist/mumbo-windows-x64.zip --top 15
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Fallback core bundle packaged; skipping full client size budget check."
+          }
 
       - name: Upload Windows preview artifacts
         uses: actions/upload-artifact@v7
@@ -192,6 +267,14 @@ jobs:
             exit 1
           fi
           ls -lh dist
+
+      - name: Check macOS package size budget
+        run: |
+          if [[ -f "dist/mumbo-macos-arm64.zip" ]]; then
+            python3 -B scripts/perf_budget.py size --platform macos-arm64 --artifact dist/mumbo-macos-arm64.zip
+          else
+            echo "Fallback CLI bundle packaged; skipping full client size budget check."
+          fi
 
       - name: Upload macOS preview artifacts
         uses: actions/upload-artifact@v7
@@ -389,6 +472,14 @@ jobs:
           fi
           ls -lh dist
 
+      - name: Check Linux package size budget
+        run: |
+          if [[ -f "dist/mumbo-linux-x64.tar.gz" ]]; then
+            python3 -B scripts/perf_budget.py size --platform linux-x64 --artifact dist/mumbo-linux-x64.tar.gz
+          else
+            echo "Fallback core bundle packaged; skipping full client size budget check."
+          fi
+
       # Enforce required (non-weak) GLIBC symbols <= 2.35 on mumbo-linux so
       # regressions beyond the existing GLIBC_2.34 baseline are caught early.
       # Rust std::process::Command (used in clients/linux/src/hotkey.rs) emits
@@ -458,6 +549,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Download preview artifacts
         uses: actions/download-artifact@v8
         with:
@@ -470,6 +564,18 @@ jobs:
         run: |
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Generate and verify update-manifest.json
+        run: |
+          python3 -B scripts/generate_update_manifest.py \
+            --artifacts-dir dist \
+            --channel preview \
+            --version "0.0.0-${GITHUB_SHA::7}" \
+            --tag preview \
+            --sha256sums dist/SHA256SUMS \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/preview" \
+            --output dist/update-manifest.json
+          python3 -B scripts/generate_update_manifest.py --verify-only dist/update-manifest.json
 
       - name: Upload combined preview bundle
         uses: actions/upload-artifact@v7

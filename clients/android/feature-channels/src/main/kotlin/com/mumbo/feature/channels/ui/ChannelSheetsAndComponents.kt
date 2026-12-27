@@ -1,5 +1,8 @@
 package com.mumbo.feature.channels.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
@@ -18,6 +21,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -84,6 +89,8 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
@@ -93,6 +100,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkChatRead
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneInTalk
@@ -159,6 +167,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -175,6 +185,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -233,6 +246,11 @@ import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatTimelineContentType
+import com.mumbo.feature.channels.ComposerQuickEditKey
+import com.mumbo.feature.channels.ComposerQuickEditKeyAction
+import com.mumbo.feature.channels.EmojiOnlyMessageClassifier
+import com.mumbo.feature.channels.EmojiOnlyMessageKind
+import com.mumbo.feature.channels.EmojiOnlyMessageStyle
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
 import com.mumbo.feature.channels.LocalInputMonitorState
@@ -255,6 +273,7 @@ import com.mumbo.feature.channels.chatMessageContentType
 import com.mumbo.feature.channels.conversationScrollStateKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -660,6 +679,7 @@ private data class GallerySelection(
     val attachmentIds: List<String>,
     val initialIndex: Int,
     val originBounds: Rect? = null,
+    val originFillsBounds: Boolean = false,
 )
 
 private enum class ChatBubbleTone {
@@ -882,6 +902,8 @@ fun RoomChatPane(
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onSendMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    onEditMessage: ((messageId: String, body: String, mentionIdentities: List<String>, mentionAll: Boolean, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
+    onEditDirectMessage: ((messageId: String, body: String, mentionIdentities: List<String>, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
     mentionCandidates: List<MentionCandidate> = emptyList(),
     localIdentity: String? = null,
     ignoredIdentities: Set<String> = emptySet(),
@@ -905,14 +927,23 @@ fun RoomChatPane(
     val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
 
     val textFieldState = rememberTextFieldState()
+    val composerFocusRequester = remember { FocusRequester() }
     var isComposerFocused by remember { mutableStateOf(false) }
     var showPlusMenu by remember { mutableStateOf(false) }
     var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
     var isPhotoStackDragging by remember { mutableStateOf(false) }
     var isPhotoStackLocked by remember { mutableStateOf(false) }
     var timelineRootOffset by remember { mutableStateOf(Offset.Zero) }
+    val timelineViewportBoundsRef = remember { MutableBoundsRef() }
+    val galleryBoundsRegistry = remember { GalleryThumbnailBoundsRegistry() }
     val photoStackBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
     val bubbleBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
+    DisposableEffect(galleryBoundsRegistry, timelineViewportBoundsRef) {
+        galleryBoundsRegistry.setViewportProvider { timelineViewportBoundsRef.value }
+        onDispose {
+            galleryBoundsRegistry.setViewportProvider(null)
+        }
+    }
     var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
     var selectedMentionIdentities by remember(channelName, isDirectChat, directPeerIdentity) {
         mutableStateOf<List<String>>(emptyList())
@@ -928,10 +959,28 @@ fun RoomChatPane(
     var hasAnchoredInitialHistory by rememberSaveable(effectiveConversationKey) {
         mutableStateOf(false)
     }
+    var editingMessage by remember(effectiveConversationKey) {
+        mutableStateOf<EditingMessageDraft?>(null)
+    }
+    var highlightedMessageId by remember(effectiveConversationKey) {
+        mutableStateOf<String?>(null)
+    }
+    val currentEffectiveConversationKey by rememberUpdatedState(effectiveConversationKey)
+    val currentOnEditMessage by rememberUpdatedState(onEditMessage)
+    val currentOnEditDirectMessage by rememberUpdatedState(onEditDirectMessage)
+    val hasActiveEditHandler = if (isDirectChat) onEditDirectMessage != null else onEditMessage != null
+
+    LaunchedEffect(highlightedMessageId) {
+        val targetId = highlightedMessageId ?: return@LaunchedEffect
+        delay(1_500L)
+        if (highlightedMessageId == targetId) {
+            highlightedMessageId = null
+        }
+    }
 
     LaunchedEffect(effectiveConversationKey) {
-        photoStackBoundsByMsgId.clear()
-        bubbleBoundsByMsgId.clear()
+        // Individual message/photo owners unregister themselves in `DisposableEffect` on dispose;
+        // bulk-clearing here on channel switch can wipe newly mounted target-channel entries (#707/#710).
         if (!hasAnchoredInitialHistory && messages.isNotEmpty()) {
             if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
                 listState.scrollToItem(messages.lastIndex)
@@ -1077,12 +1126,21 @@ fun RoomChatPane(
         it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
     }
     val hasPendingAttachment = pendingAttachments.isNotEmpty()
-    val showSendButton = ReadReceiptPolicy.shouldShowComposerSendButton(
-        draftText = draftText,
-        hasReadyAttachment = hasReadyAttachment,
-        hasPendingAttachment = hasPendingAttachment,
-    )
-    val canSend = !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
+    val isEditingMessage = editingMessage != null
+    val showSendButton = if (isEditingMessage) {
+        draftText.isNotBlank()
+    } else {
+        ReadReceiptPolicy.shouldShowComposerSendButton(
+            draftText = draftText,
+            hasReadyAttachment = hasReadyAttachment,
+            hasPendingAttachment = hasPendingAttachment,
+        )
+    }
+    val canSend = if (isEditingMessage) {
+        draftText.isNotBlank()
+    } else {
+        !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
+    }
     val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
     // Track pre-existing history IDs per conversation so only newly arriving messages animate in.
@@ -1148,9 +1206,108 @@ fun RoomChatPane(
         }
     }
 
+    val cancelEditing: (Boolean) -> Unit = { keepFocus ->
+        editingMessage = null
+        textFieldState.clearText()
+        lastObservedTypingDraft = ""
+        currentOnComposerTypingStopped?.invoke()
+        selectedMentionIdentities = emptyList()
+        mentionDismissedAtStart = -1
+        mentionHighlightIndex = 0
+        if (keepFocus) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
+    val startEditingMessage: (ChannelChatMessage) -> Unit = { target ->
+        val editHandlerAvailable = if (isDirectChat) {
+            currentOnEditDirectMessage != null
+        } else {
+            currentOnEditMessage != null
+        }
+        if (editHandlerAvailable && MentionsAndDmPolicy.canEditMessage(target, localIdentity)) {
+            editingMessage = EditingMessageDraft(
+                id = target.id,
+                originalBody = target.body,
+                isDirect = isDirectChat,
+            )
+            textFieldState.edit {
+                replace(0, length, target.body)
+                selection = TextRange(target.body.length)
+            }
+            selectedMentionIdentities = target.mentionIdentities
+            mentionDismissedAtStart = -1
+            mentionHighlightIndex = 0
+            lastObservedTypingDraft = ""
+            currentOnComposerTypingStopped?.invoke()
+            runCatching { composerFocusRequester.requestFocus() }
+            highlightedMessageId = target.id
+            val targetIndex = messages.indexOfFirst { it.id == target.id }
+            if (targetIndex >= 0) {
+                coroutineScope.launch {
+                    if (reducedMotion) {
+                        listState.scrollToItem(targetIndex)
+                    } else {
+                        listState.animateScrollToItem(targetIndex)
+                    }
+                }
+            }
+        }
+    }
+
     val send = {
         val trimmed = textFieldState.text.toString().trim()
-        if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
+        val activeEdit = editingMessage
+        if (activeEdit != null) {
+            if (trimmed.isNotEmpty()) {
+                if (!MentionsAndDmPolicy.shouldSubmitMessageEdit(trimmed, activeEdit.originalBody)) {
+                    cancelEditing(true)
+                } else {
+                    val (validMentions, validAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+                        body = trimmed,
+                        selectedIdentities = selectedMentionIdentities,
+                        isDirectMessage = activeEdit.isDirect,
+                    )
+                    val submittedConversationKey = currentEffectiveConversationKey
+                    val submittedDraft = trimmed
+                    val submittedMentions = validMentions
+                    editingMessage = null
+                    textFieldState.clearText()
+                    lastObservedTypingDraft = ""
+                    currentOnComposerTypingStopped?.invoke()
+                    selectedMentionIdentities = emptyList()
+                    mentionDismissedAtStart = -1
+                    mentionHighlightIndex = 0
+                    val onEditResult: (Boolean, Boolean) -> Unit = { success, isDeletedConflict ->
+                        if (!success && !isDeletedConflict && currentEffectiveConversationKey == submittedConversationKey) {
+                            editingMessage = activeEdit
+                            textFieldState.edit {
+                                replace(0, length, submittedDraft)
+                                selection = TextRange(submittedDraft.length)
+                            }
+                            selectedMentionIdentities = submittedMentions
+                            runCatching { composerFocusRequester.requestFocus() }
+                        }
+                    }
+                    if (activeEdit.isDirect) {
+                        currentOnEditDirectMessage?.invoke(
+                            activeEdit.id,
+                            submittedDraft,
+                            submittedMentions,
+                            onEditResult,
+                        )
+                    } else {
+                        currentOnEditMessage?.invoke(
+                            activeEdit.id,
+                            submittedDraft,
+                            submittedMentions,
+                            validAll,
+                            onEditResult,
+                        )
+                    }
+                }
+            }
+        } else if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
             val (validMentions, validAll) = MentionsAndDmPolicy.extractSubmittedMentions(
                 body = trimmed,
                 selectedIdentities = selectedMentionIdentities,
@@ -1318,7 +1475,15 @@ fun RoomChatPane(
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        timelineViewportBoundsRef.value = if (coords.isAttached) {
+                            coords.boundsInRoot().toThumbnailBoundsRect()
+                        } else {
+                            null
+                        }
+                    },
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
@@ -1406,6 +1571,13 @@ fun RoomChatPane(
                                 loadAvatar = loadAvatar,
                                 localIdentity = localIdentity,
                                 isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
+                                isHighlighted = highlightedMessageId == msg.id,
+                                canEdit = hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity),
+                                onEdit = if (hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity)) {
+                                    { startEditingMessage(msg) }
+                                } else {
+                                    null
+                                },
                                 mentionDisplayNameLookup = mentionDisplayNameLookup,
                                 onTapMentionUser = onTapMentionUser,
                                 onOpenDirectMessage = onOpenDirectMessage,
@@ -1459,9 +1631,18 @@ fun RoomChatPane(
                                 isDeafened = isDeafened,
                                 attachmentRetentionSeconds = attachmentRetentionSeconds,
                                 onAttachmentExpired = onAttachmentExpired,
+                                boundsRegistry = galleryBoundsRegistry,
                                 onOpenGallery = { ids, initialIndex, originBounds ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
-                                        gallerySelection = GallerySelection(ids, initialIndex, originBounds)
+                                        val safeIdx = IMessageChatPresentation.clampPagerIndex(initialIndex, ids.size)
+                                        val activeId = ids[safeIdx]
+                                        val liveEntry = galleryBoundsRegistry.resolveEntry(activeId)
+                                        gallerySelection = GallerySelection(
+                                            attachmentIds = ids,
+                                            initialIndex = safeIdx,
+                                            originBounds = liveEntry?.rect?.toComposeRect() ?: originBounds,
+                                            originFillsBounds = liveEntry?.fillsBounds ?: false,
+                                        )
                                     }
                                 },
                             )
@@ -1623,6 +1804,34 @@ fun RoomChatPane(
                     isChinese = isChinese,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
+            }
+
+            // Static Edit Banner inside composer dock chrome (flat alpha surface + hairline border, zero shaders).
+            AnimatedVisibility(
+                visible = editingMessage != null,
+                enter = if (reducedMotion) {
+                    fadeIn(tween(120))
+                } else {
+                    fadeIn(tween(160)) + slideInVertically(tween(160)) { it / 2 }
+                },
+                exit = if (reducedMotion) {
+                    fadeOut(tween(100))
+                } else {
+                    fadeOut(tween(120)) + slideOutVertically(tween(120)) { it / 2 }
+                },
+            ) {
+                editingMessage?.let { activeEdit ->
+                    ComposerEditBanner(
+                        previewBody = activeEdit.originalBody,
+                        isChinese = isChinese,
+                        onCancel = { cancelEditing(true) },
+                        modifier = Modifier.padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            bottom = 6.dp,
+                        ),
+                    )
+                }
             }
 
             // Pending attachment strip preserving natural aspect ratios (`84×58dp` max, `12dp` radius)
@@ -1856,38 +2065,90 @@ fun RoomChatPane(
                             },
                             modifier = Modifier
                                 .weight(1f)
+                                .focusRequester(composerFocusRequester)
                                 .onPreviewKeyEvent { keyEvent ->
-                                    if (!isMentionPopoverOpen || keyEvent.type != KeyEventType.KeyDown) {
+                                    if (keyEvent.type != KeyEventType.KeyDown) {
                                         return@onPreviewKeyEvent false
                                     }
-                                    when (keyEvent.key) {
-                                        Key.DirectionDown -> {
+                                    val isImeComposing = textFieldState.composition != null
+                                    if (isImeComposing) {
+                                        return@onPreviewKeyEvent false
+                                    }
+                                    if (isMentionPopoverOpen) {
+                                        when (keyEvent.key) {
+                                            Key.Tab -> {
+                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                                if (chosen != null) acceptMentionCandidate(chosen)
+                                                return@onPreviewKeyEvent true
+                                            }
+                                            Key.Enter, Key.NumPadEnter -> {
+                                                if (keyEvent.isShiftPressed) {
+                                                    return@onPreviewKeyEvent false
+                                                }
+                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                                if (chosen != null) acceptMentionCandidate(chosen)
+                                                return@onPreviewKeyEvent true
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
+                                    val normalizedKey = when (keyEvent.key) {
+                                        Key.DirectionUp -> ComposerQuickEditKey.DIRECTION_UP
+                                        Key.DirectionDown -> ComposerQuickEditKey.DIRECTION_DOWN
+                                        Key.Escape -> ComposerQuickEditKey.ESCAPE
+                                        else -> ComposerQuickEditKey.OTHER
+                                    }
+                                    val hasModifier = keyEvent.isShiftPressed ||
+                                        keyEvent.isAltPressed ||
+                                        keyEvent.isCtrlPressed ||
+                                        keyEvent.isMetaPressed
+                                    val canEditLastMessage = hasActiveEditHandler &&
+                                        MentionsAndDmPolicy.resolveLatestEditableMessage(
+                                            messages = messages,
+                                            localIdentity = localIdentity,
+                                        ) != null
+                                    when (
+                                        MentionsAndDmPolicy.resolveComposerQuickEditKeyAction(
+                                            key = normalizedKey,
+                                            isImeComposing = false,
+                                            isMentionPopoverOpen = isMentionPopoverOpen,
+                                            hasModifierKeys = hasModifier,
+                                            draftIsEmpty = textFieldState.text.isEmpty(),
+                                            hasPendingAttachments = pendingAttachments.isNotEmpty(),
+                                            isEditing = editingMessage != null,
+                                            isReplying = false,
+                                            canEditLastMessage = canEditLastMessage,
+                                        )
+                                    ) {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_DOWN -> {
                                             mentionHighlightIndex = (mentionHighlightIndex + 1) % filteredMentionCandidates.size
                                             true
                                         }
-                                        Key.DirectionUp -> {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_UP -> {
                                             mentionHighlightIndex = (mentionHighlightIndex - 1 + filteredMentionCandidates.size) % filteredMentionCandidates.size
                                             true
                                         }
-                                        Key.Tab -> {
-                                            val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
-                                            if (chosen != null) acceptMentionCandidate(chosen)
-                                            true
-                                        }
-                                        Key.Enter, Key.NumPadEnter -> {
-                                            if (keyEvent.isShiftPressed) {
-                                                false
-                                            } else {
-                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
-                                                if (chosen != null) acceptMentionCandidate(chosen)
-                                                true
-                                            }
-                                        }
-                                        Key.Escape -> {
+                                        ComposerQuickEditKeyAction.MENTION_POPOVER_DISMISS -> {
                                             activeMentionQuery?.let { mentionDismissedAtStart = it.startIndex }
                                             true
                                         }
-                                        else -> false
+                                        ComposerQuickEditKeyAction.START_QUICK_EDIT -> {
+                                            val target = MentionsAndDmPolicy.resolveLatestEditableMessage(
+                                                messages = messages,
+                                                localIdentity = localIdentity,
+                                            )
+                                            if (target != null) {
+                                                startEditingMessage(target)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        ComposerQuickEditKeyAction.CANCEL_EDIT_KEEP_FOCUS -> {
+                                            cancelEditing(true)
+                                            true
+                                        }
+                                        ComposerQuickEditKeyAction.PASS_THROUGH -> false
                                     }
                                 }
                                 .contentReceiver(receiveContentListener)
@@ -1983,6 +2244,8 @@ fun RoomChatPane(
             metadataById = attachmentMetadataById,
             loadAttachmentBytes = loadAttachmentBytes,
             originBounds = activeGallery.originBounds,
+            originFillsBounds = activeGallery.originFillsBounds,
+            resolveOriginBounds = { id -> galleryBoundsRegistry.resolveEntry(id) },
             reducedMotion = reducedMotion,
             readyOriginalFilesById = readyOriginalFilesById,
             originalStatesById = originalStatesById,
@@ -2492,6 +2755,9 @@ private fun ChatBubbleGroupItem(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
     localIdentity: String? = null,
     isPeerIgnored: Boolean = false,
+    isHighlighted: Boolean = false,
+    canEdit: Boolean = false,
+    onEdit: (() -> Unit)? = null,
     mentionDisplayNameLookup: (String) -> String? = { null },
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
     onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
@@ -2516,6 +2782,7 @@ private fun ChatBubbleGroupItem(
     isDeafened: Boolean = false,
     attachmentRetentionSeconds: Long? = null,
     onAttachmentExpired: ((String) -> Unit)? = null,
+    boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
@@ -2525,10 +2792,13 @@ private fun ChatBubbleGroupItem(
     },
 ) {
     val palette = rememberNeoMumblePalette()
+    val context = LocalContext.current
     val density = LocalDensity.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
     var showSenderMenu by remember(message.id) { mutableStateOf(false) }
+    var showOwnMessageMenu by remember(message.id) { mutableStateOf(false) }
+    val isEdited = !message.editedAt.isNullOrBlank()
     var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
     val currentOnBubbleBoundsChanged by rememberUpdatedState(onBubbleBoundsChanged)
     DisposableEffect(message.id) {
@@ -2548,6 +2818,25 @@ private fun ChatBubbleGroupItem(
     val canInspectReaders = !message.isSystem &&
         message.deliveryState == MessageDeliveryState.SENT &&
         onInspectReaders != null
+    val emojiKind = remember(
+        message.body,
+        message.isSystem,
+        message.deletedAt,
+        message.attachmentIds,
+        message.deliveryState,
+    ) {
+        if (message.isSystem) {
+            EmojiOnlyMessageKind.STANDARD
+        } else {
+            EmojiOnlyMessageClassifier.classify(
+                body = message.body,
+                isDeleted = !message.deletedAt.isNullOrBlank(),
+                hasAttachments = message.attachmentIds.isNotEmpty(),
+                isFailed = message.deliveryState == MessageDeliveryState.FAILED,
+            )
+        }
+    }
+    val isEmojiOnly = emojiKind != EmojiOnlyMessageKind.STANDARD
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
     val showsTail = IMessageChatPresentation.effectiveShowsTail(
         position = position,
@@ -2609,7 +2898,7 @@ private fun ChatBubbleGroupItem(
         )
     }
 
-    val bubbleModifier = when (tone) {
+    val baseBubbleModifier = when (tone) {
         ChatBubbleTone.OUTGOING -> Modifier
             .clip(bubbleShape)
             .background(
@@ -2680,6 +2969,15 @@ private fun ChatBubbleGroupItem(
                 color = palette.chatBubbleFailedBorder,
                 shape = bubbleShape,
             )
+    }
+    val bubbleModifier = if (isHighlighted) {
+        baseBubbleModifier.border(
+            width = 2.dp,
+            color = palette.warningOrange,
+            shape = bubbleShape,
+        )
+    } else {
+        baseBubbleModifier
     }
 
     val revealRampPx = with(density) { 40.dp.toPx() }.coerceAtLeast(1f)
@@ -2915,8 +3213,30 @@ private fun ChatBubbleGroupItem(
             }
 
             if (message.body.isNotBlank()) {
-                val bubbleCustomActions = remember(canInspectReaders, isChinese, onInspectReaders, onToggleTimestampReveal) {
+                val bubbleCustomActions = remember(
+                    canInspectReaders,
+                    canEdit,
+                    isChinese,
+                    message.body,
+                    onInspectReaders,
+                    onEdit,
+                    onToggleTimestampReveal,
+                ) {
                     buildList {
+                        add(
+                            CustomAccessibilityAction(if (isChinese) "复制" else "Copy") {
+                                copyMessageBodyToClipboard(context, message.body)
+                                true
+                            },
+                        )
+                        if (canEdit && onEdit != null) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
+                                    onEdit()
+                                    true
+                                },
+                            )
+                        }
                         if (canInspectReaders) {
                             add(
                                 CustomAccessibilityAction(if (isChinese) "查看已读人员" else "Read by…") {
@@ -2933,89 +3253,209 @@ private fun ChatBubbleGroupItem(
                         )
                     }
                 }
-                Box {
-                    Box(
-                        modifier = bubbleModifier
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached) {
-                                    currentOnBubbleBoundsChanged(coords.boundsInRoot())
-                                }
-                            }
-                            .semantics {
-                                customActions = bubbleCustomActions
-                            }
-                            .pointerInput(
-                                message.id,
-                                formattedBody,
-                                mentionDisplayNameLookup,
-                                onTapMentionUser,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (canEdit && onEdit != null && message.isLocal) {
+                        Box {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showOwnMessageMenu = true }
+                                    .semantics {
+                                        contentDescription = if (isChinese) "消息操作" else "Message actions"
+                                    },
                             ) {
-                                // Only observe tap here so `SelectionContainer` owns long-press text
-                                // selection cleanly, while `RoomChatPane` latches `startedInBubble`.
-                                detectTapGestures(
-                                    onTap = { tapOffset ->
-                                        val layout = bodyTextLayout
-                                        val tapHandler = onTapMentionUser
-                                        if (layout != null && tapHandler != null) {
-                                            val padStartPx = with(density) {
-                                                (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
-                                            }
-                                            val padTopPx = with(density) { 9.dp.toPx() }
-                                            val accentPx = if (isMentionHighlight) {
-                                                with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
-                                            } else {
-                                                0f
-                                            }
-                                            val adjusted = Offset(
-                                                x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
-                                                y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
-                                            )
-                                            val offset = layout.getOffsetForPosition(adjusted)
-                                            val hit = formattedBody.getStringAnnotations(
-                                                tag = MENTION_USER_ANNOTATION_TAG,
-                                                start = offset,
-                                                end = offset,
-                                            ).firstOrNull()
-                                            if (hit != null) {
-                                                val display = mentionDisplayNameLookup(hit.item) ?: hit.item
-                                                tapHandler(hit.item, display)
-                                                return@detectTapGestures
-                                            }
-                                        }
-                                        onToggleTimestampReveal()
+                                Icon(
+                                    imageVector = Icons.Default.MoreHoriz,
+                                    contentDescription = null,
+                                    tint = palette.labelTertiary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOwnMessageMenu,
+                                onDismissRequest = { showOwnMessageMenu = false },
+                                containerColor = palette.secondaryBackground,
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "复制" else "Copy",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = null,
+                                            tint = palette.labelSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOwnMessageMenu = false
+                                        copyMessageBodyToClipboard(context, message.body)
                                     },
                                 )
-                            },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "编辑" else "Edit",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null,
+                                            tint = palette.warningOrange,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOwnMessageMenu = false
+                                        onEdit()
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if (isEmojiOnly) {
+                        val displayEmoji = remember(message.body) {
+                            EmojiOnlyMessageClassifier.normalizeForDisplay(message.body)
+                        }
+                        val emojiFontSize = if (emojiKind == EmojiOnlyMessageKind.SINGLE_LARGE) {
+                            EmojiOnlyMessageStyle.SingleLargeFontSize
+                        } else {
+                            EmojiOnlyMessageStyle.MultiMediumFontSize
+                        }
+                        val emojiLineHeight = if (emojiKind == EmojiOnlyMessageKind.SINGLE_LARGE) {
+                            62.sp
+                        } else {
+                            46.sp
+                        }
+                        Box(
                             modifier = Modifier
-                                .height(IntrinsicSize.Min)
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        currentOnBubbleBoundsChanged(coords.boundsInRoot())
+                                    }
+                                }
+                                .semantics {
+                                    customActions = bubbleCustomActions
+                                }
+                                .pointerInput(message.id, onToggleTimestampReveal) {
+                                    // Preserve tap-to-reveal timestamps and SelectionContainer long-press
+                                    // without adding any bubble fill, border, shadow, tail, or shader.
+                                    detectTapGestures(
+                                        onTap = { onToggleTimestampReveal() },
+                                    )
+                                }
                                 .padding(
-                                    start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
-                                    end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
-                                    top = 9.dp,
-                                    bottom = 9.dp,
+                                    start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                                    end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                                    top = EmojiOnlyMessageStyle.VerticalSpacing,
+                                    bottom = EmojiOnlyMessageStyle.VerticalSpacing,
                                 ),
                         ) {
-                            if (isMentionHighlight) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(MentionTokens.HighlightAccentBarWidth)
-                                        .fillMaxHeight()
-                                        .heightIn(min = 18.dp)
-                                        .clip(CircleShape)
-                                        .background(MentionTokens.accentBarColor(palette.isDark)),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
                             SelectionContainer {
                                 Text(
-                                    text = formattedBody,
-                                    color = textColor,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    text = displayEmoji,
+                                    fontSize = emojiFontSize,
+                                    lineHeight = emojiLineHeight,
                                     onTextLayout = { bodyTextLayout = it },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = message.body
+                                    },
                                 )
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = bubbleModifier
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        currentOnBubbleBoundsChanged(coords.boundsInRoot())
+                                    }
+                                }
+                                .semantics {
+                                    customActions = bubbleCustomActions
+                                }
+                                .pointerInput(
+                                    message.id,
+                                    formattedBody,
+                                    mentionDisplayNameLookup,
+                                    onTapMentionUser,
+                                ) {
+                                    // Only observe tap here so `SelectionContainer` owns long-press text
+                                    // selection cleanly, while `RoomChatPane` latches `startedInBubble`.
+                                    detectTapGestures(
+                                        onTap = { tapOffset ->
+                                            val layout = bodyTextLayout
+                                            val tapHandler = onTapMentionUser
+                                            if (layout != null && tapHandler != null) {
+                                                val padStartPx = with(density) {
+                                                    (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
+                                                }
+                                                val padTopPx = with(density) { 9.dp.toPx() }
+                                                val accentPx = if (isMentionHighlight) {
+                                                    with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
+                                                } else {
+                                                    0f
+                                                }
+                                                val adjusted = Offset(
+                                                    x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
+                                                    y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
+                                                )
+                                                val offset = layout.getOffsetForPosition(adjusted)
+                                                val hit = formattedBody.getStringAnnotations(
+                                                    tag = MENTION_USER_ANNOTATION_TAG,
+                                                    start = offset,
+                                                    end = offset,
+                                                ).firstOrNull()
+                                                if (hit != null) {
+                                                    val display = mentionDisplayNameLookup(hit.item) ?: hit.item
+                                                    tapHandler(hit.item, display)
+                                                    return@detectTapGestures
+                                                }
+                                            }
+                                            onToggleTimestampReveal()
+                                        },
+                                    )
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .height(IntrinsicSize.Min)
+                                    .padding(
+                                        start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                                        end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                                        top = 9.dp,
+                                        bottom = 9.dp,
+                                    ),
+                            ) {
+                                if (isMentionHighlight) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(MentionTokens.HighlightAccentBarWidth)
+                                            .fillMaxHeight()
+                                            .heightIn(min = 18.dp)
+                                            .clip(CircleShape)
+                                            .background(MentionTokens.accentBarColor(palette.isDark)),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                SelectionContainer {
+                                    Text(
+                                        text = formattedBody,
+                                        color = textColor,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        onTextLayout = { bodyTextLayout = it },
+                                    )
+                                }
                             }
                         }
                     }
@@ -3036,6 +3476,7 @@ private fun ChatBubbleGroupItem(
                     isOutgoing = message.isLocal,
                     bubblePosition = position,
                     showsTail = singleImageShowsTail,
+                    boundsRegistry = boundsRegistry,
                     onOpenGallery = onOpenGallery,
                     onDragActiveChange = onPhotoStackDragActiveChange,
                     onInteractionLockChange = onPhotoStackInteractionLockChange,
@@ -3082,6 +3523,13 @@ private fun ChatBubbleGroupItem(
                         }
 
                         MessageDeliveryState.SENT -> {
+                            if (isEdited) {
+                                Text(
+                                    text = if (isChinese) "(已编辑)" else "(edited)",
+                                    fontSize = 11.sp,
+                                    color = palette.labelTertiary,
+                                )
+                            }
                             if (isDirectChat && isReadByPeer) {
                                 val dmPeerId = directPeerIdentity?.trim().orEmpty()
                                 val dmPeerName = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: dmPeerId
@@ -3218,38 +3666,73 @@ private fun ChatBubbleGroupItem(
                     }
                 }
             } else if (!isDirectChat && watermarkReaders.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .padding(
-                            top = 3.dp,
-                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth + 2.dp,
-                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 2.dp else 0.dp,
-                        )
-                        .clip(CircleShape)
-                        .then(
-                            if (onInspectReaders != null) {
-                                Modifier.clickable(onClick = onInspectReaders)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(
+                        top = 3.dp,
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth + 2.dp,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 2.dp else 0.dp,
+                    ),
                 ) {
-                    ReaderAvatarStack(
-                        readers = watermarkReaders,
-                        ringColor = palette.background,
-                        locale = locale,
-                        loadAvatar = loadAvatar,
-                        accessibilityHint = inspectHint,
-                    )
+                    if (isEdited) {
+                        Text(
+                            text = if (isChinese) "(已编辑)" else "(edited)",
+                            fontSize = 11.sp,
+                            color = palette.labelTertiary,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .then(
+                                if (onInspectReaders != null) {
+                                    Modifier.clickable(onClick = onInspectReaders)
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
+                        ReaderAvatarStack(
+                            readers = watermarkReaders,
+                            ringColor = palette.background,
+                            locale = locale,
+                            loadAvatar = loadAvatar,
+                            accessibilityHint = inspectHint,
+                        )
+                    }
                 }
             } else if (isTimestampRevealed && !showSenderHeader) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(
+                        top = 2.dp,
+                        start = if (message.isLocal) 6.dp else NeoMumbleTokens.IMessageTailWidth + 6.dp,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 6.dp else 6.dp,
+                    ),
+                ) {
+                    if (isEdited) {
+                        Text(
+                            text = if (isChinese) "(已编辑)" else "(edited)",
+                            fontSize = 11.sp,
+                            color = palette.labelTertiary,
+                        )
+                    }
+                    Text(
+                        text = message.timestampLabel,
+                        fontSize = 11.sp,
+                        color = palette.labelTertiary,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                }
+            } else if (isEdited) {
                 Text(
-                    text = message.timestampLabel,
+                    text = if (isChinese) "(已编辑)" else "(edited)",
                     fontSize = 11.sp,
                     color = palette.labelTertiary,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFeatureSettings = "tnum",
-                    ),
                     modifier = Modifier.padding(
                         top = 2.dp,
                         start = if (message.isLocal) 6.dp else NeoMumbleTokens.IMessageTailWidth + 6.dp,
@@ -3257,6 +3740,104 @@ private fun ChatBubbleGroupItem(
                     ),
                 )
             }
+        }
+    }
+}
+
+private fun copyMessageBodyToClipboard(
+    context: Context,
+    body: String,
+) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText("Message", body))
+}
+
+private data class EditingMessageDraft(
+    val id: String,
+    val originalBody: String,
+    val isDirect: Boolean,
+)
+
+/**
+ * Static composer Edit Banner replicating `docs/ui-reference/message-actions/README.md`:
+ * `2.5.dp` orange leading strip, `12.dp` corners, `12.dp`/`7.dp` padding, flat alpha surface
+ * with `0.75.dp` hairline border (strictly zero live blur/refraction shaders).
+ */
+@Composable
+private fun ComposerEditBanner(
+    previewBody: String,
+    isChinese: Boolean,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val accent = palette.warningOrange
+    val surfaceColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.06f)
+    } else {
+        Color.Black.copy(alpha = 0.045f)
+    }
+    val borderColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.12f)
+    } else {
+        Color.Black.copy(alpha = 0.09f)
+    }
+    val singleLinePreview = remember(previewBody) {
+        previewBody.replace('\n', ' ').replace('\r', ' ').trim()
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(surfaceColor)
+            .border(width = 0.75.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.5.dp)
+                .fillMaxHeight()
+                .heightIn(min = 24.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (isChinese) "编辑消息" else "Editing message",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = singleLinePreview,
+                fontSize = 12.sp,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCancel)
+                .semantics {
+                    contentDescription = if (isChinese) "取消编辑" else "Cancel edit"
+                },
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
@@ -3774,6 +4355,7 @@ fun AudioSettingsSheet(
     onSelectAudioDevice: (String) -> Unit,
     onDismiss: () -> Unit,
     onOpenVoiceEnhancement: (() -> Unit)? = null,
+    onOpenUpdates: (() -> Unit)? = null,
     localInputMonitorLevel: Float = 0f,
     localInputMonitorDbfs: Float = -60f,
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
@@ -3865,6 +4447,29 @@ fun AudioSettingsSheet(
                     Row(Modifier.fillMaxWidth().clickable(onClick = onOpenVoiceEnhancement).padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Voice AI & BVC", style = MaterialTheme.typography.bodyLarge, color = palette.labelPrimary)
                         Text("Configure", style = MaterialTheme.typography.labelMedium, color = palette.accentBlue)
+                    }
+                }
+                if (onOpenUpdates != null) {
+                    val isChinese = ReadReceiptPolicy.isChineseLocale()
+                    HorizontalDivider(color = palette.glassBorder)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenUpdates)
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (isChinese) "更新与关于" else "Updates & About",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.labelPrimary,
+                        )
+                        Text(
+                            text = if (isChinese) "检查" else "Check",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.accentBlue,
+                        )
                     }
                 }
             }
@@ -4022,6 +4627,17 @@ fun AudioSettingsSheet(
 }
 
 /**
+ * Rounds a raw slider value to `0.01` increments before clamping and snapping near `1.0f`
+ * (matching Apple `#707` / `#712`).
+ */
+internal fun roundAndSnapUserVolume(rawVolume: Float): Float {
+    if (!rawVolume.isFinite()) return UserAudioOverride.DEFAULT_VOLUME
+    val clamped = rawVolume.coerceIn(UserAudioOverride.MIN_VOLUME, UserAudioOverride.MAX_VOLUME)
+    val rounded = (clamped * 100f).roundToInt() / 100f
+    return UserAudioOverride.snapVolume(rounded)
+}
+
+/**
  * Per-user local audio sheet replicated from `UserAudioSettingsView.swift` (`design-tokens.md` §5):
  * `0%–300%` gain slider with magnetic snap to `100%` within `±0.025`, local mute toggle, and reset.
  */
@@ -4129,9 +4745,12 @@ fun UserAudioSheet(
                         )
                     }
                 }
+                // Tick-free continuous slider (no `steps`); round to 0.01 before 100% snap (#707/#710).
                 Slider(
                     value = override.volume,
-                    onValueChange = onVolumeChange,
+                    onValueChange = { rawValue ->
+                        onVolumeChange(roundAndSnapUserVolume(rawValue))
+                    },
                     valueRange = UserAudioOverride.MIN_VOLUME..UserAudioOverride.MAX_VOLUME,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,

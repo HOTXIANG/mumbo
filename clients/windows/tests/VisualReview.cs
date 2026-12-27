@@ -103,7 +103,8 @@ public sealed partial class MainWindow
 
             var timeline = (StackPanel)MessagesPane.FindName("MessagesListPanel");
             var row = timeline.Children.OfType<Grid>().First();
-            var bubble = row.Children.OfType<StackPanel>().Single();
+            var bubble = row.Children.OfType<StackPanel>().SingleOrDefault()
+                ?? row.Children.OfType<Border>().Select(b => b.Child).OfType<StackPanel>().Single();
             var timestamp = row.Children.OfType<TextBlock>().Single();
             MessagesPane.UpdateTimestampHover(bubble, timestamp, row.ActualWidth, true);
             await Frame("hover");

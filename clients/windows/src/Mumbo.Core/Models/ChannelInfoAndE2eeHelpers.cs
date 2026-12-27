@@ -556,3 +556,200 @@ public static class ChannelInfoFormatter
     public static string FormatParticipantSummary(ParticipantState participant) =>
         WorkspaceFormatting.FormatParticipantStatusLabel(participant);
 }
+
+/// <summary>Extension helpers for <see cref="ChannelPresentationKind"/> matching Apple benchmarks.</summary>
+public static class ChannelPresentationKindExtensions
+{
+    public static bool IsEnterable(this ChannelPresentationKind kind) =>
+        kind is ChannelPresentationKind.Channel or ChannelPresentationKind.PasswordChannel;
+
+    public static bool IsCategoryFolder(this ChannelPresentationKind kind) =>
+        kind == ChannelPresentationKind.CategoryFolder;
+
+    public static bool ShowsJoinAction(this ChannelPresentationKind kind) =>
+        kind.IsEnterable();
+
+    public static string GetAccessibilityLabel(this ChannelPresentationKind kind) => kind switch
+    {
+        ChannelPresentationKind.PasswordChannel => "Password-protected channel",
+        ChannelPresentationKind.CategoryFolder => "Category folder",
+        ChannelPresentationKind.RestrictedChannel => "Restricted channel",
+        _ => "Channel",
+    };
+}
+
+/// <summary>Tap outcome emitted by <c>ChannelTreePane</c> after applying presentation-kind gating.</summary>
+public enum ChannelRowTapAction
+{
+    Select = 0,
+    SelectAndJoin = 1,
+    ToggleCollapse = 2,
+}
+
+/// <summary>Result of resolving a single pointer tap on a channel tree row.</summary>
+public readonly record struct ChannelRowTapDecision(
+    ChannelRowTapAction Action,
+    string? NextLastTapChannelId,
+    long NextLastTapTimestampMs);
+
+/// <summary>
+/// Canonical visual and interaction tokens for Windows sidebar channel rows across all 4 presentation kinds.
+/// Faithfully replicates Apple <c>MumboChannelRowPresentation</c> (<c>docs/ui-reference/channel-tree-categories/README.md</c>).
+/// </summary>
+public sealed record ChannelRowPresentation(
+    ChannelPresentationKind Kind,
+    bool UsesHashGlyph,
+    string LeadingGlyph,
+    double LeadingIconFontSize,
+    double LeadingIconOpacity,
+    double TitleFontSize,
+    bool UsesSemiBoldTitle,
+    bool UsesRegularTitle,
+    bool UsesSecondaryTitle,
+    bool UsesRowSurfaceWhenUnselected,
+    bool ShowsTrailingPasswordBadge,
+    bool ShowsTrailingRestrictedBadge,
+    bool ShowsJoinMenuAction,
+    double RestingRowOpacity,
+    double TopMargin,
+    string LeadingIconAccessibilityLabel,
+    string LeadingIconToolTip)
+{
+    /// <summary>Segoe Fluent / MDL2 <c>Folder</c> outline glyph (expanded category folder).</summary>
+    public const string FolderExpandedGlyph = "\uE8B7";
+
+    /// <summary>Segoe Fluent / MDL2 <c>FolderFill</c> glyph (collapsed category folder).</summary>
+    public const string FolderCollapsedGlyph = "\uE8D5";
+
+    /// <summary>Segoe Fluent / MDL2 <c>Blocked</c> glyph (restricted leaf channel).</summary>
+    public const string RestrictedLeafGlyph = "\uE733";
+
+    public static ChannelRowPresentation Resolve(ChannelPresentationKind kind, bool isCollapsed = false) => kind switch
+    {
+        ChannelPresentationKind.PasswordChannel => new ChannelRowPresentation(
+            Kind: ChannelPresentationKind.PasswordChannel,
+            UsesHashGlyph: true,
+            LeadingGlyph: "#",
+            LeadingIconFontSize: 15.0,
+            LeadingIconOpacity: 1.0,
+            TitleFontSize: 14.0,
+            UsesSemiBoldTitle: false,
+            UsesRegularTitle: false,
+            UsesSecondaryTitle: false,
+            UsesRowSurfaceWhenUnselected: true,
+            ShowsTrailingPasswordBadge: true,
+            ShowsTrailingRestrictedBadge: false,
+            ShowsJoinMenuAction: true,
+            RestingRowOpacity: 1.0,
+            TopMargin: 0.0,
+            LeadingIconAccessibilityLabel: string.Empty,
+            LeadingIconToolTip: string.Empty),
+        ChannelPresentationKind.CategoryFolder => new ChannelRowPresentation(
+            Kind: ChannelPresentationKind.CategoryFolder,
+            UsesHashGlyph: false,
+            LeadingGlyph: isCollapsed ? FolderCollapsedGlyph : FolderExpandedGlyph,
+            LeadingIconFontSize: 13.5,
+            LeadingIconOpacity: 0.88,
+            TitleFontSize: 13.5,
+            UsesSemiBoldTitle: true,
+            UsesRegularTitle: false,
+            UsesSecondaryTitle: true,
+            UsesRowSurfaceWhenUnselected: false,
+            ShowsTrailingPasswordBadge: false,
+            ShowsTrailingRestrictedBadge: false,
+            ShowsJoinMenuAction: false,
+            RestingRowOpacity: 1.0,
+            TopMargin: 2.0,
+            LeadingIconAccessibilityLabel: "Category folder",
+            LeadingIconToolTip: string.Empty),
+        ChannelPresentationKind.RestrictedChannel => new ChannelRowPresentation(
+            Kind: ChannelPresentationKind.RestrictedChannel,
+            UsesHashGlyph: false,
+            LeadingGlyph: RestrictedLeafGlyph,
+            LeadingIconFontSize: 13.5,
+            LeadingIconOpacity: 0.76,
+            TitleFontSize: 14.0,
+            UsesSemiBoldTitle: false,
+            UsesRegularTitle: true,
+            UsesSecondaryTitle: true,
+            UsesRowSurfaceWhenUnselected: false,
+            ShowsTrailingPasswordBadge: false,
+            ShowsTrailingRestrictedBadge: false,
+            ShowsJoinMenuAction: false,
+            RestingRowOpacity: 0.78,
+            TopMargin: 0.0,
+            LeadingIconAccessibilityLabel: "Restricted channel",
+            LeadingIconToolTip: "Restricted: enter permission denied"),
+        _ => new ChannelRowPresentation(
+            Kind: ChannelPresentationKind.Channel,
+            UsesHashGlyph: true,
+            LeadingGlyph: "#",
+            LeadingIconFontSize: 15.0,
+            LeadingIconOpacity: 1.0,
+            TitleFontSize: 14.0,
+            UsesSemiBoldTitle: false,
+            UsesRegularTitle: false,
+            UsesSecondaryTitle: false,
+            UsesRowSurfaceWhenUnselected: true,
+            ShowsTrailingPasswordBadge: false,
+            ShowsTrailingRestrictedBadge: false,
+            ShowsJoinMenuAction: true,
+            RestingRowOpacity: 1.0,
+            TopMargin: 0.0,
+            LeadingIconAccessibilityLabel: string.Empty,
+            LeadingIconToolTip: string.Empty),
+    };
+
+    /// <summary>
+    /// Resolves single/double-tap behavior for a channel tree row.
+    /// Category folders always toggle collapse and never join; restricted leaves only select and never join.
+    /// </summary>
+    public static ChannelRowTapDecision ResolveTap(
+        ChannelPresentationKind kind,
+        string channelId,
+        string? lastTapChannelId,
+        long lastTapTimestampMs,
+        long timestampMs,
+        long systemIntervalMs)
+    {
+        switch (kind)
+        {
+            case ChannelPresentationKind.CategoryFolder:
+                return new ChannelRowTapDecision(ChannelRowTapAction.ToggleCollapse, null, 0);
+            case ChannelPresentationKind.RestrictedChannel:
+                return new ChannelRowTapDecision(ChannelRowTapAction.Select, null, 0);
+            default:
+                long clampedInterval = Math.Clamp(systemIntervalMs, 250, 600);
+                bool shouldJoin = string.Equals(lastTapChannelId, channelId, StringComparison.Ordinal)
+                    && timestampMs >= lastTapTimestampMs
+                    && (timestampMs - lastTapTimestampMs) <= clampedInterval;
+                return shouldJoin
+                    ? new ChannelRowTapDecision(ChannelRowTapAction.SelectAndJoin, null, timestampMs)
+                    : new ChannelRowTapDecision(ChannelRowTapAction.Select, channelId, timestampMs);
+        }
+    }
+
+    public double GetEffectiveOpacity(bool isHidden = false) =>
+        isHidden ? Math.Min(RestingRowOpacity, 0.55) : RestingRowOpacity;
+
+    public string FormatRowToolTip(string channelName, string? description, bool isCollapsed)
+    {
+        string baseTooltip = string.IsNullOrWhiteSpace(description)
+            ? channelName
+            : $"{channelName}\n{description}";
+
+        return Kind switch
+        {
+            ChannelPresentationKind.CategoryFolder =>
+                $"{baseTooltip}\nCategory folder — click to {(isCollapsed ? "expand" : "collapse")}",
+            ChannelPresentationKind.RestrictedChannel =>
+                $"{baseTooltip}\nRestricted: enter permission denied",
+            _ => $"{baseTooltip}\nDouble-click or press Enter to join",
+        };
+    }
+
+    public string FormatRowAccessibilityName(string channelName) =>
+        Kind is ChannelPresentationKind.Channel or ChannelPresentationKind.PasswordChannel
+            ? $"Channel {channelName}"
+            : $"{Kind.GetAccessibilityLabel()} {channelName}";
+}

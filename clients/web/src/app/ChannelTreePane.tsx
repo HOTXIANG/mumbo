@@ -14,18 +14,23 @@ import {
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
   canMoveParticipant,
+  classifyChannelPresentationKind,
   detectPreferredLocale,
   formatAudioProfileBadge,
   formatRelativeDirectTime,
   getActiveLiveStreams,
+  getChannelRowPresentation,
   getDirectMessageLabels,
   getMentionLabels,
   reduceSidebarSearchState,
+  resolveChannelRowAction,
   resolveParticipantDragMove,
   sanitizeAvatarUrl,
   sumDirectUnreadCount,
 } from "./state.ts";
 import type {
+  ChannelPresentationInput,
+  ChannelRowAction,
   ChannelRowComparable,
   ParticipantRowComparable,
   SidebarSearchState,
@@ -60,6 +65,45 @@ import {
 
 const DRAG_PARTICIPANT_MIME = "application/x-mumbo-participant";
 
+function InlineIconFolder({ size = 13, filled = false }: { size?: number; filled?: boolean }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      stroke-width="1.9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5Z" />
+    </svg>
+  );
+}
+
+function InlineIconLockSlash({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <line x1="3" y1="3" x2="21" y2="21" />
+      <path d="M7.5 11H17a2 2 0 0 1 2 2v5.5a2 2 0 0 1-.4 1.2" />
+      <path d="M15.5 20.5H7a2 2 0 0 1-2-2V13a2 2 0 0 1 1.6-1.95" />
+      <path d="M8.5 8.5V7a3.5 3.5 0 0 1 6.7-1.4" />
+    </svg>
+  );
+}
+
 interface DraggedParticipant {
   sourceChannelId: string;
   identity: string;
@@ -91,6 +135,7 @@ class ChannelRow extends Component<ChannelRowProps> {
       e2eeEnabled,
       e2eeMode,
       audioProfile,
+      presentationKind = "channel",
       depth,
       hasChildren,
       isExpanded,
@@ -111,17 +156,39 @@ class ChannelRow extends Component<ChannelRowProps> {
       onDragLeave,
       onDrop,
     } = this.props;
+    const presentation = getChannelRowPresentation(presentationKind, isExpanded);
+    const kindClass =
+      presentationKind === "categoryFolder"
+        ? " kind-category-folder"
+        : presentationKind === "restrictedChannel"
+          ? " kind-restricted"
+          : presentationKind === "passwordChannel"
+            ? " kind-password"
+            : "";
     const full = maxUsers > 0 && memberCount >= maxUsers;
     const profileBadge = formatAudioProfileBadge(audioProfile);
     const unreadBadge = formatUnreadBadgeCount(unreadCount);
     const countLabel = maxUsers > 0 ? `${memberCount}/${maxUsers}` : `${memberCount}`;
+    const showCountBadge = !(presentation.isCategoryFolder && memberCount === 0 && maxUsers === 0);
+    const rowTitle =
+      presentationKind === "categoryFolder"
+        ? `Category folder — click to ${isExpanded ? "collapse" : "expand"}`
+        : presentationKind === "restrictedChannel"
+          ? "Restricted: enter permission denied"
+          : undefined;
+    const dispatchRowAction = (action: ChannelRowAction) => {
+      if (action === "select") onSelect();
+      else if (action === "join") onJoin();
+      else if (action === "toggle_collapse") onToggleCollapse();
+    };
 
     return (
       <div
-        class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}${isDropTarget ? " drop-target" : isDropDenied ? " drop-denied" : ""}`}
+        class={`channel-row${kindClass}${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}${isDropTarget ? " drop-target" : isDropDenied ? " drop-denied" : ""}`}
         style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
-        onClick={onSelect}
-        onDblClick={onJoin}
+        title={rowTitle}
+        onClick={() => dispatchRowAction(resolveChannelRowAction(presentationKind, "click"))}
+        onDblClick={() => dispatchRowAction(resolveChannelRowAction(presentationKind, "dblclick"))}
         onContextMenu={onContextMenu}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
@@ -132,10 +199,10 @@ class ChannelRow extends Component<ChannelRowProps> {
         tabIndex={0}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
-            onJoin();
+            dispatchRowAction(resolveChannelRowAction(presentationKind, "enter"));
           } else if (e.key === " ") {
             e.preventDefault();
-            onSelect();
+            dispatchRowAction(resolveChannelRowAction(presentationKind, "space"));
           } else if (e.key === "ArrowLeft" && hasChildren && isExpanded) {
             e.preventDefault();
             onToggleCollapse();
@@ -157,7 +224,29 @@ class ChannelRow extends Component<ChannelRowProps> {
           {isExpanded ? <IconChevronDown /> : <IconChevronRight />}
         </button>
 
-        <IconHash size={12} />
+        {presentation.leadingIcon === "hash" ? (
+          <span class="channel-kind-icon channel" aria-hidden="true">
+            <IconHash size={12} />
+          </span>
+        ) : presentation.leadingIcon === "folder" || presentation.leadingIcon === "folder-fill" ? (
+          <span
+            class="channel-kind-icon category-folder"
+            role="img"
+            aria-label={presentation.leadingIconLabel}
+            title={presentation.leadingIconLabel}
+          >
+            <InlineIconFolder size={13} filled={presentation.leadingIcon === "folder-fill"} />
+          </span>
+        ) : (
+          <span
+            class="channel-kind-icon restricted"
+            role="img"
+            aria-label={presentation.leadingIconLabel}
+            title="Restricted: enter permission denied"
+          >
+            <InlineIconLockSlash size={12} />
+          </span>
+        )}
         <span class="channel-name" title={description || name}>
           {name}
         </span>
@@ -169,6 +258,16 @@ class ChannelRow extends Component<ChannelRowProps> {
         {e2eeEnabled && (
           <span class="channel-badge e2ee" title={`E2EE: ${e2eeMode ?? "enabled"}`}>
             <IconLock />
+          </span>
+        )}
+        {presentation.showsTrailingPasswordBadge && (
+          <span
+            class="channel-badge password"
+            role="img"
+            aria-label="Password required"
+            title="Password required to join"
+          >
+            <IconLock size={10} />
           </span>
         )}
         {liveCount > 0 && (
@@ -203,9 +302,11 @@ class ChannelRow extends Component<ChannelRowProps> {
           </span>
         )}
 
-        <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
+        {showCountBadge && (
+          <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
+        )}
 
-        {isSelected && !isCurrent && !isSwitching && (
+        {presentation.showsJoinAction && isSelected && !isCurrent && !isSwitching && (
           <button
             type="button"
             class="channel-join-btn"
@@ -338,6 +439,7 @@ interface ChannelTreePaneProps {
   onOpenGoLive?: (channelId: string) => void;
   onWatchLive?: (channelId: string) => void;
   onCopyChannelInvite?: (channelId: string) => void;
+  onOpenChannelNodes?: (channelId: string) => void;
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onToggleDirectSection?: () => void;
   onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
@@ -360,6 +462,7 @@ export function ChannelTreePane({
   onOpenGoLive,
   onWatchLive,
   onCopyChannelInvite,
+  onOpenChannelNodes,
   onOpenDirectMessage,
   onToggleDirectSection,
   onToggleIgnoreUser,
@@ -389,7 +492,7 @@ export function ChannelTreePane({
   }, [subscribeSpeakingState]);
 
   const [contextMenu, setContextMenu] = useState<
-    | { kind: "channel"; channelId: string; x: number; y: number }
+    | { kind: "channel"; channelId: string; hasSubChannels: boolean; x: number; y: number }
     | { kind: "participant"; participant: PresenceParticipant; x: number; y: number }
     | null
   >(null);
@@ -726,7 +829,12 @@ export function ChannelTreePane({
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
     const members = participantMap[ch.id] ?? [];
-    const hasChildren = node.children.length > 0 || members.length > 0;
+    const hasSubChannels = node.children.length > 0;
+    const hasChildren = hasSubChannels || members.length > 0;
+    const presentationKind = classifyChannelPresentationKind(
+      ch as ChannelPresentationInput,
+      hasSubChannels,
+    );
     const isExpanded = hasQuery || !collapsed.has(ch.id);
     const isSelected = state.activeDirectPeer === null && state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
@@ -749,6 +857,7 @@ export function ChannelTreePane({
           e2eeEnabled={Boolean(ch.e2ee_enabled)}
           e2eeMode={ch.e2ee_mode}
           audioProfile={ch.audio_profile}
+          presentationKind={presentationKind}
           depth={depth}
           hasChildren={hasChildren}
           isExpanded={isExpanded}
@@ -767,7 +876,13 @@ export function ChannelTreePane({
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            setContextMenu({ kind: "channel", channelId: ch.id, x: e.clientX, y: e.clientY });
+            setContextMenu({
+              kind: "channel",
+              channelId: ch.id,
+              hasSubChannels,
+              x: e.clientX,
+              y: e.clientY,
+            });
           }}
           onDragOver={(e) => {
             const drag = draggingRef.current ?? draggingParticipant;
@@ -978,6 +1093,7 @@ export function ChannelTreePane({
         </div>
       </div>
 
+      {/* No horizontal divider beneath revealed search bar when no hidden-channels bar is present (#707 / #711). */}
       <div class="scroll-edge-host channel-list-scroll-host">
         <div
           ref={channelListRef}
@@ -1227,9 +1343,18 @@ export function ChannelTreePane({
       {contextMenu?.kind === "channel" && (() => {
         const ch = state.channels.find((c) => c.id === contextMenu.channelId);
         if (!ch) return null;
+        const presentationKind = classifyChannelPresentationKind(
+          ch as ChannelPresentationInput,
+          contextMenu.hasSubChannels,
+        );
+        const presentation = getChannelRowPresentation(presentationKind);
         const isCurrentChannel = state.joinedChannelId === ch.id;
         const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]).length;
         const canGoLive = isCurrentChannel && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
+        const showWatchLive = activeCount > 0 && Boolean(onWatchLive);
+        const canEditNodes = state.canModerateParticipants && Boolean(onOpenChannelNodes);
+        const hasPrimaryActions = presentation.showsJoinAction || canGoLive || showWatchLive;
+        if (!hasPrimaryActions && !onCopyChannelInvite && !canEditNodes) return null;
         return (
           <div
             class="channel-context-menu"
@@ -1238,18 +1363,20 @@ export function ChannelTreePane({
             style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
             onClick={(e) => e.stopPropagation()}
           >
-            <button
-              type="button"
-              role="menuitem"
-              class="toolbar-more-item"
-              onClick={() => {
-                setContextMenu(null);
-                onJoinChannel(ch.id);
-              }}
-            >
-              <IconPhone size={13} />
-              <span>{isCurrentChannel ? "Rejoin Channel" : "Join Channel"}</span>
-            </button>
+            {presentation.showsJoinAction && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onJoinChannel(ch.id);
+                }}
+              >
+                <IconPhone size={13} />
+                <span>{isCurrentChannel ? "Rejoin Channel" : "Join Channel"}</span>
+              </button>
+            )}
             {canGoLive && (
               <button
                 type="button"
@@ -1264,23 +1391,40 @@ export function ChannelTreePane({
                 <span>Go Live…</span>
               </button>
             )}
-            {activeCount > 0 && onWatchLive && (
+            {showWatchLive && (
               <button
                 type="button"
                 role="menuitem"
                 class="toolbar-more-item"
                 onClick={() => {
                   setContextMenu(null);
-                  onWatchLive(ch.id);
+                  onWatchLive?.(ch.id);
                 }}
               >
                 <IconPlay size={12} />
                 <span>Watch Live{activeCount > 1 ? ` (${activeCount})` : ""}</span>
               </button>
             )}
-            {onCopyChannelInvite && (
+            {canEditNodes && (
               <>
                 <div class="toolbar-more-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onOpenChannelNodes?.(ch.id);
+                  }}
+                >
+                  <IconSliders size={13} />
+                  <span>Media Nodes…</span>
+                </button>
+              </>
+            )}
+            {onCopyChannelInvite && (
+              <>
+                {hasPrimaryActions && <div class="toolbar-more-divider" role="separator" />}
                 <button
                   type="button"
                   role="menuitem"

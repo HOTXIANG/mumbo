@@ -33,7 +33,8 @@ use crate::attachments::{
 };
 use crate::chat_presentation::{
     compute_proportional_quick_look_size, compute_scroll_edge_fade, decide_quick_look_key_action,
-    fitted_thumbnail_rect, gallery_transition_frame, QuickLookKeyAction,
+    gallery_transition_frame, resolve_quick_look_bounds, transition_source_rect,
+    QuickLookKeyAction, SharedQuickLookBoundsRegistry, ThumbnailBoundsEntry,
     GALLERY_TRANSITION_DURATION_MS, QUICK_LOOK_CHROME_HEIGHT, QUICK_LOOK_MIN_HEIGHT,
     QUICK_LOOK_MIN_WIDTH, REDUCED_MOTION_FADE_DURATION_MS, SCROLL_EDGE_FADE_BAND_PX,
     SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
@@ -609,6 +610,8 @@ pub struct GalleryOptions {
     pub api_client: Option<MumboApiClient>,
     pub bearer_token: Option<String>,
     pub origin_rect: Option<(i32, i32, i32, i32)>,
+    pub origin_fills_bounds: bool,
+    pub bounds_registry: Option<SharedQuickLookBoundsRegistry>,
     pub reduced_motion: bool,
     pub is_voice_active: bool,
     pub is_deafened: bool,
@@ -637,6 +640,9 @@ struct GalleryState {
     transition_gen: Cell<u64>,
     transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     origin_rect: Option<(i32, i32, i32, i32)>,
+    origin_fills_bounds: bool,
+    bounds_registry: Option<SharedQuickLookBoundsRegistry>,
+    initial_index: usize,
     target_win_w: i32,
     target_win_h: i32,
     initial_img_dims: Option<(u32, u32)>,
@@ -1036,6 +1042,9 @@ fn present_gallery_with_preloaded<F>(
         transition_gen: Cell::new(0),
         transition_tick_id: RefCell::new(None),
         origin_rect: opts.origin_rect,
+        origin_fills_bounds: opts.origin_fills_bounds,
+        bounds_registry: opts.bounds_registry,
+        initial_index: start_index,
         target_win_w: init_win_w,
         target_win_h: init_win_h,
         initial_img_dims: preloaded_dims,
@@ -1363,6 +1372,28 @@ fn cleanup_gallery_resources(state: &GalleryState) {
     }
 }
 
+fn current_image_dims(state: &GalleryState) -> Option<(u32, u32)> {
+    if let Some(id) = current_id(state) {
+        if let Some(meta) = state.metadata.get(&id) {
+            if meta.width > 0 && meta.height > 0 {
+                return Some((meta.width, meta.height));
+            }
+        }
+        if let Some(tex) = state.textures.borrow().get(&id) {
+            let w = tex.width();
+            let h = tex.height();
+            if w > 0 && h > 0 {
+                return Some((w as u32, h as u32));
+            }
+        }
+    }
+    if state.current_index.get() == state.initial_index {
+        state.initial_img_dims
+    } else {
+        None
+    }
+}
+
 fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
     let allocated_w = state.stage_overlay.width();
     let allocated_h = state.stage_overlay.height();
@@ -1376,18 +1407,17 @@ fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
     } else {
         (state.target_win_h - QUICK_LOOK_CHROME_HEIGHT).max(1)
     };
-    let exact_origin = state.origin_rect.map(|rect| {
-        let (rx, ry, rw, rh) = fitted_thumbnail_rect(
+    let resolved_entry = match (&state.bounds_registry, current_id(state)) {
+        (Some(registry), Some(id)) => resolve_quick_look_bounds(registry, &id),
+        (Some(_), None) => None,
+        (None, _) => state.origin_rect.map(|rect| ThumbnailBoundsEntry {
             rect,
-            state.initial_img_dims.map(|(w, _)| w),
-            state.initial_img_dims.map(|(_, h)| h),
-        );
-        (
-            rx.round() as i32,
-            ry.round() as i32,
-            rw.round().max(1.0) as i32,
-            rh.round().max(1.0) as i32,
-        )
+            fills_bounds: state.origin_fills_bounds,
+        }),
+    };
+    let img_dims = current_image_dims(state);
+    let exact_origin = resolved_entry.map(|entry| {
+        transition_source_rect(entry, img_dims.map(|(w, _)| w), img_dims.map(|(_, h)| h))
     });
     let frame = gallery_transition_frame(
         exact_origin,

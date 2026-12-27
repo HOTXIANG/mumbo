@@ -743,6 +743,9 @@ mod tests {
             mention_identities: Vec::new(),
             mention_all: false,
             created_at: "2026-12-26T09:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 

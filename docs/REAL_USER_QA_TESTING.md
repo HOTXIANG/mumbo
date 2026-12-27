@@ -9,7 +9,7 @@ Before sharing a rolling preview or release build with human testers, run the **
 | Gate | Tier | Tool | What It Verifies |
 |---|---|---|---|
 | **1. Launch (macOS)** | Tier A | `scripts/qa_real_user_gate.py` | Launches packaged `Mumbo.app` for 4s, asserts no early exit (`dyld`, `Fatal error:`, `SIGTRAP`), and terminates cleanly. |
-| **2. Real-Time Channel Sync** | Tier A | `scripts/qa_real_user_gate.py` | Opens `GET /api/v1/events` (`text/event-stream`), waits for `: connected`, creates and deletes a throwaway channel (cleaned up in `finally`), and asserts `channel_created` and `channel_deleted` arrive within 3s. |
+| **2. Real-Time Channel Sync** | Tier A | `scripts/qa_real_user_gate.py` | Opens `GET /api/v1/events` (`text/event-stream`), waits for `: connected`, creates and deletes a throwaway channel through the admin API (cleaned up in `finally`; needs `--admin-url` and `--admin-token` or `MUMBO_ADMIN_BOOTSTRAP_TOKEN`), and asserts `channel_created` and `channel_deleted` arrive within 3s. |
 | **3. Presence Reconciliation** | Tier A | `scripts/qa_real_user_gate.py` | Checks `GET /readyz` (`livekit`, `redis`, `persistence`) and validates `GET /api/v1/presence` JSON schema. |
 | **4. Remote Audio Playback** | Tier A | `scripts/qa_real_user_gate.py` | Performs a comment-stripped audit of `core/crates/mumbo-voice/src/livekit_adapter.rs` (`RoomEvent::TrackSubscribed`, `RoomEvent::TrackUnsubscribed`, and a remote playback sink such as `NativeAudioStream`), and optionally checks live `AUDIO`/`MICROPHONE` tracks via LiveKit Twirp `ListParticipants`. |
 | **5. LiveKit SFU Ready** | Tier A | `scripts/qa_real_user_gate.py` | Mints an HMAC-SHA256 admin JWT (`roomAdmin`, `roomList`) and verifies `POST /twirp/livekit.RoomService/ListRooms`. |

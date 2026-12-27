@@ -29,6 +29,7 @@ func newMessageTestEnv(t *testing.T, msgRateLimit, treeRateLimit int) (http.Hand
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
+		GuestDirectMessages:          true,
 		ListenAddr:                   ":0",
 		LiveKitURL:                   "ws://localhost:7880",
 		LiveKitAPIKey:                "devkey",
@@ -270,6 +271,7 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+child.ID+"/messages?limit=1&before="+page1.NextCursor, nil)
+	req.Header.Set("Authorization", bobAuth)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -838,6 +840,7 @@ func TestReadCursorProfileEnrichmentAndAutoAdvancePrivacy(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
+		GuestDirectMessages:    true,
 		ListenAddr:             ":0",
 		LiveKitURL:             "ws://localhost:7880",
 		LiveKitAPIKey:          "devkey",
@@ -1115,6 +1118,7 @@ func TestStructuredMentionsValidationDMsAndRateLimit(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
+		GuestDirectMessages:          true,
 		ListenAddr:                   ":0",
 		LiveKitURL:                   "ws://localhost:7880",
 		LiveKitAPIKey:                "devkey",
@@ -1323,6 +1327,7 @@ func TestListDirectConversationsInboxAuthEnrichmentAndPrivacy(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
+		GuestDirectMessages:    true,
 		ListenAddr:             ":0",
 		LiveKitURL:             "ws://localhost:7880",
 		LiveKitAPIKey:          "devkey",
@@ -1638,14 +1643,15 @@ func TestTypingEndpoints_ValidationAuthProfileRateLimitAndPrivacy(t *testing.T) 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	cfg := config.Config{
-		ListenAddr:       ":0",
-		LiveKitURL:       "ws://localhost:7880",
-		LiveKitAPIKey:    "devkey",
-		LiveKitAPISecret: "secret-test-key",
-		ServerName:       "Mumbo",
-		ServerVersion:    "0.1.0",
-		ProtocolVersion:  "1",
-		TokenTTL:         time.Hour,
+		GuestDirectMessages: true,
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       "devkey",
+		LiveKitAPISecret:    "secret-test-key",
+		ServerName:          "Mumbo",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
 	}
 	chStore := channel.NewStore()
 	ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "General"})
@@ -1938,14 +1944,15 @@ func TestTypingRateLimiter_OverrideAndDisable(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		cfg := config.Config{
-			ListenAddr:       ":0",
-			LiveKitURL:       "ws://localhost:7880",
-			LiveKitAPIKey:    "devkey",
-			LiveKitAPISecret: "secret-test-key",
-			ServerName:       "Mumbo",
-			ServerVersion:    "0.1.0",
-			ProtocolVersion:  "1",
-			TokenTTL:         time.Hour,
+			GuestDirectMessages: true,
+			ListenAddr:          ":0",
+			LiveKitURL:          "ws://localhost:7880",
+			LiveKitAPIKey:       "devkey",
+			LiveKitAPISecret:    "secret-test-key",
+			ServerName:          "Mumbo",
+			ServerVersion:       "0.1.0",
+			ProtocolVersion:     "1",
+			TokenTTL:            time.Hour,
 		}
 		chStore := channel.NewStore()
 		ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "RL"})

@@ -1,0 +1,19 @@
+{
+  "id": 17,
+  "timestamp": "2026-12-27T03:05:00Z",
+  "type": "message_reactions_updated",
+  "channel_id": "general",
+  "room_name": "mumbo-general",
+  "identity": "bob",
+  "action": "added",
+  "reaction": {
+    "message_id": "msg-1001",
+    "scope": "channel",
+    "channel_id": "general",
+    "emoji": "👍",
+    "count": 2,
+    "actor": "bob",
+    "action": "added",
+    "updated_at": "2026-12-27T03:05:00Z"
+  }
+}

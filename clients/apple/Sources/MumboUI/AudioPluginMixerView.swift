@@ -147,6 +147,8 @@ public struct AudioPluginMixerView: View {
             Text("Assign a custom category for \"\(plugin.name)\".")
         }
         .task {
+            meterSnapshot = store.voiceTransport.rackMeterSnapshot
+            audioMode = store.audioSessionCoordinator.currentMode
             if rackManager.discoveredPlugins.isEmpty {
                 rackManager.discoverPlugins()
             }
@@ -158,6 +160,7 @@ public struct AudioPluginMixerView: View {
         }
         .onAppear {
             isMixerVisible = true
+            meterSnapshot = store.voiceTransport.rackMeterSnapshot
             audioMode = store.audioSessionCoordinator.currentMode
             activateMixerLease()
         }

@@ -307,6 +307,195 @@ final class AudioProfileTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AudioProcessingConfig.self, from: legacyJSON)
         XCTAssertEqual(decoded.maxBitrateBps, 128_000)
         XCTAssertTrue(decoded.inBandFEC)
+        XCTAssertEqual(
+            decoded.preferNonDuckingVoiceMode,
+            UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
+        )
+
+        let legacyUserPrefsJSON = Data("""
+        {
+          "targetBitrateBps": 128000,
+          "hiResAudioEnabled": false,
+          "voiceProcessingEnabled": true
+        }
+        """.utf8)
+        let decodedUserPrefs = try JSONDecoder().decode(
+            UserAudioQualityPreferences.self,
+            from: legacyUserPrefsJSON
+        )
+        XCTAssertEqual(
+            decodedUserPrefs.preferNonDuckingVoiceMode,
+            UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
+        )
+    }
+
+    @MainActor
+    func testNonDuckingVoiceModePlatformDefaultsPersistenceAndBackendStatusTruthfulness() {
+        #if os(macOS)
+        XCTAssertTrue(UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode)
+        XCTAssertTrue(UserAudioQualityPreferences.default.preferNonDuckingVoiceMode)
+        XCTAssertTrue(AudioProcessingConfig.preset(.voice).preferNonDuckingVoiceMode)
+        #else
+        XCTAssertFalse(UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode)
+        XCTAssertFalse(UserAudioQualityPreferences.default.preferNonDuckingVoiceMode)
+        XCTAssertFalse(AudioProcessingConfig.preset(.voice).preferNonDuckingVoiceMode)
+        #endif
+
+        let suiteName = "com.mumbo.non-ducking-prefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(
+            prefs.nonDuckingVoiceModeEnabled,
+            UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
+        )
+        XCTAssertEqual(
+            prefs.audioQualityPreferences.preferNonDuckingVoiceMode,
+            UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
+        )
+
+        prefs.nonDuckingVoiceModeEnabled = false
+        XCTAssertFalse(prefs.audioQualityPreferences.preferNonDuckingVoiceMode)
+        let reloaded = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertFalse(reloaded.nonDuckingVoiceModeEnabled)
+
+        var customBase = AudioProcessingConfig.preset(.voice)
+        customBase.preferNonDuckingVoiceMode = false
+        let token = JoinTokenResponse(
+            url: "ws://localhost:7880",
+            token: "tok",
+            channelID: "voice",
+            roomName: "mumbo-voice",
+            identity: "alice",
+            displayName: "Alice",
+            audioProfile: .voice,
+            expiresAt: "2026-12-24T14:00:00Z"
+        )
+        XCTAssertFalse(customBase.resolved(for: token).preferNonDuckingVoiceMode)
+        XCTAssertTrue(
+            customBase.resolved(
+                for: token,
+                userPreferences: UserAudioQualityPreferences(preferNonDuckingVoiceMode: true)
+            ).preferNonDuckingVoiceMode
+        )
+
+        let softwareStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: false,
+            echoCancellation: .software,
+            noiseSuppression: .software,
+            autoGainControl: .disabled,
+            highpassFilter: .disabled,
+            isPlatformVPIOActive: false,
+            isPlatformVPIOBypassed: false
+        )
+        XCTAssertFalse(softwareStatus.usesPlatformVPIO)
+        XCTAssertEqual(softwareStatus.resolvedSummary, .softwareAEC3)
+
+        let activeVPIOStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: false,
+            echoCancellation: .software,
+            noiseSuppression: .software,
+            autoGainControl: .disabled,
+            highpassFilter: .disabled,
+            isPlatformVPIOActive: true,
+            isPlatformVPIOBypassed: false
+        )
+        XCTAssertTrue(activeVPIOStatus.usesPlatformVPIO)
+        XCTAssertEqual(activeVPIOStatus.resolvedSummary, .platformVPIO)
+
+        let hybridStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: true,
+            echoCancellation: .softwareAndPlatform,
+            noiseSuppression: .platform,
+            autoGainControl: .disabled,
+            highpassFilter: .disabled,
+            isPlatformVPIOActive: true,
+            isPlatformVPIOBypassed: false
+        )
+        XCTAssertTrue(hybridStatus.usesPlatformVPIO)
+        XCTAssertEqual(hybridStatus.resolvedSummary, .hybridSoftwareAndPlatform)
+
+        let bypassedStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: false,
+            echoCancellation: .disabled,
+            noiseSuppression: .disabled,
+            autoGainControl: .disabled,
+            highpassFilter: .disabled
+        )
+        XCTAssertEqual(bypassedStatus.resolvedSummary, .bypassed)
+    }
+
+    @MainActor
+    func testSessionStorePreservesNonDuckingOptOutAcrossQualityChangesAndPublishesBackendStatus() {
+        let suiteName = "com.mumbo.session-non-ducking.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: prefs
+        )
+
+        var objectWillChangeCount = 0
+        let cancellable = store.objectWillChange.sink { _ in
+            objectWillChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // User explicitly opts into Apple system VPIO (disables non-ducking mode).
+        prefs.nonDuckingVoiceModeEnabled = false
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+        XCTAssertFalse(transport.audioProcessingConfig.preferNonDuckingVoiceMode)
+
+        // Changing bitrate, Hi-Res, EC/NS, or enhancement tier MUST preserve VPIO opt-in and tier.
+        prefs.audioBitrateBps = 192_000
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.targetBitrateBps, 192_000)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.hiResAudioEnabled = true
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.hiResAudioEnabled, true)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.hiResAudioEnabled = false
+        prefs.voiceProcessingEnabled = false
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceProcessingEnabled, false)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.voiceProcessingEnabled = true
+        prefs.voiceEnhancementTier = .studioAI
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceEnhancementTier, .studioAI)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.audioBitrateBps = 256_000
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceEnhancementTier, .studioAI)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        // Toggling back to non-ducking mode forwards immediately without PreferencesView mounted.
+        prefs.nonDuckingVoiceModeEnabled = true
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, true)
+        XCTAssertTrue(transport.audioProcessingConfig.preferNonDuckingVoiceMode)
+
+        // Reactive audioProcessingBackendStatus sync from transport onStateChange.
+        XCTAssertNil(store.audioProcessingBackendStatus)
+        let beforeStatusCount = objectWillChangeCount
+        let vpioStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: true,
+            echoCancellation: .platform,
+            noiseSuppression: .platform,
+            isPlatformVPIOActive: true
+        )
+        transport.audioProcessingBackendStatus = vpioStatus
+        XCTAssertEqual(store.audioProcessingBackendStatus, vpioStatus)
+        XCTAssertGreaterThan(objectWillChangeCount, beforeStatusCount)
+
+        let beforeClearCount = objectWillChangeCount
+        transport.audioProcessingBackendStatus = nil
+        XCTAssertNil(store.audioProcessingBackendStatus)
+        XCTAssertGreaterThan(objectWillChangeCount, beforeClearCount)
     }
 
     @MainActor
