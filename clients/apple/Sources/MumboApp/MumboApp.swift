@@ -19,8 +19,10 @@ struct MumboApp: App {
     private let videoViewProvider: LiveKitVideoViewFactory
     @StateObject private var preferences = MumboPreferencesStore()
     @StateObject private var rackManager = AudioPluginRackManager.shared
+    @State private var notificationPresenter = MumboNotificationPresenter()
 
     @State private var didBootstrapRack = false
+    @State private var didBindNotifications = false
     @State private var settingsTab: MumboPreferencesTab = .profile
     @State private var pendingRecoveryContext: MumboAudioPluginStartupRecoveryContext?
     #if DEBUG
@@ -61,8 +63,9 @@ struct MumboApp: App {
                     }
                 )
                 .onAppear {
-                    appDelegate.bind(store: store)
+                    appDelegate.bind(store: store, notificationPresenter: notificationPresenter)
                     NSApplication.shared.activate(ignoringOtherApps: true)
+                    bindNotificationsIfNeeded()
                     bootstrapAudioRackIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
@@ -82,7 +85,13 @@ struct MumboApp: App {
                 }
                 #else
                 .onAppear {
+                    bindNotificationsIfNeeded()
                     bootstrapAudioRackIfNeeded()
+                }
+                .onChange(of: store.totalUnreadBadgeCount) { _, count in
+                    Task { @MainActor in
+                        await notificationPresenter.syncBadgeCount(count)
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
                     Task { @MainActor in
@@ -94,10 +103,17 @@ struct MumboApp: App {
                     switch newPhase {
                     case .active:
                         rackManager.recordLifecycleState(.active)
+                        #if os(macOS)
+                        appDelegate.refreshApplicationActiveState()
+                        #else
+                        store.setApplicationActive(true)
+                        #endif
                     case .inactive:
                         rackManager.recordLifecycleState(.inactive)
+                        store.setApplicationActive(false)
                     case .background:
                         rackManager.recordLifecycleState(.background)
+                        store.setApplicationActive(false)
                     @unknown default:
                         break
                     }
@@ -151,6 +167,20 @@ struct MumboApp: App {
             )
             .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
         }
+        #endif
+    }
+
+    private func bindNotificationsIfNeeded() {
+        guard !didBindNotifications else { return }
+        didBindNotifications = true
+        #if os(macOS)
+        notificationPresenter.bind(to: store) { [appDelegate] in
+            appDelegate.reopenMainWindow()
+        }
+        appDelegate.refreshApplicationActiveState()
+        #else
+        notificationPresenter.bind(to: store)
+        store.setApplicationActive(scenePhase == .active)
         #endif
     }
 
@@ -374,21 +404,25 @@ private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
     weak var forwardedDelegate: (any NSWindowDelegate)?
     private let shouldHideOnClose: () -> Bool
     private let onMainWindowCloseQuitsApp: () -> Bool
+    private let onWindowStateChanged: () -> Void
 
     init(
         forwardedDelegate: (any NSWindowDelegate)?,
         shouldHideOnClose: @escaping () -> Bool,
-        onMainWindowCloseQuitsApp: @escaping () -> Bool
+        onMainWindowCloseQuitsApp: @escaping () -> Bool,
+        onWindowStateChanged: @escaping () -> Void
     ) {
         self.forwardedDelegate = forwardedDelegate
         self.shouldHideOnClose = shouldHideOnClose
         self.onMainWindowCloseQuitsApp = onMainWindowCloseQuitsApp
+        self.onWindowStateChanged = onWindowStateChanged
         super.init()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if shouldHideOnClose() {
             sender.orderOut(nil)
+            onWindowStateChanged()
             return false
         }
         if onMainWindowCloseQuitsApp() {
@@ -399,14 +433,17 @@ private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         forwardedDelegate?.windowWillClose?(notification)
+        onWindowStateChanged()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         forwardedDelegate?.windowDidBecomeKey?(notification)
+        onWindowStateChanged()
     }
 
     func windowDidResignKey(_ notification: Notification) {
         forwardedDelegate?.windowDidResignKey?(notification)
+        onWindowStateChanged()
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -419,16 +456,19 @@ private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
 
     func windowDidMiniaturize(_ notification: Notification) {
         forwardedDelegate?.windowDidMiniaturize?(notification)
+        onWindowStateChanged()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
         forwardedDelegate?.windowDidDeminiaturize?(notification)
+        onWindowStateChanged()
     }
 }
 
 @MainActor
 private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     private weak var boundStore: MumboSessionStore?
+    private weak var notificationPresenter: MumboNotificationPresenter?
     private weak var mainWindow: NSWindow?
     private var windowDelegateProxy: MumboMainWindowDelegateProxy?
     private var statusItem: NSStatusItem?
@@ -443,6 +483,23 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
         ensureStatusItem()
         refreshStatusItem()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshApplicationActiveState()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        refreshApplicationActiveState()
+    }
+
+    func refreshApplicationActiveState() {
+        guard let store = boundStore else { return }
+        let isMainActive: Bool = {
+            guard NSApp.isActive, let window = mainWindow else { return false }
+            return window.isVisible && !window.isMiniaturized && window.isKeyWindow
+        }()
+        store.setApplicationActive(isMainActive)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -516,9 +573,13 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
         isTerminating = true
     }
 
-    func bind(store: MumboSessionStore) {
+    func bind(store: MumboSessionStore, notificationPresenter: MumboNotificationPresenter? = nil) {
+        if let notificationPresenter {
+            self.notificationPresenter = notificationPresenter
+        }
         guard boundStore !== store else {
             refreshStatusItem()
+            refreshApplicationActiveState()
             return
         }
         boundStore = store
@@ -528,9 +589,23 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshStatusItem()
+                self?.syncDockBadge()
             }
             .store(in: &cancellables)
         refreshStatusItem()
+        syncDockBadge()
+        refreshApplicationActiveState()
+    }
+
+    private func syncDockBadge() {
+        let count = boundStore?.totalUnreadBadgeCount ?? 0
+        if let presenter = notificationPresenter {
+            Task { @MainActor in
+                await presenter.syncBadgeCount(count)
+            }
+        } else {
+            NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+        }
     }
 
     func attachMainWindow(_ window: NSWindow) {
@@ -556,11 +631,15 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
                         NSApp.terminate(nil)
                     }
                     return true
+                },
+                onWindowStateChanged: { [weak self] in
+                    self?.refreshApplicationActiveState()
                 }
             )
             windowDelegateProxy = proxy
             window.delegate = proxy
         }
+        refreshApplicationActiveState()
     }
 
     @discardableResult

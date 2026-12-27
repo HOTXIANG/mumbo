@@ -361,7 +361,7 @@ public struct MumboWorkspaceView: View {
         store.transmitMode == .ptt && store.activeChannelID != nil
     }
 
-    public var body: some View {
+    private var workspaceStack: some View {
         ZStack(alignment: .top) {
             #if os(macOS)
             macPersistentSplitView
@@ -405,6 +405,17 @@ public struct MumboWorkspaceView: View {
         .onAppear {
             store.bindPreferences(preferences)
         }
+        .modifier(
+            NotificationDestinationModifier(
+                destination: store.pendingNotificationDestination,
+                isConnected: store.isConnectedToServer,
+                onHandle: handlePendingNotificationDestination
+            )
+        )
+    }
+
+    public var body: some View {
+        workspaceStack
         .modifier(
             WorkspaceSearchLifecycleModifier(
                 isConnected: store.isConnectedToServer,
@@ -1105,6 +1116,33 @@ public struct MumboWorkspaceView: View {
         }
     }
     #endif
+
+    private func handlePendingNotificationDestination() {
+        guard store.isConnectedToServer,
+              let destination = store.consumePendingNotificationDestination() else {
+            return
+        }
+        switch destination {
+        case let .channel(channelID):
+            guard store.channels.contains(where: { $0.id == channelID }) else { return }
+            store.stopOutboundTyping()
+            directMessageTarget = nil
+            store.setFocusedDirectPeer(nil)
+            selectedChannelID = channelID
+            activePage = .channels
+            store.setFocusedChannel(channelID)
+            Task {
+                await store.loadChannelHistory(channelID: channelID)
+                await store.refreshChannelReadCursors(channelID: channelID)
+            }
+        case let .directMessage(peerIdentity, displayName):
+            if selectedChannelID == nil {
+                selectedChannelID = store.activeChannelID ?? store.channels.first?.id
+            }
+            activePage = .channels
+            openDirectMessage(identity: peerIdentity, displayName: displayName)
+        }
+    }
 
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1965,6 +2003,27 @@ public struct MumboConnectionBadge: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
+    }
+}
+
+private struct NotificationDestinationModifier: ViewModifier {
+    let destination: MumboNotificationDestination?
+    let isConnected: Bool
+    let onHandle: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                onHandle()
+            }
+            .onChange(of: destination) { _, _ in
+                onHandle()
+            }
+            .onChange(of: isConnected) { _, connected in
+                if connected {
+                    onHandle()
+                }
+            }
     }
 }
 

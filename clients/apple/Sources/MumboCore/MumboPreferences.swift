@@ -377,6 +377,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
     public var chatMention: Bool
     public var serverDisconnected: Bool
     public var mutedOrDeafenedByAdmin: Bool
+    public var hideMessageText: Bool
 
     enum CodingKeys: String, CodingKey {
         case userJoinedChannel
@@ -388,6 +389,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         case chatMention
         case serverDisconnected
         case mutedOrDeafenedByAdmin
+        case hideMessageText
     }
 
     public init(
@@ -399,7 +401,8 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         directMessage: Bool = true,
         chatMention: Bool = true,
         serverDisconnected: Bool = true,
-        mutedOrDeafenedByAdmin: Bool = true
+        mutedOrDeafenedByAdmin: Bool = true,
+        hideMessageText: Bool = false
     ) {
         self.userJoinedChannel = userJoinedChannel
         self.userLeftChannel = userLeftChannel
@@ -410,6 +413,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         self.chatMention = chatMention
         self.serverDisconnected = serverDisconnected
         self.mutedOrDeafenedByAdmin = mutedOrDeafenedByAdmin
+        self.hideMessageText = hideMessageText
     }
 
     public init(from decoder: Decoder) throws {
@@ -423,7 +427,8 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
             directMessage: try container.decode(Bool.self, forKey: .directMessage),
             chatMention: try container.decodeIfPresent(Bool.self, forKey: .chatMention) ?? true,
             serverDisconnected: try container.decode(Bool.self, forKey: .serverDisconnected),
-            mutedOrDeafenedByAdmin: try container.decode(Bool.self, forKey: .mutedOrDeafenedByAdmin)
+            mutedOrDeafenedByAdmin: try container.decode(Bool.self, forKey: .mutedOrDeafenedByAdmin),
+            hideMessageText: try container.decodeIfPresent(Bool.self, forKey: .hideMessageText) ?? false
         )
     }
 

@@ -406,12 +406,14 @@ public enum MumboMentionParser {
         chatMentionEnabled: Bool,
         isFromSelf: Bool,
         isIgnored: Bool,
-        isMentioningSelf: Bool
+        isMentioningSelf: Bool,
+        isFocused: Bool = false
     ) -> Bool {
         notificationsEnabled
             && chatMentionEnabled
             && !isFromSelf
             && !isIgnored
+            && !isFocused
             && isMentioningSelf
     }
 

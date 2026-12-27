@@ -166,7 +166,7 @@ public struct PreferencesView: View {
     }
 
     private static var canUseUserNotifications: Bool {
-        Bundle.main.bundleIdentifier != nil
+        MumboNotificationPresenter.isSystemNotificationCenterAvailable
     }
 
     public var body: some View {
@@ -1127,6 +1127,10 @@ public struct PreferencesView: View {
                 Toggle(l10n("Chat mention"), isOn: $preferences.notificationPreferences.chatMention)
                 Toggle(l10n("Server Disconnected"), isOn: $preferences.notificationPreferences.serverDisconnected)
                 Toggle(l10n("Muted or Deafened by Admin"), isOn: $preferences.notificationPreferences.mutedOrDeafenedByAdmin)
+                Toggle(l10n("Hide Message Text in Notifications"), isOn: $preferences.notificationPreferences.hideMessageText)
+                Text(l10n("Shows only the sender and conversation name in system notifications."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .disabled(!preferences.notificationsEnabled)
 
