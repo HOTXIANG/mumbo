@@ -1365,6 +1365,7 @@ public struct MessagesView: View {
             }
             if editingMessage != nil {
                 cancelEditing()
+                isComposerFocused = true
                 return .handled
             }
             if replyingToMessage != nil {
@@ -2537,6 +2538,11 @@ public struct MessagesView: View {
                     mode: .edit(preview: MumboMessageActionsStyle.previewText(for: editing)),
                     onCancel: { cancelEditing() }
                 )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
             } else if let replying = replyingToMessage {
                 MumboComposerActionBannerView(
                     mode: .reply(
@@ -2544,6 +2550,11 @@ public struct MessagesView: View {
                         preview: MumboMessageActionsStyle.previewText(for: replying)
                     ),
                     onCancel: { replyingToMessage = nil }
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
                 )
             }
 
@@ -2583,11 +2594,13 @@ public struct MessagesView: View {
                             isFocused: $isComposerFocused,
                             isQuickLookOpen: isQuickLookOpen,
                             isMentionPopoverOpen: isMentionPopoverVisible,
+                            isEditingMessage: editingMessage != nil,
                             pendingCaretUTF16Offset: pendingCaretUTF16Offset,
                             maxLines: 5,
                             minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
                             accessibilityLabel: composerPlaceholder,
                             remainingCapacity: { attachmentQueue.remainingCapacity },
+                            canQuickEditLastMessage: { resolveQuickEditTarget() != nil },
                             onSubmit: { submit() },
                             onPasteImages: { images, totalCount in
                                 handlePastedImages(images, totalCount: totalCount)
@@ -2610,6 +2623,15 @@ public struct MessagesView: View {
                             },
                             onMentionKeyAction: { action in
                                 handleMentionKeyAction(action)
+                            },
+                            onQuickEditLastMessage: {
+                                guard let target = resolveQuickEditTarget() else { return }
+                                startEditing(target)
+                            },
+                            onCancelEdit: {
+                                if editingMessage != nil {
+                                    cancelEditing()
+                                }
                             },
                             onConsumePendingCaret: {
                                 pendingCaretUTF16Offset = nil
@@ -3204,6 +3226,22 @@ public struct MessagesView: View {
         isComposerFocused = true
     }
 
+    private func resolveQuickEditTarget() -> MumboChatMessage? {
+        guard onEditMessage != nil,
+              isJoined,
+              !isSending,
+              editingMessage == nil,
+              replyingToMessage == nil,
+              attachmentQueue.items.isEmpty,
+              draftText.isEmpty else {
+            return nil
+        }
+        return MumboMessageQuickEditResolver.latestEditableMessage(
+            in: filteredMessages,
+            localIdentity: localIdentity
+        )
+    }
+
     private func startEditing(_ message: MumboChatMessage) {
         replyingToMessage = nil
         editingMessage = message
@@ -3212,6 +3250,7 @@ public struct MessagesView: View {
         caretUTF16Offset = message.body.utf16.count
         pendingCaretUTF16Offset = message.body.utf16.count
         isComposerFocused = true
+        pendingScrollToMessageID = message.id
     }
 
     private func cancelEditing() {
@@ -3219,6 +3258,8 @@ public struct MessagesView: View {
         suppressTypingOnNextDraftChange = true
         draftText = ""
         resetMentionAutocompleteState()
+        caretUTF16Offset = 0
+        pendingCaretUTF16Offset = 0
     }
 
     private func clearMessageActionState() {
@@ -3338,7 +3379,7 @@ public struct MessagesView: View {
                 dismissedMentionToken = "@\(q.query)"
             }
             activeMentionQuery = nil
-        case .submit, .insertNewline, .passThrough, .dismissFocus:
+        case .submit, .insertNewline, .passThrough, .dismissFocus, .editLastMessage, .cancelEdit:
             break
         }
     }
@@ -3432,6 +3473,12 @@ public struct MessagesView: View {
     private func submit() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
+        if let targetEdit = editingMessage,
+           !MumboMessageQuickEditResolver.shouldSubmitEdit(draft: text, originalBody: targetEdit.body) {
+            emitTypingChanged(false)
+            cancelEditing()
+            return
+        }
         let isPM = (directMessageTarget != nil)
         let extracted = MumboMentionParser.extractMentions(
             from: text,

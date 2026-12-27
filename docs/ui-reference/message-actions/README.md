@@ -69,12 +69,31 @@ Source: `clients/apple/Sources/MumboUI/MessageActionsUI.swift`
      - **Found:** expands folded window if necessary, scrolls target to `.center`, and flashes a `2 pt` accent border for `1.5 s`.
      - **Deleted:** displays italic `"Original message was deleted"` / `"原消息已删除"` and shows inline notice on tap.
      - **Unavailable / expired:** displays italic `"Original message unavailable"` / `"原消息不可用"` and shows inline notice on tap.
-3. **Edit:**
-   - Author-only (`senderID == localIdentity`).
-   - Selecting `Edit` switches composer to `.edit` mode, pre-fills `draftText`, and places caret at end.
-   - Pressing `Escape` or clicking `×` cancels edit and clears the draft.
-   - Submitting calls `PATCH` (`.../messages/{id}`) optimistically, renders localized `(edited)` / `(已编辑)` indicator when `edited_at != nil`.
-   - On failure: restores exact previous message snapshot, restores edit banner & draft text, surfaces error toast + inline notice.
+3. **Edit (Context Menu & Telegram-Style Up-Arrow Quick Edit):**
+   - Author-only (`senderID == localIdentity`) in both channels and 1:1 DMs.
+   - **Entry points:**
+     - Native context menu `Edit` item.
+     - **Telegram-style Up-Arrow (`↑`) Quick Edit** inside a focused composer on macOS (`moveUp(_:)`) and iOS/iPadOS hardware keyboards (`UIKeyCommand.inputUpArrow` with `wantsPriorityOverSystemBehavior = true`).
+   - **Resolver eligibility (`MumboMessageQuickEditResolver.latestEditableMessage`):** scans `filteredMessages` newest-to-oldest and picks the first message matching all guards:
+     - `localIdentity` is non-nil and non-blank, and `message.senderID == localIdentity`.
+     - `serverMessageID` is non-nil and non-blank.
+     - `deliveryState == .sent` (skips `.sending` / `.failed` local echoes).
+     - `deletedAt == nil` and `kind != .systemEvent`.
+     - `body.trimmingCharacters(in: .whitespacesAndNewlines)` is non-empty (skips image-only / whitespace-only messages).
+   - **Live trigger guards:** quick edit activates **only** when `!hasMarkedText` (`markedTextRange == nil` on UIKit), `!isMentionPopoverOpen`, live native text buffer is strictly empty (`string.isEmpty` / `(text ?? "").isEmpty`), no pending attachments, not already editing, `replyingToMessage == nil`, `onEditMessage != nil`, `isJoined && !isSending`, and an editable own message exists. Preconditions are re-evaluated synchronously on the main actor before entering edit mode.
+   - **Key precedence tables:**
+     | Key | Strict Precedence (highest → lowest) |
+     | --- | --- |
+     | **Up Arrow (`↑`)** | `IME (hasMarkedText / markedTextRange)` → `@mention` autocomplete (`.moveSelectionUp`) → Up-Arrow Quick Edit (`.editLastMessage`) → normal caret movement (`.passThrough`) |
+     | **Down Arrow (`↓`)** | `IME` → `@mention` autocomplete (`.moveSelectionDown`) → normal caret movement (`.passThrough`; never triggers quick edit) |
+     | **Escape (`Esc`)** | `Reaction picker` (in `MessagesView.onKeyPress`) → `IME` → `Quick Look` → `@mention` popover (`.dismissCompletion`) → `Cancel Edit` (`.cancelEdit`, **keeps composer focus**) → `Dismiss Focus` (`.dismissFocus`) |
+   - **Edit mode transition:** clears `replyingToMessage`, pre-fills `draftText`, places caret at `message.body.utf16.count`, keeps composer focused, centers/expands/flashes target message (`1.5 s`, respecting `accessibilityReduceMotion`), and presents `MumboComposerActionBannerView` (`.edit`) with a `reduceMotion`-aware transition (`.opacity` when enabled; `.move(edge: .bottom).combined(with: .opacity)` otherwise).
+   - **Escape & cancel focus contract:** pressing `Escape` while editing cancels edit mode, clears draft and mention autocomplete state, resets `caretUTF16Offset` and `pendingCaretUTF16Offset` to `0`, and **keeps the composer focused** (`isFirstResponder` / `isComposerFocused == true`) on both macOS (`cancelOperation(_:)` without `makeFirstResponder(nil)`) and iOS/iPadOS hardware keyboards (`UIKeyCommand.inputEscape` without `resignFirstResponder()`). Clicking `×` cancels edit without stealing focus.
+   - **Unchanged-edit no-op:** submitting when `draft.trimmingCharacters(in: .whitespacesAndNewlines) == originalBody.trimmingCharacters(in: .whitespacesAndNewlines)` cleanly exits edit mode, clears draft/mention state, keeps composer focus, and sends **zero** `onEditMessage` / `PATCH` calls (no spurious `(edited)` badge).
+   - **Changed-edit submit & rollback:** calls `PATCH` (`.../messages/{id}`) optimistically, renders localized `(edited)` / `(已编辑)` indicator when `edited_at != nil`. On failure: restores exact previous message snapshot, restores edit banner & draft text, surfaces error toast + inline notice.
+   - **iOS/iPadOS hardware keyboard:** `PasteInterceptingUITextView` registers `UIKeyCommand.inputUpArrow` and `UIKeyCommand.inputEscape` only when `markedTextRange == nil` and only when the corresponding guard applies, leaving soft-keyboard typing, caret navigation, IME composition, and Quick Look dismissal intact.
+   - **Reference screenshot note:** PNG baselines under `docs/ui-reference/message-actions/` remain untouched here (non-blocking coordination with `#787`, which recaptures macOS baselines via `MumboApp` production scenes).
+   - **Reuse & zero new strings:** reuses existing `MumboComposerActionBannerView` and existing `Localizable.xcstrings` keys (`"Editing message"`, `"Cancel edit"`).
 4. **Delete:**
    - Always presents a native `.confirmationDialog` (`"Delete Message?"`, destructive `"Delete"`, `"Cancel"`).
    - Author may delete own messages (channel & DM). Users with `manage_messages` may delete others' channel messages (**never** DMs).
@@ -96,6 +115,6 @@ Source: `clients/apple/Sources/MumboUI/MessageActionsUI.swift`
    - Quote headers announce `"Reply to <sender>: <preview>"` with jump/unavailable hint.
    - Tombstones announce `"This message was deleted"`.
    - Composer banners announce `"Cancel reply"` / `"Cancel edit"`.
-   - `Escape` dismisses open reaction picker, cancels edit, or cancels reply before dismissing composer focus.
+   - `Escape` dismisses open reaction picker, closes `@mention` popover, cancels edit (**preserving composer focus**), or cancels reply before dismissing composer focus.
 8. **Localization:**
    - All strings have both `en` and `zh-Hans` entries in `clients/apple/Sources/MumboUI/Resources/Localizable.xcstrings`.
