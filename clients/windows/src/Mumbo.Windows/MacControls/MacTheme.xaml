@@ -41,6 +41,7 @@
             <SolidColorBrush x:Key="MacAvatarBrush" Color="#FFD0D0D0" />
             <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="#FFFFFFFF" />
             <!-- Composer (ChatComposerFieldGlassModifier, ChatSendButtonModifier) -->
+            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F0FDFDFD" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#1A000000" />
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C007AFF" />
             <SolidColorBrush x:Key="MacAccentBrush" Color="#FF007AFF" />
@@ -87,6 +88,7 @@
             <SolidColorBrush x:Key="MacPillStrokeBrush" Color="#1FFFFFFF" />
             <SolidColorBrush x:Key="MacAvatarBrush" Color="#FF616161" />
             <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F03B3B3B" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C0A84FF" />
             <SolidColorBrush x:Key="MacAccentBrush" Color="#FF0A84FF" />
@@ -134,6 +136,7 @@
             <SolidColorBrush x:Key="MacPillStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="MacAvatarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="MacAvatarLabelBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacFieldFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             <SolidColorBrush x:Key="MacAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />

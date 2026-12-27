@@ -16,6 +16,7 @@
                 Width="{StaticResource MacCircleButtonSize}"
                 Height="{StaticResource MacCircleButtonSize}"
                 CornerRadius="18"
+                                Fill="{ThemeResource MacFieldFillBrush}"
                 VerticalAlignment="Bottom"
                 AutomationProperties.Name="Add">
             <Grid Width="{StaticResource MacCircleButtonSize}" Height="{StaticResource MacCircleButtonSize}">
@@ -39,6 +40,7 @@
             <mac:MacSurface x:Name="FieldSurface"
                             Grid.ColumnSpan="2"
                             Radius="{StaticResource MacFieldRadius}"
+                            Fill="{ThemeResource MacFieldFillBrush}"
                             Stroke="{ThemeResource MacFieldStrokeBrush}" />
             <mac:MacSurface x:Name="FocusRing"
                             Grid.ColumnSpan="2"

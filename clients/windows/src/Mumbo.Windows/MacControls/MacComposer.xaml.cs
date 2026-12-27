@@ -5,8 +5,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Mumbo.Core.Models;
-using Mumbo.Windows.Theme;
 using CoreVirtualKeyStates = global::Windows.UI.Core.CoreVirtualKeyStates;
 using VirtualKey = global::Windows.System.VirtualKey;
 
@@ -20,17 +18,11 @@ public sealed partial class MacComposer : UserControl
 {
     private const int ProcessKey = 229; // VK_PROCESSKEY: the input method is handling this key.
 
-    private readonly LiquidGlassBrush _plusGlass = new(LiquidGlassSurfaceRole.StaticChrome);
-    private readonly LiquidGlassBrush _fieldGlass = new(LiquidGlassSurfaceRole.StaticChrome);
     private bool _isComposing;
 
     public MacComposer()
     {
         InitializeComponent();
-        PlusSurface.Fill = _plusGlass;
-        FieldSurface.Fill = _fieldGlass;
-        Loaded += (_, _) => UpdateGlass();
-        ActualThemeChanged += (_, _) => UpdateGlass();
         Field.Tapped += (_, _) => Input.Focus(FocusState.Pointer);
     }
 
@@ -61,12 +53,6 @@ public sealed partial class MacComposer : UserControl
     }
 
     public void FocusInput() => Input.Focus(FocusState.Programmatic);
-
-    private void UpdateGlass()
-    {
-        _plusGlass.SetTheme(ActualTheme);
-        _fieldGlass.SetTheme(ActualTheme);
-    }
 
     private void Submit()
     {
