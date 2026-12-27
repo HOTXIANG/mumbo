@@ -278,6 +278,22 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let myPermissions: EffectivePermissions?
     public let unreadCount: Int?
     public let lastReadMessageID: String?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
+
+    public var normalizedVoiceNodeID: String? {
+        guard let trimmed = voiceNodeID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public var normalizedStreamNodeID: String? {
+        guard let trimmed = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     public var isTemporary: Bool {
         temporary ?? false
@@ -360,6 +376,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case myPermissions = "my_permissions"
         case unreadCount = "unread_count"
         case lastReadMessageID = "last_read_message_id"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public init(
@@ -380,7 +398,9 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         createdAt: String,
         myPermissions: EffectivePermissions? = nil,
         unreadCount: Int? = nil,
-        lastReadMessageID: String? = nil
+        lastReadMessageID: String? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -400,6 +420,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.myPermissions = myPermissions
         self.unreadCount = unreadCount
         self.lastReadMessageID = lastReadMessageID
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
     }
 }
 
@@ -422,6 +444,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let audioProfile: ChannelAudioProfile?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -434,6 +458,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case audioProfile = "audio_profile"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public init(
@@ -446,7 +472,9 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         password: String? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         e2eeEnabled: Bool? = nil,
-        e2eeMode: E2EEMode? = nil
+        e2eeMode: E2EEMode? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.parentID = parentID
         self.name = name
@@ -458,6 +486,10 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         self.audioProfile = audioProfile
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+        let trimmedVoice = voiceNodeID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.voiceNodeID = (trimmedVoice?.isEmpty == false) ? trimmedVoice : nil
+        let trimmedStream = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.streamNodeID = (trimmedStream?.isEmpty == false) ? trimmedStream : nil
     }
 }
 
@@ -474,6 +506,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
     public let allowScreenShare: Bool?
     public let allowVideo: Bool?
     public let e2eeEnabled: Bool?
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -488,6 +522,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         case allowScreenShare = "allow_screen_share"
         case allowVideo = "allow_video"
         case e2eeEnabled = "e2ee_enabled"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
     }
 
     public var isEmpty: Bool {
@@ -503,6 +539,8 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             && allowScreenShare == nil
             && allowVideo == nil
             && e2eeEnabled == nil
+            && voiceNodeID == nil
+            && streamNodeID == nil
     }
 
     public init(
@@ -517,7 +555,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         audioProfile: ChannelAudioProfile? = nil,
         allowScreenShare: Bool? = nil,
         allowVideo: Bool? = nil,
-        e2eeEnabled: Bool? = nil
+        e2eeEnabled: Bool? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) {
         self.parentID = parentID
         self.name = name
@@ -531,10 +571,14 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         self.allowScreenShare = allowScreenShare
         self.allowVideo = allowVideo
         self.e2eeEnabled = e2eeEnabled
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
     }
 
     /// Builds a diff-only `UpdateChannelRequest` containing strictly modified fields.
     /// Protects `rootChannelID` from rename/reparent and rejects self/descendant reparenting.
+    /// Pass `voiceNodeID` / `streamNodeID` as `.some("")` (or `.some(nil)`) to reset a binding to default;
+    /// leave them outer-`nil` to omit node bindings from the diff.
     public static func diff(
         original: MumboChannel,
         allChannels: [MumboChannel],
@@ -545,7 +589,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         maxUsers: Int,
         parentID: String?,
         temporary: Bool,
-        passwordAction: MumboChannelPasswordAction
+        passwordAction: MumboChannelPasswordAction,
+        voiceNodeID: String?? = nil,
+        streamNodeID: String?? = nil
     ) throws -> UpdateChannelRequest {
         let isRoot = (original.id == rootChannelID)
 
@@ -616,6 +662,20 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             }
         }
 
+        let nextVoiceNodeID: String? = {
+            guard let voiceNodeID else { return nil }
+            let desired = (voiceNodeID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let current = original.normalizedVoiceNodeID ?? ""
+            return desired != current ? desired : nil
+        }()
+
+        let nextStreamNodeID: String? = {
+            guard let streamNodeID else { return nil }
+            let desired = (streamNodeID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let current = original.normalizedStreamNodeID ?? ""
+            return desired != current ? desired : nil
+        }()
+
         return UpdateChannelRequest(
             parentID: nextParentID,
             name: nextName,
@@ -624,7 +684,9 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
             maxUsers: nextMaxUsers,
             temporary: nextTemporary,
             password: nextPassword,
-            clearPassword: nextClearPassword
+            clearPassword: nextClearPassword,
+            voiceNodeID: nextVoiceNodeID,
+            streamNodeID: nextStreamNodeID
         )
     }
 }
@@ -1012,6 +1074,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let audioPreset: AudioProfilePreset?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
+    public let voiceNodeID: String?
+    public let voiceNodeRegion: String?
+    public let streamNodeID: String?
+    public let streamNodeRegion: String?
+    public let streamSplit: Bool?
+    public let liveRoomName: String?
     public let expiresAt: String
     public let serverTime: String?
 
@@ -1027,6 +1095,19 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         isE2EEEnabled ? (e2eeMode ?? .sframeSharedKey) : .none
     }
 
+    public var isStreamSplit: Bool {
+        streamSplit ?? false
+    }
+
+    public var effectiveLiveRoomName: String? {
+        guard isStreamSplit,
+              let trimmed = liveRoomName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     enum CodingKeys: String, CodingKey {
         case url
         case token
@@ -1038,6 +1119,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case audioPreset = "audio_preset"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
+        case voiceNodeID = "voice_node_id"
+        case voiceNodeRegion = "voice_node_region"
+        case streamNodeID = "stream_node_id"
+        case streamNodeRegion = "stream_node_region"
+        case streamSplit = "stream_split"
+        case liveRoomName = "live_room_name"
         case expiresAt = "expires_at"
         case serverTime = "server_time"
     }
@@ -1053,6 +1140,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         audioPreset: AudioProfilePreset? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
+        voiceNodeID: String? = nil,
+        voiceNodeRegion: String? = nil,
+        streamNodeID: String? = nil,
+        streamNodeRegion: String? = nil,
+        streamSplit: Bool? = nil,
+        liveRoomName: String? = nil,
         expiresAt: String,
         serverTime: String? = nil
     ) {
@@ -1066,6 +1159,12 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.audioPreset = audioPreset
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+        self.voiceNodeID = voiceNodeID
+        self.voiceNodeRegion = voiceNodeRegion
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.streamSplit = streamSplit
+        self.liveRoomName = liveRoomName
         self.expiresAt = expiresAt
         self.serverTime = serverTime
     }
@@ -7618,4 +7717,438 @@ public final class MumboAvatarCache: @unchecked Sendable {
             totalSize -= entry.size
         }
     }
+}
+
+// MARK: - Distributed Media Nodes & Split Live-Stream Tokens (dist-1 / #771)
+
+/// Redacts query strings and fragments from URLs before logging or surfacing errors.
+public func mumboRedactedURLString(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if var components = URLComponents(string: trimmed) {
+        components.query = nil
+        components.fragment = nil
+        components.user = nil
+        components.password = nil
+        if let sanitized = components.string {
+            return sanitized
+        }
+    }
+    let noFragment = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+    return noFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? noFragment
+}
+
+public enum MediaNodeCapability: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case voice
+    case stream
+}
+
+public enum MediaNodeHealthStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case unknown
+    case healthy
+    case degraded
+    case unhealthy
+}
+
+/// Compact redacted summary of a distributed media node for channel node pickers.
+public struct MediaNodeSummary: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let healthStatus: MediaNodeHealthStatus
+    public let healthLatencyMs: Int
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        capabilities: [MediaNodeCapability] = [.voice, .stream],
+        enabled: Bool = true,
+        isDefault: Bool = false,
+        healthStatus: MediaNodeHealthStatus = .unknown,
+        healthLatencyMs: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.isDefault = isDefault
+        self.healthStatus = healthStatus
+        self.healthLatencyMs = healthLatencyMs
+    }
+
+    public func supports(_ capability: MediaNodeCapability) -> Bool {
+        capabilities.contains(capability)
+    }
+
+    public var displayLabel: String {
+        let trimmedRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedRegion.isEmpty {
+            return "\(name) (\(trimmedRegion))"
+        }
+        return name
+    }
+}
+
+/// Redacted media node record returned by `/api/v1/admin/nodes*`.
+/// Strictly omits `api_secret` and raw `api_key`.
+public struct AdminMediaNode: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let wsURL: String
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let hasAPIKey: Bool
+    public let apiKeyHint: String?
+    public let hasAPISecret: Bool
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let priority: Int
+    public let maxRooms: Int
+    public let healthStatus: MediaNodeHealthStatus
+    public let healthLatencyMs: Int
+    public let lastProbeAt: String?
+    public let voiceChannelCount: Int?
+    public let streamChannelCount: Int?
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case hasAPIKey = "has_api_key"
+        case apiKeyHint = "api_key_hint"
+        case hasAPISecret = "has_api_secret"
+        case capabilities
+        case enabled
+        case isDefault = "is_default"
+        case priority
+        case maxRooms = "max_rooms"
+        case healthStatus = "health_status"
+        case healthLatencyMs = "health_latency_ms"
+        case lastProbeAt = "last_probe_at"
+        case voiceChannelCount = "voice_channel_count"
+        case streamChannelCount = "stream_channel_count"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        wsURL: String,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        hasAPIKey: Bool = true,
+        apiKeyHint: String? = nil,
+        hasAPISecret: Bool = true,
+        capabilities: [MediaNodeCapability] = [.voice, .stream],
+        enabled: Bool = true,
+        isDefault: Bool = false,
+        priority: Int = 0,
+        maxRooms: Int = 0,
+        healthStatus: MediaNodeHealthStatus = .unknown,
+        healthLatencyMs: Int = 0,
+        lastProbeAt: String? = nil,
+        voiceChannelCount: Int? = nil,
+        streamChannelCount: Int? = nil,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.hasAPIKey = hasAPIKey
+        self.apiKeyHint = apiKeyHint
+        self.hasAPISecret = hasAPISecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.isDefault = isDefault
+        self.priority = priority
+        self.maxRooms = maxRooms
+        self.healthStatus = healthStatus
+        self.healthLatencyMs = healthLatencyMs
+        self.lastProbeAt = lastProbeAt
+        self.voiceChannelCount = voiceChannelCount
+        self.streamChannelCount = streamChannelCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var summary: MediaNodeSummary {
+        MediaNodeSummary(
+            id: id,
+            name: name,
+            region: region,
+            capabilities: capabilities,
+            enabled: enabled,
+            isDefault: isDefault,
+            healthStatus: healthStatus,
+            healthLatencyMs: healthLatencyMs
+        )
+    }
+
+    public func supports(_ capability: MediaNodeCapability) -> Bool {
+        capabilities.contains(capability)
+    }
+}
+
+public struct MediaNodeListResponse: Codable, Equatable, Sendable {
+    public let items: [AdminMediaNode]
+
+    public init(items: [AdminMediaNode]) {
+        self.items = items
+    }
+}
+
+/// Write-only payload for `POST /api/v1/admin/nodes`. Redacts `api_key` and `api_secret` in descriptions.
+public struct CreateMediaNodeRequest: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let wsURL: String
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let apiKey: String
+    public let apiSecret: String
+    public let capabilities: [MediaNodeCapability]
+    public let enabled: Bool?
+    public let priority: Int?
+    public let maxRooms: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case apiKey = "api_key"
+        case apiSecret = "api_secret"
+        case capabilities
+        case enabled
+        case priority
+        case maxRooms = "max_rooms"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        region: String? = nil,
+        wsURL: String,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        apiKey: String,
+        apiSecret: String,
+        capabilities: [MediaNodeCapability],
+        enabled: Bool? = nil,
+        priority: Int? = nil,
+        maxRooms: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.apiKey = apiKey
+        self.apiSecret = apiSecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.priority = priority
+        self.maxRooms = maxRooms
+    }
+
+    public var description: String {
+        "CreateMediaNodeRequest(id: \(id), name: \(name), wsURL: \(mumboRedactedURLString(wsURL)), apiKey: [REDACTED], apiSecret: [REDACTED], capabilities: \(capabilities.map(\.rawValue)))"
+    }
+
+    public var debugDescription: String { description }
+}
+
+/// Write-only partial update payload for `PATCH /api/v1/admin/nodes/{id}`. Redacts secrets in descriptions.
+public struct UpdateMediaNodeRequest: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let name: String?
+    public let region: String?
+    public let wsURL: String?
+    public let apiURL: String?
+    public let publicWHIPURL: String?
+    public let apiKey: String?
+    public let apiSecret: String?
+    public let capabilities: [MediaNodeCapability]?
+    public let enabled: Bool?
+    public let priority: Int?
+    public let maxRooms: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case region
+        case wsURL = "ws_url"
+        case apiURL = "api_url"
+        case publicWHIPURL = "public_whip_url"
+        case apiKey = "api_key"
+        case apiSecret = "api_secret"
+        case capabilities
+        case enabled
+        case priority
+        case maxRooms = "max_rooms"
+    }
+
+    public init(
+        name: String? = nil,
+        region: String? = nil,
+        wsURL: String? = nil,
+        apiURL: String? = nil,
+        publicWHIPURL: String? = nil,
+        apiKey: String? = nil,
+        apiSecret: String? = nil,
+        capabilities: [MediaNodeCapability]? = nil,
+        enabled: Bool? = nil,
+        priority: Int? = nil,
+        maxRooms: Int? = nil
+    ) {
+        self.name = name
+        self.region = region
+        self.wsURL = wsURL
+        self.apiURL = apiURL
+        self.publicWHIPURL = publicWHIPURL
+        self.apiKey = apiKey
+        self.apiSecret = apiSecret
+        self.capabilities = capabilities
+        self.enabled = enabled
+        self.priority = priority
+        self.maxRooms = maxRooms
+    }
+
+    public var description: String {
+        let keyStatus = apiKey == nil ? "unchanged" : "[REDACTED]"
+        let secretStatus = apiSecret == nil ? "unchanged" : "[REDACTED]"
+        return "UpdateMediaNodeRequest(name: \(name ?? "nil"), apiKey: \(keyStatus), apiSecret: \(secretStatus))"
+    }
+
+    public var debugDescription: String { description }
+}
+
+public struct MediaNodeProbeResponse: Codable, Equatable, Sendable {
+    public let nodeID: String
+    public let status: MediaNodeHealthStatus
+    public let latencyMs: Int
+    public let roomCount: Int
+    public let errorMessage: String?
+    public let probedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case nodeID = "node_id"
+        case status
+        case latencyMs = "latency_ms"
+        case roomCount = "room_count"
+        case errorMessage = "error_message"
+        case probedAt = "probed_at"
+    }
+}
+
+public struct DeleteMediaNodeResponse: Codable, Equatable, Sendable {
+    public let deleted: Bool
+    public let nodeID: String
+    public let reassignedChannels: Int
+    public let reassignedTo: String?
+
+    enum CodingKeys: String, CodingKey {
+        case deleted
+        case nodeID = "node_id"
+        case reassignedChannels = "reassigned_channels"
+        case reassignedTo = "reassigned_to"
+    }
+}
+
+public enum LiveStreamTokenRole: String, Codable, Equatable, Hashable, Sendable {
+    case viewer
+    case broadcaster
+}
+
+public struct LiveStreamTokenRequest: Codable, Equatable, Sendable {
+    public let role: LiveStreamTokenRole?
+
+    public init(role: LiveStreamTokenRole? = .viewer) {
+        self.role = role
+    }
+}
+
+/// Response from `POST /api/v1/channels/{id}/live/token`. Redacts raw JWT in descriptions.
+public struct LiveStreamTokenResponse: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let url: String
+    public let token: String
+    public let channelID: String
+    public let roomName: String
+    public let streamNodeID: String
+    public let streamNodeRegion: String?
+    public let role: LiveStreamTokenRole
+    public let identity: String
+    public let displayName: String
+    public let expiresAt: String
+    public let tokenTTLSeconds: Int
+    public let serverTime: String
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case token
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case streamNodeID = "stream_node_id"
+        case streamNodeRegion = "stream_node_region"
+        case role
+        case identity
+        case displayName = "display_name"
+        case expiresAt = "expires_at"
+        case tokenTTLSeconds = "token_ttl_seconds"
+        case serverTime = "server_time"
+    }
+
+    public init(
+        url: String,
+        token: String,
+        channelID: String,
+        roomName: String,
+        streamNodeID: String,
+        streamNodeRegion: String? = nil,
+        role: LiveStreamTokenRole,
+        identity: String,
+        displayName: String,
+        expiresAt: String,
+        tokenTTLSeconds: Int = 3600,
+        serverTime: String = ""
+    ) {
+        self.url = url
+        self.token = token
+        self.channelID = channelID
+        self.roomName = roomName
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.role = role
+        self.identity = identity
+        self.displayName = displayName
+        self.expiresAt = expiresAt
+        self.tokenTTLSeconds = tokenTTLSeconds
+        self.serverTime = serverTime
+    }
+
+    public var description: String {
+        "LiveStreamTokenResponse(channelID: \(channelID), roomName: \(roomName), streamNodeID: \(streamNodeID), region: \(streamNodeRegion ?? ""), role: \(role.rawValue), url: \(mumboRedactedURLString(url)), token: [REDACTED])"
+    }
+
+    public var debugDescription: String { description }
 }

@@ -345,6 +345,17 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     @Published public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     @Published public private(set) var mediaError: String?
+    // MARK: Distributed Media Nodes & Split Live-Stream State (#771)
+    @Published public private(set) var splitStreamState: SplitStreamRoomState = .disconnected
+    @Published public private(set) var splitStreamError: String?
+    @Published public private(set) var isActiveChannelStreamSplit: Bool = false
+    @Published public private(set) var activeStreamNodeID: String?
+    @Published public private(set) var activeStreamNodeRegion: String?
+    @Published public private(set) var activeLiveRoomName: String?
+    private var activeVoiceNodeURL: String?
+    private var activeLiveTokenRole: LiveStreamTokenRole?
+    private var activeSplitStreamGeneration: UInt64 = 0
+    private var activeSplitStreamTask: Task<Void, Never>?
     // MARK: LiveStage & WHIP State (#486)
     @Published public private(set) var liveStreamsByChannel: [String: [LiveStream]] = [:]
     @Published public private(set) var channelLiveMetaByChannel: [String: ChannelLiveMeta] = [:]
@@ -499,6 +510,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var isLoadingRegisteredUsers: Bool = false
     @Published public private(set) var rbacRoles: [RBACRole] = []
     @Published public private(set) var isLoadingRoles: Bool = false
+    @Published public private(set) var adminMediaNodes: [AdminMediaNode] = []
+    @Published public private(set) var isLoadingMediaNodes: Bool = false
     @Published public private(set) var moderationError: String?
     @Published public private(set) var moderatorPrioritySpeakerOverrides: [String: Bool] = [:]
     private var adminBearerToken: String?
@@ -2781,6 +2794,7 @@ public final class MumboSessionStore: ObservableObject {
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
         mediaError = nil
+        clearSplitStreamSessionState()
         wipeActiveWhipSecret()
         activeWhipSession = nil
         liveStreamsByChannel = [:]
@@ -2806,6 +2820,8 @@ public final class MumboSessionStore: ObservableObject {
         isLoadingRegisteredUsers = false
         rbacRoles = []
         isLoadingRoles = false
+        adminMediaNodes = []
+        isLoadingMediaNodes = false
         moderationError = nil
         moderatorPrioritySpeakerOverrides = [:]
         voiceTransport.setPrioritySpeakerOverrides([])
@@ -3043,10 +3059,14 @@ public final class MumboSessionStore: ObservableObject {
                     guard !hadLoopback else { return false }
                     switch self.voiceTransport.connectionState {
                     case .connected, .connecting:
-                        return true
+                        break
                     case .disconnected, .failed:
                         return false
                     }
+                    guard let currentOrigin = self.activeVoiceNodeURL ?? self.voiceTransport.activeVoiceServerURL else {
+                        return false
+                    }
+                    return ChannelSwitchTransition.isSameServerOrigin(currentOrigin, tokenResponse.url)
                 }()
 
                 if !canUseWarmSwitch, self.voiceTransport.connectionState != .disconnected {
@@ -3144,17 +3164,45 @@ public final class MumboSessionStore: ObservableObject {
                 )
 
                 let previousChannelID = self.activeChannelID
+                let previousStreamSplit = self.isActiveChannelStreamSplit
+                let previousStreamNodeID = self.activeStreamNodeID
+                let previousLiveRoomName = self.activeLiveRoomName
                 if previousChannelID != channel.id {
                     self.resetLiveStageSessionState()
                 }
                 let previousJoinToken = self.activeJoinToken
                 self.activeChannelID = channel.id
                 self.activeJoinToken = tokenResponse.token
+                self.activeVoiceNodeURL = tokenResponse.url
                 if supportsAuthenticatedEventStream, let client = self.apiClient, previousJoinToken != tokenResponse.token {
                     self.startEventStream(for: client)
                 }
                 self.voiceTransport.setChannelMediaACL(channel.mediaACL)
                 self.syncPrioritySpeakerOverridesToTransport()
+
+                // Coordinate independent secondary Live-Stream room on split channels
+                // without ever blocking or disconnecting the primary Voice room.
+                if tokenResponse.isStreamSplit {
+                    let targetLiveRoom = tokenResponse.effectiveLiveRoomName ?? "mumbo-live-\(channel.id)"
+                    let needsReconnect = !previousStreamSplit
+                        || previousStreamNodeID != tokenResponse.streamNodeID
+                        || previousLiveRoomName != targetLiveRoom
+                        || self.voiceTransport.splitStreamState.status != .connected
+                    self.isActiveChannelStreamSplit = true
+                    self.activeStreamNodeID = tokenResponse.streamNodeID
+                    self.activeStreamNodeRegion = tokenResponse.streamNodeRegion
+                    self.activeLiveRoomName = targetLiveRoom
+                    if needsReconnect {
+                        self.scheduleSplitStreamRoomConnect(
+                            channelID: channel.id,
+                            voiceToken: tokenResponse.token,
+                            role: .viewer,
+                            expectedSwitchGeneration: generation
+                        )
+                    }
+                } else if previousStreamSplit || self.voiceTransport.isStreamSplitActive {
+                    await self.teardownSplitStreamRoom()
+                }
 
                 // Coalesce/skip redundant post-connect audio RPC round-trips when already matching.
                 if self.voiceTransport.isDeafened != targetDeafened {
@@ -3287,8 +3335,10 @@ public final class MumboSessionStore: ObservableObject {
         if loopbackMode.isActive {
             await stopLoopback(silent: true)
         }
+        await teardownSplitStreamRoom()
         await voiceTransport.disconnect()
         setActiveJoinToken(nil)
+        activeVoiceNodeURL = nil
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
@@ -3556,7 +3606,9 @@ public final class MumboSessionStore: ObservableObject {
         position: Int = 0,
         maxUsers: Int = 0,
         temporary: Bool = false,
-        password: String? = nil
+        password: String? = nil,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil
     ) async -> Bool {
         guard let apiClient else {
             showToast("Not connected to a Mumbo server.", type: .error)
@@ -3582,7 +3634,9 @@ public final class MumboSessionStore: ObservableObject {
                     position: max(0, position),
                     maxUsers: max(0, maxUsers),
                     temporary: temporary ? true : nil,
-                    password: cleanPassword
+                    password: cleanPassword,
+                    voiceNodeID: voiceNodeID,
+                    streamNodeID: streamNodeID
                 ),
                 bearerToken: currentServerSessionToken
             )
@@ -5650,6 +5704,16 @@ public final class MumboSessionStore: ObservableObject {
         let expectedGeneration = mediaOperationGeneration
         isScreenShareEnabled = enabled
         do {
+            if enabled, isActiveChannelStreamSplit, activeLiveTokenRole != .broadcaster {
+                let upgraded = try await ensureSplitStreamBroadcasterConnection(
+                    expectedMediaGeneration: expectedGeneration
+                )
+                guard expectedGeneration == mediaOperationGeneration else { return false }
+                if !upgraded {
+                    // Server reported 409 stream_not_split; fall back to unsplit primary room.
+                    await teardownSplitStreamRoom()
+                }
+            }
             try await voiceTransport.setScreenShareEnabled(enabled, includeAppAudio: includeAppAudio)
             guard expectedGeneration == mediaOperationGeneration else { return false }
             mediaError = nil
@@ -5661,8 +5725,12 @@ public final class MumboSessionStore: ObservableObject {
             isScreenShareEnabled = previousEnabled && voiceTransport.isScreenShareEnabled
             screenShareCaptureBackend = isScreenShareEnabled ? (voiceTransport.screenShareCaptureBackend ?? previousBackend) : nil
             syncMediaFromTransport()
-            mediaError = error.localizedDescription
-            showToast("Screen share failed: \(error.localizedDescription)", type: .error)
+            let sanitized = Self.redactErrorMessage(error.localizedDescription)
+            mediaError = sanitized
+            if isActiveChannelStreamSplit && voiceTransport.splitStreamState.status == .failed {
+                splitStreamError = sanitized
+            }
+            showToast("Screen share failed: \(sanitized)", type: .error)
             return false
         }
     }
@@ -5726,6 +5794,13 @@ public final class MumboSessionStore: ObservableObject {
         isCameraEnabled = voiceTransport.isCameraEnabled
         screenShareCaptureBackend = voiceTransport.screenShareCaptureBackend
         remoteVideoTracks = voiceTransport.remoteVideoTracks
+        let transportSplit = voiceTransport.splitStreamState
+        if splitStreamError == nil || transportSplit.status == .connected || transportSplit.status == .failed {
+            splitStreamState = transportSplit
+        }
+        if transportSplit.status == .connected {
+            splitStreamError = nil
+        }
         let presentIDs = Set(remoteVideoTracks.map(\.id))
         // Do NOT union transport-side `isSubscribed` unconditionally into `activeWatchedTrackIDs`;
         // keep watch intent strictly controlled by explicit `watchLiveTrack` / capped `autoWatchLiveStreams`.
@@ -5736,6 +5811,202 @@ public final class MumboSessionStore: ObservableObject {
         if !remoteVideoTracks.isEmpty && stageLayoutMode == .hidden {
             stageLayoutMode = .inline
         }
+    }
+
+    // MARK: - Split Live-Stream Node Coordination (#771)
+
+    /// Retries connecting the secondary Live-Stream room on Node B without disturbing primary Voice.
+    public func retrySplitStreamConnection() async {
+        guard isActiveChannelStreamSplit,
+              let channelID = activeChannelID,
+              let voiceToken = activeJoinToken else {
+            return
+        }
+        splitStreamError = nil
+        await connectSplitStreamRoomNow(
+            channelID: channelID,
+            voiceToken: voiceToken,
+            role: activeLiveTokenRole ?? .viewer,
+            expectedSwitchGeneration: channelSwitchGeneration
+        )
+    }
+
+    private func scheduleSplitStreamRoomConnect(
+        channelID: String,
+        voiceToken: String,
+        role: LiveStreamTokenRole,
+        expectedSwitchGeneration: UInt64
+    ) {
+        activeSplitStreamTask?.cancel()
+        activeSplitStreamGeneration &+= 1
+        let expectedSplitGeneration = activeSplitStreamGeneration
+        splitStreamError = nil
+        splitStreamState = SplitStreamRoomState(
+            status: .connecting,
+            streamNodeID: activeStreamNodeID,
+            streamNodeRegion: activeStreamNodeRegion,
+            liveRoomName: activeLiveRoomName
+        )
+        activeSplitStreamTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.connectSplitStreamRoomNow(
+                channelID: channelID,
+                voiceToken: voiceToken,
+                role: role,
+                expectedSwitchGeneration: expectedSwitchGeneration,
+                expectedSplitGeneration: expectedSplitGeneration
+            )
+        }
+    }
+
+    private func connectSplitStreamRoomNow(
+        channelID: String,
+        voiceToken: String,
+        role: LiveStreamTokenRole,
+        expectedSwitchGeneration: UInt64,
+        expectedSplitGeneration: UInt64? = nil
+    ) async {
+        guard let apiClient else { return }
+        let splitGen: UInt64
+        if let expectedSplitGeneration {
+            splitGen = expectedSplitGeneration
+        } else {
+            activeSplitStreamGeneration &+= 1
+            splitGen = activeSplitStreamGeneration
+        }
+        splitStreamState = SplitStreamRoomState(
+            status: .connecting,
+            streamNodeID: activeStreamNodeID,
+            streamNodeRegion: activeStreamNodeRegion,
+            liveRoomName: activeLiveRoomName
+        )
+        do {
+            let liveToken = try await apiClient.requestLiveJoinToken(
+                channelID: channelID,
+                role: role,
+                bearerToken: voiceToken
+            )
+            guard !Task.isCancelled,
+                  expectedSwitchGeneration == channelSwitchGeneration,
+                  splitGen == activeSplitStreamGeneration,
+                  activeChannelID == channelID else {
+                return
+            }
+            activeStreamNodeID = liveToken.streamNodeID
+            activeStreamNodeRegion = liveToken.streamNodeRegion
+            activeLiveRoomName = liveToken.roomName
+            try await voiceTransport.connectSplitStreamRoom(using: liveToken)
+            guard !Task.isCancelled,
+                  expectedSwitchGeneration == channelSwitchGeneration,
+                  splitGen == activeSplitStreamGeneration,
+                  activeChannelID == channelID else {
+                return
+            }
+            activeLiveTokenRole = liveToken.role
+            splitStreamError = nil
+            splitStreamState = voiceTransport.splitStreamState
+            syncMediaFromTransport()
+        } catch let error as MumboAPIError where error.isStreamNotSplit {
+            guard expectedSwitchGeneration == channelSwitchGeneration,
+                  splitGen == activeSplitStreamGeneration else {
+                return
+            }
+            await teardownSplitStreamRoom()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard expectedSwitchGeneration == channelSwitchGeneration,
+                  splitGen == activeSplitStreamGeneration,
+                  activeChannelID == channelID else {
+                return
+            }
+            // Volatile failure isolation: keep primary Voice connected on Node A.
+            let redacted = Self.redactErrorMessage(error.localizedDescription)
+            splitStreamError = redacted
+            splitStreamState = SplitStreamRoomState(
+                status: .failed,
+                streamNodeID: activeStreamNodeID,
+                streamNodeRegion: activeStreamNodeRegion,
+                liveRoomName: activeLiveRoomName,
+                errorMessage: redacted
+            )
+            mediaError = redacted
+        }
+    }
+
+    /// Ensures the secondary Live-Stream room holds a `broadcaster` token before publishing screen share.
+    /// Returns `false` if the server indicates the channel is no longer split (`409 stream_not_split`).
+    private func ensureSplitStreamBroadcasterConnection(
+        expectedMediaGeneration: UInt64
+    ) async throws -> Bool {
+        guard let apiClient,
+              let channelID = activeChannelID,
+              let voiceToken = activeJoinToken else {
+            throw MediaPublishError.notConnected
+        }
+        activeSplitStreamTask?.cancel()
+        activeSplitStreamGeneration &+= 1
+        let splitGen = activeSplitStreamGeneration
+        do {
+            let liveToken = try await apiClient.requestLiveJoinToken(
+                channelID: channelID,
+                role: .broadcaster,
+                bearerToken: voiceToken
+            )
+            guard expectedMediaGeneration == mediaOperationGeneration,
+                  splitGen == activeSplitStreamGeneration else {
+                throw CancellationError()
+            }
+            activeStreamNodeID = liveToken.streamNodeID
+            activeStreamNodeRegion = liveToken.streamNodeRegion
+            activeLiveRoomName = liveToken.roomName
+            try await voiceTransport.connectSplitStreamRoom(using: liveToken)
+            activeLiveTokenRole = .broadcaster
+            splitStreamError = nil
+            splitStreamState = voiceTransport.splitStreamState
+            return true
+        } catch let error as MumboAPIError where error.isStreamNotSplit {
+            return false
+        }
+    }
+
+    private func teardownSplitStreamRoom() async {
+        clearSplitStreamSessionState()
+        await voiceTransport.disconnectSplitStreamRoom()
+    }
+
+    private func clearSplitStreamSessionState() {
+        activeSplitStreamTask?.cancel()
+        activeSplitStreamTask = nil
+        activeSplitStreamGeneration &+= 1
+        splitStreamState = .disconnected
+        splitStreamError = nil
+        isActiveChannelStreamSplit = false
+        activeStreamNodeID = nil
+        activeStreamNodeRegion = nil
+        activeLiveRoomName = nil
+        activeLiveTokenRole = nil
+    }
+
+    private static func redactErrorMessage(_ raw: String) -> String {
+        var sanitized = raw
+        if let regex = try? NSRegularExpression(pattern: #"wss?://[^\s\)]+"#) {
+            let matches = regex.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)).reversed()
+            for match in matches {
+                if let range = Range(match.range, in: sanitized) {
+                    let original = String(sanitized[range])
+                    sanitized.replaceSubrange(range, with: mumboRedactedURLString(original))
+                }
+            }
+        }
+        if let jwtRegex = try? NSRegularExpression(pattern: #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#) {
+            sanitized = jwtRegex.stringByReplacingMatches(
+                in: sanitized,
+                range: NSRange(sanitized.startIndex..., in: sanitized),
+                withTemplate: "[REDACTED_JWT]"
+            )
+        }
+        return sanitized
     }
 
     private func resetLiveStageSessionState() {
@@ -8800,6 +9071,17 @@ public final class MumboSessionStore: ObservableObject {
             rbacRoles = try await apiClient.adminListRoles(bearerToken: adminBearerToken)
         } catch {
             moderationError = "Failed to load RBAC roles: \(error.localizedDescription)"
+        }
+    }
+
+    public func refreshMediaNodes() async {
+        guard let apiClient, isAdminAuthenticated else { return }
+        isLoadingMediaNodes = true
+        defer { isLoadingMediaNodes = false }
+        do {
+            adminMediaNodes = try await apiClient.adminListMediaNodes(bearerToken: adminBearerToken)
+        } catch {
+            moderationError = "Failed to load media nodes: \(Self.redactErrorMessage(error.localizedDescription))"
         }
     }
 

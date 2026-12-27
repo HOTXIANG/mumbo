@@ -317,6 +317,10 @@ public struct LiveStream: Identifiable, Codable, Equatable, Hashable, Sendable {
 public struct ChannelLiveMeta: Equatable, Hashable, Sendable {
     public let channelID: String
     public let roomName: String
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
+    public let streamNodeRegion: String?
+    public let streamSplit: Bool?
     public let e2eeEnabled: Bool
     public let whipAvailable: Bool
     public let maxConcurrentStreams: Int
@@ -325,6 +329,10 @@ public struct ChannelLiveMeta: Equatable, Hashable, Sendable {
     public init(
         channelID: String,
         roomName: String = "",
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil,
+        streamNodeRegion: String? = nil,
+        streamSplit: Bool? = nil,
         e2eeEnabled: Bool = false,
         whipAvailable: Bool = false,
         maxConcurrentStreams: Int = 2,
@@ -332,10 +340,31 @@ public struct ChannelLiveMeta: Equatable, Hashable, Sendable {
     ) {
         self.channelID = channelID
         self.roomName = roomName
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.streamSplit = streamSplit
         self.e2eeEnabled = e2eeEnabled
         self.whipAvailable = whipAvailable
         self.maxConcurrentStreams = max(1, maxConcurrentStreams)
         self.activeCount = max(0, activeCount)
+    }
+
+    public var isStreamSplit: Bool {
+        streamSplit ?? false
+    }
+
+    public var splitBadgeLabel: String? {
+        guard isStreamSplit else { return nil }
+        let region = streamNodeRegion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !region.isEmpty {
+            return "Stream · \(region)"
+        }
+        let node = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !node.isEmpty {
+            return "Stream · \(node)"
+        }
+        return "Stream · Split"
     }
 
     public var hasCapacity: Bool {
@@ -351,6 +380,10 @@ public struct ChannelLiveMeta: Equatable, Hashable, Sendable {
 public struct ChannelLiveStateResponse: Codable, Equatable, Sendable {
     public let channelID: String
     public let roomName: String
+    public let voiceNodeID: String?
+    public let streamNodeID: String?
+    public let streamNodeRegion: String?
+    public let streamSplit: Bool?
     public let e2eeEnabled: Bool
     public let whipAvailable: Bool
     public let maxConcurrentStreams: Int
@@ -360,6 +393,10 @@ public struct ChannelLiveStateResponse: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case channelID = "channel_id"
         case roomName = "room_name"
+        case voiceNodeID = "voice_node_id"
+        case streamNodeID = "stream_node_id"
+        case streamNodeRegion = "stream_node_region"
+        case streamSplit = "stream_split"
         case e2eeEnabled = "e2ee_enabled"
         case whipAvailable = "whip_available"
         case maxConcurrentStreams = "max_concurrent_streams"
@@ -370,6 +407,10 @@ public struct ChannelLiveStateResponse: Codable, Equatable, Sendable {
     public init(
         channelID: String,
         roomName: String,
+        voiceNodeID: String? = nil,
+        streamNodeID: String? = nil,
+        streamNodeRegion: String? = nil,
+        streamSplit: Bool? = nil,
         e2eeEnabled: Bool,
         whipAvailable: Bool,
         maxConcurrentStreams: Int,
@@ -378,6 +419,10 @@ public struct ChannelLiveStateResponse: Codable, Equatable, Sendable {
     ) {
         self.channelID = channelID
         self.roomName = roomName
+        self.voiceNodeID = voiceNodeID
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.streamSplit = streamSplit
         self.e2eeEnabled = e2eeEnabled
         self.whipAvailable = whipAvailable
         self.maxConcurrentStreams = max(1, maxConcurrentStreams)
@@ -389,6 +434,10 @@ public struct ChannelLiveStateResponse: Codable, Equatable, Sendable {
         ChannelLiveMeta(
             channelID: channelID,
             roomName: roomName,
+            voiceNodeID: voiceNodeID,
+            streamNodeID: streamNodeID,
+            streamNodeRegion: streamNodeRegion,
+            streamSplit: streamSplit,
             e2eeEnabled: e2eeEnabled,
             whipAvailable: whipAvailable,
             maxConcurrentStreams: maxConcurrentStreams,

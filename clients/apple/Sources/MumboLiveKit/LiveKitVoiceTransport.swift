@@ -205,6 +205,55 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     #if os(macOS)
     private var screenShareCaptureControllerStorage: AnyObject?
     #endif
+    private let splitStreamManager = SplitNodeStreamRoomManager()
+    private var activeVoiceStreamSplit: Bool = false
+    private var activeVoiceStreamNodeID: String?
+    private var activeVoiceLiveRoomName: String?
+
+    public var splitStreamState: SplitStreamRoomState {
+        splitStreamManager.state
+    }
+
+    public var isStreamSplitActive: Bool {
+        activeVoiceStreamSplit || splitStreamManager.isActive
+    }
+
+    public var activeVoiceServerURL: String? {
+        activeServerURL.isEmpty ? nil : activeServerURL
+    }
+
+    public var activeStreamServerURL: String? {
+        splitStreamManager.activeStreamURL
+    }
+
+    public func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {
+        splitStreamManager.onStateChange = { [weak self] _ in
+            self?.onMediaStateChange?()
+            self?.onStateChange?()
+        }
+        splitStreamManager.onMediaChange = { [weak self] in
+            self?.rebuildParticipants()
+        }
+        splitStreamManager.setParentDeafened(isDeafened)
+        try await splitStreamManager.connect(
+            using: liveToken,
+            videoPublishDefaults: videoPublishDefaults,
+            connectionOptions: connectionOptions
+        )
+        activeVoiceStreamSplit = true
+        activeVoiceStreamNodeID = liveToken.streamNodeID
+        activeVoiceLiveRoomName = liveToken.roomName
+        rebuildParticipants()
+    }
+
+    public func disconnectSplitStreamRoom() async {
+        await splitStreamManager.disconnect()
+        if isScreenShareEnabled && activeVoiceStreamSplit {
+            isScreenShareEnabled = false
+            screenShareCaptureBackend = nil
+        }
+        rebuildParticipants()
+    }
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         let base = LiveKitAudioRackBridge.shared.meterSnapshot()
         #if os(macOS) || os(iOS)
@@ -879,6 +928,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.activeChannelID = joinToken.channelID
         self.activeRoomName = joinToken.roomName
         self.activeServerURL = joinToken.url
+        if let resolvedOrigin = ChannelSwitchTransition.normalizedServerOriginKey(for: joinToken.url) {
+            self.lastPrewarmedOrigin = resolvedOrigin
+        }
+        let splitDecision = SplitStreamRoutingDecision.evaluate(
+            activeVoiceURL: nil,
+            nextVoiceURL: joinToken.url,
+            previousStreamSplit: activeVoiceStreamSplit,
+            previousStreamNodeID: activeVoiceStreamNodeID,
+            previousLiveRoomName: activeVoiceLiveRoomName,
+            previousStreamConnected: splitStreamManager.isConnected,
+            nextStreamSplit: joinToken.isStreamSplit,
+            nextStreamNodeID: joinToken.streamNodeID,
+            nextLiveRoomName: joinToken.effectiveLiveRoomName
+        )
+        if splitDecision.shouldDisconnectSecondaryStreamRoom {
+            await splitStreamManager.disconnect()
+        }
+        activeVoiceStreamSplit = joinToken.isStreamSplit
+        activeVoiceStreamNodeID = joinToken.streamNodeID
+        activeVoiceLiveRoomName = joinToken.effectiveLiveRoomName
         self.lastIdentity = joinToken.identity
         self.lastDisplayName = joinToken.displayName
         self.configuredChannelMediaACL = .audioOnly
@@ -1351,6 +1420,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         switchTask?.cancel()
         switchTask = nil
         await stopLoopback()
+        await splitStreamManager.disconnect()
+        activeVoiceStreamSplit = false
+        activeVoiceStreamNodeID = nil
+        activeVoiceLiveRoomName = nil
+        lastPrewarmedOrigin = nil
         _ = await audioEngineLifecycle.disable(generation: expectedGeneration, reason: "disconnect")
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
@@ -2449,6 +2523,24 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setScreenShareEnabled(_ enabled: Bool, config: ScreenShareCaptureOptionsConfig) async throws {
+        if activeVoiceStreamSplit && splitStreamManager.isConnected {
+            if enabled {
+                guard configuredChannelMediaACL.allowScreenShare else {
+                    throw MediaPublishError.screenShareNotAllowed
+                }
+            }
+            try await splitStreamManager.setScreenShareEnabled(
+                enabled,
+                config: config,
+                videoPublishDefaults: videoPublishDefaults,
+                channelMediaACL: configuredChannelMediaACL
+            )
+            isScreenShareEnabled = splitStreamManager.isScreenShareEnabled
+            screenShareCaptureBackend = splitStreamManager.screenShareCaptureBackend
+            onMediaStateChange?()
+            rebuildParticipants()
+            return
+        }
         guard enabled else {
             #if os(macOS)
             if #available(macOS 13.0, *),
@@ -2553,6 +2645,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public func setRemoteStreamAudioVolume(trackID: String, volume: Double) async {
         let clamped = max(0.0, min(2.0, volume.isFinite ? volume : 1.0))
         remoteStreamAudioVolumes[trackID] = clamped
+        if activeVoiceStreamSplit && splitStreamManager.isConnected {
+            await splitStreamManager.setRemoteStreamAudioVolume(trackID: trackID, volume: clamped)
+            return
+        }
         applyRemoteStreamAudioState(trackID: trackID)
     }
 
@@ -2562,6 +2658,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             remoteStreamAudioMutedIDs.insert(trackID)
         } else {
             remoteStreamAudioMutedIDs.remove(trackID)
+        }
+        if activeVoiceStreamSplit && splitStreamManager.isConnected {
+            await splitStreamManager.setRemoteStreamAudioMuted(trackID: trackID, muted: muted)
+            return
         }
         applyRemoteStreamAudioState(trackID: trackID)
     }
@@ -2576,6 +2676,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     /// Resolves the live `VideoTrack` for `LiveKitVideoViewFactory` without exposing LiveKit in `MumboUI`.
     public func videoTrack(for trackID: String) -> VideoTrack? {
+        if activeVoiceStreamSplit, let splitTrack = splitStreamManager.videoTrack(for: trackID) {
+            return splitTrack
+        }
         guard let room else { return nil }
         for pub in room.localParticipant.trackPublications.values {
             if pub.kind == .video, pub.sid.stringValue == trackID, let track = pub.track as? VideoTrack {
@@ -2650,7 +2753,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    private static func isStreamAudioPublication(_ publication: TrackPublication, on participant: RemoteParticipant) -> Bool {
+    static func isStreamAudioPublication(_ publication: TrackPublication, on participant: RemoteParticipant) -> Bool {
         publication.source == .screenShareAudio || isWhipParticipant(participant)
     }
 
@@ -2677,7 +2780,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         return min(10.0, max(0.0, uiVolume.isFinite ? uiVolume : 1.0))
     }
 
-    private static func isWhipParticipant(_ participant: RemoteParticipant) -> Bool {
+    static func isWhipParticipant(_ participant: RemoteParticipant) -> Bool {
         if let id = participant.identity?.stringValue.lowercased(), id.hasPrefix("whip-") || id.hasPrefix("ingress-") {
             return true
         }
@@ -2726,6 +2829,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws {
+        if activeVoiceStreamSplit && splitStreamManager.isConnected {
+            try await splitStreamManager.setRemoteVideoTrackSubscribed(trackID: trackID, subscribed: subscribed)
+            rebuildParticipants()
+            return
+        }
         guard let room, case .connected = connectionState else {
             throw MediaPublishError.notConnected
         }
@@ -2759,7 +2867,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    private static func makeScreenShareCaptureOptions(
+    static func makeScreenShareCaptureOptions(
         from defaults: VideoPublishDefaults,
         preset: ScreenShareQualityPreset = .p1080_60,
         includeAppAudio: Bool,
@@ -2792,7 +2900,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         )
     }
 
-    private static func makeVideoPublishOptions(from defaults: VideoPublishDefaults) -> VideoPublishOptions {
+    static func makeVideoPublishOptions(from defaults: VideoPublishDefaults) -> VideoPublishOptions {
         VideoPublishOptions(
             encoding: VideoEncoding(
                 maxBitrate: defaults.cameraMaxBitrateBps,
@@ -2819,7 +2927,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         )
     }
 
-    private static func allowsSource(_ source: Track.Source, permissions: ParticipantPermissions) -> Bool {
+    static func allowsSource(_ source: Track.Source, permissions: ParticipantPermissions) -> Bool {
         guard permissions.canPublish else { return false }
         let sources = permissions.canPublishSources
         return sources.isEmpty || sources.contains(source.rawValue)
@@ -5887,7 +5995,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let previousScreenShare = isScreenShareEnabled
         let previousCamera = isCameraEnabled
 
-        let localScreenActive = room.localParticipant.isScreenShareEnabled()
+        let localScreenActive = activeVoiceStreamSplit
+            ? splitStreamManager.isScreenShareEnabled
+            : room.localParticipant.isScreenShareEnabled()
         let localCameraActive = room.localParticipant.isCameraEnabled()
         isScreenShareEnabled = localScreenActive
         isCameraEnabled = localCameraActive
@@ -5895,37 +6005,42 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             screenShareCaptureBackend = nil
         }
 
+        splitStreamManager.setParentDeafened(isDeafened)
         var nextRemoteTracks: [RemoteVideoTrackInfo] = []
-        for remote in room.remoteParticipants.values {
-            guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
-            let isWhip = Self.isWhipParticipant(remote)
-            let associatedAudioPub = remote.trackPublications.values.first { pub in
-                pub.kind == .audio && (pub.source == .screenShareAudio || isWhip)
-            }
-            for publication in remote.trackPublications.values where publication.kind == .video {
-                let source: MediaPublishSource = (publication.source == .screenShareVideo || isWhip) ? .screenShare : .camera
-                let kind: LiveStreamKind = isWhip ? .whipIngress : (source == .screenShare ? .screenShare : .camera)
-                let videoQoS = videoQoSSnapshotsByTrackID[publication.sid.stringValue]
-                nextRemoteTracks.append(
-                    RemoteVideoTrackInfo(
-                        id: publication.sid.stringValue,
-                        participantID: remoteID,
-                        source: source,
-                        isSubscribed: publication.isSubscribed,
-                        isMuted: publication.isMuted,
-                        trackName: publication.name,
-                        streamKind: kind,
-                        width: videoQoS?.width ?? publication.dimensions.map { Int($0.width) },
-                        height: videoQoS?.height ?? publication.dimensions.map { Int($0.height) },
-                        fps: videoQoS?.fps,
-                        hasAudioTrack: associatedAudioPub != nil,
-                        audioTrackID: associatedAudioPub?.sid.stringValue,
-                        codec: videoQoS?.codec
+        if activeVoiceStreamSplit {
+            nextRemoteTracks = splitStreamManager.isConnected ? splitStreamManager.remoteVideoTracks : []
+        } else {
+            for remote in room.remoteParticipants.values {
+                guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
+                let isWhip = Self.isWhipParticipant(remote)
+                let associatedAudioPub = remote.trackPublications.values.first { pub in
+                    pub.kind == .audio && (pub.source == .screenShareAudio || isWhip)
+                }
+                for publication in remote.trackPublications.values where publication.kind == .video {
+                    let source: MediaPublishSource = (publication.source == .screenShareVideo || isWhip) ? .screenShare : .camera
+                    let kind: LiveStreamKind = isWhip ? .whipIngress : (source == .screenShare ? .screenShare : .camera)
+                    let videoQoS = videoQoSSnapshotsByTrackID[publication.sid.stringValue]
+                    nextRemoteTracks.append(
+                        RemoteVideoTrackInfo(
+                            id: publication.sid.stringValue,
+                            participantID: remoteID,
+                            source: source,
+                            isSubscribed: publication.isSubscribed,
+                            isMuted: publication.isMuted,
+                            trackName: publication.name,
+                            streamKind: kind,
+                            width: videoQoS?.width ?? publication.dimensions.map { Int($0.width) },
+                            height: videoQoS?.height ?? publication.dimensions.map { Int($0.height) },
+                            fps: videoQoS?.fps,
+                            hasAudioTrack: associatedAudioPub != nil,
+                            audioTrackID: associatedAudioPub?.sid.stringValue,
+                            codec: videoQoS?.codec
+                        )
                     )
-                )
+                }
             }
+            nextRemoteTracks.sort { $0.id < $1.id }
         }
-        nextRemoteTracks.sort { $0.id < $1.id }
         remoteVideoTracks = nextRemoteTracks
 
         let mediaChanged = (nextRemoteTracks != previousRemoteTracks)

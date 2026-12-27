@@ -4608,6 +4608,166 @@
           }
         }
       }
+    },
+    "Default Node" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default Node"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认节点"
+          }
+        }
+      }
+    },
+    "Leave set to Default Node for standard single-node routing. Assign a separate Live-Stream node to offload video and WHIP traffic." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leave set to Default Node for standard single-node routing. Assign a separate Live-Stream node to offload video and WHIP traffic."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留为“默认节点”以使用标准单节点路由。指定独立的直播流节点可将视频与 WHIP 流量分流。"
+          }
+        }
+      }
+    },
+    "Live-Stream Node" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live-Stream Node"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直播流节点"
+          }
+        }
+      }
+    },
+    "Live-Stream node unavailable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live-Stream node unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "直播流节点不可用"
+          }
+        }
+      }
+    },
+    "Media Nodes" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Media Nodes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "媒体节点"
+          }
+        }
+      }
+    },
+    "Retry Live-Stream node connection" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry Live-Stream node connection"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试连接直播流节点"
+          }
+        }
+      }
+    },
+    "Split routing active: screen share and WHIP run in an isolated Live-Stream room." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Split routing active: screen share and WHIP run in an isolated Live-Stream room."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已启用分流路由：屏幕共享与 WHIP 将在独立的直播流房间中运行。"
+          }
+        }
+      }
+    },
+    "Voice Node" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voice Node"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语音节点"
+          }
+        }
+      }
+    },
+    "Voice remains connected. %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voice remains connected. %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语音仍保持连接。%@"
+          }
+        }
+      }
+    },
+    "Voice remains connected." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voice remains connected."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语音仍保持连接。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

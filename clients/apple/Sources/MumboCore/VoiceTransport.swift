@@ -7,6 +7,53 @@ public enum VoiceConnectionState: Equatable, Sendable {
     case failed(String)
 }
 
+/// Redacted state snapshot of an optional secondary Live-Stream LiveKit room (`mumbo-live-<id>`)
+/// connected to an independent media node when `stream_split == true`.
+/// Intentionally omits raw JWTs, API keys/secrets, and URL query strings.
+public struct SplitStreamRoomState: Equatable, Sendable {
+    public enum Status: String, Equatable, Sendable {
+        case disconnected
+        case connecting
+        case connected
+        case failed
+    }
+
+    public let status: Status
+    public let streamNodeID: String?
+    public let streamNodeRegion: String?
+    public let liveRoomName: String?
+    public let errorMessage: String?
+
+    public static let disconnected = SplitStreamRoomState(status: .disconnected)
+
+    public init(
+        status: Status,
+        streamNodeID: String? = nil,
+        streamNodeRegion: String? = nil,
+        liveRoomName: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.status = status
+        self.streamNodeID = streamNodeID
+        self.streamNodeRegion = streamNodeRegion
+        self.liveRoomName = liveRoomName
+        self.errorMessage = errorMessage
+    }
+
+    public var badgeLabel: String? {
+        guard status != .disconnected else { return nil }
+        let region = streamNodeRegion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !region.isEmpty {
+            return "Stream · \(region)"
+        }
+        let node = streamNodeID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !node.isEmpty {
+            return "Stream · \(node)"
+        }
+        return "Stream · Split"
+    }
+}
+
 /// Channel-level media publishing ACL aligned with `protocol/openapi.yaml` and
 /// `server/internal/livekit/grants.go` (`PublishSourcesForChannel`).
 /// Defaults strictly to audio-only (`allowScreenShare == false`, `allowVideo == false`).
@@ -544,6 +591,12 @@ public protocol VoiceTransport: AnyObject {
     ) async throws -> String
     func fetchConnectionStats() async -> MumboConnectionStats?
     func fetchMediaQoS() async -> MediaQoSSnapshot?
+    var splitStreamState: SplitStreamRoomState { get }
+    var isStreamSplitActive: Bool { get }
+    var activeVoiceServerURL: String? { get }
+    var activeStreamServerURL: String? { get }
+    func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws
+    func disconnectSplitStreamRoom() async
     func startLocalLoopback(gain: Double, deafened: Bool) async throws
     func startServerLoopback(session: LoopbackSessionResponse, gain: Double, deafened: Bool) async throws
     func stopLoopback() async
@@ -571,6 +624,12 @@ public extension VoiceTransport {
     func startLocalLoopback(gain: Double, deafened: Bool) async throws {}
     func startServerLoopback(session: LoopbackSessionResponse, gain: Double, deafened: Bool) async throws {}
     func stopLoopback() async {}
+    var splitStreamState: SplitStreamRoomState { .disconnected }
+    var isStreamSplitActive: Bool { false }
+    var activeVoiceServerURL: String? { nil }
+    var activeStreamServerURL: String? { nil }
+    func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {}
+    func disconnectSplitStreamRoom() async {}
     func setLoopbackGain(_ gain: Double) {}
     func setLoopbackOutputMuted(_ muted: Bool) {}
     func setChannelUplinkPaused(_ paused: Bool) async {}
@@ -781,6 +840,18 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var isScreenShareEnabled: Bool = false
     public private(set) var isCameraEnabled: Bool = false
     public private(set) var isRecording: Bool = false
+    public private(set) var splitStreamState: SplitStreamRoomState = .disconnected {
+        didSet { onMediaStateChange?() }
+    }
+    public private(set) var activeVoiceServerURL: String?
+    public private(set) var activeStreamServerURL: String?
+    public var isStreamSplitActive: Bool {
+        splitStreamState.status != .disconnected
+    }
+    public private(set) var splitStreamConnectCallCount: Int = 0
+    public private(set) var splitStreamDisconnectCallCount: Int = 0
+    public private(set) var lastSplitStreamToken: LiveStreamTokenResponse?
+    public var nextSplitStreamConnectError: Error?
     public private(set) var loopbackMode: MumboLoopbackMode = .off {
         didSet { onStateChange?() }
     }
@@ -1035,6 +1106,7 @@ public final class MockVoiceTransport: VoiceTransport {
         mediaPlaneState = .connecting
         lastDisconnectReason = nil
         lastJoinToken = joinToken
+        activeVoiceServerURL = joinToken.url
 
         let effectiveE2EE: MumboE2EEConfiguration
         if joinToken.isE2EEEnabled {
@@ -1107,11 +1179,51 @@ public final class MockVoiceTransport: VoiceTransport {
         locallyMutedParticipantIDs.removeAll()
         await clearE2EEKeys()
         await stopLoopback()
+        await disconnectSplitStreamRoom()
+        activeVoiceServerURL = nil
         onRecordingStateChange?(false)
         lastDisconnectReason = .userInitiated
         mediaPlaneState = .disconnected
         connectionState = .disconnected
         onMediaStateChange?()
+    }
+
+    public func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {
+        splitStreamConnectCallCount += 1
+        lastSplitStreamToken = liveToken
+        splitStreamState = SplitStreamRoomState(
+            status: .connecting,
+            streamNodeID: liveToken.streamNodeID,
+            streamNodeRegion: liveToken.streamNodeRegion,
+            liveRoomName: liveToken.roomName
+        )
+        if let error = nextSplitStreamConnectError {
+            nextSplitStreamConnectError = nil
+            splitStreamState = SplitStreamRoomState(
+                status: .failed,
+                streamNodeID: liveToken.streamNodeID,
+                streamNodeRegion: liveToken.streamNodeRegion,
+                liveRoomName: liveToken.roomName,
+                errorMessage: error.localizedDescription
+            )
+            throw error
+        }
+        activeStreamServerURL = liveToken.url
+        splitStreamState = SplitStreamRoomState(
+            status: .connected,
+            streamNodeID: liveToken.streamNodeID,
+            streamNodeRegion: liveToken.streamNodeRegion,
+            liveRoomName: liveToken.roomName
+        )
+    }
+
+    public func disconnectSplitStreamRoom() async {
+        splitStreamDisconnectCallCount += 1
+        lastSplitStreamToken = nil
+        activeStreamServerURL = nil
+        if splitStreamState != .disconnected {
+            splitStreamState = .disconnected
+        }
     }
 
     // MARK: - Audio Loopback Monitoring (Mock)
