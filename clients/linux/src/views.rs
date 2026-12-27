@@ -71,14 +71,15 @@ use crate::chat_presentation::{
     is_message_mentioning_user, max_bubble_width_for_hover, mention_all_subtitle,
     mention_badge_a11y_label, next_typing_expiry_delay_ms, partition_image_filenames,
     paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
-    resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, stable_text_hash, tokenize_message_mentions, typing_dot_offset,
-    typing_dot_opacity, BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey,
-    ChannelTreePatchOp, ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState,
-    MentionToken, MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey,
-    PasteDecision, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch,
-    TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags,
-    DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
+    resolve_delivery_caption_with_receipts, round_to_centi, should_show_scroll_to_bottom,
+    should_show_send_button, should_show_time_separator, stable_text_hash,
+    tokenize_message_mentions, typing_dot_offset, typing_dot_opacity, BubblePosition,
+    ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp, ChannelTreeSnapshotKey,
+    ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
+    ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision, QuickLookBoundsRegistry,
+    SharedQuickLookBoundsRegistry, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey,
+    TimelineSwipeLatch, TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer,
+    UiDirtyFlags, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
     DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT,
     DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT,
     HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH,
@@ -104,7 +105,8 @@ use crate::live_stage_view::{
     LIVE_STAGE_CSS,
 };
 use crate::photo_stack::{
-    build_media_group, clear_corner_tail_cache, widget_bounds_in_window, PhotoStackOptions,
+    build_media_group, clear_corner_tail_cache, widget_bounds_in_window, GalleryOpenRequest,
+    PhotoStackOptions,
 };
 use crate::read_receipts::{
     etags_match, format_dm_receipt_label, format_read_timestamp_utc_hhmm,
@@ -287,6 +289,12 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-channel-drop-target {
     border: 1.75px solid #0a84ff;
+}
+.mumbo-sidebar-search-revealer {
+    border: none;
+    border-bottom: none;
+    box-shadow: none;
+    background: transparent;
 }
 .mumbo-search-capsule {
     border-radius: 999px;
@@ -1239,6 +1247,33 @@ const NEOMUMBLE_CSS: &str = r#"
     border-radius: 14px;
     padding: 12px 14px;
 }
+.mumbo-mixer-sidebar-row {
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: transparent;
+    border: 1px solid transparent;
+}
+.mumbo-dark .mumbo-mixer-sidebar-row:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+.mumbo-light .mumbo-mixer-sidebar-row:hover {
+    background-color: rgba(0, 0, 0, 0.045);
+}
+.mumbo-dark .mumbo-mixer-sidebar-row-selected {
+    background-color: rgba(10, 132, 255, 0.22);
+    border-color: rgba(10, 132, 255, 0.38);
+}
+.mumbo-light .mumbo-mixer-sidebar-row-selected {
+    background-color: rgba(0, 112, 184, 0.14);
+    border-color: rgba(0, 112, 184, 0.28);
+}
+.mumbo-mixer-sidebar-footer {
+    padding: 10px 14px;
+}
+.mumbo-mixer-detail-title {
+    margin-left: 12px;
+    margin-right: 4px;
+}
 .mumbo-dark .mumbo-mixer-card {
     background-color: rgba(255, 255, 255, 0.045);
     border: 1px solid rgba(255, 255, 255, 0.09);
@@ -1835,11 +1870,15 @@ struct MixerTrackWidgets {
 #[derive(Clone)]
 struct MixerWidgets {
     window: adw::Window,
-    title: adw::WindowTitle,
+    split_view: adw::NavigationSplitView,
+    title_label: gtk::Label,
     status_dot: gtk::Box,
     status_label: gtk::Label,
     error_banner: gtk::Box,
     error_label: gtk::Label,
+    sidebar_rows: Vec<gtk::Button>,
+    detail_stack: gtk::Stack,
+    selected_track_idx: Rc<Cell<usize>>,
     track_widgets: Vec<MixerTrackWidgets>,
 }
 
@@ -2042,6 +2081,7 @@ struct UiContext {
     last_rendered_dm_peer: RefCell<Option<String>>,
     photo_stack_interaction_lock: Rc<Cell<bool>>,
     active_photo_stack_widgets: RefCell<Vec<glib::WeakRef<gtk::Widget>>>,
+    quick_look_bounds: SharedQuickLookBoundsRegistry,
     syncing_audio: RefCell<bool>,
     syncing_mixer: Cell<bool>,
     quitting: Cell<bool>,
@@ -2309,6 +2349,7 @@ pub fn build_main_window(app: &adw::Application) {
     search_entry.set_margin_bottom(6);
 
     let search_revealer = gtk::Revealer::new();
+    search_revealer.add_css_class("mumbo-sidebar-search-revealer");
     search_revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
     search_revealer.set_transition_duration(if animations_enabled() { 180 } else { 0 });
     search_revealer.set_reveal_child(false);
@@ -3053,6 +3094,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_rendered_dm_peer: RefCell::new(None),
         photo_stack_interaction_lock: Rc::new(Cell::new(false)),
         active_photo_stack_widgets: RefCell::new(Vec::new()),
+        quick_look_bounds: QuickLookBoundsRegistry::new_shared(),
         syncing_audio: RefCell::new(false),
         syncing_mixer: Cell::new(false),
         quitting: Cell::new(false),
@@ -5782,6 +5824,23 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
 }
 
+fn select_mixer_track(mw: &MixerWidgets, idx: usize, track_label: &str) {
+    mw.selected_track_idx.set(idx);
+    mw.detail_stack
+        .set_visible_child_name(&format!("track-{idx}"));
+    mw.title_label.set_text(track_label);
+    for (row_idx, row_btn) in mw.sidebar_rows.iter().enumerate() {
+        if row_idx == idx {
+            row_btn.add_css_class("mumbo-mixer-sidebar-row-selected");
+        } else {
+            row_btn.remove_css_class("mumbo-mixer-sidebar-row-selected");
+        }
+    }
+    if mw.split_view.is_collapsed() {
+        mw.split_view.set_show_content(true);
+    }
+}
+
 fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     let existing = ctx
         .mixer_widgets
@@ -5794,10 +5853,33 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     }
 
     let snapshot = ctx.latest_snapshot.borrow().clone();
+    let initial_track_idx = 0usize;
+    let selected_track_idx = Rc::new(Cell::new(initial_track_idx));
+    let initial_track_title = snapshot
+        .mixer_tracks
+        .get(initial_track_idx)
+        .map(|t| t.label)
+        .unwrap_or("Audio Plugin Mixer");
 
-    let header = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new("Audio Plugin Mixer", "Idle · Zero network uplink");
-    header.set_title_widget(Some(&title));
+    // Sidebar header: minimal chrome matching macOS NavigationSplitView sidebar column.
+    let sidebar_header = adw::HeaderBar::new();
+    sidebar_header.set_show_end_title_buttons(false);
+    sidebar_header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+
+    let sidebar_tracks_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    sidebar_tracks_box.set_margin_start(10);
+    sidebar_tracks_box.set_margin_end(10);
+    sidebar_tracks_box.set_margin_top(8);
+    sidebar_tracks_box.set_margin_bottom(8);
+
+    // Detail header: empty centered title widget + leading track title & status (12px start pad),
+    // intentionally omitting any top-right "Add Plugin" button (matches Apple #707 / PR #712).
+    let detail_header = adw::HeaderBar::new();
+    detail_header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+
+    let title_label = gtk::Label::new(Some(initial_track_title));
+    title_label.add_css_class("heading");
+    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     let status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     status_dot.set_valign(gtk::Align::Center);
@@ -5805,18 +5887,27 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     let status_label = gtk::Label::new(Some("Idle · Zero network uplink"));
     status_label.add_css_class("caption");
     status_label.add_css_class("dim-label");
-    let status_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+    let status_box = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     status_box.set_valign(gtk::Align::Center);
-    status_box.set_margin_end(8);
     status_box.append(&status_dot);
     status_box.append(&status_label);
-    header.pack_end(&status_box);
+
+    let detail_title_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    detail_title_row.add_css_class("mumbo-mixer-detail-title");
+    detail_title_row.set_valign(gtk::Align::Center);
+    detail_title_row.set_margin_start(12);
+    detail_title_row.set_margin_end(4);
+    detail_title_row.append(&title_label);
+    detail_title_row.append(&status_box);
+    detail_header.pack_start(&detail_title_row);
 
     let error_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     error_banner.add_css_class("mumbo-warning-banner");
     error_banner.set_margin_start(16);
     error_banner.set_margin_end(16);
-    error_banner.set_margin_top(8);
+    error_banner.set_margin_top(12);
     let error_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
     let error_label = gtk::Label::new(None);
     error_label.set_xalign(0.0);
@@ -5825,32 +5916,87 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     error_banner.append(&error_label);
     error_banner.set_visible(false);
 
-    let tracks_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    tracks_box.set_margin_start(16);
-    tracks_box.set_margin_end(16);
-    tracks_box.set_margin_top(12);
-    tracks_box.set_margin_bottom(12);
+    let detail_stack = gtk::Stack::new();
+    detail_stack.set_transition_type(if animations_enabled() {
+        gtk::StackTransitionType::Crossfade
+    } else {
+        gtk::StackTransitionType::None
+    });
+    detail_stack.set_transition_duration(if animations_enabled() { 140 } else { 0 });
+    detail_stack.set_vexpand(true);
+    detail_stack.set_hexpand(true);
 
+    let mut sidebar_rows = Vec::with_capacity(snapshot.mixer_tracks.len());
     let mut track_widgets = Vec::with_capacity(snapshot.mixer_tracks.len());
     for (idx, track) in snapshot.mixer_tracks.iter().enumerate() {
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        card.add_css_class("mumbo-mixer-card");
+        // Sidebar track row
+        let row_btn = gtk::Button::new();
+        row_btn.add_css_class("flat");
+        row_btn.add_css_class("mumbo-mixer-sidebar-row");
+        if idx == initial_track_idx {
+            row_btn.add_css_class("mumbo-mixer-sidebar-row-selected");
+        }
+        let row_inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let row_badge = gtk::Label::new(Some(track.badge));
+        row_badge.add_css_class("mumbo-mixer-badge");
+        row_badge.set_valign(gtk::Align::Center);
+        let row_text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        row_text.set_hexpand(true);
+        let row_title = gtk::Label::new(Some(track.label));
+        row_title.add_css_class("body");
+        row_title.set_xalign(0.0);
+        row_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let row_route = gtk::Label::new(Some(track.route));
+        row_route.add_css_class("caption");
+        row_route.add_css_class("dim-label");
+        row_route.set_xalign(0.0);
+        row_route.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        row_text.append(&row_title);
+        row_text.append(&row_route);
+        row_inner.append(&row_badge);
+        row_inner.append(&row_text);
+        row_btn.set_child(Some(&row_inner));
+        sidebar_tracks_box.append(&row_btn);
+        sidebar_rows.push(row_btn.clone());
 
-        let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let ctx_sel = Rc::clone(ctx);
+        let track_label = track.label;
+        row_btn.connect_clicked(move |_| {
+            let maybe_mw = ctx_sel.mixer_widgets.borrow().clone();
+            if let Some(mw) = maybe_mw {
+                select_mixer_track(&mw, idx, track_label);
+            }
+        });
+
+        // Detail pane for this track: header card + meter strip card + controls card.
+        let page_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        page_box.set_margin_start(16);
+        page_box.set_margin_end(16);
+        page_box.set_margin_top(16);
+        page_box.set_margin_bottom(16);
+
+        let header_card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header_card.add_css_class("mumbo-mixer-card");
         let badge_lbl = gtk::Label::new(Some(track.badge));
         badge_lbl.add_css_class("mumbo-mixer-badge");
-        let title_lbl = gtk::Label::new(Some(track.label));
-        title_lbl.add_css_class("heading");
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_hexpand(true);
+        let card_title_lbl = gtk::Label::new(Some(track.label));
+        card_title_lbl.add_css_class("heading");
+        card_title_lbl.set_xalign(0.0);
+        card_title_lbl.set_hexpand(true);
         let route_lbl = gtk::Label::new(Some(track.route));
         route_lbl.add_css_class("caption");
         route_lbl.add_css_class("dim-label");
-        top_row.append(&badge_lbl);
-        top_row.append(&title_lbl);
-        top_row.append(&route_lbl);
-        card.append(&top_row);
+        header_card.append(&badge_lbl);
+        header_card.append(&card_title_lbl);
+        header_card.append(&route_lbl);
+        page_box.append(&header_card);
 
+        let meter_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        meter_card.add_css_class("mumbo-mixer-card");
+        let meter_heading = gtk::Label::new(Some("Level"));
+        meter_heading.add_css_class("caption");
+        meter_heading.add_css_class("dim-label");
+        meter_heading.set_xalign(0.0);
         let meter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let level_bar = gtk::LevelBar::for_interval(0.0, 1.0);
         level_bar.set_hexpand(true);
@@ -5861,12 +6007,17 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
         level_label.set_width_chars(9);
         meter_row.append(&level_bar);
         meter_row.append(&level_label);
-        card.append(&meter_row);
+        meter_card.append(&meter_heading);
+        meter_card.append(&meter_row);
+        page_box.append(&meter_card);
 
+        let controls_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        controls_card.add_css_class("mumbo-mixer-card");
         let controls_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let gain_title = gtk::Label::new(Some("Gain"));
         gain_title.add_css_class("caption");
         let gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
+        gain_scale.clear_marks();
         gain_scale.set_draw_value(false);
         gain_scale.set_value(track.gain);
         gain_scale.set_hexpand(true);
@@ -5884,7 +6035,8 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
         controls_row.append(&gain_label);
         controls_row.append(&mute_button);
         controls_row.append(&bypass_button);
-        card.append(&controls_row);
+        controls_card.append(&controls_row);
+        page_box.append(&controls_card);
 
         let ctx_g = Rc::clone(ctx);
         let gain_lbl = gain_label.clone();
@@ -5926,7 +6078,22 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
             }
         });
 
-        tracks_box.append(&card);
+        let page_scroll = gtk::ScrolledWindow::new();
+        page_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        page_scroll.set_vexpand(true);
+        page_scroll.set_child(Some(&page_box));
+        let page_fade_ref = page_box.downgrade();
+        let page_fade = wrap_with_scroll_edge_fade(
+            &page_scroll,
+            ScrollEdgeOrientation::Vertical,
+            Rc::new(move || {
+                page_fade_ref
+                    .upgrade()
+                    .is_some_and(|b| b.first_child().is_some())
+            }),
+        );
+        detail_stack.add_named(&page_fade, Some(&format!("track-{idx}")));
+
         track_widgets.push(MixerTrackWidgets {
             level_bar,
             level_label,
@@ -5936,49 +6103,94 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
             bypass_button,
         });
     }
+    detail_stack.set_visible_child_name(&format!("track-{initial_track_idx}"));
 
-    let scroll = gtk::ScrolledWindow::new();
-    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroll.set_vexpand(true);
-    scroll.set_child(Some(&tracks_box));
-    let tracks_fade_ref = tracks_box.downgrade();
-    let scroll_fade = wrap_with_scroll_edge_fade(
-        &scroll,
+    // Sidebar scrollable tracks list (hidden scroll indicators) + Buffer footer.
+    let sidebar_scroll = gtk::ScrolledWindow::new();
+    sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
+    sidebar_scroll.set_vexpand(true);
+    sidebar_scroll.set_child(Some(&sidebar_tracks_box));
+    let sidebar_fade_ref = sidebar_tracks_box.downgrade();
+    let sidebar_fade = wrap_with_scroll_edge_fade(
+        &sidebar_scroll,
         ScrollEdgeOrientation::Vertical,
         Rc::new(move || {
-            tracks_fade_ref
+            sidebar_fade_ref
                 .upgrade()
                 .is_some_and(|b| b.first_child().is_some())
         }),
     );
 
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.set_margin_start(16);
-    footer.set_margin_end(16);
-    footer.set_margin_top(8);
-    footer.set_margin_bottom(8);
+    let buffer_footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buffer_footer.add_css_class("mumbo-mixer-sidebar-footer");
+    let buffer_lbl = gtk::Label::new(Some("Buffer"));
+    buffer_lbl.add_css_class("caption");
+    buffer_lbl.add_css_class("dim-label");
+    buffer_lbl.set_xalign(0.0);
+    buffer_lbl.set_hexpand(true);
+    let buffer_val = gtk::Label::new(Some("48 kHz · Local"));
+    buffer_val.add_css_class("caption");
+    buffer_val.add_css_class("numeric");
+    buffer_val.add_css_class("dim-label");
+    buffer_footer.append(&buffer_lbl);
+    buffer_footer.append(&buffer_val);
+
+    let sidebar_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_body.append(&sidebar_fade);
+    sidebar_body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    sidebar_body.append(&buffer_footer);
+
+    let sidebar_toolbar = adw::ToolbarView::new();
+    sidebar_toolbar.add_css_class("mumbo-sidebar");
+    sidebar_toolbar.add_top_bar(&sidebar_header);
+    sidebar_toolbar.set_content(Some(&sidebar_body));
+
+    let sidebar_page = adw::NavigationPage::builder()
+        .title("Tracks")
+        .child(&sidebar_toolbar)
+        .build();
+
+    let detail_footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    detail_footer.set_margin_start(16);
+    detail_footer.set_margin_end(16);
+    detail_footer.set_margin_top(8);
+    detail_footer.set_margin_bottom(8);
     let footer_label = gtk::Label::new(Some("48 kHz · Local monitor · Zero network uplink"));
     footer_label.add_css_class("caption");
     footer_label.add_css_class("dim-label");
     footer_label.set_hexpand(true);
     footer_label.set_xalign(1.0);
-    footer.append(&footer_label);
+    detail_footer.append(&footer_label);
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    body.append(&error_banner);
-    body.append(&scroll_fade);
-    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    body.append(&footer);
+    let detail_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    detail_body.append(&error_banner);
+    detail_body.append(&detail_stack);
+    detail_body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    detail_body.append(&detail_footer);
 
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&body));
+    let detail_toolbar = adw::ToolbarView::new();
+    detail_toolbar.add_top_bar(&detail_header);
+    detail_toolbar.set_content(Some(&detail_body));
+
+    let detail_page = adw::NavigationPage::builder()
+        .title("Audio Plugin Mixer")
+        .child(&detail_toolbar)
+        .build();
+
+    let split_view = adw::NavigationSplitView::builder()
+        .sidebar(&sidebar_page)
+        .content(&detail_page)
+        .min_sidebar_width(204.0)
+        .max_sidebar_width(300.0)
+        .sidebar_width_fraction(0.28)
+        .show_content(true)
+        .build();
 
     let mixer_win = adw::Window::builder()
         .title("Audio Plugin Mixer")
         .default_width(840)
         .default_height(580)
-        .content(&toolbar)
+        .content(&split_view)
         .build();
     mixer_win.set_size_request(760, 500);
     mixer_win.add_css_class("mumbo-window");
@@ -5989,11 +6201,15 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
 
     let mw = MixerWidgets {
         window: mixer_win.clone(),
-        title,
+        split_view,
+        title_label,
         status_dot,
         status_label,
         error_banner,
         error_label,
+        sidebar_rows,
+        detail_stack,
+        selected_track_idx,
         track_widgets,
     };
     *ctx.mixer_widgets.borrow_mut() = Some(mw);
@@ -6042,7 +6258,9 @@ fn sync_mixer_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     } else {
         "Idle · Zero network uplink".to_string()
     };
-    mw.title.set_subtitle(&status_text);
+    if let Some(track) = snapshot.mixer_tracks.get(mw.selected_track_idx.get()) {
+        mw.title_label.set_text(track.label);
+    }
     mw.status_label.set_text(&status_text);
     if monitor_active {
         mw.status_dot.remove_css_class("mumbo-status-dot-idle");
@@ -6301,7 +6519,6 @@ fn sync_audio_meters_leaf(ctx: &Rc<UiContext>, meter: &AudioMeterSnapshot) {
         } else {
             "Idle · Zero network uplink".to_string()
         };
-        mw.title.set_subtitle(&status_text);
         mw.status_label.set_text(&status_text);
         if monitor_active {
             mw.status_dot.remove_css_class("mumbo-status-dot-idle");
@@ -8323,6 +8540,8 @@ fn build_user_audio_popover(
 
     let vol_scale =
         gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, USER_VOLUME_MAX, 0.01);
+    vol_scale.clear_marks();
+    vol_scale.set_round_digits(2);
     vol_scale.set_draw_value(false);
     vol_scale.set_value(setting.volume);
     body.append(&vol_scale);
@@ -8349,8 +8568,9 @@ fn build_user_audio_popover(
         if sync_v.get() {
             return;
         }
+        let rounded = round_to_centi(scale.value());
         let snapped = if let Ok(mut guard) = ctx_v.session.lock() {
-            let s = guard.set_user_volume(&id_v, scale.value());
+            let s = guard.set_user_volume(&id_v, rounded);
             let snap = guard.snapshot();
             drop(guard);
             *ctx_v.latest_snapshot.borrow_mut() = snap;
@@ -8572,68 +8792,68 @@ fn build_message_media_group(
         Err(_) => (String::new(), String::new(), None, None, HashMap::new()),
     };
     let ctx_open = Rc::clone(ctx);
-    let on_open: crate::photo_stack::OpenGalleryFn = Rc::new(
-        move |gallery_ids, initial_index, origin_rect, return_focus_widget| {
-            let (
-                url,
-                id,
-                client,
-                token,
-                meta,
-                open_voice_active,
-                open_deafened,
-                open_e2ee,
-                open_retention,
-            ) = match ctx_open.session.lock() {
-                Ok(guard) => {
-                    let (u, i) = guard
-                        .active_bookmark()
-                        .map(|b| (b.base_url.clone(), b.identity.clone()))
-                        .unwrap_or_default();
-                    let snap = guard.snapshot();
-                    let ch_e2ee = snap.active_direct_target.is_none()
-                        && snap
-                            .selected_channel_id
-                            .as_deref()
-                            .is_some_and(|ch| snap.channel_is_e2ee(ch));
-                    (
-                        u,
-                        i,
-                        guard.api_client(),
-                        guard.active_join_token().map(str::to_string),
-                        guard.attachment_metadata_map(),
-                        guard.is_voice_connected(),
-                        guard.is_deafened(),
-                        ch_e2ee,
-                        guard.attachment_retention_seconds(),
-                    )
-                }
-                Err(_) => return,
-            };
-            present_gallery(
-                &ctx_open.widgets.window,
-                GalleryOptions {
-                    server_url: url,
-                    identity: id,
-                    attachment_ids: gallery_ids,
-                    initial_index,
-                    metadata: meta,
-                    cache: Arc::clone(&ctx_open.attachment_cache),
-                    api_client: client,
-                    bearer_token: token,
-                    origin_rect,
-                    reduced_motion: !animations_enabled(),
-                    is_voice_active: open_voice_active,
-                    is_deafened: open_deafened,
-                    is_e2ee: open_e2ee,
-                    is_zh_hans,
-                    attachment_retention_seconds: open_retention,
-                    return_focus_widget,
-                },
-                || {},
-            );
-        },
-    );
+    let on_open: crate::photo_stack::OpenGalleryFn = Rc::new(move |req: GalleryOpenRequest| {
+        let (
+            url,
+            id,
+            client,
+            token,
+            meta,
+            open_voice_active,
+            open_deafened,
+            open_e2ee,
+            open_retention,
+        ) = match ctx_open.session.lock() {
+            Ok(guard) => {
+                let (u, i) = guard
+                    .active_bookmark()
+                    .map(|b| (b.base_url.clone(), b.identity.clone()))
+                    .unwrap_or_default();
+                let snap = guard.snapshot();
+                let ch_e2ee = snap.active_direct_target.is_none()
+                    && snap
+                        .selected_channel_id
+                        .as_deref()
+                        .is_some_and(|ch| snap.channel_is_e2ee(ch));
+                (
+                    u,
+                    i,
+                    guard.api_client(),
+                    guard.active_join_token().map(str::to_string),
+                    guard.attachment_metadata_map(),
+                    guard.is_voice_connected(),
+                    guard.is_deafened(),
+                    ch_e2ee,
+                    guard.attachment_retention_seconds(),
+                )
+            }
+            Err(_) => return,
+        };
+        present_gallery(
+            &ctx_open.widgets.window,
+            GalleryOptions {
+                server_url: url,
+                identity: id,
+                attachment_ids: req.attachment_ids,
+                initial_index: req.initial_index,
+                metadata: meta,
+                cache: Arc::clone(&ctx_open.attachment_cache),
+                api_client: client,
+                bearer_token: token,
+                origin_rect: req.origin_rect,
+                origin_fills_bounds: req.origin_fills_bounds,
+                bounds_registry: Some(Rc::clone(&ctx_open.quick_look_bounds)),
+                reduced_motion: !animations_enabled(),
+                is_voice_active: open_voice_active,
+                is_deafened: open_deafened,
+                is_e2ee: open_e2ee,
+                is_zh_hans,
+                attachment_retention_seconds: open_retention,
+                return_focus_widget: req.return_focus_widget,
+            },
+            || {},
+        );
+    });
     let show_single_image_tail =
         valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
     let is_multi_stack = valid_ids.len() >= 2;
@@ -8658,6 +8878,14 @@ fn build_message_media_group(
             is_e2ee,
             is_zh_hans,
             attachment_retention_seconds: retention_seconds,
+            bounds_registry: Some(Rc::clone(&ctx.quick_look_bounds)),
+            viewport_weak: Some(
+                ctx.widgets
+                    .messages_scroll
+                    .clone()
+                    .upcast::<gtk::Widget>()
+                    .downgrade(),
+            ),
             on_drag_active: Some(Rc::new(move |active| {
                 lock_slot.set(active);
             })),
