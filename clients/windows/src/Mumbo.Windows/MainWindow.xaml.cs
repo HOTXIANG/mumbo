@@ -84,6 +84,7 @@ public sealed partial class MainWindow : Window
     private string? _lastMessagesChannelId;
     private int _lastMessagesCount = -1;
     private string? _lastMessageId;
+    private long _lastMessagesRevision = -1;
     private bool _wasMessagesJoined;
     private string? _lastDirectPeerId;
     private string? _hydratedDirectInboxScopeKey;
@@ -324,6 +325,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SendTypingAsync = (isTyping, channelId, peerIdentity, ct) =>
             _session.SendTypingAsync(isTyping, channelId, peerIdentity, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.MessageEditSubmitted += MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
@@ -377,6 +379,7 @@ public sealed partial class MainWindow : Window
 
         _session.AttachmentCache.OriginalDownloadStateChanged -= AttachmentCache_OriginalDownloadStateChanged;
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.MessageEditSubmitted -= MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested -= MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested -= MessagesPane_BackToChannelRequested;
         MessagesPane.MentionCandidatesProvider = null;
@@ -1280,6 +1283,7 @@ public sealed partial class MainWindow : Window
                 canSendDm ? $"Message {peerName}..." : "Connect and join a channel to send direct messages...");
 
             IReadOnlyList<ChatMessage> dmMessages = _session.GetDirectMessages(peerId);
+            long dmRevision = _session.ChatMessagesRevision;
             string? latestDmId = dmMessages.Count > 0 ? dmMessages[^1].Id : null;
             if (canSendDm && dmMessages.Count > 0 && !string.IsNullOrEmpty(latestDmId))
             {
@@ -1290,7 +1294,8 @@ public sealed partial class MainWindow : Window
             if (peerChanged
                 || _lastMessagesChannelId is not null
                 || _lastMessagesCount != dmMessages.Count
-                || !string.Equals(_lastMessageId, latestDmId, StringComparison.Ordinal))
+                || !string.Equals(_lastMessageId, latestDmId, StringComparison.Ordinal)
+                || _lastMessagesRevision != dmRevision)
             {
                 if (peerChanged || _lastMessagesChannelId is not null)
                 {
@@ -1302,6 +1307,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesChannelId = null;
                 _lastMessagesCount = dmMessages.Count;
                 _lastMessageId = latestDmId;
+                _lastMessagesRevision = dmRevision;
                 MessagesPane.SetMessages(dmMessages, _session.ActiveBookmark?.Identity);
             }
             else
@@ -1334,6 +1340,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesChannelId = null;
                 _lastMessagesCount = 0;
                 _lastMessageId = null;
+                _lastMessagesRevision = -1;
                 MessagesPane.ClearPendingAttachments();
                 MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.ActiveBookmark?.Identity);
             }
@@ -1356,6 +1363,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetConnected(isJoined);
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
+        long messagesRevision = _session.ChatMessagesRevision;
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
         if (isJoined && messages.Count > 0 && !string.IsNullOrEmpty(latestId))
         {
@@ -1369,7 +1377,8 @@ public sealed partial class MainWindow : Window
         bool channelChanged = !string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal);
         if (channelChanged
             || _lastMessagesCount != messages.Count
-            || !string.Equals(_lastMessageId, latestId, StringComparison.Ordinal))
+            || !string.Equals(_lastMessageId, latestId, StringComparison.Ordinal)
+            || _lastMessagesRevision != messagesRevision)
         {
             if (channelChanged)
             {
@@ -1381,6 +1390,7 @@ public sealed partial class MainWindow : Window
                 !channelChanged
                 && _lastMessagesCount >= 1
                 && messages.Count == _lastMessagesCount + 1
+                && _lastMessagesRevision + 1 == messagesRevision
                 && messages.Count >= 2
                 && !string.IsNullOrEmpty(_lastMessageId)
                 && string.Equals(messages[^2].Id, _lastMessageId, StringComparison.Ordinal);
@@ -1388,6 +1398,7 @@ public sealed partial class MainWindow : Window
             _lastMessagesChannelId = selected.Id;
             _lastMessagesCount = messages.Count;
             _lastMessageId = latestId;
+            _lastMessagesRevision = messagesRevision;
             if (canIncrementalAppend)
             {
                 MessagesPane.AppendMessage(messages[^1], _session.ActiveBookmark?.Identity);
@@ -2520,6 +2531,58 @@ public sealed partial class MainWindow : Window
         {
             MessagesPane.ClearComposer();
             MessagesPane.ClearPendingAttachments();
+        }
+    }
+
+    private async void MessagesPane_MessageEditSubmitted(object? sender, MessageEditSubmitRequest request)
+    {
+        if (request.IsDirect)
+        {
+            string? peerId = ReadReceiptPolicy.NonEmptyTrimmed(request.PeerIdentity);
+            if (peerId is null)
+            {
+                return;
+            }
+
+            ChatMessage? previous = _session.GetDirectMessages(peerId)
+                .FirstOrDefault(m => string.Equals(m.Id, request.MessageId, StringComparison.Ordinal));
+            bool ok = await _session.EditDirectMessageAsync(
+                peerId,
+                request.MessageId,
+                request.Body,
+                request.MentionIdentities);
+            if (!ok
+                && previous is not null
+                && !_isClosed
+                && string.Equals(_session.FocusedDirectPeerIdentity, peerId, StringComparison.Ordinal))
+            {
+                MessagesPane.RestoreFailedEdit(previous, request.Body, onlyIfIdle: true);
+            }
+
+            return;
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(request.ChannelId) ?? _session.SelectedChannelId;
+        if (channelId is null)
+        {
+            return;
+        }
+
+        ChatMessage? previousChannel = _session.GetChatMessages(channelId)
+            .FirstOrDefault(m => string.Equals(m.Id, request.MessageId, StringComparison.Ordinal));
+        bool channelOk = await _session.EditChannelMessageAsync(
+            channelId,
+            request.MessageId,
+            request.Body,
+            request.MentionIdentities,
+            request.MentionAll);
+        if (!channelOk
+            && previousChannel is not null
+            && !_isClosed
+            && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
+            && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
+        {
+            MessagesPane.RestoreFailedEdit(previousChannel, request.Body, onlyIfIdle: true);
         }
     }
 

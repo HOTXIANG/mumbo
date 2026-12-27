@@ -27,6 +27,16 @@ public sealed record MessageSubmitRequest(
     IReadOnlyList<string>? MentionIdentities = null,
     bool MentionAll = false);
 
+/// <summary>Submitted message edit payload emitted when confirming an edit in the composer.</summary>
+public sealed record MessageEditSubmitRequest(
+    string MessageId,
+    string Body,
+    bool IsDirect,
+    string? PeerIdentity,
+    string? ChannelId,
+    IReadOnlyList<string>? MentionIdentities,
+    bool? MentionAll);
+
 /// <summary>Gallery presentation request triggered when clicking an inline image/stack or pressing Space.</summary>
 public sealed record AttachmentGalleryRequest(
     IReadOnlyList<string> AttachmentIds,
@@ -189,7 +199,16 @@ public sealed partial class MessagesPane : UserControl
     private readonly Dictionary<string, ContentControl> _watermarkContainersByMessageId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _watermarkSignatureByMessageId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ChatMessage> _messageById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Border> _highlightTargetsByMessageId = new(StringComparer.Ordinal);
     private readonly List<RenderedMessageEntry> _renderedEntries = new();
+    private ChatMessage? _editingMessage;
+    private bool _isImeComposing;
+    private string? _highlightedMessageId;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _highlightTimer;
+    private SolidColorBrush _editBannerBgBrush = null!;
+    private SolidColorBrush _editBannerBorderBrush = null!;
+    private SolidColorBrush _editBannerAccentBrush = null!;
+    private SolidColorBrush _editHighlightBrush = null!;
     private IReadOnlyList<TimelineRowSnapshot> _lastRenderedSnapshots = [];
     private TimelineRenderContext _lastRenderedContext;
     private string? _latestDeliverySignature;
@@ -211,6 +230,7 @@ public sealed partial class MessagesPane : UserControl
         public ContentControl? WatermarkHost { get; set; }
         public ContentControl? ReceiptHost { get; set; }
         public TextBlock? DeliveryCaptionTextBlock { get; set; }
+        public Border? HighlightBorder { get; set; }
     }
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
@@ -218,6 +238,9 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised when the user submits a message with text and/or uploaded image attachments.</summary>
     public event EventHandler<MessageSubmitRequest>? MessageWithAttachmentsSubmitted;
+
+    /// <summary>Raised when the user confirms an edit to an existing message.</summary>
+    public event EventHandler<MessageEditSubmitRequest>? MessageEditSubmitted;
 
     /// <summary>Raised when the user opens an image card or Photo Stack for Quick Look preview.</summary>
     public event EventHandler<AttachmentGalleryRequest>? AttachmentGalleryRequested;
@@ -493,6 +516,25 @@ public sealed partial class MessagesPane : UserControl
                 MentionUiTokens.UserPillTextDark.A, MentionUiTokens.UserPillTextDark.R, MentionUiTokens.UserPillTextDark.G, MentionUiTokens.UserPillTextDark.B);
             _mentionRowSelectedBgBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
         }
+
+        // Static Tier 3 Edit Banner tokens matching docs/ui-reference/message-actions/README.md §2 (zero live blur shaders).
+        _editBannerAccentBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
+        _editHighlightBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
+        _editBannerBgBrush = _isLightTheme
+            ? BrushFromArgb(0x14, 0xFF, 0x95, 0x00)
+            : BrushFromArgb(0x1F, 0xFF, 0x95, 0x00);
+        _editBannerBorderBrush = _isLightTheme
+            ? BrushFromArgb(0x38, 0xFF, 0x95, 0x00)
+            : BrushFromArgb(0x47, 0xFF, 0x95, 0x00);
+        EditBannerBorder.Background = _editBannerBgBrush;
+        EditBannerBorder.BorderBrush = _editBannerBorderBrush;
+        EditBannerAccentBar.Background = _editBannerAccentBrush;
+        EditBannerTitleText.Foreground = _editBannerAccentBrush;
+        EditBannerPreviewText.Foreground = _mutedTextBrush;
+        EditBannerTitleText.Text = LocalizeUi("Editing message", "正在编辑消息");
+        string cancelEditLabel = LocalizeUi("Cancel edit", "取消编辑");
+        AutomationProperties.SetName(EditBannerCancelButton, cancelEditLabel);
+        ToolTipService.SetToolTip(EditBannerCancelButton, cancelEditLabel);
 
         ApplyLiquidGlassChromeTheme();
     }
@@ -888,6 +930,8 @@ public sealed partial class MessagesPane : UserControl
     public void ResetForChannelSwitch()
     {
         _typingEmitter?.OnTargetChanged();
+        ClearMessageHighlight();
+        CancelEditing(restoreFocus: false);
         DismissMentionAutocomplete();
         CancelPendingHoverTimestamp();
         CloseReaderInspector();
@@ -949,6 +993,12 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
+        if (_highlightTimer is not null)
+        {
+            _highlightTimer.Stop();
+            _highlightTimer.Tick -= HighlightTimer_Tick;
+            _highlightTimer = null;
+        }
         _typingEmitter?.StopImmediately();
         CloseReaderInspector();
         ReleaseReadReceiptLoadScope();
@@ -1070,6 +1120,7 @@ public sealed partial class MessagesPane : UserControl
         _watermarkContainersByMessageId.Clear();
         _watermarkSignatureByMessageId.Clear();
         _messageById.Clear();
+        _highlightTargetsByMessageId.Clear();
         foreach (PhotoStackControl stack in _activePhotoStacks)
         {
             stack.GalleryRequested -= PhotoStack_GalleryRequested;
@@ -1336,6 +1387,12 @@ public sealed partial class MessagesPane : UserControl
         if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
         {
             _messageById[message.Id] = message;
+            if (entry.HighlightBorder is not null)
+            {
+                _highlightTargetsByMessageId[message.Id] = entry.HighlightBorder;
+                bool isHighlighted = string.Equals(_highlightedMessageId, message.Id, StringComparison.Ordinal);
+                entry.HighlightBorder.BorderBrush = isHighlighted ? _editHighlightBrush : _transparentBrush;
+            }
         }
 
         if (entry.PhotoStack is not null)
@@ -1367,6 +1424,12 @@ public sealed partial class MessagesPane : UserControl
         if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
         {
             _messageById.Remove(message.Id);
+            if (entry.HighlightBorder is not null
+                && _highlightTargetsByMessageId.TryGetValue(message.Id, out Border? trackedHighlight)
+                && ReferenceEquals(trackedHighlight, entry.HighlightBorder))
+            {
+                _highlightTargetsByMessageId.Remove(message.Id);
+            }
             if (entry.WatermarkHost is not null
                 && _watermarkContainersByMessageId.TryGetValue(message.Id, out ContentControl? trackedHost)
                 && ReferenceEquals(trackedHost, entry.WatermarkHost))
@@ -1670,6 +1733,23 @@ public sealed partial class MessagesPane : UserControl
             }
         }
 
+        // Localized (edited) / (已编辑) caption (flat secondary text, zero per-row shaders).
+        if (message.EditedAt is not null && !message.IsSystem && message.DeletedAt is null)
+        {
+            var editedCaption = new TextBlock
+            {
+                Text = LocalizeUi("(edited)", "(已编辑)"),
+                FontSize = 10,
+                Foreground = _mutedTextBrush,
+                HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                Margin = isLocal
+                    ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth + 2, 0)
+                    : new Thickness(IMessageBubbleMetrics.TailWidth + 2, 0, 0, 0),
+                IsHitTestVisible = false,
+            };
+            contentStack.Children.Add(editedCaption);
+        }
+
         // Delivery caption / who-read mini-avatar stack beneath sent messages.
         if (isLocal && deliveryState == ChatMessageDeliveryState.Sending)
         {
@@ -1742,20 +1822,34 @@ public sealed partial class MessagesPane : UserControl
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = isLocal ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = isLocal ? GridLength.Auto : new GridLength(1, GridUnitType.Star) });
 
+        bool isHighlighted = !string.IsNullOrEmpty(message.Id)
+            && string.Equals(_highlightedMessageId, message.Id, StringComparison.Ordinal);
+        var highlightBorder = new Border
+        {
+            BorderThickness = new Thickness(2),
+            BorderBrush = isHighlighted ? _editHighlightBrush : _transparentBrush,
+            CornerRadius = new CornerRadius(18),
+            Padding = new Thickness(1),
+            Margin = new Thickness(-3),
+            HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            Child = contentStack,
+        };
+        entry.HighlightBorder = highlightBorder;
+
         if (isLocal)
         {
             hoverTimestamp.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetColumn(hoverTimestamp, 0);
-            Grid.SetColumn(contentStack, 1);
+            Grid.SetColumn(highlightBorder, 1);
             rowGrid.Children.Add(hoverTimestamp);
-            rowGrid.Children.Add(contentStack);
+            rowGrid.Children.Add(highlightBorder);
         }
         else
         {
             hoverTimestamp.HorizontalAlignment = HorizontalAlignment.Left;
-            Grid.SetColumn(contentStack, 0);
+            Grid.SetColumn(highlightBorder, 0);
             Grid.SetColumn(hoverTimestamp, 1);
-            rowGrid.Children.Add(contentStack);
+            rowGrid.Children.Add(highlightBorder);
             rowGrid.Children.Add(hoverTimestamp);
         }
 
@@ -2403,6 +2497,23 @@ public sealed partial class MessagesPane : UserControl
     private MenuFlyout BuildMessageContextMenu(ChatMessage message)
     {
         var menu = new MenuFlyout();
+
+        bool isOwnEditable = !message.IsSystem
+            && message.DeletedAt is null
+            && !string.IsNullOrWhiteSpace(_localIdentity)
+            && string.Equals(message.SenderIdentity?.Trim(), _localIdentity.Trim(), StringComparison.Ordinal)
+            && ComposerQuickEditResolver.IsServerConfirmed(message);
+        if (isOwnEditable)
+        {
+            var editItem = new MenuFlyoutItem
+            {
+                Text = LocalizeUi("Edit", "编辑"),
+                Icon = new FontIcon { Glyph = "\uE70F" },
+            };
+            editItem.Click += (_, _) => StartEditing(message);
+            menu.Items.Add(editItem);
+        }
+
         var item = new MenuFlyoutItem
         {
             Text = ReadReceiptPolicy.FormatReadByMenuLabel(),
@@ -3528,7 +3639,8 @@ public sealed partial class MessagesPane : UserControl
         bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
         bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
         bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
-        bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments);
+        bool editingHasAttachments = _editingMessage?.AttachmentIds is { Count: > 0 };
+        bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments || editingHasAttachments);
 
         SendButton.IsEnabled = enabled;
         SendButton.Background = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
@@ -3706,6 +3818,84 @@ public sealed partial class MessagesPane : UserControl
         }
 
         string trimmed = ComposerTextBox.Text.Trim();
+        if (_editingMessage is { } editingTarget)
+        {
+            var editKnownIds = new HashSet<string>(_selectedMentionIdentities, StringComparer.Ordinal);
+            if (editingTarget.MentionIdentities is { Count: > 0 } existingMentions)
+            {
+                foreach (string id in existingMentions)
+                {
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        editKnownIds.Add(id.Trim());
+                    }
+                }
+            }
+
+            if (MentionCandidatesProvider is not null)
+            {
+                foreach (MentionCandidate c in MentionCandidatesProvider())
+                {
+                    if (!c.IsAll && !string.IsNullOrWhiteSpace(c.Identity))
+                    {
+                        editKnownIds.Add(c.Identity.Trim());
+                    }
+                }
+            }
+
+            (IReadOnlyList<string>? editMentionIds, bool editMentionAll) = MentionTokenizer.ExtractMentions(
+                trimmed,
+                editKnownIds,
+                isDirectMessage: IsDirectConversation);
+            if (IsDirectConversation)
+            {
+                editMentionAll = false;
+            }
+            else if (_selectedMentionAll && editMentionAll)
+            {
+                editMentionAll = true;
+            }
+
+            bool mentionsUnchanged = ComposerQuickEditResolver.MentionsEqual(editingTarget.MentionIdentities, editMentionIds)
+                && (IsDirectConversation || editingTarget.MentionAll == editMentionAll);
+            if (ComposerQuickEditResolver.IsNoOpEdit(editingTarget, trimmed) && mentionsUnchanged)
+            {
+                CancelEditing(restoreFocus: true);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(trimmed) && (editingTarget.AttachmentIds is null || editingTarget.AttachmentIds.Count == 0))
+            {
+                FeedbackRequested?.Invoke(
+                    this,
+                    new ComposerFeedbackEventArgs(
+                        LocalizeUi("Cannot save empty edit", "无法保存空消息"),
+                        LocalizeUi("Message text cannot be empty unless it has attachments.", "没有附件时消息内容不能为空。"),
+                        IsWarning: true));
+                return;
+            }
+
+            IReadOnlyList<string>? patchMentions = mentionsUnchanged
+                ? null
+                : (editMentionIds ?? Array.Empty<string>());
+            bool? patchMentionAll = IsDirectConversation
+                ? null
+                : (editingTarget.MentionAll == editMentionAll ? null : editMentionAll);
+
+            var editRequest = new MessageEditSubmitRequest(
+                MessageId: editingTarget.Id,
+                Body: trimmed,
+                IsDirect: IsDirectConversation,
+                PeerIdentity: IsDirectConversation ? DirectPeerIdentity : null,
+                ChannelId: IsDirectConversation ? null : ActiveChannelId,
+                MentionIdentities: patchMentions,
+                MentionAll: patchMentionAll);
+
+            CancelEditing(restoreFocus: true);
+            MessageEditSubmitted?.Invoke(this, editRequest);
+            return;
+        }
+
         List<string> readyIds = _pendingAttachments
             .Where(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null)
             .Select(p => p.Uploaded!.Id)
@@ -4406,8 +4596,193 @@ public sealed partial class MessagesPane : UserControl
         _typingEmitter?.OnLostFocus();
     }
 
+    private void ComposerTextBox_TextCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args)
+    {
+        _isImeComposing = true;
+    }
+
+    private void ComposerTextBox_TextCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
+    {
+        _isImeComposing = false;
+    }
+
+    private void EditBannerCancelButton_Click(object sender, RoutedEventArgs e)
+    {
+        CancelEditing(restoreFocus: true);
+    }
+
+    /// <summary>Enters edit mode for <paramref name="message"/>, pre-fills draft, focuses composer, and highlights target row.</summary>
+    public void StartEditing(ChatMessage message)
+    {
+        if (message is null || message.IsSystem || message.DeletedAt is not null || !ComposerQuickEditResolver.IsServerConfirmed(message))
+        {
+            return;
+        }
+
+        DismissMentionAutocomplete();
+        _editingMessage = message;
+        _selectedMentionIdentities.Clear();
+        if (message.MentionIdentities is { Count: > 0 } existingMentions)
+        {
+            foreach (string id in existingMentions)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    _selectedMentionIdentities.Add(id.Trim());
+                }
+            }
+        }
+
+        _selectedMentionAll = !IsDirectConversation && message.MentionAll;
+        EditBannerTitleText.Text = LocalizeUi("Editing message", "正在编辑消息");
+        EditBannerPreviewText.Text = (message.Body ?? string.Empty)
+            .Replace("\r\n", " ", StringComparison.Ordinal)
+            .Replace('\n', ' ')
+            .Trim();
+        EditBannerBorder.Visibility = Visibility.Visible;
+
+        ComposerTextBox.Text = message.Body ?? string.Empty;
+        ComposerTextBox.SelectionStart = ComposerTextBox.Text.Length;
+        ComposerTextBox.SelectionLength = 0;
+        ComposerTextBox.Focus(FocusState.Programmatic);
+        UpdateSendButtonEnabled();
+        ScrollAndHighlightMessage(message.Id);
+    }
+
+    /// <summary>Exits edit mode, collapses the edit banner, clears the draft, and optionally keeps focus in the composer.</summary>
+    public void CancelEditing(bool restoreFocus = true)
+    {
+        bool wasEditing = _editingMessage is not null || EditBannerBorder.Visibility == Visibility.Visible;
+        _editingMessage = null;
+        EditBannerBorder.Visibility = Visibility.Collapsed;
+        EditBannerPreviewText.Text = string.Empty;
+
+        if (wasEditing)
+        {
+            ComposerTextBox.Text = string.Empty;
+            _selectedMentionIdentities.Clear();
+            _selectedMentionAll = false;
+            DismissMentionAutocomplete();
+            UpdateSendButtonEnabled();
+        }
+
+        if (restoreFocus && ComposerTextBox.IsEnabled)
+        {
+            ComposerTextBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    /// <summary>Restores the edit banner and draft text after a failed edit <c>PATCH</c> request.</summary>
+    public void RestoreFailedEdit(ChatMessage previousTarget, string draftText, bool onlyIfIdle = false)
+    {
+        if (previousTarget is null)
+        {
+            return;
+        }
+
+        if (onlyIfIdle && (_editingMessage is not null || !string.IsNullOrEmpty(ComposerTextBox.Text)))
+        {
+            return;
+        }
+
+        DismissMentionAutocomplete();
+        _editingMessage = previousTarget;
+        _selectedMentionIdentities.Clear();
+        if (previousTarget.MentionIdentities is { Count: > 0 } existingMentions)
+        {
+            foreach (string id in existingMentions)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    _selectedMentionIdentities.Add(id.Trim());
+                }
+            }
+        }
+
+        _selectedMentionAll = !IsDirectConversation && previousTarget.MentionAll;
+        EditBannerTitleText.Text = LocalizeUi("Editing message", "正在编辑消息");
+        EditBannerPreviewText.Text = (previousTarget.Body ?? string.Empty)
+            .Replace("\r\n", " ", StringComparison.Ordinal)
+            .Replace('\n', ' ')
+            .Trim();
+        EditBannerBorder.Visibility = Visibility.Visible;
+
+        ComposerTextBox.Text = draftText ?? string.Empty;
+        ComposerTextBox.SelectionStart = ComposerTextBox.Text.Length;
+        ComposerTextBox.SelectionLength = 0;
+        if (ComposerTextBox.IsEnabled)
+        {
+            ComposerTextBox.Focus(FocusState.Programmatic);
+        }
+
+        UpdateSendButtonEnabled();
+    }
+
+    private void ScrollAndHighlightMessage(string messageId)
+    {
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            return;
+        }
+
+        ClearMessageHighlight();
+        _highlightedMessageId = messageId;
+
+        if (_highlightTargetsByMessageId.TryGetValue(messageId, out Border? target))
+        {
+            target.BorderBrush = _editHighlightBrush;
+            target.StartBringIntoView(new BringIntoViewOptions
+            {
+                VerticalAlignmentRatio = 0.5,
+                AnimationDesired = _animationsEnabled,
+            });
+        }
+
+        if (_highlightTimer is null && DispatcherQueue is not null)
+        {
+            _highlightTimer = DispatcherQueue.CreateTimer();
+            _highlightTimer.Interval = TimeSpan.FromSeconds(1.5);
+            _highlightTimer.IsRepeating = false;
+            _highlightTimer.Tick += HighlightTimer_Tick;
+        }
+
+        if (_highlightTimer is not null)
+        {
+            _highlightTimer.Stop();
+            _highlightTimer.Interval = TimeSpan.FromSeconds(1.5);
+            _highlightTimer.Start();
+        }
+    }
+
+    private void HighlightTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) =>
+        ClearMessageHighlight();
+
+    private void ClearMessageHighlight()
+    {
+        _highlightTimer?.Stop();
+        if (!string.IsNullOrEmpty(_highlightedMessageId)
+            && _highlightTargetsByMessageId.TryGetValue(_highlightedMessageId, out Border? prev))
+        {
+            prev.BorderBrush = _transparentBrush;
+        }
+
+        _highlightedMessageId = null;
+    }
+
+    private static string LocalizeUi(string en, string zhHans) =>
+        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            ? zhHans
+            : en;
+
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        // Strict key precedence: IME > @mention autocomplete > Up-Arrow quick edit / Esc cancel edit > normal caret movement.
+        // WinUI 3 TextBox lacks IsComposing and VirtualKey lacks a named VK_PROCESSKEY (229) member.
+        if (_isImeComposing || (int)e.Key == 229 || (int)e.OriginalKey == 229)
+        {
+            return;
+        }
+
         if (MentionAutocompleteBorder.Visibility == Visibility.Visible && _mentionCandidates.Count > 0)
         {
             if (e.Key == global::Windows.System.VirtualKey.Down)
@@ -4449,6 +4824,50 @@ public sealed partial class MessagesPane : UserControl
                 if ((shiftDown & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != global::Windows.UI.Core.CoreVirtualKeyStates.Down)
                 {
                     AcceptMentionCandidate(_mentionCandidates[_mentionSelectedIndex]);
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
+        if (e.Key == global::Windows.System.VirtualKey.Escape
+            && ComposerQuickEditResolver.ResolveEscapeAction(
+                isImeComposing: false,
+                isMentionPopoverOpen: false,
+                isEditingMessage: _editingMessage is not null) == ComposerQuickEditKeyAction.CancelEdit)
+        {
+            CancelEditing(restoreFocus: true);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == global::Windows.System.VirtualKey.Up)
+        {
+            global::Windows.UI.Core.CoreVirtualKeyStates ctrlDown =
+                InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Control);
+            global::Windows.UI.Core.CoreVirtualKeyStates altDown =
+                InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Menu);
+            global::Windows.UI.Core.CoreVirtualKeyStates shiftDown =
+                InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Shift);
+            bool hasModifier =
+                (ctrlDown & global::Windows.UI.Core.CoreVirtualKeyStates.Down) == global::Windows.UI.Core.CoreVirtualKeyStates.Down
+                || (altDown & global::Windows.UI.Core.CoreVirtualKeyStates.Down) == global::Windows.UI.Core.CoreVirtualKeyStates.Down
+                || (shiftDown & global::Windows.UI.Core.CoreVirtualKeyStates.Down) == global::Windows.UI.Core.CoreVirtualKeyStates.Down;
+
+            if (!hasModifier)
+            {
+                ChatMessage? quickEditTarget = ComposerQuickEditResolver.FindLatestEditableMessage(_messages, _localIdentity);
+                ComposerQuickEditKeyAction action = ComposerQuickEditResolver.ResolveArrowUpAction(
+                    isImeComposing: false,
+                    isMentionPopoverOpen: false,
+                    isComposerEmpty: string.IsNullOrEmpty(ComposerTextBox.Text),
+                    hasPendingAttachments: _pendingAttachments.Count > 0,
+                    isReplying: false,
+                    isAlreadyEditing: _editingMessage is not null,
+                    hasEditableMessage: quickEditTarget is not null);
+                if (action == ComposerQuickEditKeyAction.EditLastMessage && quickEditTarget is not null)
+                {
+                    StartEditing(quickEditTarget);
                     e.Handled = true;
                     return;
                 }
