@@ -4450,7 +4450,7 @@ mod tests {
         let mut edited = base.clone();
         edited.structural.edited_at = Some("2026-12-27T10:05:00Z".to_string());
         assert_eq!(
-            plan_timeline_diff(&[base.clone()], &[edited]),
+            plan_timeline_diff(std::slice::from_ref(&base), &[edited]),
             TimelineDiffOp::Reset
         );
         let mut deleted = base.clone();
