@@ -1253,7 +1253,7 @@ public sealed partial class ChannelTreePane : UserControl
         {
             Text = preview,
             FontSize = 11,
-            Foreground = BrushMuted,
+            Foreground = !isIgnored && conv.UnreadCount > 0 ? BrushPrimaryText : BrushMuted,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         });
@@ -1284,8 +1284,10 @@ public sealed partial class ChannelTreePane : UserControl
 
         var surface = new MacSurface
         {
-            Style = MacStyle(isSelected ? "MacRowSelectedSurfaceStyle" : "MacRowSurfaceStyle"),
+            Style = MacStyle(isSelected ? "MacDirectSelectedSurfaceStyle" : "MacRowHoverSurfaceStyle"),
             Radius = DirectMessageUiTokens.RowCornerRadius,
+            // As on macOS, a conversation has no card until it is selected; Windows also shows one on hover.
+            Opacity = isSelected ? 1 : 0,
         };
         var rowGrid = new Grid
         {
@@ -1314,8 +1316,8 @@ public sealed partial class ChannelTreePane : UserControl
         };
         if (!isSelected)
         {
-            card.PointerEntered += (_, _) => surface.Style = MacStyle("MacRowHoverSurfaceStyle");
-            card.PointerExited += (_, _) => surface.Style = MacStyle("MacRowSurfaceStyle");
+            card.PointerEntered += (_, _) => surface.Opacity = 1;
+            card.PointerExited += (_, _) => surface.Opacity = 0;
         }
 
         string status = isOnline ? "Online" : "Offline";

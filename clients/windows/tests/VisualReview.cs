@@ -117,8 +117,9 @@ public sealed partial class MainWindow
                 await Task.Delay(250);
                 ChannelTreePane.UpdateTree(demoTree, demoPeople, lobby, lobby, unreadCountsByChannel: new Dictionary<string, int> { [lobby] = 3, ["Design-Sync"] = 12 });
                 ChannelTreePane.UpdateDirectMessages(
-                    [new("maya", "m1", 1, "Love the new corner radius.", "maya", DateTimeOffset.UtcNow.ToString("O"), 2, "Maya")],
-                    null, "alex", onlineIdentities: new HashSet<string> { "maya" });
+                    [new("maya", "m1", 1, "Love the new corner radius.", "maya", DateTimeOffset.UtcNow.ToString("O"), 2, "Maya"),
+                     new("lin", "m2", 2, "See you in the lounge.", "lin", DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O"), 0, "Lin")],
+                    "lin", "alex", onlineIdentities: new HashSet<string> { "maya" });
                 MessagesPane.SetMessages(demoMessages, "alex");
                 await Frame($"demo-{theme}");
             }

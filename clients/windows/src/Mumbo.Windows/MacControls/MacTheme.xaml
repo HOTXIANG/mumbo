@@ -28,6 +28,8 @@
             </LinearGradientBrush>
             <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#80FFFFFF" />
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#29000000" />
+            <SolidColorBrush x:Key="MacDirectSelectedFillBrush" Color="#240A84FF" />
+            <SolidColorBrush x:Key="MacDirectSelectedStrokeBrush" Color="Transparent" />
             <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF9BD1F0" />
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#CCAEF3FF" />
@@ -65,6 +67,8 @@
             </LinearGradientBrush>
             <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="#30FFFFFF" />
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="MacDirectSelectedFillBrush" Color="#470A84FF" />
+            <SolidColorBrush x:Key="MacDirectSelectedStrokeBrush" Color="Transparent" />
             <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF007CB2" />
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#FF00B0F1" />
@@ -93,6 +97,8 @@
             <SolidColorBrush x:Key="MacRowRimBrush" Color="Transparent" />
             <SolidColorBrush x:Key="MacRowHoverFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacDirectSelectedFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="MacDirectSelectedStrokeBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="MacRowActiveRimBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             <SolidColorBrush x:Key="MacIncomingFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -131,6 +137,12 @@
     </Style>
     <Style x:Key="MacRowSelectedSurfaceStyle" TargetType="mac:MacSurface" BasedOn="{StaticResource MacRowSurfaceStyle}">
         <Setter Property="Fill" Value="{ThemeResource MacRowSelectedFillBrush}" />
+    </Style>
+    <!-- A selected conversation is a flat accent tint on macOS, without the channel card's outline. -->
+    <Style x:Key="MacDirectSelectedSurfaceStyle" TargetType="mac:MacSurface">
+        <Setter Property="Radius" Value="12" />
+        <Setter Property="Fill" Value="{ThemeResource MacDirectSelectedFillBrush}" />
+        <Setter Property="Stroke" Value="{ThemeResource MacDirectSelectedStrokeBrush}" />
     </Style>
     <Style x:Key="MacRowActiveSurfaceStyle" TargetType="mac:MacSurface" BasedOn="{StaticResource MacRowSurfaceStyle}">
         <Setter Property="Fill" Value="{ThemeResource MacRowActiveFillBrush}" />
