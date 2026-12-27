@@ -69,7 +69,6 @@ public sealed record SenderProfileRequestedEventArgs(
 /// </summary>
 public sealed partial class MessagesPane : UserControl
 {
-    private const double AutoScrollThresholdPx = 24.0;
     private const double SystemCaptionMaxWidth = 520.0;
     private const double PendingThumbMaxWidth = 84.0;
     private const double PendingThumbMaxHeight = 58.0;
@@ -189,6 +188,9 @@ public sealed partial class MessagesPane : UserControl
     private bool _sendButtonShown;
     private bool _animationsEnabled = true;
     private int _scrollAnchorGeneration;
+    private bool _isScrollingToBottom;
+    private int _foldedCount;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _autoFoldTimer;
     private bool _pendingScrollToBottom;
     private bool _pendingScrollDisableAnimation = true;
     private TextBlock? _latestDeliveryCaptionTextBlock;
@@ -545,12 +547,12 @@ public sealed partial class MessagesPane : UserControl
         _composerFieldGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
         ComposerFieldBorder.Background = _composerFieldGlassBrush;
-        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, 20.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, ComposerLayoutHelper.FieldCornerRadius);
 
         _composerPlusGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
         ComposerPlusButton.Background = _composerPlusGlassBrush;
-        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerPlusButton, 17.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerPlusButton, ComposerLayoutHelper.PlusButtonSize / 2.0);
 
         _composerFlyoutGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
@@ -832,18 +834,22 @@ public sealed partial class MessagesPane : UserControl
             _localIdentity = localIdentity;
         }
 
+        string? firstRenderedId = _foldedCount < _messages.Count ? _messages[_foldedCount].Id : null;
         _messages.Clear();
         if (messages is not null)
         {
             _messages.AddRange(messages);
         }
 
+        _foldedCount = TimelineScrollPolicy.PreserveFoldedCount(_messages, firstRenderedId);
         _unreadCount = 0;
         _isAtBottom = true;
         CancelPendingHoverTimestamp();
         SyncMessageListIncremental(animateLastMessage: false);
         UpdateEmptyStateVisuals();
+        UpdateShowEarlierVisual();
         UpdateJumpToLatestVisual();
+        RestartAutoFoldTimer();
 
         if (_messages.Count > 0)
         {
@@ -892,6 +898,7 @@ public sealed partial class MessagesPane : UserControl
         }
 
         UpdateJumpToLatestVisual();
+        RestartAutoFoldTimer();
     }
 
     /// <summary>Enables or disables the message composer based on channel/server connection state.</summary>
@@ -993,6 +1000,7 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
+        _autoFoldTimer?.Stop();
         if (_highlightTimer is not null)
         {
             _highlightTimer.Stop();
@@ -1177,11 +1185,119 @@ public sealed partial class MessagesPane : UserControl
             : (WatermarkReadersMapProvider?.Invoke(_messages)
                 ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
 
+    /// <summary>The newest part of the history that is rendered; older messages stay folded.</summary>
+    private IReadOnlyList<ChatMessage> RenderedMessages =>
+        _foldedCount == 0 ? _messages : _messages.GetRange(_foldedCount, _messages.Count - _foldedCount);
+
+    /// <summary>Pauses auto-fold while Quick Look is open so its origin thumbnail stays in the timeline.</summary>
+    public bool IsAutoFoldSuspended { get; set; }
+
+    private void RestartAutoFoldTimer()
+    {
+        _autoFoldTimer?.Stop();
+        if (!_isAtBottom || TimelineScrollPolicy.ComputeFoldedCount(_messages.Count) <= _foldedCount)
+        {
+            return;
+        }
+
+        if (_autoFoldTimer is null)
+        {
+            _autoFoldTimer = DispatcherQueue.CreateTimer();
+            _autoFoldTimer.Interval = TimeSpan.FromSeconds(TimelineScrollPolicy.FoldIdleDelaySeconds);
+            _autoFoldTimer.IsRepeating = false;
+            _autoFoldTimer.Tick += (_, _) => FoldOlderMessages();
+        }
+
+        _autoFoldTimer.Start();
+    }
+
+    private void FoldOlderMessages()
+    {
+        if (!IsLoaded || !_isAtBottom)
+        {
+            return;
+        }
+
+        if (IsAutoFoldSuspended || _draggingPhotoStacks.Count > 0 || _inspectedMessageId is not null)
+        {
+            RestartAutoFoldTimer();
+            return;
+        }
+
+        int target = TimelineScrollPolicy.ComputeFoldedCount(_messages.Count);
+        int removeCount = target - _foldedCount;
+        if (removeCount <= 0 || _renderedEntries.Count != _messages.Count - _foldedCount)
+        {
+            return;
+        }
+
+        // Drop the oldest rows directly so the visible tail keeps its elements and decoded images.
+        for (int i = 0; i < removeCount; i++)
+        {
+            RemoveEntryVisuals(0);
+        }
+
+        _lastRenderedSnapshots = _lastRenderedSnapshots.Skip(removeCount).ToArray();
+        _foldedCount = target;
+        SyncMessageListIncremental(animateLastMessage: false);
+        UpdateShowEarlierVisual();
+        ScrollToBottom(disableAnimation: true);
+    }
+
+    private void ShowEarlierButton_Click(object sender, RoutedEventArgs e)
+    {
+        int target = TimelineScrollPolicy.RevealOlder(_foldedCount);
+        int insertCount = _foldedCount - target;
+        if (insertCount <= 0)
+        {
+            return;
+        }
+
+        double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
+        _foldedCount = target;
+
+        if (_renderedEntries.Count == _messages.Count - target - insertCount)
+        {
+            TimelineRenderContext context = CaptureRenderContext();
+            IReadOnlyList<TimelineRowSnapshot> snapshots =
+                TimelineDiffPlanner.BuildSnapshots(RenderedMessages, context, CaptureDeliveryOverrides());
+            IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+            AvatarLoadScope loadScope = _readReceiptLoadScope ?? ResetReadReceiptLoadScope();
+            DateTimeOffset now = DateTimeOffset.Now;
+            for (int i = 0; i < insertCount; i++)
+            {
+                InsertEntryVisuals(
+                    i,
+                    BuildRenderedEntry(snapshots[i], snapshots, i, context.IsRightToLeft, now, watermarkMap, loadScope));
+            }
+
+            _lastRenderedSnapshots = snapshots.Take(insertCount).Concat(_lastRenderedSnapshots).ToArray();
+        }
+
+        SyncMessageListIncremental(animateLastMessage: false);
+        UpdateShowEarlierVisual();
+
+        // Keep the message under the button where it was instead of jumping to the new top.
+        MessagesScrollViewer.UpdateLayout();
+        MessagesScrollViewer.ChangeView(
+            null,
+            Math.Max(0.0, MessagesScrollViewer.ScrollableHeight - distanceFromBottom),
+            null,
+            disableAnimation: true);
+        RestartAutoFoldTimer();
+    }
+
+    private void UpdateShowEarlierVisual()
+    {
+        ShowEarlierButton.Visibility = _foldedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowEarlierText.Text = $"Show earlier messages ({_foldedCount})";
+    }
+
     private void SyncMessageListIncremental(bool animateLastMessage)
     {
         TimelineRenderContext nextContext = CaptureRenderContext();
         IReadOnlyList<TimelineRowSnapshot> nextSnapshots =
-            TimelineDiffPlanner.BuildSnapshots(_messages, nextContext, CaptureDeliveryOverrides());
+            TimelineDiffPlanner.BuildSnapshots(RenderedMessages, nextContext, CaptureDeliveryOverrides());
 
         if (_renderedEntries.Count != _lastRenderedSnapshots.Count)
         {
@@ -1490,7 +1606,7 @@ public sealed partial class MessagesPane : UserControl
 
         DateTimeOffset now = DateTimeOffset.Now;
         IReadOnlyList<TimelineRowSnapshot> snapshots =
-            TimelineDiffPlanner.BuildSnapshots(_messages, context, CaptureDeliveryOverrides());
+            TimelineDiffPlanner.BuildSnapshots(RenderedMessages, context, CaptureDeliveryOverrides());
         IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
         AvatarLoadScope loadScope = ResetReadReceiptLoadScope();
 
@@ -1639,7 +1755,7 @@ public sealed partial class MessagesPane : UserControl
         bool isFailed = deliveryState == ChatMessageDeliveryState.Failed;
         bool isSent = deliveryState == ChatMessageDeliveryState.Sent && !message.IsSystem;
 
-        // Vertical stack for bubble + optional Photo Stack + optional watermark / delivery receipt row.
+        // Vertical stack for optional Photo Stack + bubble (images above text) + optional watermark / delivery receipt row.
         var contentStack = new StackPanel
         {
             Spacing = 4,
@@ -1670,6 +1786,52 @@ public sealed partial class MessagesPane : UserControl
             bottomMargin = Math.Max(bottomMargin, EmojiOnlyMessageClassifier.VerticalSpacing);
         }
 
+        if (hasAttachments)
+        {
+            if (_isConnected)
+            {
+                var photoStack = new PhotoStackControl
+                {
+                    HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    Margin = isLocal
+                        ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
+                        : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
+                };
+                photoStack.Configure(
+                    attachmentIds!,
+                    LoadAttachmentBytesAsync,
+                    AttachmentMetadataProvider,
+                    _animationsEnabled,
+                    OriginalDownloadStateProvider,
+                    OriginalAttachmentBytesProvider,
+                    LoadLiveVideoFileAsync,
+                    ShouldMuteLivePhotoByDefault,
+                    RetentionPolicyProvider);
+                photoStack.AttachQuickLookFrameStore(_quickLookFrameStore, ResolveMessagesScrollViewportRect);
+                bool showSingleImageTail = BubbleGroupingHelper.ShouldShowSingleImageTail(
+                    position, message.Body, attachmentIds!.Count);
+                photoStack.SetShowSingleImageTail(showSingleImageTail, isPhysicalRight: tailOnRight);
+                photoStack.GalleryRequested += PhotoStack_GalleryRequested;
+                photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
+                photoStack.DragActiveChanged += PhotoStack_DragActiveChanged;
+                photoStack.InteractionLockChanged += PhotoStack_InteractionLockChanged;
+                photoStack.PrefetchRequested += PhotoStack_PrefetchRequested;
+                photoStack.RetryOriginalRequested += PhotoStack_RetryOriginalRequested;
+                photoStack.EnqueueOriginalRequested += PhotoStack_EnqueueOriginalRequested;
+                entry.PhotoStack = photoStack;
+                contentStack.Children.Add(photoStack);
+            }
+            else
+            {
+                Border unjoinedPlaceholder = CreateUnjoinedAttachmentPlaceholder(attachmentIds!.Count);
+                unjoinedPlaceholder.HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+                unjoinedPlaceholder.Margin = isLocal
+                    ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
+                    : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0);
+                contentStack.Children.Add(unjoinedPlaceholder);
+            }
+        }
+
         if (hasText)
         {
             FrameworkElement bubbleElement;
@@ -1696,7 +1858,7 @@ public sealed partial class MessagesPane : UserControl
             else
             {
                 BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
-                bool showTail = BubbleGroupingHelper.ShouldShowTail(position, hasTrailingAttachments: hasAttachments);
+                bool showTail = BubbleGroupingHelper.ShouldShowTail(position);
                 bool isMentionHighlighted = !isLocal
                     && !isFailed
                     && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
@@ -1723,53 +1885,6 @@ public sealed partial class MessagesPane : UserControl
             }
 
             contentStack.Children.Add(bubbleElement);
-        }
-
-        if (hasAttachments)
-        {
-            if (_isConnected)
-            {
-                var photoStack = new PhotoStackControl
-                {
-                    HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                    Margin = isLocal
-                        ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
-                        : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
-                };
-                photoStack.Configure(
-                    attachmentIds!,
-                    LoadAttachmentBytesAsync,
-                    AttachmentMetadataProvider,
-                    _animationsEnabled,
-                    OriginalDownloadStateProvider,
-                    OriginalAttachmentBytesProvider,
-                    LoadLiveVideoFileAsync,
-                    ShouldMuteLivePhotoByDefault,
-                    RetentionPolicyProvider);
-                photoStack.AttachQuickLookFrameStore(_quickLookFrameStore, ResolveMessagesScrollViewportRect);
-                bool showSingleImageTail = attachmentIds!.Count == 1
-                    && string.IsNullOrEmpty(message.Body)
-                    && position is BubbleGroupPosition.Single or BubbleGroupPosition.Last;
-                photoStack.SetShowSingleImageTail(showSingleImageTail, isPhysicalRight: tailOnRight);
-                photoStack.GalleryRequested += PhotoStack_GalleryRequested;
-                photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
-                photoStack.DragActiveChanged += PhotoStack_DragActiveChanged;
-                photoStack.InteractionLockChanged += PhotoStack_InteractionLockChanged;
-                photoStack.PrefetchRequested += PhotoStack_PrefetchRequested;
-                photoStack.RetryOriginalRequested += PhotoStack_RetryOriginalRequested;
-                photoStack.EnqueueOriginalRequested += PhotoStack_EnqueueOriginalRequested;
-                entry.PhotoStack = photoStack;
-                contentStack.Children.Add(photoStack);
-            }
-            else
-            {
-                Border unjoinedPlaceholder = CreateUnjoinedAttachmentPlaceholder(attachmentIds!.Count);
-                unjoinedPlaceholder.HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-                unjoinedPlaceholder.Margin = isLocal
-                    ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
-                    : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0);
-                contentStack.Children.Add(unjoinedPlaceholder);
-            }
         }
 
         // Localized (edited) / (已编辑) caption (flat secondary text, zero per-row shaders).
@@ -3680,17 +3795,9 @@ public sealed partial class MessagesPane : UserControl
         {
             ComposerTextBox.PlaceholderText = _placeholderOverride;
         }
-        else if (_isConnected)
-        {
-            ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
-                ? "Type a message..."
-                : $"Message #{_channelName} (Shift+Enter for newline)";
-        }
         else
         {
-            ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
-                ? "Join a channel to send messages..."
-                : $"Join #{_channelName} to send messages...";
+            ComposerTextBox.PlaceholderText = ComposerLayoutHelper.FormatPlaceholder(_isConnected, _channelName);
         }
 
         UpdateSendButtonEnabled();
@@ -3713,7 +3820,9 @@ public sealed partial class MessagesPane : UserControl
         SendButtonIcon.Foreground = enabled ? _whiteBrush : _tertiaryTextBrush;
 
         double trailing = ComposerLayoutHelper.GetFieldTrailingPadding(shouldShow);
-        ComposerFieldBorder.Padding = new Thickness(ComposerLayoutHelper.TrailingInsetWhenHidden, 1, trailing, 1);
+        double stroke = ComposerFieldBorder.BorderThickness.Left;
+        ComposerInputRow.Padding = new Thickness(
+            ComposerLayoutHelper.TrailingInsetWhenHidden - stroke, 0, trailing - stroke, 0);
 
         if (shouldShow != _sendButtonShown)
         {
@@ -3783,7 +3892,11 @@ public sealed partial class MessagesPane : UserControl
 
     private void UpdateJumpToLatestVisual()
     {
-        bool shouldShow = !_isAtBottom && _messages.Count > 0;
+        double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
+        bool shouldShow = !_isAtBottom
+            && !_isScrollingToBottom
+            && !_pendingScrollToBottom
+            && TimelineScrollPolicy.ShouldShowJumpButton(distanceFromBottom, _messages.Count);
         JumpToLatestHost.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
 
         if (!shouldShow)
@@ -3811,6 +3924,10 @@ public sealed partial class MessagesPane : UserControl
         if (_pendingScrollToBottom)
         {
             ApplyPendingScrollToBottom(_scrollAnchorGeneration);
+        }
+        else
+        {
+            UpdateJumpToLatestVisual();
         }
     }
 
@@ -3857,11 +3974,12 @@ public sealed partial class MessagesPane : UserControl
         }
 
         _pendingScrollToBottom = false;
-        MessagesScrollViewer.ChangeView(
+        bool scrollStarted = MessagesScrollViewer.ChangeView(
             null,
             MessagesScrollViewer.ScrollableHeight,
             null,
             disableAnimation: _pendingScrollDisableAnimation);
+        _isScrollingToBottom = scrollStarted && !_pendingScrollDisableAnimation;
         MessagesListPanel.Opacity = 1.0;
         _isAtBottom = true;
         _unreadCount = 0;
@@ -4460,11 +4578,13 @@ public sealed partial class MessagesPane : UserControl
         if (_pendingAttachments.Count == 0)
         {
             PendingAttachmentsStrip.Visibility = Visibility.Collapsed;
+            PendingAttachmentsDivider.Visibility = Visibility.Collapsed;
             PendingStripEdgeOverlay.HasContent = false;
             return;
         }
 
         PendingAttachmentsStrip.Visibility = Visibility.Visible;
+        PendingAttachmentsDivider.Visibility = Visibility.Visible;
         PendingStripEdgeOverlay.HasContent = true;
         foreach (PendingAttachmentItem item in _pendingAttachments)
         {
@@ -4629,7 +4749,12 @@ public sealed partial class MessagesPane : UserControl
     {
         CancelPendingHoverTimestamp();
         double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
-        _isAtBottom = distanceFromBottom <= AutoScrollThresholdPx;
+        _isAtBottom = TimelineScrollPolicy.IsLockedToBottom(distanceFromBottom);
+        if (_isAtBottom || !e.IsIntermediate)
+        {
+            _isScrollingToBottom = false;
+        }
+
         if (_isAtBottom)
         {
             _unreadCount = 0;
@@ -4641,12 +4766,14 @@ public sealed partial class MessagesPane : UserControl
 
         UpdateJumpToLatestVisual();
         MessagesEdgeOverlay.Refresh();
+        RestartAutoFoldTimer();
     }
 
     private void JumpToLatestButton_Click(object sender, RoutedEventArgs e)
     {
         _unreadCount = 0;
         ScrollToBottom(disableAnimation: !_animationsEnabled);
+        UpdateJumpToLatestVisual();
     }
 
     private void ComposerTextBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -5008,6 +5135,19 @@ public sealed partial class MessagesPane : UserControl
 
         double bottomOffset = e.NewSize.Height + MentionUiTokens.PopoverBottomSpacing;
         MentionAutocompleteBorder.Margin = new Thickness(14, 0, 14, bottomOffset);
+
+        // The composer grows with attachments and multi-line text: keep the jump button above the
+        // capsule and the last message clear of it.
+        double fadeHeight = ComposerOverlayBorder.Padding.Top;
+        JumpToLatestHost.Margin = new Thickness(
+            0, 0, 0, e.NewSize.Height - fadeHeight + TimelineScrollPolicy.JumpButtonBottomSpacing);
+        Thickness timelinePadding = TimelineStack.Padding;
+        timelinePadding.Bottom = e.NewSize.Height + TimelineScrollPolicy.JumpButtonBottomSpacing;
+        TimelineStack.Padding = timelinePadding;
+        if (_isAtBottom && _messages.Count > 0)
+        {
+            ScrollToBottom(disableAnimation: true);
+        }
     }
 
     private void ScrollSelectedMentionIntoView()

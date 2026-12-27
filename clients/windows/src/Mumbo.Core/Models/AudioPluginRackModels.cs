@@ -824,7 +824,8 @@ public sealed record AudioAppearancePreferences(
     [property: JsonPropertyName("minimize_to_tray")] bool MinimizeToTray = false,
     [property: JsonPropertyName("confirm_before_disconnect")] bool ConfirmBeforeDisconnect = true,
     [property: JsonPropertyName("auto_reconnect_enabled")] bool AutoReconnectEnabled = true,
-    [property: JsonPropertyName("force_turn_relay")] bool ForceTurnRelay = false)
+    [property: JsonPropertyName("force_turn_relay")] bool ForceTurnRelay = false,
+    [property: JsonPropertyName("vad_onboarding_completed")] bool VadOnboardingCompleted = false)
 {
     public static AudioAppearancePreferences CreateDefault() => new();
 

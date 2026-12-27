@@ -279,4 +279,19 @@ public sealed class AudioPluginRackTests
         AudioAppearancePreferences fallbackAppearance = AudioPluginRackSerializer.DeserializeAppearanceOrDefault("");
         Assert.Equal(AudioAppearancePreferences.CreateDefault(), fallbackAppearance);
     }
+
+    [Fact]
+    public void Appearance_RoundTripsVadOnboardingAndDefaultsToNotCompleted()
+    {
+        Assert.False(AudioPluginRackSerializer.DeserializeAppearanceOrDefault("{}").VadOnboardingCompleted);
+        string json = AudioPluginRackSerializer.SerializeAppearance(new AudioAppearancePreferences(VadOnboardingCompleted: true));
+        Assert.True(AudioPluginRackSerializer.DeserializeAppearanceOrDefault(json).VadOnboardingCompleted);
+    }
+
+    [Theory]
+    [InlineData(null, false, "…")]
+    [InlineData(28L, false, "28 ms")]
+    [InlineData(null, true, "Offline")]
+    public void FormatPingLabel_SeparatesPendingFromOffline(long? ms, bool failed, string expected) =>
+        Assert.Equal(expected, WorkspaceFormatting.FormatPingLabel(ms, failed));
 }

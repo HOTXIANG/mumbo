@@ -143,22 +143,6 @@
                             <StackPanel Orientation="Horizontal"
                                         Spacing="0"
                                         VerticalAlignment="Center">
-                                <ToggleButton x:Name="MuteButton"
-                                              Width="36"
-                                              Height="36"
-                                              MinWidth="36"
-                                              MinHeight="36"
-                                              Padding="0"
-                                              CornerRadius="18"
-                                              Background="Transparent"
-                                              BorderThickness="0"
-                                              ToolTipService.ToolTip="Mute / Unmute microphone"
-                                              Click="MuteButton_Click">
-                                    <FontIcon x:Name="MuteIcon"
-                                              Glyph="&#xE720;"
-                                              FontSize="17" />
-                                </ToggleButton>
-
                                 <ToggleButton x:Name="DeafenButton"
                                               Width="36"
                                               Height="36"
@@ -172,6 +156,22 @@
                                               Click="DeafenButton_Click">
                                     <FontIcon x:Name="DeafenIcon"
                                               Glyph="&#xE767;"
+                                              FontSize="17" />
+                                </ToggleButton>
+
+                                <ToggleButton x:Name="MuteButton"
+                                              Width="36"
+                                              Height="36"
+                                              MinWidth="36"
+                                              MinHeight="36"
+                                              Padding="0"
+                                              CornerRadius="18"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              ToolTipService.ToolTip="Mute / Unmute microphone"
+                                              Click="MuteButton_Click">
+                                    <FontIcon x:Name="MuteIcon"
+                                              Glyph="&#xE720;"
                                               FontSize="17" />
                                 </ToggleButton>
 

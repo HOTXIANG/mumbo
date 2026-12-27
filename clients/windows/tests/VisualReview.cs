@@ -33,6 +33,9 @@ public sealed partial class MainWindow
                 new("a", "Studio", "https://studio.example.test", "guest", "Guest"),
                 new("b", "Community", "https://community.example.test", "guest", "Guest"),
             });
+            await Frame("welcome-probing");
+            WelcomeView.UpdateServerPing("a", 28, false);
+            WelcomeView.UpdateServerPing("b", null, true);
             await Frame("welcome");
             var add = (Button)WelcomeView.FindName("AddFavouriteButton");
             if (add.TransformToVisual(RootGrid).TransformPoint(default).X + add.ActualWidth > RootGrid.ActualWidth)
@@ -111,6 +114,40 @@ public sealed partial class MainWindow
             if (timestamp.Opacity < 0.9) throw new InvalidOperationException("Hover timestamp missing");
             MessagesPane.UpdateTimestampHover(bubble, timestamp, row.ActualWidth, false);
 
+            // Long history: folded header, then the jump button once scrolled up.
+            MessagesPane.SetMessages(
+                Enumerable.Range(0, 80).Select(i => new ChatMessage(
+                    $"h{i}", voice, i % 3 == 0 ? "ana" : "guest", i % 3 == 0 ? "Ana" : "Guest", $"Message {i}", now.AddMinutes(i - 80))),
+                "guest");
+            await Task.Delay(500);
+            var timelineScroll = (ScrollViewer)MessagesPane.FindName("MessagesScrollViewer");
+            var jump = (FrameworkElement)MessagesPane.FindName("JumpToLatestHost");
+            if (jump.Visibility == Visibility.Visible) throw new InvalidOperationException("Jump button shown at bottom");
+            timelineScroll.ChangeView(null, 0, null, true);
+            await Frame("history-top");
+            if (jump.Visibility != Visibility.Visible) throw new InvalidOperationException("Jump button missing");
+            var earlier = (Button)MessagesPane.FindName("ShowEarlierButton");
+            if (earlier.Visibility != Visibility.Visible) throw new InvalidOperationException("Folded history header missing");
+            Invoke(earlier);
+            await Task.Delay(300);
+            if (earlier.Visibility == Visibility.Visible) throw new InvalidOperationException("Older history not revealed");
+            if (timelineScroll.VerticalOffset < 100) throw new InvalidOperationException("Revealing history lost the reading position");
+
+            // Composer capsule with a pending attachment and a send button.
+            var strip = (StackPanel)MessagesPane.FindName("PendingAttachmentsPanel");
+            strip.Children.Add(new Border { Width = 84, Height = 58, CornerRadius = new CornerRadius(12), Background = new SolidColorBrush(Microsoft.UI.Colors.SteelBlue) });
+            ((FrameworkElement)MessagesPane.FindName("PendingAttachmentsStrip")).Visibility = Visibility.Visible;
+            ((FrameworkElement)MessagesPane.FindName("PendingAttachmentsDivider")).Visibility = Visibility.Visible;
+            var input = (TextBox)MessagesPane.FindName("ComposerTextBox");
+            input.Text = "Hello";
+            await Frame("composer");
+            input.Text = string.Empty;
+            strip.Children.Clear();
+            ((FrameworkElement)MessagesPane.FindName("PendingAttachmentsStrip")).Visibility = Visibility.Collapsed;
+            ((FrameworkElement)MessagesPane.FindName("PendingAttachmentsDivider")).Visibility = Visibility.Collapsed;
+            MessagesPane.SetMessages(messages, "guest");
+            await Task.Delay(300);
+
             const string light = "att_00000000000000000000000000000001";
             const string dark = "att_00000000000000000000000000000002";
             MessagesPane.SetAnimationsEnabled(true);
@@ -135,6 +172,10 @@ public sealed partial class MainWindow
             await Frame("grid");
             if (((Grid)stack.FindName("StackModeRoot")).Visibility == Visibility.Visible)
                 throw new InvalidOperationException("Stack did not switch to grid");
+
+            MessagesPane.AppendMessage(new ChatMessage("5", voice, "guest", "Guest", "Image above text", now, AttachmentIds: [light]), "guest");
+            await Task.Delay(700);
+            await Frame("image-text");
 
             var prefs = new PreferencesView { RequestedTheme = ElementTheme.Dark };
             Content = prefs;
