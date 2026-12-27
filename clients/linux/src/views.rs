@@ -119,13 +119,15 @@ use crate::read_receipts::{
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
-    derive_tray_menu_state, describe_move_error, device_picker_selection,
+    channel_is_enterable, derive_tray_menu_state, describe_move_error, device_picker_selection,
     execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
     format_dbfs_percent_label, format_user_count, format_volume_percent,
     move_error_needs_password_prompt, now_epoch_ms, participant_move_scope_matches,
-    ping_quality_class, resolve_participant_move_action, selectable_bitrate_tiers_bps,
-    should_show_message_header, system_default_display_label, AppearanceMode, AudioMeterSnapshot,
-    ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
+    ping_quality_class, resolve_channel_row_tap, resolve_participant_move_action,
+    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
+    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
+    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
+    DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
     ParticipantSpeakingState, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
     SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
     VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
@@ -226,6 +228,40 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-light .mumbo-channel-row-active {
     background-color: rgba(52, 199, 89, 0.16);
     border: 1px solid rgba(52, 199, 89, 0.32);
+}
+/* Non-enterable category/folder & restricted rows stay flat and recessed (zero shaders). */
+.mumbo-dark .mumbo-channel-row.mumbo-channel-row-flat,
+.mumbo-light .mumbo-channel-row.mumbo-channel-row-flat {
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+}
+.mumbo-dark .mumbo-channel-row.mumbo-channel-row-flat:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+}
+.mumbo-light .mumbo-channel-row.mumbo-channel-row-flat:hover {
+    background-color: rgba(0, 0, 0, 0.04);
+}
+.mumbo-channel-category-chevron {
+    opacity: 0.62;
+}
+.mumbo-channel-category-icon {
+    opacity: 0.72;
+}
+.mumbo-channel-category-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    opacity: 0.74;
+}
+.mumbo-channel-restricted-icon {
+    opacity: 0.76;
+}
+.mumbo-channel-restricted-label {
+    font-weight: 400;
+    opacity: 0.78;
+}
+.mumbo-channel-password-badge {
+    color: #ff9500;
 }
 
 .mumbo-user-row {
@@ -2095,6 +2131,7 @@ struct UiContext {
     ui_coalescer: RefCell<UiCoalescer>,
     pending_snapshot: RefCell<Option<SessionSnapshot>>,
     channel_tree_cache: RefCell<Option<ChannelTreeWidgetCache>>,
+    collapsed_channel_ids: RefCell<HashSet<String>>,
     timeline_cache: RefCell<TimelineWidgetCache>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
@@ -3110,6 +3147,7 @@ pub fn build_main_window(app: &adw::Application) {
         ui_coalescer: RefCell::new(UiCoalescer::new()),
         pending_snapshot: RefCell::new(None),
         channel_tree_cache: RefCell::new(None),
+        collapsed_channel_ids: RefCell::new(HashSet::new()),
         timeline_cache: RefCell::new(TimelineWidgetCache::default()),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
@@ -3770,6 +3808,14 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
     let optimistic = match ctx.session.lock() {
         Ok(mut guard) => {
             if guard.api_client().is_none() || guard.active_bookmark().is_none() {
+                return;
+            }
+            if guard
+                .channels()
+                .iter()
+                .find(|c| c.id == channel_id)
+                .is_some_and(|c| !channel_is_enterable(c))
+            {
                 return;
             }
             let gen = guard.begin_channel_switch(&channel_id);
@@ -6809,6 +6855,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.texture_cache.clear_for_disconnect();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
+        ctx.collapsed_channel_ids.borrow_mut().clear();
         ctx.timeline_cache.borrow_mut().keys.clear();
         ctx.timeline_cache.borrow_mut().rows.clear();
         ctx.voice_poll_telemetry.borrow_mut().take();
@@ -6984,6 +7031,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.texture_cache.clear_for_server_switch();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
+        ctx.collapsed_channel_ids.borrow_mut().clear();
         ctx.timeline_cache.borrow_mut().keys.clear();
         ctx.timeline_cache.borrow_mut().rows.clear();
         ctx.last_cache_epoch.set(epoch);
@@ -7302,6 +7350,7 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
 
 fn build_channel_tree_snapshot_key(
     snapshot: &SessionSnapshot,
+    collapsed_ids: &HashSet<String>,
     anim_on: bool,
 ) -> ChannelTreeSnapshotKey {
     let local_by_id: HashMap<&str, &crate::voice::ParticipantState> = snapshot
@@ -7309,8 +7358,11 @@ fn build_channel_tree_snapshot_key(
         .iter()
         .map(|p| (p.identity.as_str(), p))
         .collect();
-    let mut channels = Vec::with_capacity(snapshot.flat_channels.len());
-    for entry in &snapshot.flat_channels {
+    let search_active = !snapshot.search_query.trim().is_empty();
+    let visible = visible_channel_entries(&snapshot.flat_channels, collapsed_ids, search_active);
+    let mut channels = Vec::with_capacity(visible.len());
+    for item in visible {
+        let entry = item.entry;
         let ch = &entry.channel;
         let is_active = snapshot.active_channel_id.as_deref() == Some(ch.id.as_str());
         let is_selected = snapshot.selected_channel_id.as_deref() == Some(ch.id.as_str());
@@ -7320,12 +7372,18 @@ fn build_channel_tree_snapshot_key(
             .server_info
             .as_ref()
             .is_some_and(|s| s.root_channel_id == ch.id);
-        let badges_sig = snapshot
-            .channel_badges(&ch.id)
-            .iter()
-            .map(|b| format!("{}:{}", b.label, b.css_class))
-            .collect::<Vec<_>>()
-            .join(",");
+        let badges_sig = format!(
+            "{}|{}|{}|{}",
+            item.kind.cache_tag(),
+            if item.has_children { "1" } else { "0" },
+            if item.is_collapsed { "1" } else { "0" },
+            snapshot
+                .channel_badges(&ch.id)
+                .iter()
+                .map(|b| format!("{}:{}", b.label, b.css_class))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let first_stream_sid = snapshot
             .channel_live_streams(&ch.id)
             .iter()
@@ -7520,7 +7578,8 @@ fn apply_participant_leaf_handles(handles: &ParticipantRowHandles, leaf: &Partic
 }
 
 fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
-    let next_key = build_channel_tree_snapshot_key(snapshot, anim_on);
+    let collapsed_ids = ctx.collapsed_channel_ids.borrow().clone();
+    let next_key = build_channel_tree_snapshot_key(snapshot, &collapsed_ids, anim_on);
     let patch_op = {
         let cache_ref = ctx.channel_tree_cache.borrow();
         match cache_ref.as_ref() {
@@ -7584,34 +7643,82 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         .map(|p| (p.identity.as_str(), p))
         .collect();
 
-    for entry in &snapshot.flat_channels {
+    let search_active = !snapshot.search_query.trim().is_empty();
+    let visible = visible_channel_entries(&snapshot.flat_channels, &collapsed_ids, search_active);
+
+    for item in visible {
+        let entry = item.entry;
         let ch = &entry.channel;
         let is_active = snapshot.active_channel_id.as_deref() == Some(ch.id.as_str());
         let is_selected = snapshot.selected_channel_id.as_deref() == Some(ch.id.as_str());
         let is_switching = snapshot.switch_status.phase.is_in_flight()
             && snapshot.switch_status.target_channel_id.as_deref() == Some(ch.id.as_str());
+        let presentation = ChannelRowPresentation::resolve(item.kind, is_active, item.is_collapsed);
         let indent = (entry.depth.min(8) as i32) * 12;
 
         let row_btn = gtk::Button::new();
         row_btn.add_css_class("flat");
         row_btn.add_css_class("mumbo-channel-row");
+        row_btn.add_css_class(presentation.row_css_class);
         if is_switching {
             row_btn.add_css_class("mumbo-channel-row-switching");
         } else if is_active || is_selected {
             row_btn.add_css_class("mumbo-channel-row-active");
+        } else if presentation.uses_flat_surface_when_unselected {
+            row_btn.add_css_class("mumbo-channel-row-flat");
         }
         row_btn.set_margin_start(6 + indent);
+        if presentation.top_margin_px > 0 {
+            row_btn.set_margin_top(2 + presentation.top_margin_px);
+        }
+        if presentation.resting_opacity < 1.0 {
+            row_btn.set_opacity(presentation.resting_opacity);
+        }
+        match presentation.kind {
+            ChannelPresentationKind::CategoryFolder => {
+                let verb = if item.is_collapsed {
+                    "expand"
+                } else {
+                    "collapse"
+                };
+                row_btn.set_tooltip_text(Some(&format!("Category folder — click to {verb}")));
+            }
+            ChannelPresentationKind::RestrictedChannel => {
+                row_btn.set_tooltip_text(Some("Restricted: enter permission denied"));
+            }
+            ChannelPresentationKind::Channel | ChannelPresentationKind::PasswordChannel => {}
+        }
 
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let icon = gtk::Image::from_icon_name(if is_active {
-            "audio-speakers-symbolic"
-        } else {
-            "view-list-bullet-symbolic"
-        });
+        if presentation.kind == ChannelPresentationKind::CategoryFolder {
+            let chevron = gtk::Image::from_icon_name(if item.is_collapsed {
+                "pan-end-symbolic"
+            } else {
+                "pan-down-symbolic"
+            });
+            chevron.set_pixel_size(12);
+            chevron.add_css_class("mumbo-channel-category-chevron");
+            let chevron_a11y = if item.is_collapsed {
+                format!("Expand {}", ch.name)
+            } else {
+                format!("Collapse {}", ch.name)
+            };
+            chevron.update_property(&[gtk::accessible::Property::Label(&chevron_a11y)]);
+            row_box.append(&chevron);
+        }
+        let icon = gtk::Image::from_icon_name(presentation.leading_icon_name);
+        icon.set_pixel_size(presentation.leading_icon_pixel_size);
+        icon.update_property(&[gtk::accessible::Property::Label(
+            presentation.leading_icon_a11y_label,
+        )]);
         if is_switching {
             icon.add_css_class("mumbo-channel-switching");
         } else if is_active {
             icon.add_css_class("mumbo-channel-active");
+        } else if presentation.kind == ChannelPresentationKind::CategoryFolder {
+            icon.add_css_class("mumbo-channel-category-icon");
+        } else if presentation.kind == ChannelPresentationKind::RestrictedChannel {
+            icon.add_css_class("mumbo-channel-restricted-icon");
         }
         row_box.append(&icon);
 
@@ -7623,6 +7730,10 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             name_lbl.add_css_class("mumbo-channel-switching");
         } else if is_active {
             name_lbl.add_css_class("mumbo-channel-active");
+        } else if presentation.kind == ChannelPresentationKind::CategoryFolder {
+            name_lbl.add_css_class("mumbo-channel-category-label");
+        } else if presentation.kind == ChannelPresentationKind::RestrictedChannel {
+            name_lbl.add_css_class("mumbo-channel-restricted-label");
         }
         row_box.append(&name_lbl);
 
@@ -7674,6 +7785,15 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             row_box.append(&b_lbl);
         }
 
+        if presentation.shows_trailing_password_badge {
+            let pw_icon = gtk::Image::from_icon_name("changes-prevent-symbolic");
+            pw_icon.set_pixel_size(12);
+            pw_icon.add_css_class("mumbo-channel-password-badge");
+            pw_icon.set_tooltip_text(Some("Password required to join"));
+            pw_icon.update_property(&[gtk::accessible::Property::Label("Password required")]);
+            row_box.append(&pw_icon);
+        }
+
         let live_pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         live_pill.add_css_class("mumbo-live-badge");
         live_pill.set_valign(gtk::Align::Center);
@@ -7723,27 +7843,72 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         channel_handles.insert(ch.id.clone(), ch_handles);
 
         row_btn.set_child(Some(&row_box));
+        let skip_clicked_once = Rc::new(Cell::new(false));
+        let row_kind = presentation.kind;
         let ctx_sel = Rc::clone(ctx);
         let ch_id = ch.id.clone();
+        let skip_click_sel = Rc::clone(&skip_clicked_once);
         row_btn.connect_clicked(move |_| {
-            close_profile_popover(&ctx_sel);
-            ctx_sel.mention_state.borrow_mut().reset();
-            rebuild_mention_popover(&ctx_sel);
-            if let Ok(mut state) = ctx_sel.session.lock() {
-                state.close_direct_message();
-                state.set_selected_channel_id(Some(ch_id.clone()));
-                let snap = state.snapshot();
-                drop(state);
-                apply_snapshot(&ctx_sel, snap);
+            if skip_click_sel.replace(false) {
+                return;
+            }
+            match resolve_channel_row_tap(row_kind, false) {
+                ChannelRowTapAction::ToggleCollapse => {
+                    close_profile_popover(&ctx_sel);
+                    let _ = toggle_channel_collapsed(
+                        &mut ctx_sel.collapsed_channel_ids.borrow_mut(),
+                        &ch_id,
+                    );
+                    let snap = ctx_sel.latest_snapshot.borrow().clone();
+                    rebuild_channel_tree(&ctx_sel, &snap, animations_enabled());
+                }
+                ChannelRowTapAction::Select | ChannelRowTapAction::SelectAndJoin => {
+                    close_profile_popover(&ctx_sel);
+                    ctx_sel.mention_state.borrow_mut().reset();
+                    rebuild_mention_popover(&ctx_sel);
+                    if let Ok(mut state) = ctx_sel.session.lock() {
+                        state.close_direct_message();
+                        state.set_selected_channel_id(Some(ch_id.clone()));
+                        let snap = state.snapshot();
+                        drop(state);
+                        apply_snapshot(&ctx_sel, snap);
+                    }
+                }
             }
         });
+        let double_click = gtk::GestureClick::new();
+        double_click.set_button(1);
+        let ctx_dbl = Rc::clone(ctx);
+        let ch_id_dbl = ch.id.clone();
+        let skip_click_dbl = Rc::clone(&skip_clicked_once);
+        double_click.connect_pressed(move |_, n_press, _, _| {
+            if n_press < 2 {
+                return;
+            }
+            match resolve_channel_row_tap(row_kind, true) {
+                ChannelRowTapAction::SelectAndJoin => {
+                    skip_click_dbl.set(true);
+                    close_profile_popover(&ctx_dbl);
+                    ctx_dbl.mention_state.borrow_mut().reset();
+                    rebuild_mention_popover(&ctx_dbl);
+                    initiate_channel_switch(&ctx_dbl, ch_id_dbl.clone());
+                }
+                ChannelRowTapAction::ToggleCollapse => {
+                    // Prevent double-clicking a category folder from bouncing closed-then-open or joining.
+                    skip_click_dbl.set(true);
+                }
+                ChannelRowTapAction::Select => {}
+            }
+        });
+        row_btn.add_controller(double_click);
         // Expanded channel right-click menu per docs/ui-reference/imessage-chat-v2/README.md:
-        // Join Voice, Go Live…, Watch Live (when active), Edit Channel…, Delete Channel.
+        // Join Voice (enterable only), Go Live…, Watch Live (when active), Edit Channel…, Delete Channel.
         let ctx_menu = Rc::clone(ctx);
         let ch_id_menu = ch.id.clone();
         let ch_name_menu = ch.name.clone();
         let ch_desc_menu = ch.description.clone();
         let is_active_menu = is_active;
+        let shows_join_menu = presentation.shows_join_menu_action;
         let is_root_menu = snapshot
             .server_info
             .as_ref()
@@ -7770,20 +7935,22 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             popover.set_has_arrow(false);
             popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
 
-            let join_label = if is_active_menu {
-                "Rejoin Voice"
-            } else {
-                "Join Voice"
-            };
-            let join_item = make_overflow_menu_button(join_label, false);
-            let pop_j = popover.clone();
-            let ctx_j = Rc::clone(&ctx_menu);
-            let ch_j = ch_id_menu.clone();
-            join_item.connect_clicked(move |_| {
-                pop_j.popdown();
-                initiate_channel_switch(&ctx_j, ch_j.clone());
-            });
-            menu_box.append(&join_item);
+            if shows_join_menu {
+                let join_label = if is_active_menu {
+                    "Rejoin Voice"
+                } else {
+                    "Join Voice"
+                };
+                let join_item = make_overflow_menu_button(join_label, false);
+                let pop_j = popover.clone();
+                let ctx_j = Rc::clone(&ctx_menu);
+                let ch_j = ch_id_menu.clone();
+                join_item.connect_clicked(move |_| {
+                    pop_j.popdown();
+                    initiate_channel_switch(&ctx_j, ch_j.clone());
+                });
+                menu_box.append(&join_item);
+            }
 
             if let Some(sid) = first_stream_sid.clone() {
                 let watch_item = make_overflow_menu_button("Watch Live", false);
