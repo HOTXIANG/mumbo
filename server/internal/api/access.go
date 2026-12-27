@@ -102,7 +102,7 @@ func (s *Server) canReceivePublicEvent(ctx context.Context, viewer channelViewer
 	case PublicEventChannelCreated, PublicEventChannelUpdated, PublicEventChannelDeleted,
 		PublicEventPresenceUpdated,
 		PublicEventLiveStreamStarted, PublicEventLiveStreamUpdated, PublicEventLiveStreamEnded,
-		PublicEventDirectMessageCreated:
+		PublicEventDirectMessageCreated, PublicEventDirectMessageUpdated, PublicEventDirectMessageDeleted:
 		return true
 	}
 	// Every other type counts as channel content, so new types are filtered

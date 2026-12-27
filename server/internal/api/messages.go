@@ -881,11 +881,14 @@ func (s *Server) handleUpdateChannelMessage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, true) {
 		return
 	}
 
@@ -957,11 +960,14 @@ func (s *Server) handleDeleteChannelMessage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, false) {
 		return
 	}
 
@@ -1028,7 +1034,7 @@ func (s *Server) handleUpdateDirectMessage(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
@@ -1097,7 +1103,7 @@ func (s *Server) handleDeleteDirectMessage(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
