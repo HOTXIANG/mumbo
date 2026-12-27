@@ -89,34 +89,65 @@ final class WelcomeHubState: ObservableObject {
 public struct WelcomeView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
-    @StateObject private var hubState = WelcomeHubState()
+    @StateObject private var hubState: WelcomeHubState
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    #endif
 
     public init(store: MumboSessionStore, preferences: MumboPreferencesStore? = nil) {
         self.store = store
         self.preferences = preferences ?? store.preferences
+        self._hubState = StateObject(wrappedValue: WelcomeHubState())
+    }
+
+    /// Shares form input with the workspace split view, so resizing an iPad window
+    /// between compact and regular width keeps what the user typed.
+    init(store: MumboSessionStore, preferences: MumboPreferencesStore, hubState: WelcomeHubState) {
+        self.store = store
+        self.preferences = preferences
+        self._hubState = StateObject(wrappedValue: hubState)
     }
 
     public var body: some View {
         Group {
             #if os(macOS)
             NavigationSplitView {
-                WelcomeSidebarContent(store: store, preferences: preferences, state: hubState)
-                    .navigationTitle("")
-                    .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 290)
+                splitSidebar
             } detail: {
-                WelcomeDetailContent(store: store, preferences: preferences, state: hubState)
-                    .toolbar {
-                        WelcomeDetailToolbarContent(state: hubState, store: store)
-                    }
+                splitDetail
             }
             #else
-            WelcomeCompactScrollView(store: store, preferences: preferences, state: hubState)
+            if horizontalSizeClass == .regular {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    splitSidebar
+                        .navigationBarTitleDisplayMode(.inline)
+                } detail: {
+                    splitDetail
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                WelcomeCompactScrollView(store: store, preferences: preferences, state: hubState)
+            }
             #endif
         }
         .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: hubState))
         .onAppear {
             hubState.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
         }
+    }
+
+    private var splitSidebar: some View {
+        WelcomeSidebarContent(store: store, preferences: preferences, state: hubState)
+            .navigationTitle("")
+            .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 290)
+    }
+
+    private var splitDetail: some View {
+        WelcomeDetailContent(store: store, preferences: preferences, state: hubState)
+            .toolbar {
+                WelcomeDetailToolbarContent(state: hubState, store: store)
+            }
     }
 }
 
@@ -180,18 +211,19 @@ struct WelcomeModalsModifier: ViewModifier {
     }
 }
 
-// MARK: - macOS Persistent Split-View Components
+// MARK: - Persistent Split-View Components (macOS & Regular-Width iPadOS)
 
-#if os(macOS)
 struct WelcomeSidebarContent: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var state: WelcomeHubState
+    #if os(macOS)
     @Environment(\.openSettings) private var openSettings
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
-            List(selection: $state.selectedSection) {
+            List(selection: sectionSelection) {
                 Section("Servers") {
                     sidebarNavRow(.favourites, badgeCount: store.bookmarks.count)
                     sidebarNavRow(.quickConnect)
@@ -234,6 +266,32 @@ struct WelcomeSidebarContent: View {
         .onChange(of: store.bookmarks.count) { _, _ in
             state.probeModel.syncBookmarks(store.bookmarks)
         }
+    }
+
+    #if os(macOS)
+    private var sectionSelection: Binding<WelcomeSection> {
+        $state.selectedSection
+    }
+    #else
+    /// iOS lists only accept an optional single selection; clearing it keeps the current section.
+    private var sectionSelection: Binding<WelcomeSection?> {
+        Binding(
+            get: { state.selectedSection },
+            set: { newValue in
+                if let newValue {
+                    state.selectedSection = newValue
+                }
+            }
+        )
+    }
+    #endif
+
+    private func openPreferences() {
+        #if os(macOS)
+        openSettings()
+        #else
+        NotificationCenter.default.post(name: .mumboOpenPreferences, object: nil)
+        #endif
     }
 
     private func sidebarNavRow(_ section: WelcomeSection, badgeCount: Int? = nil) -> some View {
@@ -339,6 +397,7 @@ struct WelcomeSidebarContent: View {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .modifier(WelcomeFooterHitTargetModifier())
                 }
                 .buttonStyle(.borderless)
                 .help("Log out and clear credentials")
@@ -346,11 +405,12 @@ struct WelcomeSidebarContent: View {
             }
 
             Button {
-                openSettings()
+                openPreferences()
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .modifier(WelcomeFooterHitTargetModifier())
             }
             .buttonStyle(.borderless)
             .help("Preferences")
@@ -358,6 +418,19 @@ struct WelcomeSidebarContent: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+    }
+}
+
+/// Keeps the compact macOS footer while giving touch users a 44 pt target on iPadOS.
+private struct WelcomeFooterHitTargetModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        #else
+        content
+        #endif
     }
 }
 
@@ -390,7 +463,9 @@ struct WelcomeDetailContent: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var state: WelcomeHubState
+    #if os(macOS)
     @Environment(\.openSettings) private var openSettings
+    #endif
 
     var body: some View {
         ScrollView {
@@ -437,6 +512,14 @@ struct WelcomeDetailContent: View {
         .onDisappear {
             state.probeModel.cancelAll()
         }
+    }
+
+    private func openPreferences() {
+        #if os(macOS)
+        openSettings()
+        #else
+        NotificationCenter.default.post(name: .mumboOpenPreferences, object: nil)
+        #endif
     }
 
     private func detailSubtitle(for section: WelcomeSection) -> String {
@@ -571,7 +654,7 @@ struct WelcomeDetailContent: View {
 
     private var preferencesShortcutCard: some View {
         Button {
-            openSettings()
+            openPreferences()
         } label: {
             HStack(spacing: 14) {
                 Image(systemName: "gearshape.fill")
@@ -616,9 +699,8 @@ private struct WelcomeStatusDot: View {
             .frame(width: 8, height: 8)
     }
 }
-#endif
 
-// MARK: - Compact (iOS / iPadOS) Layout
+// MARK: - Compact-Width Layout (iPhone & Narrow iPad Windows)
 
 private struct WelcomeCompactScrollView: View {
     @ObservedObject var store: MumboSessionStore

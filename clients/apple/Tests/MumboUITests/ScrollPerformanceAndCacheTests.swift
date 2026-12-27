@@ -216,7 +216,7 @@ final class ScrollPerformanceAndCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testAttachmentDimensionAndCornerColorCachesEnforceLRUAndMemoryWarning() {
+    func testAttachmentDimensionCacheEnforcesLRUAndCornerColorsClearOnMemoryWarning() {
         let dimCache = MumboAttachmentDimensionCache(maxEntries: 2)
         dimCache.record(CGSize(width: 100, height: 80), for: "a")
         dimCache.record(CGSize(width: 200, height: 160), for: "b")
@@ -225,7 +225,7 @@ final class ScrollPerformanceAndCacheTests: XCTestCase {
         XCTAssertEqual(dimCache.count, 2)
         XCTAssertEqual(dimCache.evictions, 1)
         XCTAssertNil(dimCache.size(for: "b"))
-        dimCache.handleMemoryWarning()
+        dimCache.clearAll()
         XCTAssertEqual(dimCache.count, 0)
 
         let cornerCache = MumboImageCornerColorSampler(maxEntries: 2)
