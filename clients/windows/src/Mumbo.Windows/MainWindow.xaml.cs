@@ -86,6 +86,8 @@ public sealed partial class MainWindow : Window
     private bool _wasMessagesJoined;
     private string? _lastDirectPeerId;
     private string? _hydratedDirectInboxScopeKey;
+    private LiquidGlassBrush? _toolbarGlassBrush;
+    private LiquidGlassBrush? _switchCapsuleGlassBrush;
     private NotificationPreferencesSnapshot _notificationPreferences = new(
         UserJoined: true,
         UserLeft: true,
@@ -121,6 +123,7 @@ public sealed partial class MainWindow : Window
 
         ApplyThemeMode(_appearancePrefs.ThemeMode);
         SystemBackdrop = new MicaBackdrop();
+        ConfigureLiquidGlassChrome();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
         ApplyBrandLogos();
@@ -416,6 +419,10 @@ public sealed partial class MainWindow : Window
         Activated -= MainWindow_Activated;
         RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
+        G2CornerClipHelper.DetachContinuousCornerClip(ToolbarControlPill);
+        G2CornerClipHelper.DetachContinuousCornerClip(SwitchStatusCapsule);
+        _toolbarGlassBrush = null;
+        _switchCapsuleGlassBrush = null;
         try
         {
             AppWindow.Changed -= MainAppWindow_Changed;
@@ -519,7 +526,63 @@ public sealed partial class MainWindow : Window
         }
 
         ApplyBrandLogos();
+        ApplyLiquidGlassChromeTheme();
         UpdateToolbarState(_session.IsConnected);
+    }
+
+    private void ConfigureLiquidGlassChrome()
+    {
+        ElementTheme theme = RootGrid.ActualTheme;
+        bool animationsEnabled = GetAnimationsEnabled();
+
+        _toolbarGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome,
+            theme,
+            animationsEnabled);
+        ToolbarControlPill.Background = _toolbarGlassBrush;
+        ToolbarControlPill.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.StaticChrome,
+            theme);
+        G2CornerClipHelper.ApplyContinuousCornerClip(ToolbarControlPill, 18.0);
+
+        _switchCapsuleGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            theme,
+            animationsEnabled);
+        SwitchStatusCapsule.Background = _switchCapsuleGlassBrush;
+        SwitchStatusCapsule.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            theme);
+        G2CornerClipHelper.ApplyContinuousCornerClip(SwitchStatusCapsule, 12.0);
+    }
+
+    private void ApplyLiquidGlassChromeTheme()
+    {
+        ElementTheme theme = RootGrid.ActualTheme;
+        bool animationsEnabled = GetAnimationsEnabled();
+
+        if (_toolbarGlassBrush is not null)
+        {
+            _toolbarGlassBrush.SetTheme(theme);
+            _toolbarGlassBrush.SetAnimationsEnabled(animationsEnabled);
+            ToolbarControlPill.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome,
+                theme,
+                _toolbarGlassBrush.ActiveTier);
+        }
+
+        if (_switchCapsuleGlassBrush is not null)
+        {
+            _switchCapsuleGlassBrush.SetTheme(theme);
+            _switchCapsuleGlassBrush.SetAnimationsEnabled(animationsEnabled);
+            SwitchStatusCapsule.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.OnDemandOverlay,
+                theme,
+                _switchCapsuleGlassBrush.ActiveTier);
+        }
+
+        MessagesPane.SetAnimationsEnabled(animationsEnabled);
+        ChannelTreePane.SetAnimationsEnabled(animationsEnabled);
     }
 
     private bool UpdateCompactLayoutState(double width)

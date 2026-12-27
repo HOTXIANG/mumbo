@@ -31,7 +31,9 @@
         </ResourceDictionary>
     </UserControl.Resources>
 
-    <Border Background="{ThemeResource InspectorBgBrush}"
+    <Border x:Name="ReaderInspectorRootBorder"
+            Background="{ThemeResource InspectorBgBrush}"
+            BorderThickness="1"
             CornerRadius="10"
             MaxHeight="340"
             Width="280">

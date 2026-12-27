@@ -3,6 +3,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Mumbo.Core.Models;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Controls;
 
@@ -43,6 +45,7 @@ public sealed partial class FloatingPttControl : UserControl
         IsEnabledChanged += OnIsEnabledChanged;
         ActualThemeChanged += OnActualThemeChanged;
 
+        G2CornerClipHelper.ApplyContinuousCornerClip(PttCircle, 40.0);
         UpdateVisualState();
     }
 
@@ -172,6 +175,7 @@ public sealed partial class FloatingPttControl : UserControl
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         EndInteraction(null);
+        G2CornerClipHelper.DetachContinuousCornerClip(PttCircle);
     }
 
     private void OnIsEnabledChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -254,6 +258,9 @@ public sealed partial class FloatingPttControl : UserControl
     private void UpdateVisualState()
     {
         bool isLight = ActualTheme == ElementTheme.Light;
+        PttCircle.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.StaticChrome,
+            ActualTheme);
 
         if (!IsEnabled)
         {

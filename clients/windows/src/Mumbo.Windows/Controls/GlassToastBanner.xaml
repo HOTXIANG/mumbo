@@ -24,11 +24,7 @@
             <ThemeShadow />
         </Border.Shadow>
         <Border.Background>
-            <AcrylicBrush x:Name="ToastGlassBrush"
-                          TintColor="#FF1E1E22"
-                          TintOpacity="0.78"
-                          TintLuminosityOpacity="0.72"
-                          FallbackColor="#E61E1E22" />
+            <SolidColorBrush Color="#E61E1E22" />
         </Border.Background>
 
         <Grid ColumnSpacing="12">

@@ -1,0 +1,297 @@
+using Mumbo.Core.Models;
+using Xunit;
+
+namespace Mumbo.Core.Tests;
+
+public sealed class LiquidGlassMaterialPolicyTests
+{
+    [Fact]
+    public void ResolveTier_StaticChromeAndOverlay_FullCapability_ReturnsRefractiveGlass()
+    {
+        Assert.Equal(
+            LiquidGlassMaterialTier.RefractiveGlass,
+            LiquidGlassMaterialPolicy.ResolveTier(
+                LiquidGlassSurfaceRole.StaticChrome,
+                LiquidGlassEnvironment.FullCapability));
+        Assert.Equal(
+            LiquidGlassMaterialTier.RefractiveGlass,
+            LiquidGlassMaterialPolicy.ResolveTier(
+                LiquidGlassSurfaceRole.OnDemandOverlay,
+                LiquidGlassEnvironment.FullCapability));
+    }
+
+    [Theory]
+    [InlineData(true, true, false, false, false)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(true, false, false, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(true, true, false, true, false)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(false, false, true, true, true)]
+    public void ResolveTier_ScrollingRow_AlwaysReturnsSolidTranslucent(
+        bool transparency,
+        bool animations,
+        bool software,
+        bool energySaver,
+        bool highContrast)
+    {
+        var env = new LiquidGlassEnvironment(transparency, animations, software, energySaver, highContrast);
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.ScrollingRow, env));
+    }
+
+    [Fact]
+    public void ResolveTier_TransparencyDisabled_ReturnsSolidTranslucent()
+    {
+        var env = LiquidGlassEnvironment.FullCapability with { TransparencyEnabled = false };
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, env));
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.OnDemandOverlay, env));
+    }
+
+    [Fact]
+    public void ResolveTier_SoftwareRendering_ReturnsSolidTranslucent()
+    {
+        var env = LiquidGlassEnvironment.FullCapability with { IsSoftwareRendering = true };
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, env));
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.OnDemandOverlay, env));
+    }
+
+    [Fact]
+    public void ResolveTier_EnergySaver_ReturnsSolidTranslucent()
+    {
+        var env = LiquidGlassEnvironment.FullCapability with { IsEnergySaverActive = true };
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, env));
+    }
+
+    [Fact]
+    public void ResolveTier_HighContrast_ReturnsSolidTranslucent()
+    {
+        var env = LiquidGlassEnvironment.FullCapability with { IsHighContrast = true };
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, env));
+    }
+
+    [Fact]
+    public void ResolveTier_AnimationsDisabled_FallsBackToFrostedAcrylic()
+    {
+        var env = LiquidGlassEnvironment.FullCapability with { AnimationsEnabled = false };
+        Assert.Equal(
+            LiquidGlassMaterialTier.FrostedAcrylic,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, env));
+        Assert.Equal(
+            LiquidGlassMaterialTier.FrostedAcrylic,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.OnDemandOverlay, env));
+    }
+
+    [Fact]
+    public void GetTokens_ScrollingRow_ForcesZeroBlurAndNoAmbientShadow()
+    {
+        foreach (bool isLight in new[] { true, false })
+        {
+            LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(
+                LiquidGlassSurfaceRole.ScrollingRow,
+                LiquidGlassMaterialTier.RefractiveGlass,
+                isLight);
+
+            Assert.Equal(LiquidGlassMaterialTier.SolidTranslucent, tokens.Tier);
+            Assert.Equal(0.0f, tokens.BlurRadius);
+            Assert.Equal(1.0f, tokens.Saturation);
+            Assert.False(tokens.HasAmbientShadow);
+        }
+    }
+
+    [Fact]
+    public void GetTokens_LightAndDark_PreserveSpecularEdgesAndWcagAaContrast()
+    {
+        var lightCanvas = new LiquidGlassColor(0xFF, 0xF5, 0xF5, 0xF7);
+        var darkCanvas = new LiquidGlassColor(0xFF, 0x16, 0x16, 0x18);
+
+        foreach (LiquidGlassSurfaceRole role in Enum.GetValues<LiquidGlassSurfaceRole>())
+        {
+            foreach (LiquidGlassMaterialTier tier in Enum.GetValues<LiquidGlassMaterialTier>())
+            {
+                LiquidGlassMaterialTokens light = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLightTheme: true);
+                LiquidGlassMaterialTokens dark = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLightTheme: false);
+
+                // Light-mode ambient shadow only (matches Apple PlatformTypes.swift).
+                Assert.Equal(role != LiquidGlassSurfaceRole.ScrollingRow, light.HasAmbientShadow);
+                Assert.False(dark.HasAmbientShadow);
+
+                // Specular highlight stays stronger at top edge than bottom edge.
+                Assert.True(light.SpecularTopColor.A > light.SpecularBottomColor.A);
+                Assert.True(dark.SpecularTopColor.A > dark.SpecularBottomColor.A);
+
+                // WCAG AA >= 4.5:1 contrast on both tint-over-canvas and solid fallback surfaces.
+                LiquidGlassColor lightComposed = light.TintColor.CompositeOver(lightCanvas);
+                LiquidGlassColor darkComposed = dark.TintColor.CompositeOver(darkCanvas);
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(light.ForegroundColor, lightComposed) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Light tint contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(light.ForegroundColor, light.FallbackColor) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Light fallback contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(dark.ForegroundColor, darkComposed) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Dark tint contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(dark.ForegroundColor, dark.FallbackColor) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Dark fallback contrast failed for {role}/{tier}");
+            }
+        }
+    }
+
+    [Fact]
+    public void G2ContinuousBlend_SmoothIntermediateAcrossAppleRange()
+    {
+        const double radius = 18.0;
+        const double maxReach = LiquidGlassMaterialPolicy.ContinuousCornerMaxReach;
+
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(radius, radius, radius), 6);
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(radius, radius * 0.5, radius), 6);
+        Assert.Equal(1.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(radius, radius * maxReach, radius * maxReach), 6);
+        Assert.Equal(1.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(radius, radius * 3.0, radius * 3.0), 6);
+
+        // Midpoint check (matches 108x38 pill with r=18 -> vertical avail = 19, ratio = 19/18).
+        double midAvail = radius * (1.0 + maxReach) * 0.5;
+        double midBlend = LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(radius, midAvail, midAvail * 2.0);
+        Assert.InRange(midBlend, 0.49, 0.51);
+        Assert.InRange(LiquidGlassMaterialPolicy.ComputeContinuousReach(midBlend), 1.25, 1.28);
+    }
+
+    [Fact]
+    public void G2ContinuousPath_ToolbarPill108x38R18_BoundsAndSymmetry()
+    {
+        G2CornerPath path = LiquidGlassMaterialPolicy.BuildContinuousRoundedRectPath(108.0, 38.0, 18.0);
+
+        Assert.False(path.IsEmpty);
+        Assert.Equal(16, path.Commands.Count); // 4 straight edges + 4 * 3 cubic segments
+        AssertAllPointsFiniteAndInBounds(path, 108.0, 38.0);
+
+        // Verify horizontal & vertical mirror symmetry of the full closed contour (corner starts, lines, and Bézier controls).
+        var allPoints = new List<G2Point> { path.StartPoint };
+        foreach (G2CornerCommand cmd in path.Commands)
+        {
+            if (cmd.IsLine)
+            {
+                allPoints.Add(cmd.EndPoint);
+            }
+            else
+            {
+                allPoints.Add(cmd.Control1);
+                allPoints.Add(cmd.Control2);
+                allPoints.Add(cmd.EndPoint);
+            }
+        }
+
+        Assert.Equal(41, allPoints.Count); // 1 start + 4 edge ends + 36 cubic points
+        foreach (G2Point pt in allPoints)
+        {
+            AssertContainsPoint(allPoints, new G2Point(108.0 - pt.X, pt.Y));
+            AssertContainsPoint(allPoints, new G2Point(pt.X, 38.0 - pt.Y));
+            AssertContainsPoint(allPoints, new G2Point(108.0 - pt.X, 38.0 - pt.Y));
+        }
+
+        // Verify the contour closes exactly back onto StartPoint.
+        G2Point finalPoint = path.Commands[^1].EndPoint;
+        Assert.Equal(path.StartPoint.X, finalPoint.X, 6);
+        Assert.Equal(path.StartPoint.Y, finalPoint.Y, 6);
+
+        // Verify every straight-edge LineTo aligns strictly with the continuous corner reach on 108x38 (r=18 -> reach=19).
+        double vertBlend = LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(18.0, 19.0, 54.0);
+        double expectedReach = 18.0 * LiquidGlassMaterialPolicy.ComputeContinuousReach(vertBlend);
+        Assert.InRange(vertBlend, 0.05, 0.20);
+        Assert.Equal(19.0, expectedReach, 6);
+        Assert.Equal(19.0, path.StartPoint.X, 6);
+        Assert.Equal(0.0, path.StartPoint.Y, 6);
+        Assert.Equal(89.0, path.Commands[0].EndPoint.X, 6);
+        Assert.Equal(0.0, path.Commands[0].EndPoint.Y, 6);
+        Assert.Equal(108.0, path.Commands[4].EndPoint.X, 6);
+        Assert.Equal(19.0, path.Commands[4].EndPoint.Y, 6);
+        Assert.Equal(19.0, path.Commands[8].EndPoint.X, 6);
+        Assert.Equal(38.0, path.Commands[8].EndPoint.Y, 6);
+        Assert.Equal(0.0, path.Commands[12].EndPoint.X, 6);
+        Assert.Equal(19.0, path.Commands[12].EndPoint.Y, 6);
+    }
+
+    [Theory]
+    [InlineData(0.0, 100.0, 18.0)]
+    [InlineData(100.0, 0.0, 18.0)]
+    [InlineData(-50.0, 40.0, 18.0)]
+    [InlineData(double.NaN, 40.0, 18.0)]
+    [InlineData(100.0, double.PositiveInfinity, 18.0)]
+    public void G2ContinuousPath_DegenerateAndNonFiniteDimensions_ReturnsEmpty(
+        double width,
+        double height,
+        double radius)
+    {
+        G2CornerPath path = LiquidGlassMaterialPolicy.BuildContinuousRoundedRectPath(width, height, radius);
+        Assert.True(path.IsEmpty);
+    }
+
+    [Fact]
+    public void G2ContinuousPath_NaNAndOversizedRadii_ClampsSafelyWithoutThrowing()
+    {
+        G2CornerPath path = LiquidGlassMaterialPolicy.BuildContinuousRoundedRectPath(
+            60.0,
+            30.0,
+            double.NaN,
+            999.0,
+            -12.0,
+            double.PositiveInfinity);
+
+        Assert.False(path.IsEmpty);
+        Assert.Equal(0.0, path.TopLeftRadius);
+        Assert.Equal(0.0, path.BottomRightRadius);
+        Assert.Equal(0.0, path.BottomLeftRadius);
+        Assert.InRange(path.TopRightRadius, 0.0, 30.0);
+        AssertAllPointsFiniteAndInBounds(path, 60.0, 30.0);
+    }
+
+    [Fact]
+    public void G2ContinuousBlend_NaNAndNegativeInputs_ReturnZero()
+    {
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(double.NaN, 20.0, 20.0));
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(10.0, double.NaN, 20.0));
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(10.0, 20.0, double.NegativeInfinity));
+        Assert.Equal(0.0, LiquidGlassMaterialPolicy.ComputeContinuousBlendFactor(-5.0, 20.0, 20.0));
+        Assert.Equal(1.0, LiquidGlassMaterialPolicy.ComputeContinuousReach(double.NaN));
+    }
+
+    private static void AssertAllPointsFiniteAndInBounds(G2CornerPath path, double width, double height)
+    {
+        const double epsilon = 1e-6;
+        AssertPointInBounds(path.StartPoint, width, height, epsilon);
+        foreach (G2CornerCommand cmd in path.Commands)
+        {
+            AssertPointInBounds(cmd.Control1, width, height, epsilon);
+            AssertPointInBounds(cmd.Control2, width, height, epsilon);
+            AssertPointInBounds(cmd.EndPoint, width, height, epsilon);
+        }
+    }
+
+    private static void AssertPointInBounds(G2Point point, double width, double height, double epsilon)
+    {
+        Assert.True(double.IsFinite(point.X) && double.IsFinite(point.Y), $"Non-finite point: {point}");
+        Assert.InRange(point.X, -epsilon, width + epsilon);
+        Assert.InRange(point.Y, -epsilon, height + epsilon);
+    }
+
+    private static void AssertContainsPoint(IReadOnlyList<G2Point> points, G2Point expected)
+    {
+        const double tolerance = 1e-6;
+        bool found = points.Any(p => Math.Abs(p.X - expected.X) <= tolerance && Math.Abs(p.Y - expected.Y) <= tolerance);
+        Assert.True(found, $"Expected symmetric point ({expected.X:F4}, {expected.Y:F4}) not found in path.");
+    }
+}

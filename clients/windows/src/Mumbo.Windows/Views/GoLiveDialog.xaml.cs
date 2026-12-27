@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -24,6 +25,7 @@ public sealed partial class GoLiveDialog : ContentDialog
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
 
     private readonly MumboSessionStore _session;
+    private readonly LiquidGlassBrush _dialogGlassBrush;
     private bool _showingWhipTab;
     private bool _isStreamKeyRevealed;
     private bool _isClosed;
@@ -32,11 +34,27 @@ public sealed partial class GoLiveDialog : ContentDialog
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         InitializeComponent();
+        _dialogGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        Background = _dialogGlassBrush;
+        BorderThickness = new Thickness(1);
+        ApplyDialogGlassTheme();
+        ActualThemeChanged += (_, _) => ApplyDialogGlassTheme();
 
         _session.IsGoLiveDialogOpen = true;
         _session.PropertyChanged += OnSessionPropertyChanged;
         IncludeCursorCheckBox.IsChecked = _session.ScreenShareIncludeCursor;
         RefreshUi();
+    }
+
+    private void ApplyDialogGlassTheme()
+    {
+        _dialogGlassBrush.SetTheme(ActualTheme);
+        BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _dialogGlassBrush.ActiveTier);
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)

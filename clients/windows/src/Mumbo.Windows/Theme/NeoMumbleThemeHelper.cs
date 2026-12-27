@@ -339,4 +339,38 @@ public static class NeoMumbleThemeHelper
     /// </summary>
     public static SolidColorBrush CreateBrushFromHex(string? hex, Color fallback) =>
         new(TryParseHexColor(hex, out var parsed) ? parsed : fallback);
+
+    /// <summary>
+    /// Converts a platform-agnostic <see cref="LiquidGlassColor"/> into a WinUI <see cref="Color"/>.
+    /// </summary>
+    public static Color ToUiColor(LiquidGlassColor color) =>
+        Color.FromArgb(color.A, color.R, color.G, color.B);
+
+    /// <summary>
+    /// Resolves the active <see cref="LiquidGlassMaterialTier"/> for a surface role using live OS settings.
+    /// </summary>
+    public static LiquidGlassMaterialTier GetLiquidGlassTier(
+        LiquidGlassSurfaceRole role,
+        bool? animationsEnabledOverride = null) =>
+        LiquidGlassMaterialPolicy.ResolveTier(
+            role,
+            LiquidGlassBrush.ReadEnvironment(animationsEnabledOverride));
+
+    /// <summary>
+    /// Returns theme- and tier-aware Liquid Glass material tokens aligned with <c>NeoMumbleTokens.xaml</c>.
+    /// </summary>
+    public static LiquidGlassMaterialTokens GetLiquidGlassTokens(
+        LiquidGlassSurfaceRole role,
+        LiquidGlassMaterialTier tier,
+        ElementTheme theme = ElementTheme.Dark) =>
+        LiquidGlassMaterialPolicy.GetTokens(role, tier, theme == ElementTheme.Light);
+
+    /// <summary>
+    /// Creates a subtle top-lit specular border brush matching Apple's 0.75–1.0px glass edge highlight.
+    /// </summary>
+    public static LinearGradientBrush CreateLiquidGlassSpecularBorderBrush(
+        LiquidGlassSurfaceRole role,
+        ElementTheme theme = ElementTheme.Dark,
+        LiquidGlassMaterialTier? tierOverride = null) =>
+        LiquidGlassBrush.CreateSpecularBorderBrush(role, theme, tierOverride);
 }

@@ -39,6 +39,21 @@
             <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#B8FFFFFF" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#99FF3B30" />
 
+            <!-- Cross-Platform Liquid Glass Tokens (Light, #678 / liquid-glass-materials/README.md) -->
+            <Color x:Key="NeoLiquidGlassStaticTintColor">#C2FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassStaticFallbackColor">#EBFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassOverlayTintColor">#DBFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F2FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#52FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassSpecularBottomColor">#14FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassBorderColor">#14000000</Color>
+            <Color x:Key="NeoLiquidGlassEdgeTintColor">#26F5F5F7</Color>
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
+
             <!-- Subtle Borders & Logo Glow Pairing -->
             <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1A000000" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#1F000000" />
@@ -201,6 +216,21 @@
             <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
 
+            <!-- Cross-Platform Liquid Glass Tokens (Dark, #678 / liquid-glass-materials/README.md) -->
+            <Color x:Key="NeoLiquidGlassStaticTintColor">#B82C2C2E</Color>
+            <Color x:Key="NeoLiquidGlassStaticFallbackColor">#E62C2C30</Color>
+            <Color x:Key="NeoLiquidGlassOverlayTintColor">#DB36363A</Color>
+            <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F22C2C30</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#38FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassSpecularBottomColor">#0DFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassBorderColor">#1FFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassEdgeTintColor">#26161618</Color>
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
+
             <!-- Subtle Borders & Logo Glow Pairing -->
             <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
@@ -360,6 +390,21 @@
             <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#991E1E22" />
             <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
+
+            <!-- Cross-Platform Liquid Glass Tokens (Dark, #678 / liquid-glass-materials/README.md) -->
+            <Color x:Key="NeoLiquidGlassStaticTintColor">#B82C2C2E</Color>
+            <Color x:Key="NeoLiquidGlassStaticFallbackColor">#E62C2C30</Color>
+            <Color x:Key="NeoLiquidGlassOverlayTintColor">#DB36363A</Color>
+            <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F22C2C30</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#38FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassSpecularBottomColor">#0DFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassBorderColor">#1FFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassEdgeTintColor">#26161618</Color>
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
 
             <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
@@ -553,8 +598,15 @@
     <Thickness x:Key="NeoToastPadding">16,12,16,12</Thickness>
     <Thickness x:Key="NeoToastMargin">16</Thickness>
 
-    <x:Double x:Key="NeoToolbarButtonWidth">40</x:Double>
+            <x:Double x:Key="NeoToolbarButtonWidth">40</x:Double>
     <x:Double x:Key="NeoToolbarButtonHeight">28</x:Double>
     <x:Double x:Key="NeoPttButtonSize">80</x:Double>
     <x:Double x:Key="NeoHeaderLogoSize">120</x:Double>
+
+    <!-- Liquid Glass Material Blur & Rim Metrics (#678) -->
+    <x:Double x:Key="NeoLiquidGlassBlurRadius">22</x:Double>
+    <x:Double x:Key="NeoLiquidGlassOverlayBlurRadius">18</x:Double>
+    <x:Double x:Key="NeoLiquidGlassBorderThickness">1</x:Double>
+    <x:Double x:Key="NeoLiquidGlassSpecularThickness">0.75</x:Double>
+    <x:Double x:Key="NeoContinuousCornerMaxReach">1.5286649466</x:Double>
 </ResourceDictionary>

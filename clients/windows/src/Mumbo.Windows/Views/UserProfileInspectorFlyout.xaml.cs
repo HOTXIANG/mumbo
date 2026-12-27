@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -43,12 +44,32 @@ public sealed partial class UserProfileInspectorFlyout : UserControl
     private bool _isLocalMuted;
     private bool _isUpdating = true;
     private int _loadGeneration;
+    private readonly LiquidGlassBrush _surfaceGlassBrush;
 
     public UserProfileInspectorFlyout()
     {
         InitializeComponent();
-        ActualThemeChanged += (_, _) => RebuildBadgesAndThemeState();
+        _surfaceGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        InspectorRootBorder.Background = _surfaceGlassBrush;
+        ApplySurfaceTheme();
+        G2CornerClipHelper.ApplyContinuousCornerClip(InspectorRootBorder, 14.0);
+        ActualThemeChanged += (_, _) =>
+        {
+            ApplySurfaceTheme();
+            RebuildBadgesAndThemeState();
+        };
         _isUpdating = false;
+    }
+
+    private void ApplySurfaceTheme()
+    {
+        _surfaceGlassBrush.SetTheme(ActualTheme);
+        InspectorRootBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _surfaceGlassBrush.ActiveTier);
     }
 
     /// <summary>Async callback to fetch the latest user profile.</summary>

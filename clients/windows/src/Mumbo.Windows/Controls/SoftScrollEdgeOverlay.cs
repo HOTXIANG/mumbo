@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Theme;
 using Color = global::Windows.UI.Color;
 using Point = global::Windows.Foundation.Point;
 
@@ -263,13 +264,26 @@ public sealed class SoftScrollEdgeOverlay : Grid
 
     private void ApplyEdgeColors()
     {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        LiquidGlassMaterialTier tier = NeoMumbleThemeHelper.GetLiquidGlassTier(LiquidGlassSurfaceRole.StaticChrome);
+        LiquidGlassMaterialTokens tokens = NeoMumbleThemeHelper.GetLiquidGlassTokens(
+            LiquidGlassSurfaceRole.StaticChrome,
+            tier,
+            ActualTheme);
+
         Color baseColor = _edgeColorOverride
-            ?? (ActualTheme == ElementTheme.Light
+            ?? (isLight
                 ? Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7)
                 : Color.FromArgb(0xFF, 0x16, 0x16, 0x18));
 
-        Color solid = Color.FromArgb(0xEB, baseColor.R, baseColor.G, baseColor.B);
-        Color mid = Color.FromArgb(0x75, baseColor.R, baseColor.G, baseColor.B);
+        // Subtle glass sheen lift when RefractiveGlass/FrostedAcrylic is active; stays strictly 0.0 at exact scroll edges.
+        byte solidAlpha = tier == LiquidGlassMaterialTier.SolidTranslucent ? (byte)0xF2 : (byte)0xEB;
+        byte midAlpha = tier == LiquidGlassMaterialTier.SolidTranslucent
+            ? (byte)0x80
+            : (byte)Math.Clamp(tokens.TintColor.A * 0.56, 0x60, 0x88);
+
+        Color solid = Color.FromArgb(solidAlpha, baseColor.R, baseColor.G, baseColor.B);
+        Color mid = Color.FromArgb(midAlpha, baseColor.R, baseColor.G, baseColor.B);
         Color clear = Color.FromArgb(0x00, baseColor.R, baseColor.G, baseColor.B);
 
         _startStop0.Color = solid;

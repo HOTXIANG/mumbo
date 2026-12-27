@@ -61,7 +61,8 @@
         </ResourceDictionary>
     </UserControl.Resources>
 
-    <Border Background="{ThemeResource InspectorBgBrush}"
+    <Border x:Name="InspectorRootBorder"
+            Background="{ThemeResource InspectorBgBrush}"
             BorderBrush="{ThemeResource InspectorBorderBrush}"
             BorderThickness="1"
             CornerRadius="14"

@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Controls;
 
@@ -40,20 +41,19 @@ public sealed partial class GlassToastBanner : UserControl
     private static readonly global::Windows.UI.Color InfoLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x7A, 0xFF);
     private static readonly global::Windows.UI.Color InfoDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF);
 
-    private static readonly global::Windows.UI.Color LightGlassTint = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
-    private static readonly global::Windows.UI.Color LightGlassFallback = global::Windows.UI.Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF);
-    private static readonly global::Windows.UI.Color LightGlassBorder = global::Windows.UI.Color.FromArgb(0x1A, 0x00, 0x00, 0x00);
-
-    private static readonly global::Windows.UI.Color DarkGlassTint = global::Windows.UI.Color.FromArgb(0xFF, 0x1E, 0x1E, 0x22);
-    private static readonly global::Windows.UI.Color DarkGlassFallback = global::Windows.UI.Color.FromArgb(0xE6, 0x1E, 0x1E, 0x22);
-    private static readonly global::Windows.UI.Color DarkGlassBorder = global::Windows.UI.Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
-
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+    private readonly LiquidGlassBrush _toastGlassBrush;
     private DispatcherQueueTimer? _dismissTimer;
 
     public GlassToastBanner()
     {
         InitializeComponent();
+
+        _toastGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme);
+        ToastContainer.Background = _toastGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(ToastContainer, 24.0);
 
         Unloaded += OnUnloaded;
         ActualThemeChanged += OnActualThemeChanged;
@@ -211,6 +211,8 @@ public sealed partial class GlassToastBanner : UserControl
             _dismissTimer.Tick -= DismissTimer_Tick;
             _dismissTimer = null;
         }
+
+        G2CornerClipHelper.DetachContinuousCornerClip(ToastContainer);
     }
 
     private void OnActualThemeChanged(FrameworkElement sender, object args)
@@ -221,14 +223,11 @@ public sealed partial class GlassToastBanner : UserControl
 
     private void ApplyThemeSurface()
     {
-        bool isLight = ActualTheme == ElementTheme.Light;
-
-        ToastGlassBrush.TintColor = isLight ? LightGlassTint : DarkGlassTint;
-        ToastGlassBrush.TintOpacity = isLight ? 0.76 : 0.78;
-        ToastGlassBrush.TintLuminosityOpacity = isLight ? 0.82 : 0.72;
-        ToastGlassBrush.FallbackColor = isLight ? LightGlassFallback : DarkGlassFallback;
-
-        ToastContainer.BorderBrush = new SolidColorBrush(isLight ? LightGlassBorder : DarkGlassBorder);
+        _toastGlassBrush.SetTheme(ActualTheme);
+        ToastContainer.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.OnDemandOverlay,
+            ActualTheme,
+            _toastGlassBrush.ActiveTier);
     }
 
     private void ApplyVariantVisuals(ToastKind kind)

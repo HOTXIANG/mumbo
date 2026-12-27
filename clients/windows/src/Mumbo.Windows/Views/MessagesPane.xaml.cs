@@ -15,6 +15,7 @@ using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Controls;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 using WinRT.Interop;
 
 namespace Mumbo.Windows.Views;
@@ -192,6 +193,11 @@ public sealed partial class MessagesPane : UserControl
     private string? _inspectedMessageId;
     private Flyout? _openInspectorFlyout;
     private MessageReaderInspectorFlyout? _openInspectorControl;
+    private LiquidGlassBrush? _composerFieldGlassBrush;
+    private LiquidGlassBrush? _composerPlusGlassBrush;
+    private LiquidGlassBrush? _composerFlyoutGlassBrush;
+    private LiquidGlassBrush? _jumpToLatestGlassBrush;
+    private LiquidGlassBrush? _mentionPopoverGlassBrush;
 
     private sealed class RenderedMessageEntry
     {
@@ -326,6 +332,7 @@ public sealed partial class MessagesPane : UserControl
     {
         InitializeComponent();
         _animationsEnabled = ReadOsAnimationsEnabled();
+        ConfigureLiquidGlassChrome();
         ApplyThemeBrushes();
         ActualThemeChanged += MessagesPane_ActualThemeChanged;
         MessagesListPanel.SizeChanged += MessagesListPanel_SizeChanged;
@@ -483,6 +490,88 @@ public sealed partial class MessagesPane : UserControl
                 MentionUiTokens.UserPillTextDark.A, MentionUiTokens.UserPillTextDark.R, MentionUiTokens.UserPillTextDark.G, MentionUiTokens.UserPillTextDark.B);
             _mentionRowSelectedBgBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
         }
+
+        ApplyLiquidGlassChromeTheme();
+    }
+
+    private void ConfigureLiquidGlassChrome()
+    {
+        ElementTheme theme = ActualTheme;
+        _composerFieldGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
+        ComposerFieldBorder.Background = _composerFieldGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, 20.0);
+
+        _composerPlusGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
+        ComposerPlusButton.Background = _composerPlusGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerPlusButton, 17.0);
+
+        _composerFlyoutGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+
+        _jumpToLatestGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+        JumpToLatestButton.Background = _jumpToLatestGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(JumpToLatestButton, 18.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(UnreadCountBadge, 9.0);
+
+        _mentionPopoverGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+        MentionAutocompleteBorder.Background = _mentionPopoverGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(MentionAutocompleteBorder, 14.0);
+    }
+
+    private void ApplyLiquidGlassChromeTheme()
+    {
+        ElementTheme theme = _isLightTheme ? ElementTheme.Light : ElementTheme.Dark;
+
+        if (_composerFieldGlassBrush is not null)
+        {
+            _composerFieldGlassBrush.SetTheme(theme);
+            _composerFieldGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            ComposerFieldBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome, theme, _composerFieldGlassBrush.ActiveTier);
+        }
+
+        if (_composerPlusGlassBrush is not null)
+        {
+            _composerPlusGlassBrush.SetTheme(theme);
+            _composerPlusGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            ComposerPlusButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome, theme, _composerPlusGlassBrush.ActiveTier);
+        }
+
+        if (_composerFlyoutGlassBrush is not null)
+        {
+            _composerFlyoutGlassBrush.SetTheme(theme);
+            _composerFlyoutGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            var flyoutStyle = new Style(typeof(MenuFlyoutPresenter));
+            flyoutStyle.Setters.Add(new Setter(Control.BackgroundProperty, _composerFlyoutGlassBrush));
+            flyoutStyle.Setters.Add(new Setter(
+                Control.BorderBrushProperty,
+                NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                    LiquidGlassSurfaceRole.OnDemandOverlay, theme, _composerFlyoutGlassBrush.ActiveTier)));
+            flyoutStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+            flyoutStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(12)));
+            ComposerPlusFlyout.MenuFlyoutPresenterStyle = flyoutStyle;
+        }
+
+        if (_jumpToLatestGlassBrush is not null)
+        {
+            _jumpToLatestGlassBrush.SetTheme(theme);
+            _jumpToLatestGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            JumpToLatestButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _jumpToLatestGlassBrush.ActiveTier);
+        }
+
+        if (_mentionPopoverGlassBrush is not null)
+        {
+            _mentionPopoverGlassBrush.SetTheme(theme);
+            _mentionPopoverGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            MentionAutocompleteBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _mentionPopoverGlassBrush.ActiveTier);
+        }
     }
 
     private static LinearGradientBrush CreateVibrantBlueGradientBrush()
@@ -530,6 +619,7 @@ public sealed partial class MessagesPane : UserControl
         }
 
         _animationsEnabled = animationsEnabled;
+        ApplyLiquidGlassChromeTheme();
         foreach (PhotoStackControl stack in _activePhotoStacks)
         {
             stack.SetAnimationsEnabled(animationsEnabled);
