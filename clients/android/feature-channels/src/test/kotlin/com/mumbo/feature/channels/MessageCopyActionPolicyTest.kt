@@ -112,6 +112,36 @@ class MessageCopyActionPolicyTest {
         )
         assertEquals(MessageCopyActionKind.COPY_SELECTED_TEXT, whitespaceSelection.kind)
         assertEquals(" ", whitespaceSelection.text)
+
+        val zwjEmoji = "👨‍👩‍👧‍👦"
+        assertEquals(
+            MessageCopyAction(
+                kind = MessageCopyActionKind.COPY_SELECTED_TEXT,
+                label = "Copy Selected Text",
+                text = zwjEmoji,
+            ),
+            MessageCopyActionPolicy.resolve(
+                body = "Family $zwjEmoji photo",
+                deletedAt = null,
+                selectedText = zwjEmoji,
+                isChinese = false,
+            ),
+        )
+
+        val multilineCjk = "第一行你好\n第二行世界"
+        assertEquals(
+            MessageCopyAction(
+                kind = MessageCopyActionKind.COPY_SELECTED_TEXT,
+                label = "复制所选文本",
+                text = multilineCjk,
+            ),
+            MessageCopyActionPolicy.resolve(
+                body = "前缀\n$multilineCjk\n后缀",
+                deletedAt = null,
+                selectedText = multilineCjk,
+                isChinese = true,
+            ),
+        )
     }
 
     @Test

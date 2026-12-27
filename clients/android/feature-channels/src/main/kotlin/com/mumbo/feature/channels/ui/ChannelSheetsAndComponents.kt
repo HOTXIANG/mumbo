@@ -3019,7 +3019,10 @@ private fun ChatBubbleGroupItem(
     var bubbleRootOrigin by remember(message.id) { mutableStateOf<Offset?>(null) }
     var moreButtonRootOrigin by remember(message.id) { mutableStateOf<Offset?>(null) }
     val selectionToolbarBridge = remember(message.id, message.body, defaultTextToolbar) {
-        BubbleSelectionToolbarBridge(defaultTextToolbar)
+        BubbleSelectionToolbarBridge(
+            delegate = defaultTextToolbar,
+            initialSuppressed = showUnifiedMessageMenu,
+        )
     }
     DisposableEffect(selectionToolbarBridge) {
         onDispose {
@@ -4150,9 +4153,10 @@ private fun ChatBubbleGroupItem(
 
 private class BubbleSelectionToolbarBridge(
     private val delegate: TextToolbar,
+    initialSuppressed: Boolean = false,
 ) : TextToolbar {
     private var activeCopyCallback by mutableStateOf<(() -> Unit)?>(null)
-    private var suppressDelegateToolbar: Boolean = false
+    private var suppressDelegateToolbar: Boolean = initialSuppressed
     private var forwardedToDelegate: Boolean = false
 
     val hasActiveSelection: Boolean
@@ -4182,6 +4186,23 @@ private class BubbleSelectionToolbarBridge(
             activeCopyCallback != null -> TextToolbarStatus.Shown
             else -> TextToolbarStatus.Hidden
         }
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+    ) {
+        showMenu(
+            rect = rect,
+            onCopyRequested = onCopyRequested,
+            onPasteRequested = onPasteRequested,
+            onCutRequested = onCutRequested,
+            onSelectAllRequested = onSelectAllRequested,
+            onAutofillRequested = null,
+        )
+    }
 
     override fun showMenu(
         rect: Rect,
