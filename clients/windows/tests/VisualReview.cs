@@ -50,6 +50,11 @@ public sealed partial class MainWindow
             await Task.Delay(400);
             RootGrid.RequestedTheme = ElementTheme.Light;
             await Frame("welcome-light");
+            foreach (string toggle in new[] { "HideSidebarButton", "ShowSidebarButton" })
+            {
+                new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer((Button)WelcomeView.FindName(toggle)).Invoke();
+                await Frame(toggle == "HideSidebarButton" ? "welcome-sidebar-hidden" : "welcome-sidebar-restored");
+            }
 
             WelcomeView.Visibility = Visibility.Collapsed;
             ConnectedWorkspaceGrid.Visibility = WorkspaceToolbar.Visibility = SidebarToggleButton.Visibility = Visibility.Visible;
