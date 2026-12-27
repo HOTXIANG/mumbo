@@ -14,7 +14,7 @@ public sealed partial class MacSidebarItem : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    public required string Title { get; init; }
+    public string Title { get; init; } = "";
 
     public bool IsPerson { get; init; }
 
