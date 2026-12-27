@@ -276,6 +276,16 @@ class MainActivity : ComponentActivity() {
                                 description = description,
                             )
                         },
+                        onCreateChannelWithNodes = { parentId, name, description, voiceNodeId, streamNodeId ->
+                            viewModel.createChannel(
+                                parentId = parentId,
+                                name = name,
+                                description = description,
+                                voiceNodeId = voiceNodeId,
+                                streamNodeId = streamNodeId,
+                            )
+                        },
+                        onRetrySplitStream = viewModel::retrySplitStreamConnection,
                         onDeleteChannel = viewModel::deleteChannel,
                         onToggleMute = viewModel::toggleMute,
                         onToggleDeafen = viewModel::toggleDeafen,

@@ -13,6 +13,12 @@ import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.LiveStreamSource
 import com.mumbo.core.network.LiveStreamStatus
+import com.mumbo.core.network.LiveStreamTokenRequest
+import com.mumbo.core.network.LiveStreamTokenResponse
+import com.mumbo.core.network.LiveStreamTokenRole
+import com.mumbo.core.network.MediaNodeCapability
+import com.mumbo.core.network.MediaNodeHealthStatus
+import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PresenceParticipant
@@ -23,8 +29,11 @@ import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.ScreenShareStateMachine
 import com.mumbo.core.voice.ScreenShareStep
+import com.mumbo.core.voice.SplitStreamStatus
+import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
 import androidx.lifecycle.ViewModelStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -351,6 +360,228 @@ class LiveStageViewModelTest {
         assertFalse(viewModel.uiState.value.liveConfigByChannel.containsKey("studio"))
     }
 
+    @Test
+    fun `split channel connects Node B viewer room and exposes badge labels`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        joinStudioChannel()
+
+        val state = viewModel.uiState.value
+        assertTrue(state.isStreamRoomSplit)
+        assertEquals("Stream · eu-central", state.activeSplitNodeBadgeLabel)
+        assertEquals("Voice · us-west", state.activeVoiceNodeBadgeLabel)
+        assertEquals(SplitStreamStatus.CONNECTED, state.splitStreamState.status)
+        assertNull(state.splitStreamError)
+        assertEquals(1, fakeApi.liveTokenCallCount)
+        assertEquals(LiveStreamTokenRole.VIEWER, fakeApi.lastLiveTokenRole)
+        assertEquals(1, fakeVoice.connectSplitStreamCallCount)
+    }
+
+    @Test
+    fun `409 stream_not_split clears split state cleanly without error banner`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        fakeApi.failNextLiveTokenWith = MumboApiException.HttpError(
+            statusCode = 409,
+            code = "stream_not_split",
+            detailMessage = "channel shares one media node",
+        )
+        joinStudioChannel()
+
+        val state = viewModel.uiState.value
+        assertFalse(state.isStreamRoomSplit)
+        assertEquals(SplitStreamStatus.DISCONNECTED, state.splitStreamState.status)
+        assertNull(state.splitStreamError)
+    }
+
+    @Test
+    fun `Node B disconnect keeps primary Voice connected and Retry reconnects`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        joinStudioChannel()
+        assertTrue(viewModel.uiState.value.connectionState is VoiceConnectionState.Connected)
+
+        fakeVoice.simulateSplitStreamDisconnected("Connection to wss://egress-eu.example.invalid?token=abc timed out")
+        advanceUntilIdle()
+
+        val failedState = viewModel.uiState.value
+        assertTrue(failedState.connectionState is VoiceConnectionState.Connected)
+        assertEquals("studio", failedState.activeChannelId)
+        assertEquals(SplitStreamStatus.FAILED, failedState.splitStreamState.status)
+        assertNotNull(failedState.splitStreamError)
+        assertFalse(failedState.splitStreamError!!.contains("token=abc"))
+
+        viewModel.retrySplitStreamConnection()
+        advanceUntilIdle()
+
+        val recovered = viewModel.uiState.value
+        assertEquals(SplitStreamStatus.CONNECTED, recovered.splitStreamState.status)
+        assertNull(recovered.splitStreamError)
+        assertEquals(2, fakeVoice.connectSplitStreamCallCount)
+    }
+
+    @Test
+    fun `stale live token response after leaveChannel never resurrects split state`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        val gate = CompletableDeferred<Unit>()
+        fakeApi.liveTokenGate = gate
+
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        testDispatcher.scheduler.advanceUntilIdle()
+        val studio = viewModel.uiState.value.channels.first { it.id == "studio" }
+        viewModel.joinChannel(studio)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        viewModel.leaveChannel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        gate.complete(Unit)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertNull(state.activeChannelId)
+        assertFalse(state.isStreamRoomSplit)
+        assertEquals(SplitStreamStatus.DISCONNECTED, state.splitStreamState.status)
+        assertEquals(0, fakeVoice.connectSplitStreamCallCount)
+    }
+
+    @Test
+    fun `stopWatchingStream disconnects idle split room and cross-node switch tears down Node B`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-live-studio",
+            voiceNodeId = "us-west-1",
+            streamNodeId = "eu-central-1",
+            streamNodeRegion = "eu-central",
+            streamSplit = true,
+            e2eeEnabled = false,
+            whipAvailable = true,
+            maxConcurrentStreams = 2,
+            activeCount = 1,
+            streams = listOf(stream("s1", "TR_1")),
+        )
+        joinStudioChannel()
+        assertEquals(SplitStreamStatus.CONNECTED, viewModel.uiState.value.splitStreamState.status)
+
+        viewModel.watchStream("s1")
+        viewModel.stopWatchingStream("s1")
+        advanceUntilIdle()
+        assertTrue(fakeVoice.disconnectSplitStreamCallCount >= 1)
+
+        // Switching to a different voice origin tears down cleanly and clears split state.
+        fakeApi.voiceUrlByChannel["root"] = "wss://voice-ap.example.invalid:7880"
+        val root = viewModel.uiState.value.channels.first { it.id == "root" }
+        viewModel.joinChannel(root)
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isStreamRoomSplit)
+        assertEquals(SplitStreamStatus.DISCONNECTED, viewModel.uiState.value.splitStreamState.status)
+    }
+
+    @Test
+    fun `moderator credentials load mediaNodes and createChannel sends node bindings`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.setModeratorCredentials("admin-secret-token")
+        advanceUntilIdle()
+
+        assertEquals(2, viewModel.uiState.value.mediaNodes.size)
+
+        viewModel.createChannel(
+            parentId = "root",
+            name = "Broadcast Stage",
+            description = "Multi-node stage",
+            voiceNodeId = "us-west-1",
+            streamNodeId = "eu-central-1",
+        )
+        advanceUntilIdle()
+
+        assertEquals("us-west-1", fakeApi.lastCreateChannelRequest?.voiceNodeId)
+        assertEquals("eu-central-1", fakeApi.lastCreateChannelRequest?.streamNodeId)
+    }
+
+    @Test
+    fun `same-origin split-A to split-B disconnects old Node B and retains Retry banner when B live token fails`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        fakeApi.splitJoinChannels.add("stage-b")
+        fakeApi.addChannel(
+            Channel(
+                id = "stage-b",
+                parentId = "root",
+                name = "Stage B",
+                roomName = "mumbo-stage-b",
+                createdAt = "2026-12-27T00:00:00Z",
+                voiceNodeId = "us-west-1",
+                streamNodeId = "ap-east-1",
+            ),
+        )
+        fakeApi.voiceUrlByChannel["studio"] = "wss://voice-us.example.invalid:7880"
+        fakeApi.voiceUrlByChannel["stage-b"] = "wss://voice-us.example.invalid:7880"
+
+        joinStudioChannel()
+        assertEquals(SplitStreamStatus.CONNECTED, viewModel.uiState.value.splitStreamState.status)
+        val disconnectsBefore = fakeVoice.disconnectSplitStreamCallCount
+
+        fakeApi.failNextLiveTokenWith = MumboApiException.HttpError(
+            statusCode = 500,
+            code = "token_mint_failed",
+            detailMessage = "node b down",
+        )
+        val stageB = viewModel.uiState.value.channels.first { it.id == "stage-b" }
+        viewModel.joinChannel(stageB)
+        advanceUntilIdle()
+
+        assertTrue(fakeVoice.disconnectSplitStreamCallCount > disconnectsBefore)
+        assertEquals("stage-b", viewModel.uiState.value.activeChannelId)
+        assertTrue(viewModel.uiState.value.connectionState is VoiceConnectionState.Connected)
+        assertEquals(SplitStreamStatus.FAILED, viewModel.uiState.value.splitStreamState.status)
+        assertNotNull(viewModel.uiState.value.splitStreamError)
+
+        // Emit an unrelated primary voice update (e.g. mute toggle) — must NOT wipe splitStreamError.
+        viewModel.toggleMute()
+        advanceUntilIdle()
+        assertEquals(SplitStreamStatus.FAILED, viewModel.uiState.value.splitStreamState.status)
+        assertNotNull(viewModel.uiState.value.splitStreamError)
+    }
+
+    @Test
+    fun `stopWatchingStream then watchStream defers subscription until Node B reconnects and resubscribes`() = runTest {
+        fakeApi.splitJoinChannels.add("studio")
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-live-studio",
+            voiceNodeId = "us-west-1",
+            streamNodeId = "eu-central-1",
+            streamNodeRegion = "eu-central",
+            streamSplit = true,
+            e2eeEnabled = false,
+            whipAvailable = true,
+            maxConcurrentStreams = 2,
+            activeCount = 1,
+            streams = listOf(stream("s1", "TR_SPLIT_1")),
+        )
+        joinStudioChannel()
+        assertEquals(SplitStreamStatus.CONNECTED, viewModel.uiState.value.splitStreamState.status)
+
+        viewModel.watchStream("s1")
+        assertTrue("TR_SPLIT_1" in fakeVoice.subscribedVideoTrackSids)
+
+        // Stop watching idle split room disconnects Node B and clears active subscriptions.
+        viewModel.stopWatchingStream("s1")
+        advanceUntilIdle()
+        assertEquals(SplitStreamStatus.DISCONNECTED, viewModel.uiState.value.splitStreamState.status)
+        assertFalse("TR_SPLIT_1" in fakeVoice.subscribedVideoTrackSids)
+
+        // Watch again while Node B reconnect is gated: must NOT subscribe before Node B connects.
+        val gate = CompletableDeferred<Unit>()
+        fakeApi.liveTokenGate = gate
+        viewModel.watchStream("s1")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse("TR_SPLIT_1" in fakeVoice.subscribedVideoTrackSids)
+
+        // Release Node B token: once reconnected, pending video SID must be automatically resubscribed.
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(SplitStreamStatus.CONNECTED, viewModel.uiState.value.splitStreamState.status)
+        assertTrue("TR_SPLIT_1" in fakeVoice.subscribedVideoTrackSids)
+    }
+
     private suspend fun joinStudioChannel() {
         viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         testDispatcher.scheduler.advanceUntilIdle()
@@ -380,11 +611,22 @@ private class FakeLiveMumboApiClient : MumboControlPlaneClient {
     var createWhipCallCount = 0
     var failNextCreateWhipWith: Throwable? = null
     var nextWhipSecret = "whip_secret_placeholder"
+    val splitJoinChannels = mutableSetOf<String>()
+    val voiceUrlByChannel = mutableMapOf<String, String>()
+    var liveTokenCallCount = 0
+    var lastLiveTokenRole: LiveStreamTokenRole? = null
+    var failNextLiveTokenWith: Throwable? = null
+    var liveTokenGate: CompletableDeferred<Unit>? = null
+    var lastCreateChannelRequest: CreateChannelRequest? = null
 
-    private val channels = listOf(
+    private val channels = mutableListOf(
         Channel(id = "root", parentId = null, name = "Root", roomName = "mumbo-root", createdAt = "2026-12-25T00:00:00Z"),
         Channel(id = "studio", parentId = "root", name = "Studio A", roomName = "mumbo-studio", createdAt = "2026-12-25T00:00:00Z"),
     )
+
+    fun addChannel(channel: Channel) {
+        channels.add(channel)
+    }
 
     override suspend fun healthz(): HealthResponse = HealthResponse("ok")
 
@@ -399,21 +641,90 @@ private class FakeLiveMumboApiClient : MumboControlPlaneClient {
 
     override suspend fun listChannels(): List<Channel> = channels
 
-    override suspend fun createChannel(request: CreateChannelRequest): Channel =
-        throw UnsupportedOperationException()
+    override suspend fun createChannel(request: CreateChannelRequest): Channel {
+        lastCreateChannelRequest = request
+        return Channel(
+            id = "created-${request.name.lowercase().replace(' ', '-')}",
+            parentId = request.parentId,
+            name = request.name,
+            description = request.description,
+            position = request.position,
+            maxUsers = request.maxUsers,
+            roomName = "mumbo-created",
+            createdAt = "2026-12-27T00:00:00Z",
+            voiceNodeId = request.voiceNodeId,
+            streamNodeId = request.streamNodeId,
+        )
+    }
 
     override suspend fun deleteChannel(id: String) = Unit
 
-    override suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse =
-        JoinTokenResponse(
-            url = "ws://localhost:7880",
+    override suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse {
+        val isSplit = channelId in splitJoinChannels
+        val voiceUrl = voiceUrlByChannel[channelId] ?: if (isSplit) "wss://voice-us.example.invalid:7880" else "ws://localhost:7880"
+        return JoinTokenResponse(
+            url = voiceUrl,
             token = "join-jwt-placeholder",
             channelId = channelId,
             roomName = "mumbo-$channelId",
             identity = request.identity,
             displayName = request.displayName,
             expiresAt = "2026-12-25T23:00:00Z",
+            voiceNodeId = if (isSplit) "us-west-1" else null,
+            voiceNodeRegion = if (isSplit) "us-west" else null,
+            streamNodeId = if (isSplit) "eu-central-1" else null,
+            streamNodeRegion = if (isSplit) "eu-central" else null,
+            streamSplit = isSplit,
+            liveRoomName = if (isSplit) "mumbo-live-$channelId" else null,
         )
+    }
+
+    override suspend fun requestLiveStreamToken(
+        channelId: String,
+        bearerToken: String,
+        request: LiveStreamTokenRequest,
+    ): LiveStreamTokenResponse {
+        liveTokenCallCount += 1
+        lastLiveTokenRole = request.role
+        liveTokenGate?.await()
+        failNextLiveTokenWith?.let {
+            failNextLiveTokenWith = null
+            throw it
+        }
+        return LiveStreamTokenResponse(
+            url = "wss://egress-eu.example.invalid:7880",
+            token = "live-jwt-placeholder",
+            channelId = channelId,
+            roomName = "mumbo-live-$channelId",
+            streamNodeId = "eu-central-1",
+            streamNodeRegion = "eu-central",
+            role = request.role,
+            identity = "mumbo-android",
+            displayName = "Mumbo Android",
+            expiresAt = "2026-12-27T23:00:00Z",
+        )
+    }
+
+    override suspend fun listMediaNodes(adminBearerToken: String?): List<MediaNodeSummary> = listOf(
+        MediaNodeSummary(
+            id = "us-west-1",
+            name = "US West Voice",
+            region = "us-west",
+            capabilities = listOf(MediaNodeCapability.VOICE),
+            enabled = true,
+            isDefault = true,
+            healthStatus = MediaNodeHealthStatus.HEALTHY,
+        ),
+        MediaNodeSummary(
+            id = "eu-central-1",
+            name = "EU Central Egress",
+            region = "eu-central",
+            capabilities = listOf(MediaNodeCapability.STREAM),
+            enabled = true,
+            isDefault = false,
+            healthStatus = MediaNodeHealthStatus.HEALTHY,
+        ),
+    )
 
     override suspend fun listPresence(): List<PresenceParticipant> = emptyList()
 

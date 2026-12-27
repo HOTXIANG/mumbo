@@ -19,6 +19,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,8 +55,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AltRoute
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
@@ -66,6 +69,7 @@ import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Mic
@@ -157,6 +161,9 @@ import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.MediaNodeCapability
+import com.mumbo.core.network.MediaNodeHealthStatus
+import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.voice.ChannelSwitchStatus
@@ -560,6 +567,8 @@ fun ChannelTreeScreen(
     onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
     onResetCustomUpdateManifestUrl: () -> Unit = {},
     onOpenUnknownSourcesSettings: () -> Unit = {},
+    onRetrySplitStream: () -> Unit = {},
+    onCreateChannelWithNodes: ((parentId: String, name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -844,6 +853,10 @@ fun ChannelTreeScreen(
                             onStreamVolumeChange = onStreamVolumeChange,
                             onStreamMuteChange = onStreamMuteChange,
                             videoContent = resolvedVideoContent,
+                            voiceNodeBadgeLabel = state.activeVoiceNodeBadgeLabel,
+                            splitNodeBadgeLabel = state.activeSplitNodeBadgeLabel,
+                            splitStreamErrorMessage = state.splitStreamError,
+                            onRetrySplitStream = onRetrySplitStream,
                         )
                         val dmMessages = if (isViewingDm) state.activeDirectMessages else state.currentChatMessages
                         val dmPeerReceipt = activeDirectPeerId?.let { state.directPeerReceiptsByPeer[it] }
@@ -1025,6 +1038,10 @@ fun ChannelTreeScreen(
                                     onStreamVolumeChange = onStreamVolumeChange,
                                     onStreamMuteChange = onStreamMuteChange,
                                     videoContent = resolvedVideoContent,
+                                    voiceNodeBadgeLabel = state.activeVoiceNodeBadgeLabel,
+                                    splitNodeBadgeLabel = state.activeSplitNodeBadgeLabel,
+                                    splitStreamErrorMessage = state.splitStreamError,
+                                    onRetrySplitStream = onRetrySplitStream,
                                 )
                                 val dmMessages = if (isViewingDm) state.activeDirectMessages else state.currentChatMessages
                                 val dmPeerReceipt = activeDirectPeerId?.let { state.directPeerReceiptsByPeer[it] }
@@ -1185,9 +1202,15 @@ fun ChannelTreeScreen(
         val parentId = state.selectedChannelId ?: state.serverInfo?.rootChannelId ?: "root"
         CreateChannelDialog(
             parentChannelId = parentId,
+            canEditMediaNodes = state.canModerateParticipants,
+            mediaNodes = state.mediaNodes,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, description ->
-                onCreateChannel(parentId, name, description)
+            onCreate = { name, description, voiceNodeId, streamNodeId ->
+                if (onCreateChannelWithNodes != null) {
+                    onCreateChannelWithNodes(parentId, name, description, voiceNodeId, streamNodeId)
+                } else {
+                    onCreateChannel(parentId, name, description)
+                }
                 showCreateDialog = false
             },
         )
@@ -1375,6 +1398,7 @@ fun ChannelTreeScreen(
             onStopWhip = onStopWhipIngress,
             onWhipStreamKeyCopied = onWhipStreamKeyCopied,
             onDismiss = onCloseGoLive,
+            splitNodeBadgeLabel = state.activeSplitNodeBadgeLabel,
         )
     }
 }
@@ -2520,6 +2544,57 @@ private fun ChannelRowCard(
                             modifier = Modifier.size(13.dp),
                         )
                     }
+                    if (channel.isExplicitlySplitConfigured) {
+                        val streamTag = channel.normalizedStreamNodeId ?: "split"
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.accentBlue.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, palette.accentBlue.copy(alpha = 0.28f)),
+                            modifier = Modifier.semantics {
+                                contentDescription = "Split Live-Stream node $streamTag"
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AltRoute,
+                                    contentDescription = null,
+                                    tint = palette.accentBlue,
+                                    modifier = Modifier.size(9.dp),
+                                )
+                                Text(
+                                    text = streamTag,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accentBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else if (channel.normalizedVoiceNodeId != null) {
+                        val voiceTag = channel.normalizedVoiceNodeId.orEmpty()
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.countBadgeBackground,
+                            modifier = Modifier.semantics {
+                                contentDescription = "Voice node $voiceTag"
+                            },
+                        ) {
+                            Text(
+                                text = voiceTag,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+                            )
+                        }
+                    }
                     if (liveStreamCount > 0) {
                         LiveBadgePill(count = liveStreamCount)
                     }
@@ -3000,12 +3075,28 @@ private fun ParticipantRowCard(
 @Composable
 private fun CreateChannelDialog(
     parentChannelId: String,
+    canEditMediaNodes: Boolean = false,
+    mediaNodes: List<MediaNodeSummary> = emptyList(),
     onDismiss: () -> Unit,
-    onCreate: (name: String, description: String) -> Unit,
+    onCreate: (name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
     var name by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
+    var selectedVoiceNodeId by remember { mutableStateOf("") }
+    var selectedStreamNodeId by remember { mutableStateOf("") }
+
+    val eligibleVoiceNodes = remember(mediaNodes, selectedVoiceNodeId) {
+        mediaNodes.filter {
+            (it.enabled && it.supports(MediaNodeCapability.VOICE)) || it.id == selectedVoiceNodeId
+        }
+    }
+    val eligibleStreamNodes = remember(mediaNodes, selectedStreamNodeId) {
+        mediaNodes.filter {
+            (it.enabled && it.supports(MediaNodeCapability.STREAM)) || it.id == selectedStreamNodeId
+        }
+    }
+    val isSplitSelected = selectedStreamNodeId.isNotEmpty() && selectedStreamNodeId != selectedVoiceNodeId
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = palette.accentBlue,
@@ -3046,11 +3137,67 @@ private fun CreateChannelDialog(
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (canEditMediaNodes && mediaNodes.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Media Nodes",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.labelPrimary,
+                    )
+                    MediaNodePickerRow(
+                        label = "Voice Node",
+                        selectedNodeId = selectedVoiceNodeId,
+                        nodes = eligibleVoiceNodes,
+                        onSelectNode = { selectedVoiceNodeId = it },
+                    )
+                    MediaNodePickerRow(
+                        label = "Live-Stream Node",
+                        selectedNodeId = selectedStreamNodeId,
+                        nodes = eligibleStreamNodes,
+                        onSelectNode = { selectedStreamNodeId = it },
+                    )
+                    if (isSplitSelected) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.accentBlue.copy(alpha = 0.10f))
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AltRoute,
+                                contentDescription = null,
+                                tint = palette.accentBlue,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Split routing active: screen share and WHIP run in an isolated Live-Stream room.",
+                                fontSize = 11.sp,
+                                color = palette.labelSecondary,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Leave set to Default Node for standard single-node routing. Assign a separate Live-Stream node to offload video and WHIP traffic.",
+                        fontSize = 10.sp,
+                        color = palette.labelTertiary,
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onCreate(name, description) },
+                onClick = {
+                    onCreate(
+                        name,
+                        description,
+                        selectedVoiceNodeId.takeIf { it.isNotEmpty() },
+                        selectedStreamNodeId.takeIf { it.isNotEmpty() },
+                    )
+                },
                 enabled = name.isNotBlank(),
             ) {
                 Text("Create", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
@@ -3061,5 +3208,114 @@ private fun CreateChannelDialog(
                 Text("Cancel", color = palette.labelSecondary)
             }
         },
+    )
+}
+
+@Composable
+private fun MediaNodePickerRow(
+    label: String,
+    selectedNodeId: String,
+    nodes: List<MediaNodeSummary>,
+    onSelectNode: (String) -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    var expanded by remember { mutableStateOf(false) }
+    val selectedNode = nodes.firstOrNull { it.id == selectedNodeId }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = glassRoundedShape(10.dp),
+            color = palette.glassSurface,
+            border = palette.glassBorderStroke(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = true }
+                .semantics { contentDescription = label },
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selectedNode != null) {
+                    NodeHealthIcon(status = selectedNode.healthStatus)
+                    Text(
+                        text = selectedNode.displayLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(
+                        text = "Default Node",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.labelSecondary,
+                        maxLines = 1,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = palette.labelTertiary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("Default Node") },
+                onClick = {
+                    onSelectNode("")
+                    expanded = false
+                },
+            )
+            nodes.forEach { node ->
+                val suffix = if (node.enabled) "" else " (disabled)"
+                DropdownMenuItem(
+                    leadingIcon = { NodeHealthIcon(status = node.healthStatus) },
+                    text = {
+                        Text(
+                            text = "${node.displayLabel}$suffix",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    onClick = {
+                        onSelectNode(node.id)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NodeHealthIcon(status: MediaNodeHealthStatus) {
+    val palette = rememberNeoMumblePalette()
+    val (icon, tint) = when (status) {
+        MediaNodeHealthStatus.HEALTHY -> Icons.Default.CheckCircle to palette.activeGreen
+        MediaNodeHealthStatus.DEGRADED -> Icons.Default.Warning to palette.warningOrange
+        MediaNodeHealthStatus.UNHEALTHY -> Icons.Default.Cancel to palette.dangerRed
+        MediaNodeHealthStatus.UNKNOWN -> Icons.Default.HelpOutline to palette.labelSecondary
+    }
+    Icon(
+        imageVector = icon,
+        contentDescription = status.wireValue,
+        tint = tint,
+        modifier = Modifier.size(14.dp),
     )
 }
