@@ -130,3 +130,73 @@
 - [ ] **Linux (`#527`, GTK4/libadwaita):** Uniform `18px` bubble corners, gesture deconfliction, `#523` read receipts & sidebar badges, expanded channel context menu, `+` menu popover + embedded conditional `↑` button.
 - [ ] **Web (`#528`, TypeScript):** Uniform `18px` CSS `border-radius`, Photo Stack pointer capture lock, fetch-stream Bearer-header SSE (never `EventSource` query token!), `+` menu + embedded conditional `↑` button, `Read` / `Read by N` captions.
 - [ ] **Android (`#529`, Jetpack Compose):** Uniform `18dp` `RoundedCornerShape`, nested scroll/pointer lock on Photo Stack, `#523` read receipts with fail-closed DM isolation, `+` sheet/menu + embedded conditional `↑` button, `Read` / `Read by N` captions.
+
+---
+
+## 8. Bubbleless Emoji-Only Chat Messages (Apple-First Benchmark, `#834`)
+
+Source: `clients/apple/Sources/MumboCore/EmojiOnlyMessageClassifier.swift`, `clients/apple/Sources/MumboUI/MessagesView.swift` (`MumboChatStyle`), `clients/apple/Tests/MumboCoreTests/EmojiOnlyMessageClassifierTests.swift`.
+
+### Layout Tokens & Rules
+
+| Token / Rule | Value / Behavior | Notes |
+| --- | --- | --- |
+| `singleEmojiFontSize` (`.singleLarge`) | **`56 pt`** | Exactly 1 valid emoji grapheme cluster |
+| `multiEmojiFontSize` (`.multiMedium`) | **`40 pt`** | 2–3 valid emoji grapheme clusters |
+| `emojiOnlyVerticalPadding` | **`2 pt`** | Vertical breathing room above and below emoji |
+| Alignment & spine inset | Outgoing `.trailing`, incoming `.leading`, **`7 pt`** (`IMessageBubbleMetrics.tailWidth`) | Aligns vertically with adjacent bubbles, replies, reactions, and delivery rows |
+| Bubble chrome | **None** | Zero bubble background, border, shadow, tail, or `ChatBubbleGlassModifier` |
+| Scroll-performance red line | **Zero shaders / blur** | Complies strictly with `docs/UI_DESIGN_RULES.md` (no per-row blur/refraction/drop-shadow) |
+| Eligibility gate | `kind != .systemEvent && !isDeleted && attachmentIDs.isEmpty && deliveryState != .failed` | Identical across Channel Chat (`.channel`) and 1:1 DMs (`.directMessage`); `.sending` remains eligible |
+| Display whitespace vs. raw `Copy` | Display uses `normalizedDisplayText(for:)` (strips outer/inter-emoji whitespace); stored `message.body` is **never mutated** | Message `.contextMenu` `Copy` (`doc.on.doc`) always copies exact raw `message.body` (e.g. `" 😀  🔥 "` keeps spaces). VoiceOver `.accessibilityLabel` uses raw `message.body`. |
+| Dynamic edit transitions | Recomputed from current `message.body` on every render | `"hello"` → `"🔥"` → `"🔥 🔥 🔥 🔥"` transitions `.standard` → `.singleLarge` → `.standard` with zero stale state |
+| Preserved surrounding chrome | Unchanged | Quoted replies (`replyToID`), `Edited` caption, reaction pills, hover/swipe timestamps, `Read` / `Read by N` & watermark avatars, search/reply jump highlight, and sender-header `Direct Message` context menu continue working unchanged |
+
+### Unicode Grapheme Classification Rules
+
+1. Ignore outer and inter-emoji Unicode whitespace (`Character.isWhitespace` / `Unicode.Scalar.Properties.isWhitespace`) when counting. Empty or whitespace-only text returns `.standard`.
+2. Reject any cluster containing VS15 text-presentation selector `U+FE0E` (e.g., `"❤︎"` → `.standard`).
+3. **Keycap sequence:** `[0-9#*]` + optional `U+FE0F` + `U+20E3` (length `2` or `3`) → valid single emoji cluster.
+4. **Regional indicator flag pair:** exactly `2` scalars in `U+1F1E6...U+1F1FF` → valid single emoji cluster. Lone regional indicators or odd trailing indicators are rejected (`.standard`).
+5. **Tag sequence flag:** starts with `U+1F3F4`, ends with `U+E007F`, all middle scalars (at least one) in `U+E0020...U+E007E` → valid single emoji cluster.
+6. **General emoji cluster:** must contain at least one scalar with `isEmojiPresentation == true` or VS16 (`U+FE0F`), at least one actual emoji scalar (rejecting lone `U+FE0F` / `U+200D`), and every scalar must be a valid emoji component (`isEmoji`, `isEmojiPresentation`, `isEmojiModifier`, `U+200D`, or `U+FE0F`). This prevents plain ASCII digits `0`–`9`, `#`, and `*` (where Unicode `isEmoji == true`) from falsely qualifying.
+7. Cluster count mapping: `1` → `.singleLarge`, `2...3` → `.multiMedium`, `0` or `>= 4` → `.standard`.
+
+### Canonical 32-Case Unicode Test Vector Matrix
+
+Cross-platform implementations on Android, Windows, Linux, and Web must pass all 32 vectors identically:
+
+| Input | Expected Mode | Rationale |
+| --- | --- | --- |
+| `"😀"` | `.singleLarge` | Single basic emoji (`isEmojiPresentation`) |
+| `"🔥"` | `.singleLarge` | Single basic emoji (`isEmojiPresentation`) |
+| `"❤️"` | `.singleLarge` | Text-default `U+2764` + VS16 (`U+FE0F`) |
+| `"☀️"` | `.singleLarge` | Text-default `U+2600` + VS16 (`U+FE0F`) |
+| `"✈️"` | `.singleLarge` | Text-default `U+2708` + VS16 (`U+FE0F`) |
+| `"👍🏽"` | `.singleLarge` | Base emoji + skin tone modifier |
+| `"👋🏻"` | `.singleLarge` | Base emoji + light skin tone modifier |
+| `"👨‍👩‍👧‍👦"` | `.singleLarge` | Family ZWJ sequence (1 grapheme) |
+| `"👩‍💻"` | `.singleLarge` | Profession ZWJ sequence (1 grapheme) |
+| `"🏳️‍🌈"` | `.singleLarge` | Rainbow flag ZWJ + VS16 sequence |
+| `"🐻‍❄️"` | `.singleLarge` | Polar bear ZWJ + VS16 sequence |
+| `"🇺🇸"` | `.singleLarge` | Regional indicator pair (US flag) |
+| `"🇨🇳"` | `.singleLarge` | Regional indicator pair (CN flag) |
+| `"🇯🇵"` | `.singleLarge` | Regional indicator pair (JP flag) |
+| `"1️⃣"` | `.singleLarge` | Keycap sequence (`1` + `U+FE0F` + `U+20E3`) |
+| `"#️⃣"` | `.singleLarge` | Keycap sequence (`#` + `U+FE0F` + `U+20E3`) |
+| `"🏴󠁧󠁢󠁥󠁮󠁧󠁿"` | `.singleLarge` | Tag sequence flag (England) |
+| `" 😀  🔥 "` | `.multiMedium` | 2 emoji ignoring outer/inter-emoji whitespace |
+| `"😀🔥🎉"` | `.multiMedium` | 3 emoji |
+| `"😀🔥🎉🚀"` | `.standard` | 4 emoji (`>= 4` falls back to bubble) |
+| `"1"` | `.standard` | Plain ASCII digit (`isEmoji == true`, not emoji presentation) |
+| `"42"` | `.standard` | Plain ASCII digits |
+| `"123"` | `.standard` | Plain ASCII digits |
+| `"#"` | `.standard` | Plain ASCII hash |
+| `"*"` | `.standard` | Plain ASCII asterisk |
+| `"❤︎"` | `.standard` | VS15 (`U+FE0E`) forces text presentation |
+| `"🇺"` | `.standard` | Lone regional indicator |
+| `"😀!"` | `.standard` | Emoji mixed with punctuation |
+| `"@maya 😀"` | `.standard` | Emoji mixed with mention text |
+| `":smile:"` | `.standard` | Unconverted ASCII shortcode |
+| `"   "` | `.standard` | Whitespace only |
+| `"https://example.com"` | `.standard` | URL text |

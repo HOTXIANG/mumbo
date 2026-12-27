@@ -45,6 +45,9 @@ public enum MumboChatStyle {
     public static let composerPlusButtonSize: CGFloat = 36
     public static let composerEmbeddedSendButtonSize: CGFloat = 28
     public static let composerSendButtonInset: CGFloat = 4
+    public static let singleEmojiFontSize: CGFloat = 56
+    public static let multiEmojiFontSize: CGFloat = 40
+    public static let emojiOnlyVerticalPadding: CGFloat = 2
 }
 
 /// Pure geometry helper guaranteeing the circular sender avatar is strictly concentric
@@ -2023,75 +2026,95 @@ public struct MessagesView: View {
                     }
 
                     if !message.body.isEmpty {
-                        RestrictedMessageBodyView(
-                            text: message.body,
-                            isMarkdown: message.format == .markdown,
-                            isOutgoing: usesOutgoingAccentText,
-                            horizontalPadding: MumboChatStyle.bubbleHorizontalPadding,
-                            verticalPadding: MumboChatStyle.bubbleVerticalPadding,
-                            maxWidth: effectiveMaxBubbleWidth,
-                            mentionIdentities: message.mentionIdentities,
-                            mentionAll: message.mentionAll,
-                            localIdentity: localIdentity,
-                            mentionDisplayNames: mentionNamesByID,
-                            isDirectMessage: isPM,
-                            onTapMention: { tappedID in
-                                openMentionProfile(
-                                    identity: tappedID,
-                                    messageID: message.id,
-                                    historySenderNames: historySenderNames
+                        let emojiDisplayMode = EmojiOnlyMessageClassifier.classify(message: message)
+                        if emojiDisplayMode != .standard {
+                            let emojiFontSize: CGFloat = emojiDisplayMode == .singleLarge
+                                ? MumboChatStyle.singleEmojiFontSize
+                                : MumboChatStyle.multiEmojiFontSize
+                            Text(EmojiOnlyMessageClassifier.normalizedDisplayText(for: message.body))
+                                .font(.system(size: emojiFontSize))
+                                .padding(.vertical, MumboChatStyle.emojiOnlyVerticalPadding)
+                                .accessibilityLabel(Text(message.body))
+                                #if os(macOS)
+                                .onHover { hovering in
+                                    interactionStore.setBubbleHovered(message.id, hovering)
+                                }
+                                #endif
+                                .padding(
+                                    side == .trailing ? .trailing : .leading,
+                                    IMessageBubbleMetrics.tailWidth
                                 )
-                            }
-                        )
-                        .padding(
-                            .leading,
-                            (mentionHighlight.isHighlighted && side == .leading) ? 6 : 0
-                        )
-                        .modifier(
-                            ChatBubbleGlassModifier(
-                                style: bubbleStyle,
-                                position: position,
-                                side: side,
-                                showsTail: showsTextTail,
-                                layoutDirection: layoutDirection
+                        } else {
+                            RestrictedMessageBodyView(
+                                text: message.body,
+                                isMarkdown: message.format == .markdown,
+                                isOutgoing: usesOutgoingAccentText,
+                                horizontalPadding: MumboChatStyle.bubbleHorizontalPadding,
+                                verticalPadding: MumboChatStyle.bubbleVerticalPadding,
+                                maxWidth: effectiveMaxBubbleWidth,
+                                mentionIdentities: message.mentionIdentities,
+                                mentionAll: message.mentionAll,
+                                localIdentity: localIdentity,
+                                mentionDisplayNames: mentionNamesByID,
+                                isDirectMessage: isPM,
+                                onTapMention: { tappedID in
+                                    openMentionProfile(
+                                        identity: tappedID,
+                                        messageID: message.id,
+                                        historySenderNames: historySenderNames
+                                    )
+                                }
                             )
-                        )
-                        .popover(
-                            isPresented: mentionProfilePopoverBinding(for: message.id),
-                            attachmentAnchor: .rect(.bounds),
-                            arrowEdge: .bottom
-                        ) {
-                            if let targetParticipant = inspectedMentionParticipant {
-                                UserProfileInspectorPopover(
-                                    participant: targetParticipant,
-                                    serverKey: avatarServerKey,
-                                    identity: effectiveAvatarLocalIdentity,
-                                    sessionScopeGeneration: sessionScopeGeneration,
-                                    avatarVersionKey: avatarVersionsByID[targetParticipant.id],
-                                    onLoadProfile: onLoadUserProfile,
-                                    onLoadAvatar: onLoadUserAvatar,
-                                    onSendDirectMessage: (targetParticipant.isSelf || onStartDirectMessage == nil) ? nil : {
-                                        let dmTarget = DirectMessageTarget(
-                                            identity: targetParticipant.id,
-                                            displayName: targetParticipant.displayName
-                                        )
-                                        inspectedMentionParticipant = nil
-                                        inspectedMentionMessageID = nil
-                                        onStartDirectMessage?(dmTarget)
-                                    },
-                                    onResetUserBio: onResetUserBio
+                            .padding(
+                                .leading,
+                                (mentionHighlight.isHighlighted && side == .leading) ? 6 : 0
+                            )
+                            .modifier(
+                                ChatBubbleGlassModifier(
+                                    style: bubbleStyle,
+                                    position: position,
+                                    side: side,
+                                    showsTail: showsTextTail,
+                                    layoutDirection: layoutDirection
                                 )
+                            )
+                            .popover(
+                                isPresented: mentionProfilePopoverBinding(for: message.id),
+                                attachmentAnchor: .rect(.bounds),
+                                arrowEdge: .bottom
+                            ) {
+                                if let targetParticipant = inspectedMentionParticipant {
+                                    UserProfileInspectorPopover(
+                                        participant: targetParticipant,
+                                        serverKey: avatarServerKey,
+                                        identity: effectiveAvatarLocalIdentity,
+                                        sessionScopeGeneration: sessionScopeGeneration,
+                                        avatarVersionKey: avatarVersionsByID[targetParticipant.id],
+                                        onLoadProfile: onLoadUserProfile,
+                                        onLoadAvatar: onLoadUserAvatar,
+                                        onSendDirectMessage: (targetParticipant.isSelf || onStartDirectMessage == nil) ? nil : {
+                                            let dmTarget = DirectMessageTarget(
+                                                identity: targetParticipant.id,
+                                                displayName: targetParticipant.displayName
+                                            )
+                                            inspectedMentionParticipant = nil
+                                            inspectedMentionMessageID = nil
+                                            onStartDirectMessage?(dmTarget)
+                                        },
+                                        onResetUserBio: onResetUserBio
+                                    )
+                                }
                             }
+                            #if os(macOS)
+                            .onHover { hovering in
+                                interactionStore.setBubbleHovered(message.id, hovering)
+                            }
+                            #endif
+                            .padding(
+                                side == .trailing ? .trailing : .leading,
+                                IMessageBubbleMetrics.tailWidth
+                            )
                         }
-                        #if os(macOS)
-                        .onHover { hovering in
-                            interactionStore.setBubbleHovered(message.id, hovering)
-                        }
-                        #endif
-                        .padding(
-                            side == .trailing ? .trailing : .leading,
-                            IMessageBubbleMetrics.tailWidth
-                        )
                     }
 
                     if !message.reactions.isEmpty {
@@ -2139,6 +2162,13 @@ public struct MessagesView: View {
                         .allowsHitTesting(false)
                 )
                 .contextMenu {
+                    if message.kind != .systemEvent && !message.isDeleted && !message.body.isEmpty {
+                        Button {
+                            Self.copyMessageBodyToPasteboard(message.body)
+                        } label: {
+                            Label(String(localized: "Copy"), systemImage: "doc.on.doc")
+                        }
+                    }
                     if message.kind != .systemEvent && message.deliveryState == .sent && !message.isDeleted {
                         if let onToggleReaction, message.serverMessageID != nil {
                             Menu {
@@ -2289,6 +2319,16 @@ public struct MessagesView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { dismissComposerFocus() }
         }
+    }
+
+    private static func copyMessageBodyToPasteboard(_ text: String) {
+        #if canImport(AppKit)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
     }
 
     @ViewBuilder
