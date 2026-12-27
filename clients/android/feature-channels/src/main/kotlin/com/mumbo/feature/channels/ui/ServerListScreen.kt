@@ -1,5 +1,7 @@
 package com.mumbo.feature.channels.ui
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -9,26 +11,37 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,20 +50,24 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.UpdateChannel
@@ -61,12 +78,12 @@ import com.mumbo.feature.channels.ServerListContentType
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.VadDetectionMode
 import kotlinx.coroutines.flow.StateFlow
+import java.util.UUID
 
 /**
- * Welcome & Favourite Servers screen faithfully replicating:
- * - `docs/ui-reference/neomumble/screenshots/iphone-welcome-{light,dark}.png`
- * - `docs/ui-reference/neomumble/screenshots/iphone-favourites-{light,dark}.png`
- * - `docs/ui-reference/neomumble/design-tokens.md` §§1, 2, 4.2, 5.
+ * Server hub shown while disconnected (`docs/ui-reference/apple-native-parity/README.md`):
+ * - Wide: sidebar (Servers, Saved, Setup, footer) with a detail pane for the selected section.
+ * - Compact: one uncluttered list of favourite servers under the top bar.
  *
  * Cold-start invariant: never requests microphone permission or opens audio capture on this screen.
  */
@@ -112,171 +129,102 @@ fun ServerListScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        val isSideBySide = maxWidth.value >= NeoMumbleTokens.WELCOME_SIDE_BY_SIDE_WIDTH_DP
-        val metrics = NeoMumbleTokens.metricsFor(isSideBySide)
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar matching NeoMumble iOS circular glass chrome
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = metrics.paneHorizontalPadding, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                CircularGlassButton(
-                    icon = Icons.Default.Settings,
-                    contentDescription = "Audio settings",
-                    onClick = { showAudioSettings = true },
-                )
-                Text(
-                    text = "Mumbo",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.labelPrimary,
-                )
-                CircularGlassButton(
-                    icon = Icons.Default.Add,
-                    contentDescription = "Add server",
-                    onClick = { showAddDialog = true },
-                )
+        val isWide = maxWidth.value >= NeoMumbleTokens.WELCOME_SIDE_BY_SIDE_WIDTH_DP
+        val sidebarWidth = welcomeSidebarWidthDp(maxWidth.value).dp
+        val metrics = NeoMumbleTokens.metricsFor(isWide)
+        if (isWide) {
+            // Chosen once, so adding or removing a server never moves the user to another section.
+            var section by rememberSaveable {
+                mutableStateOf(WelcomeSection.initial(hasBookmarks = state.bookmarks.isNotEmpty()))
             }
-
-            state.feedback?.let { feedback ->
-                Box(
+            Row(modifier = Modifier.fillMaxSize()) {
+                WelcomeSidebar(
+                    bookmarks = state.bookmarks,
+                    selectedSection = section,
+                    onSelectSection = { section = it },
+                    onConnectServer = onConnectServer,
+                    onOpenAudioSettings = { showAudioSettings = true },
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = metrics.paneHorizontalPadding, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    GlassToastBanner(
-                        feedback = feedback,
-                        onDismiss = onDismissFeedback,
-                    )
+                        .width(sidebarWidth)
+                        .fillMaxHeight(),
+                )
+                VerticalDivider(color = palette.glassBorder)
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    WelcomeFeedback(state, metrics, onDismissFeedback)
+                    when (section) {
+                        WelcomeSection.FAVOURITES -> WelcomeDetail(
+                            title = "Favourite Servers",
+                            subtitle = "Choose a saved server to connect.",
+                            trailing = {
+                                TextButton(onClick = { showAddDialog = true }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Add Server", color = palette.accentBlue)
+                                }
+                            },
+                        ) {
+                            ServerCards(
+                                state = state,
+                                metrics = metrics,
+                                emptyText = "No saved servers yet. Add one, or use Quick Connect.",
+                                onConnectServer = onConnectServer,
+                                onRemoveServer = onRemoveServer,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        WelcomeSection.QUICK_CONNECT -> WelcomeDetail(
+                            title = "Quick Connect",
+                            subtitle = "Connect to a server without saving it.",
+                        ) {
+                            QuickConnectCard(isLoading = state.isLoading, onConnectServer = onConnectServer)
+                        }
+                    }
                 }
             }
-
-            if (isSideBySide) {
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = metrics.paneHorizontalPadding, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                        .fillMaxWidth()
+                        .padding(horizontal = metrics.paneHorizontalPadding, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    WelcomeBrandHero(
-                        logoSize = 112.dp,
-                        modifier = Modifier.weight(0.45f),
+                    CircularGlassButton(
+                        icon = Icons.Default.Settings,
+                        contentDescription = "Audio settings",
+                        onClick = { showAudioSettings = true },
                     )
-                    ServerCardsColumn(
-                        state = state,
-                        metrics = metrics,
-                        onConnectServer = onConnectServer,
-                        onAddClick = { showAddDialog = true },
-                        onRemoveServer = onRemoveServer,
-                        modifier = Modifier.weight(0.55f),
+                    Text(
+                        text = "Favourite Servers",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.labelPrimary,
+                    )
+                    CircularGlassButton(
+                        icon = Icons.Default.Add,
+                        contentDescription = "Add server",
+                        onClick = { showAddDialog = true },
                     )
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                WelcomeFeedback(state, metrics, onDismissFeedback)
+                ServerCards(
+                    state = state,
+                    metrics = metrics,
+                    emptyText = "No saved servers yet. Tap + to add a Mumbo control plane server.",
+                    onConnectServer = onConnectServer,
+                    onRemoveServer = onRemoveServer,
                     contentPadding = PaddingValues(
                         horizontal = metrics.paneHorizontalPadding,
                         vertical = 12.dp,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(metrics.favouriteRowSpacing),
-                ) {
-                    item(
-                        key = "welcome-hero",
-                        contentType = ServerListContentType.HERO,
-                    ) {
-                        WelcomeBrandHero(
-                            logoSize = 128.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp, bottom = 12.dp),
-                        )
-                    }
-
-                    item(
-                        key = "favourites-summary-card",
-                        contentType = ServerListContentType.SUMMARY_CARD,
-                    ) {
-                        FavouriteSummaryCard(
-                            serverCount = state.bookmarks.size,
-                            cornerRadius = NeoMumbleTokens.WelcomeCardCornerRadius,
-                            onClick = {
-                                val first = state.bookmarks.firstOrNull()
-                                if (first != null) {
-                                    onConnectServer(first)
-                                } else {
-                                    showAddDialog = true
-                                }
-                            },
-                        )
-                    }
-
-                    if (state.isLoading) {
-                        item(
-                            key = "loading-indicator",
-                            contentType = ServerListContentType.LOADING,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 10.dp),
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    color = palette.accentBlue,
-                                    modifier = Modifier.size(28.dp),
-                                    strokeWidth = 2.5.dp,
-                                )
-                            }
-                        }
-                    }
-
-                    item(
-                        key = "saved-servers-header",
-                        contentType = ServerListContentType.SECTION_HEADER,
-                    ) {
-                        Text(
-                            text = "Favourite Servers",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.labelSecondary,
-                            modifier = Modifier.padding(start = 6.dp, top = 8.dp),
-                        )
-                    }
-
-                    if (state.bookmarks.isEmpty()) {
-                        item(
-                            key = "empty-state",
-                            contentType = ServerListContentType.EMPTY_STATE,
-                        ) {
-                            Text(
-                                text = "No saved servers yet. Tap + to add a Mumbo control plane server.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.labelTertiary,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 24.dp),
-                            )
-                        }
-                    } else {
-                        items(
-                            items = state.bookmarks,
-                            key = { it.id },
-                            contentType = { ServerListContentType.BOOKMARK },
-                        ) { bookmark ->
-                            FavouriteServerCard(
-                                bookmark = bookmark,
-                                metrics = metrics,
-                                onClick = { onConnectServer(bookmark) },
-                                onDelete = { onRemoveServer(bookmark.id) },
-                            )
-                        }
-                    }
-                }
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -337,49 +285,290 @@ fun ServerListScreen(
     }
 }
 
+/**
+ * Fades between the server hub and a connected session, so signing out returns to the hub without
+ * a hard cut. The system animator scale removes the fade when animations are off.
+ */
 @Composable
-private fun ServerCardsColumn(
-    state: ChannelSessionUiState,
-    metrics: NeoMumbleMetrics,
+fun SessionScreenTransition(
+    isConnected: Boolean,
+    content: @Composable (isConnected: Boolean) -> Unit,
+) {
+    Crossfade(
+        targetState = isConnected,
+        animationSpec = tween(durationMillis = 180),
+        label = "sessionScreen",
+    ) { connected ->
+        content(connected)
+    }
+}
+
+internal enum class WelcomeSection(val title: String) {
+    FAVOURITES("Favourites"),
+    QUICK_CONNECT("Quick Connect"),
+    ;
+
+    companion object {
+        fun initial(hasBookmarks: Boolean): WelcomeSection =
+            if (hasBookmarks) FAVOURITES else QUICK_CONNECT
+    }
+}
+
+/** Sidebar between 220 and 360dp, close to 260dp on common tablet widths. */
+internal fun welcomeSidebarWidthDp(containerWidthDp: Float): Float =
+    (containerWidthDp * 0.3f).coerceIn(220f, 360f)
+
+@Composable
+private fun WelcomeSidebar(
+    bookmarks: List<ServerBookmark>,
+    selectedSection: WelcomeSection,
+    onSelectSection: (WelcomeSection) -> Unit,
     onConnectServer: (ServerBookmark) -> Unit,
-    onAddClick: () -> Unit,
-    onRemoveServer: (String) -> Unit,
+    onOpenAudioSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.favouriteRowSpacing),
-        contentPadding = PaddingValues(vertical = 8.dp),
-    ) {
-        item(
-            key = "wide-summary-card",
-            contentType = ServerListContentType.SUMMARY_CARD,
+    Column(modifier = modifier.background(palette.secondaryBackground)) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            FavouriteSummaryCard(
-                serverCount = state.bookmarks.size,
-                cornerRadius = NeoMumbleTokens.WelcomeCardCornerRadius,
-                onClick = {
-                    val first = state.bookmarks.firstOrNull()
-                    if (first != null) onConnectServer(first) else onAddClick()
-                },
+            item(key = "header-servers", contentType = ServerListContentType.SECTION_HEADER) {
+                WelcomeSidebarHeader("Servers")
+            }
+            items(
+                items = WelcomeSection.entries,
+                key = { it.name },
+                contentType = { ServerListContentType.SIDEBAR_ROW },
+            ) { section ->
+                WelcomeSidebarRow(
+                    icon = when (section) {
+                        WelcomeSection.FAVOURITES -> Icons.Default.Star
+                        WelcomeSection.QUICK_CONNECT -> Icons.Default.Bolt
+                    },
+                    title = section.title,
+                    count = if (section == WelcomeSection.FAVOURITES) bookmarks.size else 0,
+                    isSelected = section == selectedSection,
+                    onClick = { onSelectSection(section) },
+                )
+            }
+            if (bookmarks.isNotEmpty()) {
+                item(key = "header-saved", contentType = ServerListContentType.SECTION_HEADER) {
+                    WelcomeSidebarHeader("Saved")
+                }
+                items(
+                    items = bookmarks,
+                    key = { "saved:${it.id}" },
+                    contentType = { ServerListContentType.SIDEBAR_ROW },
+                ) { bookmark ->
+                    WelcomeSidebarRow(
+                        icon = Icons.Default.Dns,
+                        title = bookmark.name,
+                        onClick = { onConnectServer(bookmark) },
+                    )
+                }
+            }
+            item(key = "header-setup", contentType = ServerListContentType.SECTION_HEADER) {
+                WelcomeSidebarHeader("Setup")
+            }
+            item(key = "setup-audio", contentType = ServerListContentType.SIDEBAR_ROW) {
+                WelcomeSidebarRow(
+                    icon = Icons.Default.Mic,
+                    title = "Microphone & Audio",
+                    onClick = onOpenAudioSettings,
+                )
+            }
+        }
+        HorizontalDivider(color = palette.glassBorder)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+        ) {
+            Text(
+                text = "Not signed in",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.labelSecondary,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onOpenAudioSettings) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Audio settings",
+                    tint = palette.labelSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeSidebarHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelMedium,
+        color = rememberNeoMumblePalette().labelSecondary,
+        modifier = Modifier
+            .padding(start = 10.dp, top = 10.dp, bottom = 4.dp)
+            .semantics { heading() },
+    )
+}
+
+@Composable
+private fun WelcomeSidebarRow(
+    icon: ImageVector,
+    title: String,
+    onClick: () -> Unit,
+    count: Int = 0,
+    isSelected: Boolean = false,
+) {
+    val palette = rememberNeoMumblePalette()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(glassRoundedShape(10.dp))
+            .background(if (isSelected) palette.accentBlue.copy(alpha = 0.18f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .semantics { selected = isSelected }
+            .heightIn(min = NeoMumbleTokens.MinTouchTarget)
+            .padding(horizontal = 10.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = palette.accentBlue,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+            color = palette.labelPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (count > 0) {
+            Surface(shape = CircleShape, color = palette.countBadgeBackground) {
+                Text(
+                    text = count.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Detail pane: title and subtitle over content capped at 720dp and centered. */
+@Composable
+private fun WelcomeDetail(
+    title: String,
+    subtitle: String,
+    trailing: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    Box(
+        contentAlignment = Alignment.TopCenter,
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(horizontal = 28.dp, vertical = 24.dp),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.labelPrimary,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.labelSecondary,
+                    )
+                }
+                trailing()
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun WelcomeFeedback(
+    state: ChannelSessionUiState,
+    metrics: NeoMumbleMetrics,
+    onDismissFeedback: () -> Unit,
+) {
+    state.feedback?.let { feedback ->
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = metrics.paneHorizontalPadding, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlassToastBanner(
+                feedback = feedback,
+                onDismiss = onDismissFeedback,
             )
         }
+    }
+}
+
+@Composable
+private fun ServerCards(
+    state: ChannelSessionUiState,
+    metrics: NeoMumbleMetrics,
+    emptyText: String,
+    onConnectServer: (ServerBookmark) -> Unit,
+    onRemoveServer: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+) {
+    val palette = rememberNeoMumblePalette()
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(metrics.favouriteRowSpacing),
+    ) {
         if (state.isLoading) {
-            item(
-                key = "wide-loading",
-                contentType = ServerListContentType.LOADING,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
+            item(key = "loading-indicator", contentType = ServerListContentType.LOADING) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
                 ) {
                     CircularProgressIndicator(
                         color = palette.accentBlue,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(28.dp),
                         strokeWidth = 2.5.dp,
                     )
                 }
+            }
+        }
+        if (state.bookmarks.isEmpty()) {
+            item(key = "empty-state", contentType = ServerListContentType.EMPTY_STATE) {
+                Text(
+                    text = emptyText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.labelSecondary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                )
             }
         }
         items(
@@ -398,8 +587,42 @@ private fun ServerCardsColumn(
 }
 
 @Composable
+private fun QuickConnectCard(
+    isLoading: Boolean,
+    onConnectServer: (ServerBookmark) -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    val form = remember { ServerFormState() }
+    val shape = glassRoundedShape(18.dp)
+    Surface(
+        shape = shape,
+        color = palette.clearGlassSurface,
+        border = palette.glassBorderStroke(palette.clearGlassBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(18.dp),
+        ) {
+            ServerFormFields(form = form, showLabel = false)
+            Button(
+                onClick = { onConnectServer(form.toUnsavedBookmark()) },
+                enabled = form.isValid && !isLoading,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accentBlue,
+                    contentColor = Color.White,
+                ),
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text("Connect")
+            }
+        }
+    }
+}
+
+@Composable
 private fun CircularGlassButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
 ) {
@@ -420,145 +643,6 @@ private fun CircularGlassButton(
                 contentDescription = contentDescription,
                 tint = palette.labelPrimary,
                 modifier = Modifier.size(20.dp),
-            )
-        }
-    }
-}
-
-/**
- * Brand hero replicating NeoMumble WelcomeView dual-layer glow (`design-tokens.md` §2):
- * Purple glass glow in Light Mode, translucent white glow in Dark Mode.
- */
-@Composable
-private fun WelcomeBrandHero(
-    logoSize: Dp,
-    modifier: Modifier = Modifier,
-) {
-    val palette = rememberNeoMumblePalette()
-    val innerBadgeColor = if (palette.isDark) {
-        Color(0xFF2C2C2E)
-    } else {
-        Color(0xFFA79BFF).copy(alpha = 0.32f)
-    }
-    val iconTint = if (palette.isDark) {
-        Color(0xFFE5E5EA)
-    } else {
-        Color(0xFF6B5CE7)
-    }
-
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(logoSize)
-                .drawBehind {
-                    val radiusOuter = size.minDimension * 0.62f
-                    val radiusInner = size.minDimension * 0.42f
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(palette.logoGlowPrimary, Color.Transparent),
-                            radius = radiusOuter,
-                        ),
-                        radius = radiusOuter,
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(palette.logoGlowInner, Color.Transparent),
-                            radius = radiusInner,
-                        ),
-                        radius = radiusInner,
-                    )
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Surface(
-                shape = glassRoundedShape(30.dp),
-                color = innerBadgeColor,
-                border = palette.glassBorderStroke(
-                    if (palette.isDark) Color.White.copy(alpha = 0.22f)
-                    else Color(0xFF6B5CE7).copy(alpha = 0.30f),
-                ),
-                modifier = Modifier
-                    .size(logoSize * 0.72f)
-                    .neoGlassShadow(palette, glassRoundedShape(30.dp), elevation = 8.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.Headset,
-                        contentDescription = "Mumbo logo",
-                        tint = iconTint,
-                        modifier = Modifier.size(logoSize * 0.42f),
-                    )
-                }
-            }
-        }
-        Spacer(modifier = Modifier.height(14.dp))
-        Text(
-            text = "Join a Server",
-            style = MaterialTheme.typography.headlineSmall,
-            color = palette.labelPrimary,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "Choose a favourite server to connect quickly",
-            style = MaterialTheme.typography.bodyMedium,
-            color = palette.labelSecondary,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
-@Composable
-private fun FavouriteSummaryCard(
-    serverCount: Int,
-    cornerRadius: Dp,
-    onClick: () -> Unit,
-) {
-    val palette = rememberNeoMumblePalette()
-    val shape = glassRoundedShape(cornerRadius)
-    Surface(
-        shape = shape,
-        color = palette.clearGlassSurface,
-        border = palette.glassBorderStroke(palette.clearGlassBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .neoGlassShadow(palette, shape)
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.Star,
-                contentDescription = null,
-                tint = palette.warningYellow,
-                modifier = Modifier.size(28.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Favourite Servers",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.labelPrimary,
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = if (serverCount == 1) "1 saved server" else "$serverCount saved servers",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.labelSecondary,
-                )
-            }
-            Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = null,
-                tint = palette.accentBlue,
-                modifier = Modifier.size(22.dp),
             )
         }
     }
@@ -667,19 +751,7 @@ private fun AddServerDialog(
     onSave: (name: String, baseUrl: String, identity: String, displayName: String) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
-    var name by remember { mutableStateOf("") }
-    var baseUrl by remember { mutableStateOf("http://10.0.2.2:8080") }
-    var identity by remember { mutableStateOf("mumbo-android") }
-    var displayName by remember { mutableStateOf("Android User") }
-
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = palette.accentBlue,
-        unfocusedBorderColor = palette.glassBorder,
-        focusedTextColor = palette.labelPrimary,
-        unfocusedTextColor = palette.labelPrimary,
-        focusedLabelColor = palette.accentBlue,
-        unfocusedLabelColor = palette.labelSecondary,
-    )
+    val form = remember { ServerFormState() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -688,48 +760,13 @@ private fun AddServerDialog(
         title = { Text("Add Server") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Label") },
-                    singleLine = true,
-                    shape = glassRoundedShape(12.dp),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
-                    label = { Text("Control Plane URL") },
-                    singleLine = true,
-                    shape = glassRoundedShape(12.dp),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = identity,
-                    onValueChange = { identity = it },
-                    label = { Text("Identity") },
-                    singleLine = true,
-                    shape = glassRoundedShape(12.dp),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("Display Name") },
-                    singleLine = true,
-                    shape = glassRoundedShape(12.dp),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                ServerFormFields(form = form, showLabel = true)
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(name, baseUrl, identity, displayName) },
-                enabled = baseUrl.isNotBlank() && identity.isNotBlank(),
+                onClick = { onSave(form.name, form.baseUrl, form.identity, form.displayName) },
+                enabled = form.isValid,
             ) {
                 Text("Save", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
             }
@@ -739,5 +776,55 @@ private fun AddServerDialog(
                 Text("Cancel", color = palette.labelSecondary)
             }
         },
+    )
+}
+
+/** Fields shared by the Add Server dialog and Quick Connect. */
+private class ServerFormState {
+    var name by mutableStateOf("")
+    var baseUrl by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.baseUrl)
+    var identity by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.identity)
+    var displayName by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.displayName)
+
+    val isValid: Boolean
+        get() = baseUrl.isNotBlank() && identity.isNotBlank()
+
+    fun toUnsavedBookmark(): ServerBookmark = ServerBookmark(
+        id = UUID.randomUUID().toString(),
+        name = baseUrl.trim(),
+        baseUrl = baseUrl.trim(),
+        identity = identity.trim(),
+        displayName = displayName.trim().ifEmpty { identity.trim() },
+    )
+}
+
+@Composable
+private fun ServerFormFields(form: ServerFormState, showLabel: Boolean) {
+    if (showLabel) {
+        ServerFormField("Label", form.name) { form.name = it }
+    }
+    ServerFormField("Control Plane URL", form.baseUrl) { form.baseUrl = it }
+    ServerFormField("Identity", form.identity) { form.identity = it }
+    ServerFormField("Display Name", form.displayName) { form.displayName = it }
+}
+
+@Composable
+private fun ServerFormField(label: String, value: String, onValueChange: (String) -> Unit) {
+    val palette = rememberNeoMumblePalette()
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        shape = glassRoundedShape(12.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = palette.accentBlue,
+            unfocusedBorderColor = palette.glassBorder,
+            focusedTextColor = palette.labelPrimary,
+            unfocusedTextColor = palette.labelPrimary,
+            focusedLabelColor = palette.accentBlue,
+            unfocusedLabelColor = palette.labelSecondary,
+        ),
+        modifier = Modifier.fillMaxWidth(),
     )
 }

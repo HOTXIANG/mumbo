@@ -42,12 +42,14 @@ import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.network.UpdateChannelRequest
 import com.mumbo.core.network.UpdateCheckResult
 import com.mumbo.core.network.UpdateMessageRequest
+import com.mumbo.core.network.UserProfile
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.network.redactSensitiveMediaText
 import com.mumbo.feature.channels.ui.UpdateInstallPhase
 import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.voice.ChannelSwitchPhase
+import com.mumbo.core.voice.ChannelSwitchProgress
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.JoinTimingDiagnostics
@@ -1097,6 +1099,18 @@ class ChannelSessionViewModel(
         }
     }
 
+    private fun advanceChannelSwitch(
+        generation: Long,
+        phase: ChannelSwitchPhase,
+        progress: Float,
+        timing: JoinTimingDiagnostics? = _uiState.value.switchStatus.timing,
+    ) {
+        _uiState.update { current ->
+            if (generation != channelSwitchGen) return@update current
+            current.copy(switchStatus = current.switchStatus.advance(generation, phase, progress, timing))
+        }
+    }
+
     fun retryChannelSwitch() {
         val targetId = _uiState.value.switchStatus.targetChannelId ?: return
         val target = _uiState.value.channels.firstOrNull { it.id == targetId } ?: return
@@ -1153,6 +1167,7 @@ class ChannelSessionViewModel(
                 val joinToken = tokenResult.token
                 pendingToken = joinToken.token
                 if (gen != channelSwitchGen) return@launch
+                advanceChannelSwitch(gen, ChannelSwitchPhase.REQUESTING_TOKEN, ChannelSwitchProgress.TOKEN_RECEIVED)
 
                 val tokenTiming = JoinTimingDiagnostics(
                     serverConnectMs = serverConnectMsForJoin,
@@ -1161,21 +1176,26 @@ class ChannelSessionViewModel(
                     serverConflictMs = tokenResult.serverTiming?.conflictMs,
                     serverMintMs = tokenResult.serverTiming?.mintMs,
                 )
-                _uiState.update { current ->
-                    if (gen != channelSwitchGen) return@update current
-                    current.copy(
-                        switchStatus = ChannelSwitchStatus(
-                            generation = gen,
-                            targetChannelId = channel.id,
-                            targetChannelName = channel.name,
-                            phase = ChannelSwitchPhase.CONNECTING_MEDIA,
-                            progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
-                            timing = tokenTiming,
-                        ),
-                    )
-                }
+                advanceChannelSwitch(gen, ChannelSwitchPhase.REQUESTING_TOKEN, ChannelSwitchProgress.TRANSPORT_READY)
+                advanceChannelSwitch(
+                    generation = gen,
+                    phase = ChannelSwitchPhase.CONNECTING_MEDIA,
+                    progress = ChannelSwitchProgress.CONNECT_STARTED,
+                    timing = tokenTiming,
+                )
 
-                voiceTransport.connect(joinToken)
+                // Glide through intermediate milestones while the media handshake is opaque.
+                val progressTicker = launch {
+                    for (milestone in ChannelSwitchProgress.CONNECT_MILESTONES) {
+                        delay(ChannelSwitchProgress.CONNECT_TICK_MS)
+                        advanceChannelSwitch(gen, ChannelSwitchPhase.CONNECTING_MEDIA, milestone)
+                    }
+                }
+                try {
+                    voiceTransport.connect(joinToken)
+                } finally {
+                    progressTicker.cancel()
+                }
                 if (gen != channelSwitchGen) return@launch
                 val transportTiming = voiceTransport.state.value.switchStatus.timing
                 val timeToEnterMs = elapsedMsSince(joinStartNs)
@@ -1186,19 +1206,12 @@ class ChannelSessionViewModel(
                 )
                 lastServerConnectMs = null
 
-                _uiState.update { current ->
-                    if (gen != channelSwitchGen) return@update current
-                    current.copy(
-                        switchStatus = ChannelSwitchStatus(
-                            generation = gen,
-                            targetChannelId = channel.id,
-                            targetChannelName = channel.name,
-                            phase = ChannelSwitchPhase.FINALIZING,
-                            progress = ChannelSwitchPhase.FINALIZING.defaultProgress,
-                            timing = mergedTiming,
-                        ),
-                    )
-                }
+                advanceChannelSwitch(
+                    generation = gen,
+                    phase = ChannelSwitchPhase.FINALIZING,
+                    progress = ChannelSwitchProgress.MEDIA_CONNECTED,
+                    timing = mergedTiming,
+                )
 
                 val previousSplitState = _uiState.value
                 val previousStreamSplit = previousSplitState.isStreamRoomSplit
@@ -1728,6 +1741,29 @@ class ChannelSessionViewModel(
 
     fun reportAttachmentError(message: String) {
         showFeedback(FeedbackType.Error, message.ifBlank { "Unable to load selected image." })
+    }
+
+    /** Loads the public profile shown by the profile inspector. */
+    suspend fun loadUserProfile(userId: String): UserProfile {
+        val client = apiClient
+        val token = activeJoinToken
+        if (client == null || token.isNullOrBlank()) {
+            throw IllegalStateException("Join a voice channel to load this profile.")
+        }
+        return try {
+            client.getUserProfile(token, userId)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Exception) {
+            throw IllegalStateException(redactToken(err.message ?: "Unable to load profile.", token))
+        }
+    }
+
+    /** Avatar bytes, or null without an avatar or an active join token. */
+    suspend fun loadUserAvatar(userId: String): ByteArray? {
+        val client = apiClient ?: return null
+        val token = activeJoinToken?.takeIf { it.isNotBlank() } ?: return null
+        return client.getUserAvatar(token, userId)
     }
 
     suspend fun loadAttachmentBytes(

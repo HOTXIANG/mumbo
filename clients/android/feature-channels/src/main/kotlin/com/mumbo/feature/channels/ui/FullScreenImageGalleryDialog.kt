@@ -600,6 +600,8 @@ fun FullScreenImageGalleryDialog(
     val closeGallery: () -> Unit = {
         if (!isClosing) {
             isClosing = true
+            scale = 1f
+            panOffset = Offset.Zero
             coroutineScope.launch {
                 try {
                     if (reducedMotion) {
@@ -803,7 +805,11 @@ fun FullScreenImageGalleryDialog(
                                 }
                             }
                         }
-                        .offset { IntOffset(0, animatedDismissY.roundToInt()) },
+                        .offset {
+                            // Fold the drag back in while closing so the image lands on its thumbnail.
+                            val dragShare = if (isClosing) safeProgress else 1f
+                            IntOffset(0, (animatedDismissY * dragShare).roundToInt())
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     val stageMaxWidth = maxWidth

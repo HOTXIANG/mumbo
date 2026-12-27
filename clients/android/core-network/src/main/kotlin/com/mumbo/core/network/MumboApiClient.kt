@@ -161,6 +161,19 @@ interface MumboControlPlaneClient {
         throw UnsupportedOperationException("downloadAttachment is not implemented")
     }
 
+    /** Reads a user's public profile via `GET /api/v1/users/{id}/profile`. */
+    suspend fun getUserProfile(joinToken: String, userId: String): UserProfile {
+        throw UnsupportedOperationException("getUserProfile is not implemented")
+    }
+
+    /**
+     * Reads avatar image bytes via `GET /api/v1/users/{id}/avatar`.
+     * Returns null when the user has no avatar (HTTP 404).
+     */
+    suspend fun getUserAvatar(joinToken: String, userId: String): ByteArray? {
+        throw UnsupportedOperationException("getUserAvatar is not implemented")
+    }
+
     /**
      * Posts a channel message (with optional attachment IDs) via `POST /api/v1/channels/{id}/messages`.
      */
@@ -1411,6 +1424,53 @@ class MumboApiClient(
         return decode(responseSerializer, rawBody) to serverTiming
     }
 
+    override suspend fun getUserProfile(joinToken: String, userId: String): UserProfile {
+        val cleanToken = joinToken.trim()
+        val request = userRequest(cleanToken, userId, "profile")
+        return decode(UserProfile.serializer(), execute(request, cleanToken))
+    }
+
+    override suspend fun getUserAvatar(joinToken: String, userId: String): ByteArray? {
+        val cleanToken = joinToken.trim()
+        val response = client.newCall(userRequest(cleanToken, userId, "avatar")).await()
+        return response.use { res ->
+            if (res.code == 404) return@use null
+            if (!res.isSuccessful) {
+                val rawBody = res.body?.byteStream()?.use { stream ->
+                    readBoundedBytes(stream, MAX_ERROR_BODY_BYTES).toString(Charsets.UTF_8)
+                }.orEmpty()
+                throw parseHttpError(res.code, res.message, rawBody, cleanToken)
+            }
+            val contentType = res.header("Content-Type")
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase(java.util.Locale.US)
+                .orEmpty()
+            if (contentType !in ALLOWED_AVATAR_MIME_TYPES) {
+                throw MumboApiException.DecodingError("Unsupported avatar content type: $contentType")
+            }
+            try {
+                res.body?.byteStream()?.use { readBoundedBytes(it, MAX_AVATAR_BYTES) }
+            } catch (err: AttachmentSizeExceededException) {
+                throw MumboApiException.NetworkError("Avatar response exceeds $MAX_AVATAR_BYTES byte cap", err)
+            } catch (err: IOException) {
+                throw MumboApiException.NetworkError(err.message ?: "Failed to read avatar body", err)
+            }
+        }
+    }
+
+    private fun userRequest(joinToken: String, userId: String, resource: String): Request {
+        val cleanId = userId.trim()
+        require(joinToken.isNotEmpty()) { "Join token must not be blank" }
+        // OkHttp resolves dot segments, which would change the request path.
+        require(cleanId.isNotEmpty() && cleanId != "." && cleanId != "..") { "Invalid user ID" }
+        return Request.Builder()
+            .url(buildUrl("api", "v1", "users", cleanId, resource))
+            .header("Authorization", "Bearer $joinToken")
+            .get()
+            .build()
+    }
+
     private fun buildUrl(vararg segments: String): HttpUrl {
         val builder = parsedBaseUrl.newBuilder()
         for (segment in segments) {
@@ -1527,6 +1587,8 @@ class MumboApiClient(
         private const val INITIAL_SSE_BACKOFF_MS = 1_000L
         private const val MAX_SSE_BACKOFF_MS = 30_000L
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
+        private const val MAX_AVATAR_BYTES = 8 * 1024 * 1024
+        private val ALLOWED_AVATAR_MIME_TYPES = setOf("image/png", "image/jpeg", "image/webp")
         internal const val SFU_PREWARM_TIMEOUT_MS = 2_000
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
