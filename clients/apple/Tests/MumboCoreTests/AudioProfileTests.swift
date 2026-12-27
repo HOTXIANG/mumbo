@@ -427,6 +427,78 @@ final class AudioProfileTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionStorePreservesNonDuckingOptOutAcrossQualityChangesAndPublishesBackendStatus() {
+        let suiteName = "com.mumbo.session-non-ducking.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: prefs
+        )
+
+        var objectWillChangeCount = 0
+        let cancellable = store.objectWillChange.sink { _ in
+            objectWillChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // User explicitly opts into Apple system VPIO (disables non-ducking mode).
+        prefs.nonDuckingVoiceModeEnabled = false
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+        XCTAssertFalse(transport.audioProcessingConfig.preferNonDuckingVoiceMode)
+
+        // Changing bitrate, Hi-Res, EC/NS, or enhancement tier MUST preserve VPIO opt-in and tier.
+        prefs.audioBitrateBps = 192_000
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.targetBitrateBps, 192_000)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.hiResAudioEnabled = true
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.hiResAudioEnabled, true)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.hiResAudioEnabled = false
+        prefs.voiceProcessingEnabled = false
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceProcessingEnabled, false)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.voiceProcessingEnabled = true
+        prefs.voiceEnhancementTier = .studioAI
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceEnhancementTier, .studioAI)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        prefs.audioBitrateBps = 256_000
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.voiceEnhancementTier, .studioAI)
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, false)
+
+        // Toggling back to non-ducking mode forwards immediately without PreferencesView mounted.
+        prefs.nonDuckingVoiceModeEnabled = true
+        XCTAssertEqual(transport.lastAudioQualityPreferences?.preferNonDuckingVoiceMode, true)
+        XCTAssertTrue(transport.audioProcessingConfig.preferNonDuckingVoiceMode)
+
+        // Reactive audioProcessingBackendStatus sync from transport onStateChange.
+        XCTAssertNil(store.audioProcessingBackendStatus)
+        let beforeStatusCount = objectWillChangeCount
+        let vpioStatus = AudioProcessingBackendStatus(
+            isPlatformVoiceProcessingAllowed: true,
+            echoCancellation: .platform,
+            noiseSuppression: .platform,
+            isPlatformVPIOActive: true
+        )
+        transport.audioProcessingBackendStatus = vpioStatus
+        XCTAssertEqual(store.audioProcessingBackendStatus, vpioStatus)
+        XCTAssertGreaterThan(objectWillChangeCount, beforeStatusCount)
+
+        let beforeClearCount = objectWillChangeCount
+        transport.audioProcessingBackendStatus = nil
+        XCTAssertNil(store.audioProcessingBackendStatus)
+        XCTAssertGreaterThan(objectWillChangeCount, beforeClearCount)
+    }
+
+    @MainActor
     func testAudioRepublishCoordinatorRapidABASwitchNeverLeavesMicDisabled() async {
         let coordinator = AudioRepublishCoordinator()
         let configA = AudioProcessingConfig.preset(.voice)

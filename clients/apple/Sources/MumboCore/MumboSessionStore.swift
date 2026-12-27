@@ -246,6 +246,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var outputDevices: [MumboAudioDevice] = []
     @Published public private(set) var selectedInputDeviceID: String?
     @Published public private(set) var selectedOutputDeviceID: String?
+    @Published public private(set) var audioProcessingBackendStatus: AudioProcessingBackendStatus?
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
     @Published public private(set) var participantSocialPreferences: [String: ParticipantSocialPreference] = [:]
@@ -1096,13 +1097,21 @@ public final class MumboSessionStore: ObservableObject {
             .store(in: &preferencesCancellables)
 
         preferences.$audioBitrateBps
-            .combineLatest(preferences.$hiResAudioEnabled, preferences.$voiceProcessingEnabled)
-            .sink { [weak self] bitrateBps, hiResEnabled, voiceProcessingEnabled in
+            .combineLatest(
+                preferences.$hiResAudioEnabled,
+                preferences.$voiceProcessingEnabled,
+                preferences.$nonDuckingVoiceModeEnabled
+            )
+            .combineLatest(preferences.$voiceEnhancementTier)
+            .sink { [weak self] audioTuple, voiceEnhancementTier in
+                let (bitrateBps, hiResEnabled, voiceProcessingEnabled, nonDuckingVoiceModeEnabled) = audioTuple
                 self?.voiceTransport.setAudioQualityPreferences(
                     UserAudioQualityPreferences(
                         targetBitrateBps: bitrateBps,
                         hiResAudioEnabled: hiResEnabled,
-                        voiceProcessingEnabled: voiceProcessingEnabled
+                        voiceProcessingEnabled: voiceProcessingEnabled,
+                        voiceEnhancementTier: voiceEnhancementTier,
+                        preferNonDuckingVoiceMode: nonDuckingVoiceModeEnabled
                     )
                 )
             }
@@ -6242,6 +6251,9 @@ public final class MumboSessionStore: ObservableObject {
         }
         if selectedOutputDeviceID != voiceTransport.selectedOutputDeviceID {
             selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        }
+        if audioProcessingBackendStatus != voiceTransport.audioProcessingBackendStatus {
+            audioProcessingBackendStatus = voiceTransport.audioProcessingBackendStatus
         }
         if selectedInputDeviceChannelCount > 0 {
             preferences.clampInputChannelMapping(forDeviceChannelCount: selectedInputDeviceChannelCount)

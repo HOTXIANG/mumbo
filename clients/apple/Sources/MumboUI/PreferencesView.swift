@@ -817,9 +817,6 @@ public struct PreferencesView: View {
                 preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
             }
         }
-        .onChange(of: preferences.nonDuckingVoiceModeEnabled) { _, _ in
-            store.voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
-        }
         .onDisappear {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
@@ -847,7 +844,7 @@ public struct PreferencesView: View {
     private var isUnexpectedPlatformVPIOActive: Bool {
         guard !isPostVADAGCBypassed,
               preferences.nonDuckingVoiceModeEnabled,
-              let status = store.voiceTransport.audioProcessingBackendStatus else {
+              let status = store.audioProcessingBackendStatus else {
             return false
         }
         return status.usesPlatformVPIO
@@ -855,7 +852,7 @@ public struct PreferencesView: View {
 
     private var audioProcessingBackendStatusLabel: String {
         Self.audioProcessingBackendStatusLabel(
-            status: store.voiceTransport.audioProcessingBackendStatus,
+            status: store.audioProcessingBackendStatus,
             isHiResOrMusicHiFi: isPostVADAGCBypassed,
             preferNonDuckingVoiceMode: preferences.nonDuckingVoiceModeEnabled
         )
