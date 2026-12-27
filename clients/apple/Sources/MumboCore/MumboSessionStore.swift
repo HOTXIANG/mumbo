@@ -3460,6 +3460,20 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Channel Management
 
+    /// Login session access token for the connected server, or `nil` when signed out
+    /// or when the stored session belongs to a different server.
+    private var currentServerSessionToken: String? {
+        guard let session = activeAuthSession,
+              let token = session.accessToken,
+              !token.isEmpty,
+              let activeBookmark,
+              let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+              session.canonicalServerURL == canonical else {
+            return nil
+        }
+        return token
+    }
+
     public func createChannel(
         parentID: String,
         name: String,
@@ -3494,7 +3508,8 @@ public final class MumboSessionStore: ObservableObject {
                     maxUsers: max(0, maxUsers),
                     temporary: temporary ? true : nil,
                     password: cleanPassword
-                )
+                ),
+                bearerToken: currentServerSessionToken
             )
             await refreshChannelsAndPresence()
             showToast("Created channel \"\(created.name)\"", type: .success)
@@ -3546,7 +3561,11 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         do {
-            let updated = try await apiClient.updateChannel(id: id, request: request)
+            let updated = try await apiClient.updateChannel(
+                id: id,
+                request: request,
+                bearerToken: currentServerSessionToken
+            )
             if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
                 channels[idx] = updated
             } else {
@@ -3578,7 +3597,7 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         do {
-            try await apiClient.deleteChannel(id: id)
+            try await apiClient.deleteChannel(id: id, bearerToken: currentServerSessionToken)
             await refreshChannelsAndPresence()
             showToast("Channel deleted", type: .info)
             return true

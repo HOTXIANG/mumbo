@@ -294,25 +294,42 @@ public struct MumboAPIClient: Sendable {
         }
     }
 
-    public func createChannel(_ request: CreateChannelRequest) async throws -> MumboChannel {
-        try await send(method: "POST", path: "api/v1/channels", body: request)
+    /// Channel management requires a login session access token (not a join token).
+    public func createChannel(
+        _ request: CreateChannelRequest,
+        bearerToken: String? = nil
+    ) async throws -> MumboChannel {
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels",
+            bodyData: try encoder.encode(request),
+            bearerToken: bearerToken
+        )
+        return try decode(MumboChannel.self, from: data)
     }
 
     public func updateChannel(
         id: String,
-        request: UpdateChannelRequest
+        request: UpdateChannelRequest,
+        bearerToken: String? = nil
     ) async throws -> MumboChannel {
         let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        return try await send(
+        let data = try await perform(
             method: "PATCH",
             path: "api/v1/channels/\(encodedID)",
-            body: request
+            bodyData: try encoder.encode(request),
+            bearerToken: bearerToken
         )
+        return try decode(MumboChannel.self, from: data)
     }
 
-    public func deleteChannel(id: String) async throws {
+    public func deleteChannel(id: String, bearerToken: String? = nil) async throws {
         let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        _ = try await perform(method: "DELETE", path: "api/v1/channels/\(encodedID)")
+        _ = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedID)",
+            bearerToken: bearerToken
+        )
     }
 
     // MARK: - Hybrid auth & session lifecycle

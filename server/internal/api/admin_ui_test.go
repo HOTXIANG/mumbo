@@ -118,6 +118,7 @@ func TestAdminUIMountPathDoesNotShadowAPIOrMCP(t *testing.T) {
 	}
 
 	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
+	asDirectLocalRequest(mcpReq)
 	mcpReq.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, mcpReq)

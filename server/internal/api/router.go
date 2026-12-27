@@ -866,12 +866,29 @@ func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+
 	var req channel.CreateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID == "" {
+		parentID = channel.RootChannelID
+	}
+	if !s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+		return
+	}
+	s.createChannel(w, r, req, "http")
+}
+
+// createChannel performs an already authorized channel creation.
+func (s *Server) createChannel(w http.ResponseWriter, r *http.Request, req channel.CreateRequest, source string) {
 	ch, err := s.channels.Create(req)
 	if err != nil {
 		switch {
@@ -908,7 +925,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		"has_password": ch.HasPassword,
 		"e2ee_enabled": ch.E2EEEnabled,
 		"e2ee_mode":    string(ch.E2EEMode),
-		"source":       "http",
+		"source":       source,
 	})
 	writeJSON(w, http.StatusCreated, ch)
 }
@@ -958,10 +975,25 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+
 	var req channel.UpdateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+
+	if req.ParentID != nil {
+		if parentID := strings.TrimSpace(*req.ParentID); parentID != "" &&
+			!s.requireChannelManagePermission(w, r, identity, parentID, "parent_not_found") {
+			return
+		}
 	}
 
 	updated, err := s.channels.Update(id, req)
@@ -1007,6 +1039,18 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	identity, ok := s.authenticateChannelManager(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireChannelManagePermission(w, r, identity, id, "channel_not_found") {
+		return
+	}
+	s.deleteChannel(w, r, id, "http")
+}
+
+// deleteChannel performs an already authorized channel deletion.
+func (s *Server) deleteChannel(w http.ResponseWriter, r *http.Request, id, source string) {
 	existing, lookupErr := s.channels.Get(id)
 	if err := s.channels.Delete(id); err != nil {
 		switch {
@@ -1045,7 +1089,7 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 
 	s.eventLog.Record("channel_deleted", id, map[string]any{
 		"channel_id": id,
-		"source":     "http",
+		"source":     source,
 	})
 	w.WriteHeader(http.StatusNoContent)
 }

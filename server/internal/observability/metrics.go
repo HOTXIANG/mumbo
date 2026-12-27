@@ -85,6 +85,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/admin/events/stream":                     {},
 	"/api/v1/admin/webhooks/diagnostics":              {},
 	"/api/v1/admin/mcp/diagnostics":                   {},
+	"/api/v1/admin/channels":                          {},
 	"/api/v1/admin/channels/{id}":                     {},
 	"/api/v1/admin/channels/{id}/acl":                 {},
 	"/api/v1/admin/channels/{id}/role-overrides":      {},

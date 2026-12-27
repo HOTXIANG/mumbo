@@ -11,7 +11,6 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/adminauth"
 	"github.com/mumbo-org/mumbo/server/internal/attachments"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
-	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/message"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
 )
@@ -256,27 +255,8 @@ type setReadCursorRequest struct {
 // the authenticated participant identity. It fails closed with 401 when missing
 // or invalid and never leaks raw tokens in errors or logs.
 func (s *Server) authenticateJoinToken(w http.ResponseWriter, r *http.Request) (string, bool) {
-	rawHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	if rawHeader == "" || !strings.HasPrefix(strings.ToLower(rawHeader), "bearer ") {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
-		return "", false
-	}
-	rawToken := strings.TrimSpace(rawHeader[len("bearer "):])
-	if rawToken == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
-		return "", false
-	}
-	verifier, ok := s.minter.(livekit.IdentityTokenVerifier)
-	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "token verifier is not configured")
-		return "", false
-	}
-	identity, _, err := verifier.VerifyActiveJoinToken(rawToken)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired bearer join token")
-		return "", false
-	}
-	return identity, true
+	identity, _, ok := s.authenticateJoinTokenWithRoom(w, r)
+	return identity, ok
 }
 
 func (s *Server) optionalJoinTokenIdentity(w http.ResponseWriter, r *http.Request) (string, bool, bool) {
@@ -427,7 +407,8 @@ func (s *Server) checkMentionAllRateLimit(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.channels.Get(channelID); err != nil {
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
 			return
@@ -437,8 +418,11 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	callerID, hasCaller, ok := s.optionalJoinTokenIdentity(w, r)
+	callerID, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, callerID, tokenRoom), ch, false) {
 		return
 	}
 
@@ -459,14 +443,12 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 		NextCursor: res.NextCursor,
 		HasMore:    res.HasMore,
 	}
-	if hasCaller {
-		if cur, err := s.messages.GetReadCursor(callerID, channelID); err == nil {
-			cur = s.enrichReadCursor(r.Context(), cur)
-			resp.ReadCursor = &cur
-		}
-		if cursors, err := s.messages.ListChannelReadCursors(channelID); err == nil && len(cursors) > 0 {
-			resp.ReadCursors = s.enrichReadCursors(r.Context(), cursors)
-		}
+	if cur, err := s.messages.GetReadCursor(callerID, channelID); err == nil {
+		cur = s.enrichReadCursor(r.Context(), cur)
+		resp.ReadCursor = &cur
+	}
+	if cursors, err := s.messages.ListChannelReadCursors(channelID); err == nil && len(cursors) > 0 {
+		resp.ReadCursors = s.enrichReadCursors(r.Context(), cursors)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -484,7 +466,7 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
@@ -498,6 +480,9 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, true) {
 		return
 	}
 	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeChannel, ch.ID, "", attachmentEncryptionPolicy{
@@ -574,7 +559,8 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http.Request) {
 	rootID := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.channels.Get(rootID); err != nil {
+	root, err := s.channels.Get(rootID)
+	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
 			return
@@ -584,7 +570,7 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 		return
 	}
 
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
@@ -600,8 +586,18 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeTree), rootID, authIdentity) {
 		return
 	}
+	viewer := s.newChannelViewer(r, authIdentity, tokenRoom)
+	if !s.requireChannelContentAccess(w, r, viewer, root, true) {
+		return
+	}
 	allChannels := s.channels.List()
 	targets, roomsByID := collectChannelSubtree(allChannels, rootID)
+	targets, err = s.accessibleBroadcastTargets(r.Context(), viewer, rootID, targets)
+	if err != nil {
+		s.logger.Error("tree broadcast access check failed", "root_channel_id", rootID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate channel access")
+		return
+	}
 	encPolicy := subtreeAttachmentEncryptionPolicy(allChannels, targets)
 	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeTree, rootID, "", encPolicy) {
 		return
@@ -674,7 +670,7 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 
 func (s *Server) handleListDirectConversations(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
@@ -710,7 +706,7 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
@@ -753,7 +749,7 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_identity", "recipient identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
@@ -834,7 +830,8 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.channels.Get(channelID); err != nil {
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
 			return
@@ -843,7 +840,7 @@ func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
@@ -851,6 +848,9 @@ func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, false) {
 		return
 	}
 	cur, err := s.messages.GetReadCursor(authIdentity, channelID)
@@ -874,7 +874,7 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
@@ -888,6 +888,9 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, false) {
 		return
 	}
 
@@ -906,7 +909,8 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListChannelReadCursors(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.channels.Get(channelID); err != nil {
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
 			return
@@ -915,7 +919,7 @@ func (s *Server) handleListChannelReadCursors(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
 	if !ok {
 		return
 	}
@@ -923,6 +927,9 @@ func (s *Server) handleListChannelReadCursors(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+	if !s.requireChannelContentAccess(w, r, s.newChannelViewer(r, authIdentity, tokenRoom), ch, false) {
 		return
 	}
 	cursors, err := s.messages.ListChannelReadCursors(channelID)
@@ -948,7 +955,7 @@ func (s *Server) handleGetDirectReadCursor(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}
@@ -983,7 +990,7 @@ func (s *Server) handleSetDirectReadCursor(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
 		return
 	}
-	authIdentity, ok := s.authenticateJoinToken(w, r)
+	authIdentity, ok := s.authenticateDirectMessageCaller(w, r)
 	if !ok {
 		return
 	}

@@ -120,6 +120,12 @@ func (s *Server) authenticateJoinTokenWithRoom(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired bearer join token")
 		return "", "", false
 	}
+	// Loopback tokens are issued for any requested name without a login or
+	// channel check, so they never authenticate control-plane requests.
+	if livekit.IsLoopbackRoom(roomName) {
+		writeError(w, http.StatusForbidden, "forbidden", "loopback tokens cannot be used for this request")
+		return "", "", false
+	}
 	return identity, roomName, true
 }
 
@@ -200,6 +206,9 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	} else if recipientIdentity != "" {
 		if !isValidIdentityString(recipientIdentity) {
 			writeError(w, http.StatusBadRequest, "invalid_identity", "recipient_identity is invalid")
+			return
+		}
+		if !s.requireDirectMessagesAllowed(w, r, authIdentity) {
 			return
 		}
 		scope = attachments.ScopeDirect
@@ -505,6 +514,9 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if meta.Scope == attachments.ScopeDirect && !s.requireDirectMessagesAllowed(w, r, authIdentity) {
+		return
+	}
 	if !s.enforceAttachmentDownloadAccess(w, r.Context(), meta, authIdentity, tokenRoom) {
 		return
 	}
@@ -797,7 +809,18 @@ func (s *Server) checkChannelAttachmentAccess(w http.ResponseWriter, ctx context
 		return false
 	}
 	if enforcePasswordRoom && ch.HasPassword {
-		inRoom := tokenRoom == ch.RoomName() || s.isIdentityPresentInRoom(ch.RoomName(), authIdentity)
+		inRoom := tokenRoom == ch.RoomName()
+		// Presence only counts for server-issued accounts: a guest can request a
+		// token under the name of someone who is currently in the channel.
+		if !inRoom && s.auth != nil {
+			hasAccount, err := s.auth.HasUser(ctx, authIdentity)
+			if err != nil {
+				s.logger.Error("verify account for attachment failed", "channel_id", ch.ID, "error", "auth store error")
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to verify account")
+				return false
+			}
+			inRoom = hasAccount && s.isIdentityPresentInRoom(ch.RoomName(), authIdentity)
+		}
 		if !inRoom {
 			writeError(w, http.StatusForbidden, "forbidden", "membership in password-protected channel is required")
 			return false

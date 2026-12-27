@@ -219,7 +219,9 @@ paths:
       tags: [channels]
       operationId: createChannel
       summary: Create a channel
-      description: Creates a new channel under the specified parent channel (defaults to `root`).
+      description: Creates a new channel under the specified parent channel (defaults to `root`). Requires a login session whose account holds `write_acl` on the parent channel. Join tokens are not accepted.
+      security:
+        - sessionBearerAuth: []
       requestBody:
         required: true
         content:
@@ -241,6 +243,18 @@ paths:
                 $ref: "#/components/schemas/Channel"
         "400":
           description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid session access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Account is deactivated, banned, or lacks `write_acl`
           content:
             application/json:
               schema:
@@ -308,6 +322,8 @@ paths:
       operationId: updateChannel
       summary: Atomically update a channel
       description: |
+        Requires a login session whose account holds `write_acl` on the channel, and on the new parent when moving it. Join tokens are not accepted.
+
         Performs an atomic partial update on channel properties including optional
         tri-state password changes (omitted keeps existing password, `""` or
         `clear_password: true` clears it, non-empty string replaces it with a new
@@ -315,6 +331,8 @@ paths:
         cycles (including moving to self) with `409 channel_cycle`, and duplicate
         sibling names with `409 duplicate_channel_name`. Never returns plaintext
         passwords or password hashes.
+      security:
+        - sessionBearerAuth: []
       requestBody:
         required: true
         content:
@@ -330,6 +348,18 @@ paths:
                 $ref: "#/components/schemas/Channel"
         "400":
           description: Invalid payload or protected root rename/reparent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid session access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Account is deactivated, banned, or lacks `write_acl`
           content:
             application/json:
               schema:
@@ -361,12 +391,26 @@ paths:
       tags: [channels]
       operationId: deleteChannel
       summary: Delete a channel
-      description: Deletes a leaf channel. The root channel and channels with children cannot be deleted.
+      description: Deletes a leaf channel. The root channel and channels with children cannot be deleted. Requires a login session whose account holds `write_acl` on the channel. Join tokens are not accepted.
+      security:
+        - sessionBearerAuth: []
       responses:
         "204":
           description: Channel deleted
         "400":
           description: Attempted to delete the protected root channel or invalid id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid session access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Account is deactivated, banned, or lacks `write_acl`
           content:
             application/json:
               schema:
@@ -1036,9 +1080,12 @@ paths:
       description: |
         Returns paginated public message history (`scope` in `channel`, `tree`)
         ordered newest-first by monotonic sequence number. Pass `before` with
-        the previous page's `next_cursor` to load older messages. When an
-        optional valid `Authorization: Bearer <join JWT>` header is provided,
-        the response also includes the caller's `read_cursor` and `unread_count`.
+        the previous page's `next_cursor` to load older messages. Requires
+        a valid `Authorization: Bearer <join JWT>` header and enter permission.
+        Password-protected channels require a join token issued for that channel.
+        The response includes the caller's `read_cursor` and `unread_count`.
+      security:
+        - joinBearerAuth: []
       parameters:
         - name: id
           in: path
@@ -1071,7 +1118,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Supplied bearer join token is invalid or expired
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1139,7 +1192,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Spoofed sender identity or blocked by ban/allowlist policy
+          description: "Spoofed sender identity, missing `text_message` permission, or channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1176,7 +1229,8 @@ paths:
       summary: Broadcast a message to a channel and all descendant channels
       description: |
         Atomically posts a `scope=tree` message to the target channel and every
-        descendant channel in deterministic DFS order. Protected by a stricter
+        descendant channel the sender may post to, in deterministic DFS order.
+        Descendants the sender cannot access are skipped. Protected by a stricter
         per-IP rate limit and a maximum fan-out cap (64 channels) to prevent
         amplification attacks. Idempotent by `(sender_identity, root_channel_id, client_msg_id)`.
         Optional structured mentions (`mention_identities` and `mention_all`) are
@@ -1222,7 +1276,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Spoofed sender identity or blocked by ban/allowlist policy
+          description: "Spoofed sender identity, missing `text_message` permission, or channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1277,7 +1331,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Claimed identity does not match authenticated token
+          description: "Channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1324,7 +1378,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Claimed identity does not match authenticated token
+          description: "Channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1365,7 +1419,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Claimed identity does not match authenticated token or blocked by policy
+          description: "Channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1424,7 +1478,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Blocked by access policy
+          description: "Channel access denied (`permission_denied`, `channel_membership_required` for a password-protected channel without a join token for it, or ban/allowlist policy)"
           content:
             application/json:
               schema:
@@ -1495,7 +1549,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Third-party parameter rejected or blocked by access policy
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           content:
             application/json:
               schema:
@@ -1550,7 +1604,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Third-party access attempt forbidden
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           content:
             application/json:
               schema:
@@ -1615,7 +1669,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Spoofed sender identity, third-party access, or blocked by policy
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           content:
             application/json:
               schema:
@@ -1680,7 +1734,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Third-party access attempt or blocked by policy
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           content:
             application/json:
               schema:
@@ -1735,7 +1789,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Spoofed identity, third-party access, or blocked by policy
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           content:
             application/json:
               schema:
@@ -1813,7 +1867,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Spoofed identity, third-party access, or blocked by policy
+          description: "`account_required` when the caller is not signed in and `MUMBO_GUEST_DIRECT_MESSAGES` is off, spoofed identity, or blocked by ban/allowlist policy"
           headers:
             Cache-Control:
               schema:
@@ -2358,7 +2412,10 @@ paths:
         `Last-Event-ID` ring-buffer replay, optional `?types=` filtering,
         periodic `: keepalive` heartbeat comments, and `event: lag` frames on
         replay gaps or slow-consumer drops. Never emits secrets, raw JWTs,
-        stream keys, WHIP URLs, or admin telemetry. Clears the HTTP response
+        stream keys, WHIP URLs, or admin telemetry. Without a join token the
+        stream carries channel metadata, presence, and live stream events only.
+        `message_created`, `read_cursor_updated`, and `typing_updated` are
+        delivered, live and on replay, only for channels the caller may read. Clears the HTTP response
         write deadline via `ResponseController.SetWriteDeadline`.
       parameters:
         - name: Authorization
@@ -2401,6 +2458,18 @@ paths:
                   `event: lag\ndata: <SSELagPayload JSON>\n\n`.
         "400":
           description: Invalid `Last-Event-ID` header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Supplied bearer join token is invalid or expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Loopback tokens are not accepted
           content:
             application/json:
               schema:
@@ -2465,7 +2534,8 @@ paths:
         Accepts JSON-RPC 2.0 MCP requests, notifications, and batches (protocol version
         `2025-03-26`). See `protocol/mcp.yaml` for the full tool, resource, and prompt
         catalog. Rejects non-loopback `Origin` headers with `403` and enforces
-        `Authorization: Bearer <MUMBO_MCP_AUTH_TOKEN>` when configured.
+        `Authorization: Bearer <MUMBO_MCP_AUTH_TOKEN>` when configured. Without a
+        configured token, only direct requests from the same machine are served.
       parameters:
         - name: Mcp-Session-Id
           in: header
@@ -2503,7 +2573,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Missing or invalid bearer token when MUMBO_MCP_AUTH_TOKEN is set
+          description: Missing or invalid bearer token, or no MUMBO_MCP_AUTH_TOKEN is set and the request is not from the same machine
           content:
             application/json:
               schema:
@@ -2529,7 +2599,7 @@ paths:
         "204":
           description: Session closed
         "401":
-          description: Missing or invalid bearer token when MUMBO_MCP_AUTH_TOKEN is set
+          description: Missing or invalid bearer token, or no MUMBO_MCP_AUTH_TOKEN is set and the request is not from the same machine
           content:
             application/json:
               schema:
@@ -3427,6 +3497,59 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/channels:
+    post:
+      tags: [admin]
+      operationId: adminCreateChannel
+      summary: Create a channel
+      description: Requires `admin` role. Creates a channel under the specified parent (defaults to `root`).
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateChannelRequest"
+      responses:
+        "201":
+          description: Channel created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Channel"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Parent channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: A sibling channel with the same name already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/admin/channels/{id}:
     parameters:
       - name: id
@@ -3487,6 +3610,47 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: Duplicate sibling channel name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: adminDeleteChannel
+      summary: Delete a channel
+      description: Requires `admin` role. Deletes a leaf channel.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "204":
+          description: Channel deleted
+        "400":
+          description: Attempted to delete the protected root channel or invalid id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel still has child channels
           content:
             application/json:
               schema:
@@ -6434,6 +6598,14 @@ paths:
 
 components:
   securitySchemes:
+    sessionBearerAuth:
+      type: http
+      scheme: bearer
+      description: Access token returned by `POST /api/v1/auth/session`
+    joinBearerAuth:
+      type: http
+      scheme: bearer
+      description: Join JWT returned by `POST /api/v1/channels/{id}/token`
     adminSessionCookie:
       type: apiKey
       in: cookie

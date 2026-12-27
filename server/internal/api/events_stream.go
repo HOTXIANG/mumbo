@@ -633,9 +633,24 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate optional Bearer join JWT via Authorization header ONLY (never query string).
-	authIdentity, _, ok := s.optionalJoinTokenIdentity(w, r)
-	if !ok {
-		return
+	// Without a token the stream carries channel metadata and presence only.
+	var viewer channelViewer
+	directIdentity := ""
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		authIdentity, tokenRoom, ok := s.authenticateJoinTokenWithRoom(w, r)
+		if !ok {
+			return
+		}
+		viewer = s.newChannelViewer(r, authIdentity, tokenRoom)
+		allowed, err := s.directMessagesAllowed(r.Context(), authIdentity)
+		if err != nil {
+			s.logger.Error("direct message account check failed", "error", "auth store error")
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to verify account")
+			return
+		}
+		if allowed {
+			directIdentity = authIdentity
+		}
 	}
 
 	var afterID uint64
@@ -672,7 +687,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	replayed, gap, sub := s.publicEvents.subscribeWithReplayForIdentity(afterID, s.publicSubBuffer(), types, authIdentity)
+	replayed, gap, sub := s.publicEvents.subscribeWithReplayForIdentity(afterID, s.publicSubBuffer(), types, directIdentity)
 	defer sub.close()
 
 	if gap {
@@ -684,6 +699,9 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, ev := range replayed {
+		if !s.canReceivePublicEvent(r.Context(), viewer, ev) {
+			continue
+		}
 		if err := writePublicSSEEvent(w, ev); err != nil {
 			return
 		}
@@ -714,6 +732,9 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 				}); err != nil {
 					return
 				}
+			}
+			if !s.canReceivePublicEvent(ctx, viewer, ev) {
+				continue
 			}
 			if err := writePublicSSEEvent(w, ev); err != nil {
 				return
