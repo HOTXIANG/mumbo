@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "channel": "stable",
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "generated_at": "2026-12-27T00:00:00Z",
+  "min_supported_version": "0.1.0",
+  "release_notes_url": "https://example.invalid/mumbo/releases/tag/v0.2.0",
+  "release_notes_markdown": "## Mumbo 0.2.0\n\nSynthetic fixture release notes for update-manifest.json contract validation.",
+  "artifacts": [
+    {
+      "platform": "android",
+      "arch": "arm64",
+      "format": "apk",
+      "install_mode": "apk_package_installer",
+      "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-android-arm64.apk",
+      "mirror_urls": [
+        "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/mumbo-android-arm64.apk"
+      ],
+      "filename": "mumbo-android-arm64.apk",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "size_bytes": 41943040,
+      "min_os_version": "24"
+    },
+    {
+      "platform": "ios",
+      "arch": "universal",
+      "format": "release_link",
+      "install_mode": "external_release_link",
+      "url": "https://example.invalid/mumbo/releases/tag/v0.2.0",
+      "min_os_version": "17.0"
+    },
+    {
+      "platform": "linux",
+      "arch": "x64",
+      "format": "tar_gz",
+      "install_mode": "in_app_replace",
+      "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-linux-x64.tar.gz",
+      "mirror_urls": [
+        "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/mumbo-linux-x64.tar.gz"
+      ],
+      "filename": "mumbo-linux-x64.tar.gz",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "size_bytes": 33554432,
+      "min_os_version": "glibc 2.35"
+    },
+    {
+      "platform": "macos",
+      "arch": "universal",
+      "format": "dmg",
+      "install_mode": "in_app_replace",
+      "url": "https://example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg",
+      "mirror_urls": [
+        "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/Mumbo-0.2.0-macos-universal.dmg"
+      ],
+      "filename": "Mumbo-0.2.0-macos-universal.dmg",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "size_bytes": 67108864,
+      "min_os_version": "14.0"
+    },
+    {
+      "platform": "web",
+      "arch": "noarch",
+      "format": "web_bundle",
+      "install_mode": "web_reload",
+      "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-web.tar.gz",
+      "mirror_urls": [
+        "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/mumbo-web.tar.gz"
+      ],
+      "filename": "mumbo-web.tar.gz",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "size_bytes": 2097152
+    },
+    {
+      "platform": "windows",
+      "arch": "x64",
+      "format": "zip",
+      "install_mode": "in_app_replace",
+      "url": "https://example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip",
+      "mirror_urls": [
+        "https://mirror.example.invalid/mumbo/releases/download/v0.2.0/mumbo-windows-x64.zip"
+      ],
+      "filename": "mumbo-windows-x64.zip",
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "size_bytes": 50331648,
+      "min_os_version": "10.0.19041"
+    }
+  ]
+}
