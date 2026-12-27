@@ -453,6 +453,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Health:          healthChecker,
 			PresenceTracker: tracker,
 			Messages:        messageStore,
+			RBAC:            rbacStore,
+			Users:           userStore,
+			Profiles:        profileStore,
+			Avatars:         avatarStorage,
+			Auth:            authSvc,
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := store.Get(msg.ChannelID); err == nil {
 					publicEvents.PublishMessageCreated(msg, ch.RoomName())
@@ -727,6 +732,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Health:          healthChecker,
 			PresenceTracker: tracker,
 			Messages:        messageStore,
+			RBAC:            rbacStore,
+			Users:           userStore,
+			Profiles:        profileStore,
+			Avatars:         avatarStorage,
+			Auth:            authSvc,
 			AuthMode:        string(cfg.EffectiveAuthMode()),
 			AllowAnonymous:  authSvc == nil || (!authSvc.RequiresSessionForToken() && !authSvc.HasInstancePassphrase()),
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },

@@ -562,6 +562,12 @@ func NewHandlerWithOptions(
 			Health:          s.health,
 			PresenceTracker: s.presence,
 			Messages:        s.messages,
+			RBAC:            s.rbac,
+			Users:           s.users,
+			SessionRevoker:  s.sessionRevoker,
+			Profiles:        s.profiles,
+			Avatars:         s.avatars,
+			Auth:            s.auth,
 			OnMessageCreated: func(msg message.Message) {
 				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
 					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())

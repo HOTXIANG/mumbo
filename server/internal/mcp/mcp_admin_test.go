@@ -189,8 +189,8 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var tl ToolsListResult
 	_ = json.Unmarshal(raw, &tl)
-	if len(tl.Tools) != 24 {
-		t.Fatalf("expected 24 core tools when admin & debug disabled, got %d", len(tl.Tools))
+	if len(tl.Tools) != 26 {
+		t.Fatalf("expected 26 core tools when admin & debug disabled, got %d", len(tl.Tools))
 	}
 
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bans","arguments":{}}}`)
@@ -217,12 +217,46 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 		}
 	}
 
+	for _, identityAdminTool := range []string{
+		"list_roles",
+		"get_role",
+		"create_role",
+		"update_role",
+		"delete_role",
+		"get_channel_role_overrides",
+		"set_channel_role_overrides",
+		"list_users",
+		"get_user",
+		"create_user",
+		"update_user",
+		"delete_user",
+		"update_user_profile",
+		"delete_user_avatar",
+		"reset_user_bio",
+		"list_invites",
+		"get_invite",
+		"create_invite",
+		"update_invite",
+		"revoke_invite",
+		"delete_invite",
+	} {
+		resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"`+identityAdminTool+`","arguments":{}}}`)
+		if resp.Error == nil || resp.Error.Code != ErrCodeMethodNotFound {
+			t.Fatalf("expected method not found for gated identity admin tool %s, got %+v", identityAdminTool, resp)
+		}
+	}
+
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":3,"method":"resources/list"}`)
 	raw, _ = json.Marshal(resp.Result)
 	var rl ResourcesListResult
 	_ = json.Unmarshal(raw, &rl)
 	if len(rl.Resources) != 5 {
 		t.Fatalf("expected 5 resources when admin disabled, got %d", len(rl.Resources))
+	}
+	for _, r := range rl.Resources {
+		if r.URI == "mumbo://server/rbac" || r.URI == "mumbo://server/users" || r.URI == "mumbo://server/invites" {
+			t.Fatalf("expected admin-gated resource %s to be omitted when admin disabled", r.URI)
+		}
 	}
 }
 
