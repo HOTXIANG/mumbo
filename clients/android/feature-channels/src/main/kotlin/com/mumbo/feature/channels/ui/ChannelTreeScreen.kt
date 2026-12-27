@@ -1587,6 +1587,7 @@ private fun ChannelListPane(
             )
         }
 
+        // Borderless beneath the revealed search bar when no hidden-channels bar is visible (#707/#710).
         Box(
             modifier = Modifier
                 .weight(1f)
