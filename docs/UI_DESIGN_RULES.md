@@ -173,7 +173,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
     - Hand-assembled fake `VStack` / `HStack` layouts mimicking app chrome, sidebars, toolbars, or window headers.
     - Detached `.borderless` `NSWindow` subview captures outside the real `MumboApp` scene graph.
   - **MANDATORY capture path:**
-    - Launch the **real `MumboApp` executable** running its real production SwiftUI scenes:
+    - Launch the **real `MumboApp` executable** via a staged `.app` bundle with a complete `Contents/Info.plist` (`DTPlatformName=macosx`, `DTPlatformVersion`, `DTSDKName=macosx<ver>`, `DTSDKBuild`) and normalized `LC_BUILD_VERSION.sdk >= 26.0` on macOS 26+ (via `scripts/capture-macos-ui-reference.sh`; never launch a bare unbundled Mach-O with stale `sdk 14.0`, which causes AppKit to fall back to macOS 14 window chrome and traffic lights), running its real production SwiftUI scenes:
       - `WindowGroup("Mumbo")` → `MumboWorkspaceView` (`clients/apple/Sources/MumboApp/MumboApp.swift:47-53`, `clients/apple/Sources/MumboUI/MumboRootView.swift:291`)
       - `Settings { PreferencesView(...) }` (`clients/apple/Sources/MumboApp/MumboApp.swift:160-169`)
       - `Window("Audio Plugin Mixer", id: MumboWindowID.audioMixer)` (`clients/apple/Sources/MumboApp/MumboApp.swift:148-156`)
@@ -184,6 +184,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
   - **Required provenance in `docs/ui-reference/<slug>/README.md`:** In addition to the `#747` fields (macOS version, `NSApp.isActive && window.isKeyWindow` assertion status, and capture method), every `docs/ui-reference/<slug>/README.md` archiving macOS captures **MUST** record:
     - Exact **real `MumboApp` scene name** (e.g., `WindowGroup("Mumbo") / MumboWorkspaceView`, `Settings { PreferencesView }`, `Window("Audio Plugin Mixer")`, or attached `.sheet`/`.popover`/`QLPreviewPanel`).
     - Exact **reproducible command** (`scripts/capture-macos-ui-reference.sh --scenario <id>`, canonical command convention introduced by the companion Apple capture-mode task).
+    - **Staged bundle & SDK provenance** logged to `stderr` before launch: `host_macos`, `linked_sdk` (`LC_BUILD_VERSION.sdk >= 26.0` on macOS 26+), `sdk_build`, and `bundle_path`.
   - **Historical root-cause examples (read-only audit citations from baseline `32ceedb`):**
     - `clients/apple/Tests/MumboUITests/MacReferenceScreenshotHarness.swift:91` — default `styleMask: NSWindow.StyleMask = [.borderless]` encourages detached standalone subview windows instead of real production app windows.
     - `clients/apple/Tests/MumboUITests/MessageActionsUITests.swift:170-239` — hand-assembled fake `statesShowcase` `VStack` mimicking message-action sections (and lines `157-168` capture a detached `MessagesView` without the real `MumboApp` shell/chrome).
@@ -196,7 +197,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
     - 手工拼装、模仿应用壳层/侧边栏/工具栏/窗口标题栏的假 `VStack` / `HStack` 布局。
     - 脱离真实 `MumboApp` 场景图的 `.borderless` `NSWindow` 孤立子视图截图。
   - **强制采集路径**：
-    - 启动**真实的 `MumboApp` 可执行文件**并运行其真实生产 SwiftUI 场景：
+    - 通过暂存 `.app` bundle 启动**真实的 `MumboApp` 可执行文件**，bundle 必须包含完整 `Contents/Info.plist`（`DTPlatformName=macosx`、`DTPlatformVersion`、`DTSDKName=macosx<ver>`、`DTSDKBuild`）且在 macOS 26+ 上将 `LC_BUILD_VERSION.sdk` 归一化为 `>= 26.0`（统一经 `scripts/capture-macos-ui-reference.sh` 启动，严禁直接启动无 bundle 且 `sdk` 停留在 `14.0` 的裸 Mach-O 二进制，以免 AppKit 回退至 macOS 14 窗口外壳与交通灯），并运行其真实生产 SwiftUI 场景：
       - `WindowGroup("Mumbo")` → `MumboWorkspaceView`（`clients/apple/Sources/MumboApp/MumboApp.swift:47-53`，`clients/apple/Sources/MumboUI/MumboRootView.swift:291`）
       - `Settings { PreferencesView(...) }`（`clients/apple/Sources/MumboApp/MumboApp.swift:160-169`）
       - `Window("Audio Plugin Mixer", id: MumboWindowID.audioMixer)`（`clients/apple/Sources/MumboApp/MumboApp.swift:148-156`）
@@ -207,6 +208,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
   - **`docs/ui-reference/<slug>/README.md` 强制溯源字段**：除 `#747` 要求的 macOS 版本、`NSApp.isActive && window.isKeyWindow` 断言状态与采集方式外，所有归档 macOS 截图的 `docs/ui-reference/<slug>/README.md` 还**必须**记录：
     - 精确的**真实 `MumboApp` 场景名**（如 `WindowGroup("Mumbo") / MumboWorkspaceView`、`Settings { PreferencesView }`、`Window("Audio Plugin Mixer")` 或所挂载的 `.sheet`/`.popover`/`QLPreviewPanel`）。
     - 精确的**可复现命令**（`scripts/capture-macos-ui-reference.sh --scenario <id>`，此为配套 Apple 采集模式任务引入的规范命令约定）。
+    - 启动前打印至 `stderr` 的 **bundle 与 SDK 溯源字段**：`host_macos`、`linked_sdk`（macOS 26+ 上 `LC_BUILD_VERSION.sdk >= 26.0`）、`sdk_build`、`bundle_path`。
   - **历史根因示例（基于基线 `32ceedb` 的只读审计引用）**：
     - `clients/apple/Tests/MumboUITests/MacReferenceScreenshotHarness.swift:91` — 默认 `styleMask: NSWindow.StyleMask = [.borderless]` 导致孤立子视图窗口取代真实生产应用窗口。
     - `clients/apple/Tests/MumboUITests/MessageActionsUITests.swift:170-239` — 手工拼装假 `statesShowcase` `VStack` 模仿消息操作区（第 `157-168` 行亦直接截取脱离 `MumboApp` 外壳的 `MessagesView`）。
@@ -265,7 +267,7 @@ Canonical material tokens, static-vs-scrolling surface classifications, graceful
 - [ ] New/changed UI was designed and built on Apple (`clients/apple/`) first per Apple HIG, aesthetics, and ergonomics (unless a documented narrow exception applies).
 - [ ] Light/Dark screenshots (synthetic data only, optimized PNGs) plus layout tokens and interaction logic are recorded under `docs/ui-reference/`.
 - [ ] Canonical macOS Liquid Glass reference screenshots under `docs/ui-reference/` were captured from a focused active-key window (`NSApp.isActive && window.isKeyWindow`) via `screencapture -x -o -l <windowID>` or `SCScreenshotManager`, with capture provenance recorded and zero silent offscreen `cacheDisplay` / `ImageRenderer` fallbacks (unless explicitly labeled `*-unfocused-*` comparison shots alongside a focused baseline).
-- [ ] Canonical macOS full-screen / window / sheet / Settings / Mixer baselines under `docs/ui-reference/` come strictly from the real `MumboApp` executable's production scenes (`WindowGroup("Mumbo")` / `MumboWorkspaceView`, `Settings { PreferencesView }`, `Window("Audio Plugin Mixer")`, real `.sheet`/`.popover`/`QLPreviewPanel`) seeded with 100% synthetic data (`MockVoiceTransport` + in-memory `MumboSessionStore`) — zero dummy showcase apps, hand-assembled fake `VStack`/`HStack` chrome, or detached `.borderless` subview captures (only explicit `*-component-matrix-*` unmodified-component micro-state sheets allowed, never replacing full-window baselines) — and `docs/ui-reference/<slug>/README.md` records exact scene name + reproducible command (`scripts/capture-macos-ui-reference.sh --scenario <id>`).
+- [ ] Canonical macOS full-screen / window / sheet / Settings / Mixer baselines under `docs/ui-reference/` come strictly from the real `MumboApp` executable's production scenes (`WindowGroup("Mumbo")` / `MumboWorkspaceView`, `Settings { PreferencesView }`, `Window("Audio Plugin Mixer")`, real `.sheet`/`.popover`/`QLPreviewPanel`) launched via a staged `.app` bundle with `Contents/Info.plist` and normalized `LC_BUILD_VERSION.sdk >= 26.0` on macOS 26+ (via `scripts/capture-macos-ui-reference.sh`), seeded with 100% synthetic data (`MockVoiceTransport` + in-memory `MumboSessionStore`) — zero dummy showcase apps, hand-assembled fake `VStack`/`HStack` chrome, bare unbundled `sdk 14.0` launches, or detached `.borderless` subview captures (only explicit `*-component-matrix-*` unmodified-component micro-state sheets allowed, never replacing full-window baselines) — and `docs/ui-reference/<slug>/README.md` records exact scene name, reproducible command (`scripts/capture-macos-ui-reference.sh --scenario <id>`), and bundle/SDK provenance (`host_macos`, `linked_sdk`, `sdk_build`, `bundle_path`).
 - [ ] Non-Apple implementation faithfully replicates the Apple reference using the platform's native UI SDK (no Electron/Flutter/React Native/WebView).
 - [ ] Apple-native interactive capabilities required by the mandate are replicated natively (no skipped `"OS-only"` features, or linked tracking Issue if intentionally out of scope for a single PR).
 - [ ] Scroll-edge soft blur/fade, Spacebar Quick Look sizing/zoom, Photo Stack flipping/context menu, Live Photo/HDR fallback, pull-to-reveal sidebar search, and contrast-safe self-ID accent match [`docs/ui-reference/apple-native-parity/README.md`](ui-reference/apple-native-parity/README.md).

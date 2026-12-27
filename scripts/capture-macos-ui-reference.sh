@@ -131,6 +131,121 @@ sys.exit(0 if cg.CGSessionCopyCurrentDictionary() else 1)
   exit 1
 fi
 
+version_major() {
+  local ver="$1"
+  printf '%s' "${ver%%.*}"
+}
+
+version_lt() {
+  awk -v a="$1" -v b="$2" '
+    BEGIN {
+      na = split(a, pa, "."); nb = split(b, pb, ".");
+      n = (na > nb ? na : nb);
+      for (i = 1; i <= n; i++) {
+        va = (i <= na ? pa[i] + 0 : 0);
+        vb = (i <= nb ? pb[i] + 0 : 0);
+        if (va < vb) exit 0;
+        if (va > vb) exit 1;
+      }
+      exit 1;
+    }'
+}
+
+is_macho() {
+  local target="$1"
+  [[ -f "${target}" && ! -L "${target}" ]] || return 1
+  file -b "${target}" 2>/dev/null | grep -q "Mach-O"
+}
+
+MACHO_LIST=""
+cleanup_tmp() {
+  if [[ -n "${MACHO_LIST}" ]]; then
+    rm -f "${MACHO_LIST}"
+  fi
+}
+trap cleanup_tmp EXIT
+
+sign_app_inside_out() {
+  local app_dir="$1"
+  local app_bin="$2"
+
+  MACHO_LIST="$(mktemp "${TMPDIR:-/tmp}/mumbo-ui-ref-macho.XXXXXX")"
+  : > "${MACHO_LIST}"
+
+  local search_roots=(
+    "${app_dir}/Contents/Frameworks"
+    "${app_dir}/Contents/PlugIns"
+    "${app_dir}/Contents/Helpers"
+    "${app_dir}/Contents/Resources"
+  )
+  local root=""
+  for root in "${search_roots[@]}"; do
+    [[ -d "${root}" ]] || continue
+    while IFS= read -r -d '' candidate; do
+      if is_macho "${candidate}"; then
+        printf '%d\t%s\n' "${#candidate}" "${candidate}" >> "${MACHO_LIST}"
+      fi
+    done < <(find "${root}" -type f -print0)
+  done
+
+  if [[ -s "${MACHO_LIST}" ]]; then
+    while IFS=$'\t' read -r _len macho_path; do
+      codesign --force --sign - "${macho_path}"
+    done < <(sort -rn "${MACHO_LIST}")
+  fi
+  rm -f "${MACHO_LIST}"
+  MACHO_LIST=""
+
+  shopt -s nullglob
+  local fw=""
+  for fw in "${app_dir}/Contents/Frameworks/"*.framework; do
+    if [[ -d "${fw}" ]]; then
+      codesign --force --sign - "${fw}"
+    fi
+  done
+  local bundle=""
+  for bundle in "${app_dir}/Contents/Resources/"*.bundle; do
+    if [[ -d "${bundle}" && -f "${bundle}/Contents/Info.plist" ]]; then
+      codesign --force --sign - "${bundle}"
+    fi
+  done
+  shopt -u nullglob
+
+  codesign --force --sign - "${app_bin}"
+  codesign --force --sign - "${app_dir}"
+
+  shopt -s nullglob
+  for fw in "${app_dir}/Contents/Frameworks/"*.framework; do
+    if [[ -d "${fw}" ]]; then
+      codesign --verify --strict "${fw}"
+    fi
+  done
+  shopt -u nullglob
+  codesign --verify --strict "${app_dir}"
+}
+
+verify_info_plist_sdk() {
+  local plist_path="$1"
+  local expected_dtsdk="$2"
+  python3 - "${plist_path}" "${expected_dtsdk}" <<'PY'
+import plistlib, sys
+plist_path, expected = sys.argv[1], sys.argv[2]
+try:
+    with open(plist_path, "rb") as f:
+        data = plistlib.load(f)
+except Exception as exc:
+    print(f"Error: failed to read Contents/Info.plist at '{plist_path}': {exc}", file=sys.stderr)
+    sys.exit(1)
+actual = data.get("DTSDKName")
+if actual != expected:
+    print(
+        f"Error: Contents/Info.plist DTSDKName mismatch (expected '{expected}', found '{actual}').",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+}
+
 mkdir -p "${OUT_DIR}"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
@@ -144,6 +259,145 @@ if [[ ! -x "${APP_BIN}" ]]; then
   echo "Error: MumboApp binary not found or not executable at '${APP_BIN}'." >&2
   exit 1
 fi
+
+for cmd in ditto otool install_name_tool codesign file; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "Error: required macOS tool not found: '${cmd}'." >&2
+    exit 1
+  fi
+done
+
+HOST_MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
+HOST_MACOS_MAJOR="$(version_major "${HOST_MACOS_VERSION}")"
+MACOS_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+MACOS_SDK_BUILD="$(xcrun --sdk macosx --show-sdk-build-version 2>/dev/null || true)"
+
+if [[ "${HOST_MACOS_MAJOR}" =~ ^[0-9]+$ ]] && (( HOST_MACOS_MAJOR >= 26 )); then
+  if [[ -z "${MACOS_SDK_VERSION}" ]]; then
+    echo "Error: host macOS ${HOST_MACOS_VERSION} requires non-empty MACOS_SDK_VERSION from 'xcrun --sdk macosx --show-sdk-version'." >&2
+    exit 1
+  fi
+  if ! command -v vtool >/dev/null 2>&1; then
+    echo "Error: host macOS ${HOST_MACOS_VERSION} requires 'vtool' to normalize and verify LC_BUILD_VERSION.sdk." >&2
+    exit 1
+  fi
+fi
+
+# Stage gitignored MumboUIReferenceCapture.app bundle mirroring scripts/package-macos-dmg.sh.
+STAGED_APP_NAME="MumboUIReferenceCapture"
+STAGED_APP="${BIN_DIR}/${STAGED_APP_NAME}.app"
+STAGED_APP_BIN="${STAGED_APP}/Contents/MacOS/MumboApp"
+
+rm -rf "${STAGED_APP}"
+mkdir -p \
+  "${STAGED_APP}/Contents/MacOS" \
+  "${STAGED_APP}/Contents/Frameworks" \
+  "${STAGED_APP}/Contents/Resources"
+
+cp "${APP_BIN}" "${STAGED_APP_BIN}"
+chmod +x "${STAGED_APP_BIN}"
+
+shopt -s nullglob
+for fw in "${BIN_DIR}"/*.framework; do
+  if [[ -d "${fw}" ]]; then
+    ditto "${fw}" "${STAGED_APP}/Contents/Frameworks/$(basename "${fw}")"
+  fi
+done
+for bundle in "${BIN_DIR}"/*.bundle; do
+  if [[ -d "${bundle}" ]]; then
+    bundle_name="$(basename "${bundle}")"
+    ditto "${bundle}" "${STAGED_APP}/Contents/Resources/${bundle_name}"
+    chmod -R u+w "${STAGED_APP}/Contents/Resources/${bundle_name}"
+  fi
+done
+shopt -u nullglob
+
+if ! otool -l "${STAGED_APP_BIN}" \
+  | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' \
+  | grep -Fxq '@executable_path/../Frameworks'; then
+  install_name_tool -add_rpath '@executable_path/../Frameworks' "${STAGED_APP_BIN}"
+fi
+
+# SwiftPM's swiftbuild backend links via clang --sysroot (not -isysroot), which can stamp
+# LC_BUILD_VERSION.sdk equal to minos (e.g. 14.0) instead of the active macOS SDK (e.g. 27.3).
+# On macOS 26+, Liquid Glass and native window chrome are gated on LC_BUILD_VERSION.sdk >= 26.0.
+if command -v vtool >/dev/null 2>&1 && [[ -n "${MACOS_SDK_VERSION}" ]]; then
+  build_info="$(vtool -show-build "${STAGED_APP_BIN}" 2>/dev/null || true)"
+  current_minos="$(awk '/^[[:space:]]*minos[[:space:]]+/ { print $2; exit }' <<<"${build_info}")"
+  current_sdk="$(awk '/^[[:space:]]*sdk[[:space:]]+/ { print $2; exit }' <<<"${build_info}")"
+  if [[ -n "${current_sdk}" ]] && version_lt "${current_sdk}" "${MACOS_SDK_VERSION}"; then
+    target_minos="${current_minos:-14.0}"
+    vtool -set-build-version macos "${target_minos}" "${MACOS_SDK_VERSION}" \
+      -replace \
+      -output "${STAGED_APP_BIN}" \
+      "${STAGED_APP_BIN}"
+    echo "Normalized LC_BUILD_VERSION sdk ${current_sdk} -> ${MACOS_SDK_VERSION} (minos ${target_minos})" >&2
+  fi
+fi
+
+SDK_PLIST_ENTRIES=""
+if [[ -n "${MACOS_SDK_VERSION}" ]]; then
+  SDK_PLIST_ENTRIES+="  <key>DTPlatformName</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>macosx</string>"$'\n'
+  SDK_PLIST_ENTRIES+="  <key>DTPlatformVersion</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>${MACOS_SDK_VERSION}</string>"$'\n'
+  SDK_PLIST_ENTRIES+="  <key>DTSDKName</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>macosx${MACOS_SDK_VERSION}</string>"$'\n'
+fi
+if [[ -n "${MACOS_SDK_BUILD}" ]]; then
+  SDK_PLIST_ENTRIES+="  <key>DTSDKBuild</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>${MACOS_SDK_BUILD}</string>"$'\n'
+fi
+
+cat > "${STAGED_APP}/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>MumboApp</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.mumbo.apple.ui-reference</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${STAGED_APP_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.0.0-ui-reference</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+${SDK_PLIST_ENTRIES}  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
+# Re-sign inside-out after vtool patches Mach-O load commands (required on arm64).
+sign_app_inside_out "${STAGED_APP}" "${STAGED_APP_BIN}"
+
+# Fail-closed preflight verification & capture provenance.
+LINKED_SDK=""
+if command -v vtool >/dev/null 2>&1; then
+  final_build_info="$(vtool -show-build "${STAGED_APP_BIN}" 2>/dev/null || true)"
+  LINKED_SDK="$(awk '/^[[:space:]]*sdk[[:space:]]+/ { print $2; exit }' <<<"${final_build_info}")"
+fi
+
+if [[ "${HOST_MACOS_MAJOR}" =~ ^[0-9]+$ ]] && (( HOST_MACOS_MAJOR >= 26 )); then
+  LINKED_SDK_MAJOR="$(version_major "${LINKED_SDK}")"
+  if [[ ! "${LINKED_SDK_MAJOR}" =~ ^[0-9]+$ ]] || (( LINKED_SDK_MAJOR < 26 )); then
+    echo "Error: staged binary linked LC_BUILD_VERSION.sdk '${LINKED_SDK:-unknown}' must have major version >= 26 on host macOS ${HOST_MACOS_VERSION}." >&2
+    exit 1
+  fi
+  verify_info_plist_sdk "${STAGED_APP}/Contents/Info.plist" "macosx${MACOS_SDK_VERSION}"
+fi
+
+echo "Capture provenance: host_macos=${HOST_MACOS_VERSION:-unknown} linked_sdk=${LINKED_SDK:-unknown} sdk_build=${MACOS_SDK_BUILD:-unknown} bundle_path=${STAGED_APP}" >&2
 
 SCENARIOS=()
 if [[ "${SCENARIO}" == "all" ]]; then
@@ -197,7 +451,7 @@ for scenario_id in "${SCENARIOS[@]}"; do
     echo "Capturing ${scenario_id} (${scheme_id}, backdrop=${BACKDROP}) -> ${out_file}" >&2
     MUMBO_UI_REFERENCE_CAPTURE=1 \
     MUMBO_APPLE_MCP_DISABLED=1 \
-      "${APP_BIN}" \
+      "${STAGED_APP_BIN}" \
       --ui-reference-scenario "${scenario_id}" \
       --ui-reference-scheme "${scheme_id}" \
       --ui-reference-out "${out_file}" \
