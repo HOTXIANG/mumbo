@@ -12,6 +12,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
 	"github.com/mumbo-org/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
 )
 
 // channelViewer is an authenticated caller asking to see channel content.
@@ -183,6 +184,29 @@ func (s *Server) requireChannelManagePermission(w http.ResponseWriter, r *http.R
 // check does too.
 func isReservedIdentity(identity string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(identity)), auth.UserIDPrefix)
+}
+
+// evaluateSubject evaluates channel permissions for subject. A guest name proves
+// nothing about who is calling, so unless the identity is a server-issued
+// account ID (or trusted is set), roles and ACL rules attached to it can only
+// restrict the caller: the result never exceeds what an unknown guest has.
+func evaluateSubject(
+	path []channel.Channel,
+	roles map[string]rbac.Role,
+	overrides map[string]rbac.ChannelRoleOverrides,
+	acls map[string]acl.ChannelACL,
+	subject rbac.Subject,
+	trusted bool,
+) acl.EffectivePermissions {
+	perms := rbac.Evaluate(path, roles, overrides, acls, subject)
+	if trusted || isReservedIdentity(subject.Identity) {
+		return perms
+	}
+	guest := rbac.Evaluate(path, roles, overrides, acls, rbac.Subject{})
+	for _, p := range acl.AllPermissions() {
+		perms.Set(p, perms.Get(p) && guest.Get(p))
+	}
+	return perms
 }
 
 // directMessagesAllowed reports whether identity may use direct messages.

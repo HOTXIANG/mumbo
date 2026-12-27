@@ -469,7 +469,7 @@ func (s *Server) syncIdentityPermissions(ctx context.Context, identity string) (
 				}
 				continue
 			}
-			perms := rbac.Evaluate(path, rolesMap, overridesMap, aclMap, subj)
+			perms := evaluateSubject(path, rolesMap, overridesMap, aclMap, subj, false)
 			if syncErrs := s.applyParticipantPermissions(ctx, ch, p, perms); len(syncErrs) > 0 {
 				syncErrors = append(syncErrors, syncErrs...)
 			} else {
