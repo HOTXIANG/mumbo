@@ -291,7 +291,6 @@ import com.mumbo.feature.channels.chatMessageContentType
 import com.mumbo.feature.channels.conversationScrollStateKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
