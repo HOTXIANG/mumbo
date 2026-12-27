@@ -64,7 +64,7 @@ class TestGitHubData(unittest.TestCase):
                 "updatedAt": "2026-12-24T10:00:00Z",
                 "createdAt": "2026-12-24T08:00:00Z",
                 "closedAt": "2026-12-24T10:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/1",
+                "url": "https://github.com/mumbo-org/mumbo/issues/1",
             },
             {
                 "number": 66,
@@ -81,7 +81,7 @@ class TestGitHubData(unittest.TestCase):
                 "milestone": {"title": "M1: Control Plane & LiveKit MVP"},
                 "updatedAt": "2026-12-24T15:00:00Z",
                 "createdAt": "2026-12-24T14:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/66",
+                "url": "https://github.com/mumbo-org/mumbo/issues/66",
             },
             {
                 "number": 67,
@@ -93,7 +93,7 @@ class TestGitHubData(unittest.TestCase):
                 "milestone": None,
                 "updatedAt": "2026-12-24T15:10:00Z",
                 "createdAt": "2026-12-24T14:10:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/67",
+                "url": "https://github.com/mumbo-org/mumbo/issues/67",
             },
             {
                 "number": 80,
@@ -105,7 +105,7 @@ class TestGitHubData(unittest.TestCase):
                 "milestone": None,
                 "updatedAt": "2026-12-24T15:20:00Z",
                 "createdAt": "2026-12-24T15:20:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/80",
+                "url": "https://github.com/mumbo-org/mumbo/issues/80",
             },
             {
                 "number": 78,
@@ -124,7 +124,7 @@ class TestGitHubData(unittest.TestCase):
                 "milestone": None,
                 "updatedAt": "2026-12-24T15:30:00Z",
                 "createdAt": "2026-12-24T15:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/78",
+                "url": "https://github.com/mumbo-org/mumbo/issues/78",
             },
         ]
         raw_open_prs = [
@@ -138,7 +138,7 @@ class TestGitHubData(unittest.TestCase):
                 "autoMergeRequest": None,
                 "mergeStateStatus": "CLEAN",
                 "updatedAt": "2026-12-24T15:40:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/pull/70",
+                "url": "https://github.com/mumbo-org/mumbo/pull/70",
                 "statusCheckRollup": [
                     {
                         "__typename": "CheckRun",
@@ -170,7 +170,7 @@ class TestGitHubData(unittest.TestCase):
             raw_gh_runs=[],
             roadmap_sections=roadmap,
             me="HOTXIANG",
-            repo_slug="HOTXIANG/mumbo",
+            repo_slug="mumbo-org/mumbo",
             repo_dir=str(REPO_ROOT),
             now_ts=1798127000.0,
         )
@@ -213,7 +213,7 @@ class TestGitHubData(unittest.TestCase):
                 "updatedAt": "2026-12-24T15:00:00Z",
                 "createdAt": "2026-12-24T14:00:00Z",
                 "closedAt": "2026-12-24T15:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/10",
+                "url": "https://github.com/mumbo-org/mumbo/issues/10",
             },
             {
                 "number": 11,
@@ -226,7 +226,7 @@ class TestGitHubData(unittest.TestCase):
                 "updatedAt": "2026-12-24T15:00:00Z",
                 "createdAt": "2026-12-24T14:00:00Z",
                 "closedAt": "2026-12-24T15:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/11",
+                "url": "https://github.com/mumbo-org/mumbo/issues/11",
             },
             {
                 "number": 12,
@@ -239,7 +239,7 @@ class TestGitHubData(unittest.TestCase):
                 "updatedAt": "2026-12-24T15:00:00Z",
                 "createdAt": "2026-12-24T14:00:00Z",
                 "closedAt": "2026-12-24T15:00:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/12",
+                "url": "https://github.com/mumbo-org/mumbo/issues/12",
             },
             {
                 "number": 48,
@@ -252,7 +252,7 @@ class TestGitHubData(unittest.TestCase):
                 "updatedAt": "2026-12-24T15:10:00Z",
                 "createdAt": "2026-12-24T14:00:00Z",
                 "closedAt": "2026-12-24T15:10:00Z",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/48",
+                "url": "https://github.com/mumbo-org/mumbo/issues/48",
             },
         ]
         # 24h merged PRs
@@ -285,7 +285,7 @@ class TestGitHubData(unittest.TestCase):
             raw_gh_runs=raw_runs,
             roadmap_sections=[],
             me="HOTXIANG",
-            repo_slug="HOTXIANG/mumbo",
+            repo_slug="mumbo-org/mumbo",
             repo_dir=str(REPO_ROOT),
             now_ts=now,
             raw_releases=[],
@@ -392,7 +392,7 @@ class TestAgentsAndDiagnostics(unittest.TestCase):
         filtered, mode, dropped = agents.filter_conversations_for_repo(
             convs,
             repo_dir="/tmp/workspace/mumbo",
-            repo_slug="HOTXIANG/mumbo",
+            repo_slug="mumbo-org/mumbo",
             wt_by_conv={},
             self_conv_id=convs[0]["id"],
             all_projects=False,
@@ -471,7 +471,7 @@ class TestAgentsAndDiagnostics(unittest.TestCase):
             {
                 "number": 66,
                 "title": "pin LiveKit",
-                "url": "https://github.com/HOTXIANG/mumbo/issues/66",
+                "url": "https://github.com/mumbo-org/mumbo/issues/66",
                 "updated_at": "2026-12-20T00:00:00Z",
             }
         ]
@@ -510,7 +510,7 @@ class TestAgentsAndDiagnostics(unittest.TestCase):
                     "do_not_merge": True,
                     "merge_state": "DIRTY",
                     "head_branch": "feat/issue-44-admin",
-                    "url": "https://github.com/HOTXIANG/mumbo/pull/83",
+                    "url": "https://github.com/mumbo-org/mumbo/pull/83",
                     "linked_issues": [44],
                     "ci": {
                         "state": "failure",

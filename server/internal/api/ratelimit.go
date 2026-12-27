@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
 )
 
 const (

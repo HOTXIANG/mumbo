@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/attachments"
-	"github.com/HOTXIANG/mumbo/server/internal/auth"
+	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/auth"
 )
 
 const (

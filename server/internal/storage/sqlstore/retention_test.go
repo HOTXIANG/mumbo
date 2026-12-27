@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/message"
-	"github.com/HOTXIANG/mumbo/server/internal/retention"
-	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
+	"github.com/mumbo-org/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
+	"github.com/mumbo-org/mumbo/server/internal/storage/sqlite"
 )
 
 func TestSQLiteRetentionStoreRestartAndClamping(t *testing.T) {

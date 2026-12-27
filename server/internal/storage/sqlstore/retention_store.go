@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/retention"
+	"github.com/mumbo-org/mumbo/server/internal/retention"
 )
 
 // RetentionStore implements retention.Store backed by SQLite or PostgreSQL.

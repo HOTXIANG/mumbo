@@ -1,8 +1,8 @@
 # Development Rules / 统一多 Agent 开发规范
 
-These rules are **mandatory** for every AI coding agent (Codex, Claude Code, Antigravity, Copilot, etc.) and human contributor working in `HOTXIANG/mumbo`.
+These rules are **mandatory** for every AI coding agent (Codex, Claude Code, Antigravity, Copilot, etc.) and human contributor working in `mumbo-org/mumbo`.
 
-本规范对所有参与 `HOTXIANG/mumbo` 的 AI Agent 与人类贡献者**强制生效**，确保任意缺少聊天上下文的 Agent 都能独立接单、隔离开发、通过 CI 校验并自动合入 `main`。
+本规范对所有参与 `mumbo-org/mumbo` 的 AI Agent 与人类贡献者**强制生效**，确保任意缺少聊天上下文的 Agent 都能独立接单、隔离开发、通过 CI 校验并自动合入 `main`。
 
 ---
 

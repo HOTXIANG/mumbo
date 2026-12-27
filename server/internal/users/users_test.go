@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
 )
 
 func TestLocalStoreCRUDAndPersistence(t *testing.T) {

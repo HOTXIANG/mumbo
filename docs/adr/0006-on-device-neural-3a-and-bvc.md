@@ -9,7 +9,7 @@
 
 ## 1. Context & Ratified Owner Decisions
 
-Mumbo runs self-hosted OSS LiveKit SFU (`HOTXIANG/livekit`) with native 48 kHz Opus voice pipelines (`DEFAULT_AUDIO_SAMPLE_RATE_HZ = 48_000` in [`core/crates/mumbo-voice/src/lib.rs`](../../core/crates/mumbo-voice/src/lib.rs)). Real-world loudspeaker + microphone calls require both **acoustic echo cancellation (phase cancellation against far-end playout)** and **high-fidelity ambient noise / competing-talker suppression** without depending on LiveKit Cloud-only licensed Krisp NC/BVC, bloating base installers, sacrificing real-time safety, or uploading biometric voice data.
+Mumbo runs self-hosted OSS LiveKit SFU (`mumbo-org/livekit`) with native 48 kHz Opus voice pipelines (`DEFAULT_AUDIO_SAMPLE_RATE_HZ = 48_000` in [`core/crates/mumbo-voice/src/lib.rs`](../../core/crates/mumbo-voice/src/lib.rs)). Real-world loudspeaker + microphone calls require both **acoustic echo cancellation (phase cancellation against far-end playout)** and **high-fidelity ambient noise / competing-talker suppression** without depending on LiveKit Cloud-only licensed Krisp NC/BVC, bloating base installers, sacrificing real-time safety, or uploading biometric voice data.
 
 All owner decisions originally raised in RFC `#404` are now **ratified**:
 
@@ -27,7 +27,7 @@ All owner decisions originally raised in RFC `#404` are now **ratified**:
 ### Non-Negotiable Architectural Boundaries
 
 - **OSS Self-Hosted Guarantee:** All tiers report `isCloudOnly == false`. LiveKit Cloud-only Krisp NC/BVC semantics in [`clients/apple/Sources/MumboCore/AudioProfile.swift`](../../clients/apple/Sources/MumboCore/AudioProfile.swift) (`NoiseCancellationCapabilities.ossDefault`) remain intact and unbundled.
-- **Zero SFU Fork Changes ([`ADR 0001`](0001-livekit-backend.md)):** All 3A/BVC DSP runs strictly client-side. No changes to `HOTXIANG/livekit`, `protocol/openapi.yaml`, or `protocol/mcp.yaml` are introduced.
+- **Zero SFU Fork Changes ([`ADR 0001`](0001-livekit-backend.md)):** All 3A/BVC DSP runs strictly client-side. No changes to `mumbo-org/livekit`, `protocol/openapi.yaml`, or `protocol/mcp.yaml` are introduced.
 - **Lean `core/` Boundary (`#32-D1=A`):** Per [`cross-platform-parity-and-livekit-fork.md`](../architecture/cross-platform-parity-and-livekit-fork.md), `core/crates/mumbo-core` and `core/crates/mumbo-voice` serve **Windows** and **Linux** only. Apple, Android, and Web consume the same [`voice-models.schema.json`](../../protocol/voice-models.schema.json) contract natively without cross-compiling Rust.
 
 ---

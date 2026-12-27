@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
 )
 
 func (s *Server) registerAdminChannelRoutes(mux *http.ServeMux) {

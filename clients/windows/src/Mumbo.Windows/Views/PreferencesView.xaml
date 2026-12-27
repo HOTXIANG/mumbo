@@ -2345,8 +2345,8 @@
                             </Border>
 
                             <HyperlinkButton x:Name="RepositoryLinkButton"
-                                             Content="github.com/HOTXIANG/mumbo"
-                                             NavigateUri="https://github.com/HOTXIANG/mumbo"
+                                             Content="github.com/mumbo-org/mumbo"
+                                             NavigateUri="https://github.com/mumbo-org/mumbo"
                                              HorizontalAlignment="Center"
                                              FontSize="13" />
                         </StackPanel>

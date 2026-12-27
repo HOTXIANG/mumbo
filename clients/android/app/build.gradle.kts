@@ -11,7 +11,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "cn.hotxiang.mumbo.android"
+        applicationId = "io.github.mumboorg.mumbo.android"
         minSdk = 24
         targetSdk = 35
         versionCode = 1

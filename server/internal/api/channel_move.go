@@ -7,9 +7,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/acl"
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/acl"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 const (

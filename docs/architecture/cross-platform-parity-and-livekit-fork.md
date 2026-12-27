@@ -1,4 +1,4 @@
-# Cross-Platform Parity Matrix, `core/` Boundary, and `HOTXIANG/livekit` Sync Governance
+# Cross-Platform Parity Matrix, `core/` Boundary, and `mumbo-org/livekit` Sync Governance
 
 - **Status:** Accepted (codifies Owner Decision Record from `#32`)
 - **Tracking:** `#311` (part of `#32` / `#18`)
@@ -9,7 +9,7 @@ This document is the single architectural reference for:
 1. Cross-platform client capability parity across Apple, Android, Windows, Linux, and Web.
 2. OS-level exemptions and platform-native integration boundaries.
 3. The lean `core/` Rust workspace boundary (`mumbo-core` + `mumbo-voice`).
-4. `HOTXIANG/livekit` upstream sync cadence, version pinning, and fork-change review gates.
+4. `mumbo-org/livekit` upstream sync cadence, version pinning, and fork-change review gates.
 
 ---
 
@@ -26,7 +26,7 @@ Baseline invariants confirmed alongside `#32`:
 
 - **Native-first SDKs ([`ADR 0002`](../adr/0002-native-client-sdks.md)):** Electron, Tauri, Flutter, React Native, and WebView shells are prohibited for native clients.
 - **Apple-first UI benchmark ([`UI_DESIGN_RULES.md`](../UI_DESIGN_RULES.md)):** Apple (`clients/apple/`) is the sole visual and interaction design benchmark. Non-Apple clients faithfully replicate archived Light/Dark screenshots and layout specs under `docs/ui-reference/` using native SDKs.
-- **Minimal LiveKit fork ([`ADR 0001`](../adr/0001-livekit-backend.md)):** `HOTXIANG/livekit` stays pinned to upstream OSS (`v1.14.1`) with zero Mumbo-specific SFU patches unless an approved ADR satisfies the Section 5 review gate.
+- **Minimal LiveKit fork ([`ADR 0001`](../adr/0001-livekit-backend.md)):** `mumbo-org/livekit` stays pinned to upstream OSS (`v1.14.1`) with zero Mumbo-specific SFU patches unless an approved ADR satisfies the Section 5 review gate.
 
 ---
 
@@ -132,11 +132,11 @@ Because `core/` is intentionally **not** compiled into Apple, Android, or Web, c
 
 ---
 
-## 5. `HOTXIANG/livekit` Sync Cadence, Version Pinning & Fork-Change Review Gate
+## 5. `mumbo-org/livekit` Sync Cadence, Version Pinning & Fork-Change Review Gate
 
 ### 5.1 Mirror Principle
 
-`HOTXIANG/livekit` is a minimal mirror tracking upstream OSS `livekit/livekit`. All product logic—hierarchical channel trees, inherited ACLs, JWT minting, token revocation orchestration, forced-move RPCs, messaging/DMs, and webhook reconciliation—lives exclusively in `server/` (`github.com/HOTXIANG/mumbo/server`).
+`mumbo-org/livekit` is a minimal mirror tracking upstream OSS `livekit/livekit`. All product logic—hierarchical channel trees, inherited ACLs, JWT minting, token revocation orchestration, forced-move RPCs, messaging/DMs, and webhook reconciliation—lives exclusively in `server/` (`github.com/mumbo-org/mumbo/server`).
 
 ### 5.2 Current Pinned Version Baseline
 
@@ -160,7 +160,7 @@ Exact image digests, Go dependency notes, and upgrade commands are maintained in
 
 ### 5.4 Verified OSS `v1.14.1` Boundaries (Do Not Fork to Emulate)
 
-Per [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`ADR 0004`](../adr/0004-cross-channel-audio.md), and [`deploy/README.md`](../../deploy/README.md), Mumbo must **not** fork `HOTXIANG/livekit` to reimplement LiveKit Cloud-only features:
+Per [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`ADR 0004`](../adr/0004-cross-channel-audio.md), and [`deploy/README.md`](../../deploy/README.md), Mumbo must **not** fork `mumbo-org/livekit` to reimplement LiveKit Cloud-only features:
 
 - `RoomService.MoveParticipant` / `ForwardParticipant` → use `RoomService.PerformRpc("mumbo.channel.switch")` and bounded client subscribe-only secondary `Room`s.
 - Krisp NC / BVC → use WebRTC AEC/NS/AGC + pluggable `NoiseCancellationProvider`.
@@ -170,7 +170,7 @@ Per [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`ADR 0004`](../adr/0004-cross-chan
 
 ### 5.5 Mandatory Fork-Change Review Gate
 
-No Mumbo-specific patch may be committed to `HOTXIANG/livekit` (nor to private forks of `webrtc-xcframework` / official `livekit/client-sdk-*` packages per [`ADR 0005`](../adr/0005-per-remote-audio-dsp-and-sidechain.md)) until a dedicated **Accepted ADR** amending [`ADR 0001`](../adr/0001-livekit-backend.md) passes **all** of the following checks with owner sign-off:
+No Mumbo-specific patch may be committed to `mumbo-org/livekit` (nor to private forks of `webrtc-xcframework` / official `livekit/client-sdk-*` packages per [`ADR 0005`](../adr/0005-per-remote-audio-dsp-and-sidechain.md)) until a dedicated **Accepted ADR** amending [`ADR 0001`](../adr/0001-livekit-backend.md) passes **all** of the following checks with owner sign-off:
 
 1. **Standard API exhaustion:** Proves with code references and measured data why existing LiveKit APIs, `VideoGrant` claims, `Participant.Attributes`, and signed webhooks cannot satisfy the requirement.
 2. **OSS RPC exhaustion:** Proves why `PerformRpc` (`mumbo.channel.switch`), `UpdateSubscriptions`, `SubscriptionPermission`, and `MutePublishedTrack` are insufficient.

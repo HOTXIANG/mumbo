@@ -30,7 +30,7 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
     kpis = snapshot.get("kpis") or {}
     meta = snapshot.get("meta") or {}
     me = meta.get("me", "HOTXIANG")
-    repo = meta.get("repo", "HOTXIANG/mumbo")
+    repo = meta.get("repo", "mumbo-org/mumbo")
     scope = "仅本仓库" if meta.get("scope_mode") == "repo_only" else "全部工作区"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 

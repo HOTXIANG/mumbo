@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/adminui"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/adminui"
 )
 
 const maxAdminLoginBodyBytes = 16 << 10 // 16 KiB

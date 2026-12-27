@@ -106,7 +106,7 @@ The **48.25 µs P50** figure measures **in-process built-in DSP only** (gain, 2 
 
 ## 4. Decision & Phased Recommendation
 
-**Decision**: Adopt a **two-phase strategy — Option B for MVP / Production Baseline, with Option A deferred behind an explicit hardware-AEC prototype gate for Pro/Desktop Built-in DSP. Do NOT fork `webrtc-xcframework` / `HOTXIANG/livekit` (Option C rejected for now).**
+**Decision**: Adopt a **two-phase strategy — Option B for MVP / Production Baseline, with Option A deferred behind an explicit hardware-AEC prototype gate for Pro/Desktop Built-in DSP. Do NOT fork `webrtc-xcframework` / `mumbo-org/livekit` (Option C rejected for now).**
 
 ### Phase 1 — MVP (Immediate, Current Branch Baseline) → **Option B**
 
@@ -142,7 +142,7 @@ The **48.25 µs P50** figure measures **in-process built-in DSP only** (gain, 2 
 
 ## 5. Interface Boundary with Cross-Platform Preset Schema v2 (`#29`)
 
-To keep [`#29`](https://github.com/HOTXIANG/mumbo/issues/29) and `clients/apple/Sources/MumboCore/AudioPluginPresets.swift` (`MumboTrackChainPresetFile`, currently `version: 2`) decoupled from this audio-graph decision:
+To keep [`#29`](https://github.com/mumbo-org/mumbo/issues/29) and `clients/apple/Sources/MumboCore/AudioPluginPresets.swift` (`MumboTrackChainPresetFile`, currently `version: 2`) decoupled from this audio-graph decision:
 
 1. **Canonical track keys**: Keep `input`, `sidetone`, `masterBus1`, `masterBus2` (auto-migrating legacy `"masterBus"` → `"masterBus1"`), and reserve `"remote:<identity>"` for optional per-user tracks.
 2. **Sidechain descriptor separation**: Store `TrackSendRoute` (`sourceKey`, `destinationKey`, `mode: "audio" | "sidechain"`, `gain`) independently from platform-specific plugin binaries (`au:<type>:<subtype>:<mfr>` / VST3 / CLAP). Built-in DSP nodes (HPF, peaking EQ, ducker) should use platform-agnostic type IDs (`builtin.eq`, `builtin.ducker`) so presets remain portable across Apple, Windows, Linux, Android, and Web.
@@ -157,7 +157,7 @@ To keep [`#29`](https://github.com/HOTXIANG/mumbo/issues/29) and `clients/apple/
 
 - Does **not** refactor `LiveKitVoiceTransport` or replace LiveKit's production audio rendering engine.
 - Does **not** implement Windows/Linux VST3/CLAP plugin hosts.
-- Does **not** modify `HOTXIANG/livekit` SFU or fork `webrtc-xcframework`.
+- Does **not** modify `mumbo-org/livekit` SFU or fork `webrtc-xcframework`.
 - Does **not** claim acoustic speakerphone ERLE pass/fail without physical macOS/iOS rig measurements.
 
 ### Rollback Path

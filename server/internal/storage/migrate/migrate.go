@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlstore"
+	"github.com/mumbo-org/mumbo/server/internal/storage/sqlstore"
 )
 
 type migration struct {

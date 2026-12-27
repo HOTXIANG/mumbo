@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/mumbo-org/mumbo/server/internal/adminauth"
 )
 
 // AdminSessionStore implements adminauth.SessionStore backed by SQLite or PostgreSQL.

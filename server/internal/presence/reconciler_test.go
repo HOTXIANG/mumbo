@@ -11,8 +11,8 @@ import (
 	lkproto "github.com/livekit/protocol/livekit"
 	"github.com/twitchtv/twirp"
 
-	"github.com/HOTXIANG/mumbo/server/internal/events"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
 
 type stubRoomManager struct {

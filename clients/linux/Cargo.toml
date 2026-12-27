@@ -4,7 +4,7 @@ description = "Native Linux GTK4/libadwaita desktop client for Mumbo sharing cor
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/HOTXIANG/mumbo"
+repository = "https://github.com/mumbo-org/mumbo"
 
 [lib]
 name = "mumbo_linux"

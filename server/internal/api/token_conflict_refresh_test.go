@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/channel"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/events"
-	"github.com/HOTXIANG/mumbo/server/internal/livekit"
-	"github.com/HOTXIANG/mumbo/server/internal/policy"
-	"github.com/HOTXIANG/mumbo/server/internal/presence"
 	"github.com/livekit/protocol/auth"
 	lkproto "github.com/livekit/protocol/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/channel"
+	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/policy"
+	"github.com/mumbo-org/mumbo/server/internal/presence"
 )
 
 type conflictTestRoomManager struct {

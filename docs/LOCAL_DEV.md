@@ -20,7 +20,7 @@ This guide covers running the LiveKit SFU, the Mumbo Go control plane (`server/`
 
 ### Option A: Run the Forked LiveKit Repository (Recommended)
 
-By default, `scripts/dev-livekit.sh` expects the forked repository (`HOTXIANG/livekit`) at `/Users/hotxiang/Coding/livekit` (or `../livekit`). Override with `LIVEKIT_SRC_DIR` if yours lives elsewhere:
+By default, `scripts/dev-livekit.sh` expects the forked repository (`mumbo-org/livekit`) at `/Users/hotxiang/Coding/livekit` (or `../livekit`). Override with `LIVEKIT_SRC_DIR` if yours lives elsewhere:
 
 ```bash
 export LIVEKIT_SRC_DIR=/path/to/livekit

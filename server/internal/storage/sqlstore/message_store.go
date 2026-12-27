@@ -16,7 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/HOTXIANG/mumbo/server/internal/message"
+	"github.com/mumbo-org/mumbo/server/internal/message"
 )
 
 // MessageStore implements message.MessageStore backed by SQLite or PostgreSQL.

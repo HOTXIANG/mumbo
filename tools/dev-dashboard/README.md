@@ -1,12 +1,12 @@
 # Mumbo 开发进度与 Agent 看板 (`tools/dev-dashboard`)
 
-零外部依赖、纯只读的本机/局域网开发进度 Web 看板，专为 `HOTXIANG/mumbo` monorepo 的多端架构、Governance 规范与 LiveKit/MCP 栈设计。
+零外部依赖、纯只读的本机/局域网开发进度 Web 看板，专为 `mumbo-org/mumbo` monorepo 的多端架构、Governance 规范与 LiveKit/MCP 栈设计。
 
 > 注意：本工具是**本地开发与多 Agent 协作进度看板**，并非 `#48` 跟踪的生产级 `mumbo-server` Web Operations Panel（`admin/`）。
 
 ## 核心特性
 
-- **工作区精准隔离**：默认仅展示属于 Mumbo（`HOTXIANG/mumbo` 与 `../mumbo-wt/`）的 Antigravity Agent / Swarm / Subagent 会话，过滤掉无关仓库会话（可传 `--all-projects` 切换查看全部）。
+- **工作区精准隔离**：默认仅展示属于 Mumbo（`mumbo-org/mumbo` 与 `../mumbo-wt/`）的 Antigravity Agent / Swarm / Subagent 会话，过滤掉无关仓库会话（可传 `--all-projects` 切换查看全部）。
 - **里程碑与 ROADMAP 聚合**：合并 GitHub Milestones（`M0`–`M5`）与 `docs/ROADMAP.md` 验收标准及实际 Issue 开关状态，并展示总体 Issue 完成度。
 - **10 大模块矩阵 (`area:*` + `admin/`)**：实时统计 `server`、`admin`、`apple`、`android`、`windows`（`mumbo-core/voice`）、`linux`（`mumbo-core/voice`）、`web`、`livekit`、`protocol`、`ci` 的完成度、进行中、可认领、等待依赖、待补规范与 Open PR 数。
 - **Tracking Epic 解析（含已完成）**：自动识别进行中与已完成的跟踪总览单（如 `#18`、`#48`、`#78`、`#234`），同时解析 `- [ ]` 复选框清单与 Markdown 表格中的子单引用。

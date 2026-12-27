@@ -8,9 +8,9 @@ Cross-platform voice communication platform powered by **LiveKit SFU**, a **Go c
 
 ## Overview / 概述
 
-Mumbo replaces legacy Mumble/Murmur transport and server infrastructure with modern WebRTC media routing via [LiveKit](https://github.com/livekit/livekit) (developed against our fork at `HOTXIANG/livekit`), while preserving the hierarchical channel-tree UX, permission model, and DAW-style audio processing workflow pioneered in NeoMumble.
+Mumbo replaces legacy Mumble/Murmur transport and server infrastructure with modern WebRTC media routing via [LiveKit](https://github.com/livekit/livekit) (developed against our fork at `mumbo-org/livekit`), while preserving the hierarchical channel-tree UX, permission model, and DAW-style audio processing workflow pioneered in NeoMumble.
 
-Mumbo 使用 [LiveKit](https://github.com/livekit/livekit)（基于 `HOTXIANG/livekit` 分叉维护）承担实时 WebRTC 媒体转发，由独立的 Go 控制面服务（`server/`）负责频道树、权限/ACL 与 JWT 签发；客户端坚持各平台原生技术栈，延续 NeoMumble 的频道树与 DAW 风格音频插件机架体验。
+Mumbo 使用 [LiveKit](https://github.com/livekit/livekit)（基于 `mumbo-org/livekit` 分叉维护）承担实时 WebRTC 媒体转发，由独立的 Go 控制面服务（`server/`）负责频道树、权限/ACL 与 JWT 签发；客户端坚持各平台原生技术栈，延续 NeoMumble 的频道树与 DAW 风格音频插件机架体验。
 
 ## Architecture / 架构总览
 
@@ -30,7 +30,7 @@ flowchart TB
 
   subgraph Backend["Backend / 后端"]
     CP["server/<br/>Mumbo Control Plane (Go)<br/>Channel Tree · ACL · Token Minting · Webhooks"]
-    LK["LiveKit SFU<br/>(fork: HOTXIANG/livekit)<br/>WebRTC Audio/Media Routing"]
+    LK["LiveKit SFU<br/>(fork: mumbo-org/livekit)<br/>WebRTC Audio/Media Routing"]
     Redis["Redis 7<br/>(optional HA state)"]
   end
 
@@ -45,7 +45,7 @@ flowchart TB
 
 | Path | Description |
 | --- | --- |
-| [`server/`](server/) | Go control plane (`github.com/HOTXIANG/mumbo/server`): health, server info, hierarchical channel tree CRUD, LiveKit JWT minting, webhook verification. |
+| [`server/`](server/) | Go control plane (`github.com/mumbo-org/mumbo/server`): health, server info, hierarchical channel tree CRUD, LiveKit JWT minting, webhook verification. |
 | [`protocol/`](protocol/) | OpenAPI 3.1 contract (`protocol/openapi.yaml`) and canonical MCP contract (`protocol/mcp.yaml`). |
 | [`core/`](core/) | Shared Rust workspace (`mumbo-core`) with channel tree models, protocol types, and FFI boundary for desktop clients. |
 | [`clients/apple/`](clients/apple/) | SwiftUI + LiveKit Swift SDK (iOS 17+ / macOS 14+), migrating UI from NeoMumble. |
@@ -59,7 +59,7 @@ flowchart TB
 
 ## Quickstart / 本地快速开始
 
-Prerequisites: Go (see `server/go.mod`), Rust (`rustup`), Swift 5.9+ / Xcode (for Apple), and either a local checkout of `HOTXIANG/livekit` or Docker.
+Prerequisites: Go (see `server/go.mod`), Rust (`rustup`), Swift 5.9+ / Xcode (for Apple), and either a local checkout of `mumbo-org/livekit` or Docker.
 
 ```bash
 # 1. Start LiveKit SFU in dev mode (runs ../livekit or falls back to Docker)

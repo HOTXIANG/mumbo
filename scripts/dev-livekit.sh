@@ -29,5 +29,5 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 echo "Error: Neither LiveKit source (${LIVEKIT_SRC_DIR}/cmd/server) nor docker was found." >&2
-echo "Set LIVEKIT_SRC_DIR to your HOTXIANG/livekit checkout or install Docker." >&2
+echo "Set LIVEKIT_SRC_DIR to your mumbo-org/livekit checkout or install Docker." >&2
 exit 1

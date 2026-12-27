@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HOTXIANG/mumbo/server/internal/events"
+	"github.com/mumbo-org/mumbo/server/internal/events"
 )
 
 const (

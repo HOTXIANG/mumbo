@@ -109,7 +109,7 @@ jobs:
             --mode release \
             --universal \
             --version "${{ steps.ver.outputs.version }}" \
-            --bundle-id cn.hotxiang.mumbo \
+            --bundle-id io.github.mumboorg.mumbo \
             --output-dir dist
 
       - name: Check macOS signing & notarization secrets
@@ -156,7 +156,7 @@ jobs:
             --universal \
             --version "${{ steps.ver.outputs.version }}" \
             --build-number "${GITHUB_RUN_NUMBER}" \
-            --bundle-id cn.hotxiang.mumbo \
+            --bundle-id io.github.mumboorg.mumbo \
             --output-dir dist \
             --require-signing \
             --notarize
