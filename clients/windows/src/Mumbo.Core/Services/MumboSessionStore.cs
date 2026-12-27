@@ -4704,6 +4704,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return;
             }
 
+            AdvanceChannelSwitchProgress(
+                generation,
+                ChannelSwitchPhase.RequestingToken,
+                ChannelSwitchPhaseExtensions.TokenReceivedProgress);
+
             if (audioPrepTask is not null)
             {
                 audioPrepMs = await audioPrepTask.ConfigureAwait(false);
@@ -4718,6 +4723,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 }
             }
 
+            AdvanceChannelSwitchProgress(
+                generation,
+                ChannelSwitchPhase.RequestingToken,
+                ChannelSwitchPhaseExtensions.AudioPreparedProgress);
+
             bool isSameServerOrigin = hasActiveConnection
                 && ChannelSwitchStatus.IsSameServerOrigin(_activeVoiceServerUrl ?? targetServerUrl, token.Url);
             UpdateChannelSwitchPhase(
@@ -4727,6 +4737,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 targetRoomName: token.RoomName,
                 targetDisplayName: targetDisplayName,
                 sameServer: isSameServerOrigin);
+            _ = GlideConnectingProgressAsync(generation, switchToken);
 
             await StopLoopbackAsync(switchToken).ConfigureAwait(false);
             if (!IsCurrentSwitchGeneration(generation, switchToken))
@@ -6789,7 +6800,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return;
             }
 
-            float progress = Math.Max(_channelSwitchStatus.Progress, phase.GetDefaultProgress());
+            float phaseProgress = phase switch
+            {
+                ChannelSwitchPhase.ConnectingMedia => ChannelSwitchPhaseExtensions.ConnectingStartedProgress,
+                ChannelSwitchPhase.Finalizing => ChannelSwitchPhaseExtensions.FinalizingProgress,
+                _ => phase.GetDefaultProgress(),
+            };
+            float progress = Math.Max(_channelSwitchStatus.Progress, phaseProgress);
             _channelSwitchStatus = _channelSwitchStatus with
             {
                 Phase = phase,
@@ -6809,6 +6826,56 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (changed)
         {
             NotifyChannelSwitchStatusChanged();
+        }
+    }
+
+    /// <summary>
+    /// Raises the progress of the current switch without changing its phase. Returns <see langword="false"/>
+    /// when the switch was superseded or already left <paramref name="phase"/>.
+    /// </summary>
+    private bool AdvanceChannelSwitchProgress(ulong generation, ChannelSwitchPhase phase, float progress)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || _switchGeneration != generation || _channelSwitchStatus.Phase != phase)
+            {
+                return false;
+            }
+
+            if (progress <= _channelSwitchStatus.Progress)
+            {
+                return true;
+            }
+
+            _channelSwitchStatus = _channelSwitchStatus with
+            {
+                Progress = progress,
+                UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+        }
+
+        // Only the status changed, so the UI can move the progress bar without a full refresh.
+        OnPropertyChanged(nameof(ChannelSwitchStatus));
+        return true;
+    }
+
+    private async Task GlideConnectingProgressAsync(ulong generation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            foreach (float milestone in ChannelSwitchPhaseExtensions.ConnectingMilestones)
+            {
+                await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!AdvanceChannelSwitchProgress(generation, ChannelSwitchPhase.ConnectingMedia, milestone))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // The switch finished, failed or was superseded.
         }
     }
 

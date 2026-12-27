@@ -258,9 +258,6 @@ public static class NeoMumbleThemeHelper
     public static SolidColorBrush CreateToastBrush(ToastSeverity severity, ElementTheme theme = ElementTheme.Dark) =>
         CreateBrush(GetToastColor(severity, theme));
 
-    public static string GetWelcomeLogoUri(ElementTheme theme = ElementTheme.Dark) =>
-        theme == ElementTheme.Light ? PurpleLogoUri : DarkLogoUri;
-
     public static string GetHeaderLogoUri(ElementTheme theme = ElementTheme.Dark) =>
         theme == ElementTheme.Light ? BrightLogoUri : DarkLogoUri;
 

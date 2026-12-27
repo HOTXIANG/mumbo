@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
     private int _needsFullUiUpdate;
     private int _needsMeterLeafUpdate;
     private int _needsSpeakingLeafUpdate;
+    private int _needsChannelSwitchUpdate;
     private int _needsChatUpdate;
     private int _needsReadReceiptUpdate;
     private int _needsTypingUpdate;
@@ -126,7 +127,6 @@ public sealed partial class MainWindow : Window
         ConfigureLiquidGlassChrome();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
-        ApplyBrandLogos();
         LoadNotificationPreferences();
         SeedWelcomeDefaults();
         WireChildViewEvents();
@@ -208,12 +208,6 @@ public sealed partial class MainWindow : Window
         {
             _coreVersionDisplay = "native missing";
         }
-    }
-
-    private void ApplyBrandLogos()
-    {
-        ElementTheme theme = RootGrid.ActualTheme;
-        WelcomeView.TrySetLogoUri(NeoMumbleThemeHelper.GetWelcomeLogoUri(theme));
     }
 
     private void SeedWelcomeDefaults()
@@ -525,7 +519,6 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        ApplyBrandLogos();
         ApplyLiquidGlassChromeTheme();
         UpdateToolbarState(_session.IsConnected);
     }
@@ -747,6 +740,11 @@ public sealed partial class MainWindow : Window
                 Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
                 break;
 
+            case SessionPropertyRoute.ChannelSwitchProgress:
+                // Phase changes also raise SwitchPhase, which still takes the full path.
+                Interlocked.Exchange(ref _needsChannelSwitchUpdate, 1);
+                break;
+
             case SessionPropertyRoute.FullUi:
             default:
                 Interlocked.Exchange(ref _needsFullUiUpdate, 1);
@@ -774,6 +772,7 @@ public sealed partial class MainWindow : Window
             bool readReceiptUpdate = Interlocked.Exchange(ref _needsReadReceiptUpdate, 0) != 0;
             bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
             bool deviceSync = Interlocked.Exchange(ref _needsAudioDeviceSync, 0) != 0;
+            bool channelSwitchUpdate = Interlocked.Exchange(ref _needsChannelSwitchUpdate, 0) != 0;
 
             if (fullUpdate)
             {
@@ -808,6 +807,11 @@ public sealed partial class MainWindow : Window
                 if (deviceSync)
                 {
                     SyncPreferencesAudioDevices();
+                }
+
+                if (channelSwitchUpdate)
+                {
+                    UpdateChannelSwitchUi(_session.IsConnected);
                 }
             }
         }))
@@ -1250,7 +1254,7 @@ public sealed partial class MainWindow : Window
                 backChannelName: backChannel);
             MessagesPane.SetConnected(
                 canSendDm,
-                canSendDm ? $"Message {peerName}..." : "Connect and join a channel to send direct messages...");
+                canSendDm ? $"Message {peerName}" : "Join channel to send messages…");
 
             IReadOnlyList<ChatMessage> dmMessages = _session.GetDirectMessages(peerId);
             string? latestDmId = dmMessages.Count > 0 ? dmMessages[^1].Id : null;
@@ -2908,6 +2912,7 @@ public sealed partial class MainWindow : Window
         }
 
         _isGalleryOpen = true;
+        MessagesPane.IsAutoFoldSuspended = true;
         Control? origin = request.OriginElement;
         try
         {
@@ -2936,7 +2941,7 @@ public sealed partial class MainWindow : Window
                         });
                     }
                 },
-                originBounds: request.OriginBounds,
+                originBoundsResolver: request.OriginBoundsResolver,
                 preloadedBytesProvider: id => _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null,
                 dimensionsProvider: _session.ResolveAttachmentDimensions,
                 preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null,
@@ -2949,6 +2954,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _isGalleryOpen = false;
+            MessagesPane.IsAutoFoldSuspended = false;
         }
     }
 
@@ -3340,7 +3346,6 @@ public sealed partial class MainWindow : Window
             ApplyThemeToWindow(_audioMixerWindow, mode);
         }
 
-        ApplyBrandLogos();
     }
 
     private static void ApplyThemeToWindow(Window window, AppThemeMode mode)

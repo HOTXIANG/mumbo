@@ -134,6 +134,80 @@ public sealed class ChannelSwitchUxTests
         Assert.DoesNotContain(transport.Ops, op => op.StartsWith("warm-connect:ch-b", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SwitchProgress_GlidesWhileMediaConnectsAndStopsWhenItEnds(bool connectFails)
+    {
+        var connectGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var glided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new WarmSpyVoiceTransport { OnConnectAsync = () => connectGate.Task };
+        var handler = new DelegateHttpMessageHandler((request, _) =>
+            Task.FromResult((request.RequestUri?.AbsolutePath ?? string.Empty) switch
+            {
+                "/healthz" => JsonOk(new HealthResponse("ok")),
+                "/api/v1/server" => JsonOk(DefaultServerInfo()),
+                "/api/v1/channels" => JsonOk(new ChannelsResponse(DefaultChannels())),
+                "/api/v1/presence" => JsonOk(new PresenceResponse([])),
+                "/api/v1/channels/ch-a/token" => JsonOk(MakeToken("ch-a", "mumbo-lobby", FakeJwtA)),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            }));
+
+        using var session = CreateSession(handler, transport);
+        await session.ConnectAsync(DefaultBookmark());
+
+        var seen = new List<(ChannelSwitchPhase Phase, float Progress)>();
+        session.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != nameof(MumboSessionStore.ChannelSwitchStatus))
+            {
+                return;
+            }
+
+            lock (seen)
+            {
+                ChannelSwitchStatus status = session.ChannelSwitchStatus;
+                seen.Add((status.Phase, status.Progress));
+                if (status.Progress >= 0.70f)
+                {
+                    glided.TrySetResult();
+                }
+            }
+        };
+
+        Task join = session.JoinChannelAsync("ch-a");
+        await glided.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(ChannelSwitchPhase.ConnectingMedia, session.SwitchPhase);
+
+        if (connectFails)
+        {
+            connectGate.SetException(new InvalidOperationException("media failed"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => join);
+        }
+        else
+        {
+            connectGate.SetResult();
+            await join;
+        }
+
+        ChannelSwitchPhase endPhase = connectFails ? ChannelSwitchPhase.Failed : ChannelSwitchPhase.Idle;
+        ChannelSwitchStatus end = session.ChannelSwitchStatus;
+        Assert.Equal(endPhase, end.Phase);
+
+        // No timed step may arrive after the switch has ended.
+        await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval * 3);
+        Assert.Equal(end, session.ChannelSwitchStatus);
+
+        lock (seen)
+        {
+            float[] inFlight = seen.Where(s => s.Phase.IsInFlight()).Select(s => s.Progress).ToArray();
+            Assert.Equal(inFlight.Order(), inFlight);
+            float[] expected = [0.15f, 0.28f, 0.40f, 0.50f, 0.57f, 0.64f, 0.70f];
+            Assert.Equal(expected, inFlight.Distinct().Take(expected.Length));
+            Assert.Equal(!connectFails, inFlight.Contains(ChannelSwitchPhaseExtensions.FinalizingProgress));
+        }
+    }
+
     [Fact]
     public async Task RefreshChannelsAsync_DoesNotToggleGlobalIsBusy()
     {
@@ -774,6 +848,8 @@ public sealed class ChannelSwitchUxTests
 
         public Func<string, CancellationToken, Task>? OnBeginAsync { get; init; }
 
+        public Func<Task>? OnConnectAsync { get; init; }
+
         public async Task<ulong> BeginChannelSwitchAsync(
             string targetChannelId,
             string targetRoomName,
@@ -810,10 +886,15 @@ public sealed class ChannelSwitchUxTests
             return _inner.CancelChannelSwitchAsync(generation, cancellationToken);
         }
 
-        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
+        public async Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
         {
             Ops.Add($"connect:{token.ChannelId}");
-            return _inner.ConnectAsync(token, cancellationToken);
+            if (OnConnectAsync is not null)
+            {
+                await OnConnectAsync();
+            }
+
+            await _inner.ConnectAsync(token, cancellationToken);
         }
 
         public Task DisconnectAsync(CancellationToken cancellationToken = default)

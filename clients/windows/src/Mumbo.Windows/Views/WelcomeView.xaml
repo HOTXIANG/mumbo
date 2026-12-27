@@ -7,7 +7,7 @@
 
     <Grid Background="{ThemeResource LayerFillColorDefaultBrush}">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition x:Name="NavigationColumn" Width="240" />
+            <ColumnDefinition x:Name="NavigationColumn" Width="260" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
         <Grid x:Name="NavigationPane" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
@@ -25,7 +25,10 @@
                         <Grid>
                             <FontIcon Glyph="&#xE735;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
                             <TextBlock Text="Favourites" Margin="26,0,0,0" FontSize="13" />
-                            <TextBlock x:Name="FavouritesCount" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Border x:Name="FavouritesCountPill" HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="8"
+                                    Padding="6,1" Background="{ThemeResource SubtleFillColorSecondaryBrush}" Visibility="Collapsed">
+                                <TextBlock x:Name="FavouritesCount" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Border>
                         </Grid>
                     </Button>
                     <Button x:Name="QuickNav" Tag="1" Click="Navigate" CornerRadius="9" BorderThickness="0"
@@ -40,7 +43,10 @@
                         <Grid>
                             <FontIcon Glyph="&#xE823;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
                             <TextBlock Text="Recent" Margin="26,0,0,0" FontSize="13" />
-                            <TextBlock x:Name="RecentCount" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Border x:Name="RecentCountPill" HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="8"
+                                    Padding="6,1" Background="{ThemeResource SubtleFillColorSecondaryBrush}" Visibility="Collapsed">
+                                <TextBlock x:Name="RecentCount" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Border>
                         </Grid>
                     </Button>
                     <StackPanel x:Name="SavedGroup" Spacing="4">
@@ -58,10 +64,11 @@
                 </StackPanel>
             </ScrollViewer>
             <Grid Grid.Row="1" Padding="8" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-                <Border x:Name="LogoFallbackBadge" HorizontalAlignment="Left"><FontIcon Glyph="&#xE720;" /></Border>
-                <Image x:Name="LogoImage" Width="28" Height="28" HorizontalAlignment="Left"
-                       ImageOpened="OnLogoImageOpened" ImageFailed="OnLogoImageFailed" Visibility="Collapsed" />
-                <TextBlock Text="Mumbo" Margin="36,0,0,0" VerticalAlignment="Center" FontWeight="SemiBold" />
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE77B;" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Text="Not signed in" FontSize="12" VerticalAlignment="Center"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
                 <Button HorizontalAlignment="Right" Click="OnPreferencesClicked" Background="Transparent" BorderThickness="0"
                         ToolTipService.ToolTip="Preferences" AutomationProperties.Name="Preferences">
                     <FontIcon Glyph="&#xE713;" FontSize="16" />
@@ -71,7 +78,7 @@
         <ScrollViewer x:Name="DetailScroll" Grid.Column="1" HorizontalContentAlignment="Stretch"
                       HorizontalScrollBarVisibility="Disabled" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
             <Grid>
-            <StackPanel x:Name="DetailPanel" MaxWidth="720" HorizontalAlignment="Stretch" Padding="28,24" Spacing="18">
+            <StackPanel x:Name="DetailPanel" MaxWidth="720" HorizontalAlignment="Stretch" Padding="28,24" Spacing="20">
                 <ComboBox x:Name="CompactNavigation" Visibility="Collapsed" HorizontalAlignment="Stretch"
                           AutomationProperties.Name="Server sections" SelectionChanged="CompactNavigationChanged">
                     <x:String>Favourites</x:String>
@@ -213,99 +220,123 @@
                         </Button>
                     </StackPanel>
                 </Border>
-                <Grid x:Name="AudioPanel" ColumnSpacing="10">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-
+                <StackPanel x:Name="AudioPanel" Spacing="12">
                     <Button
                         x:Name="VadOnboardingButton"
-                        Grid.Column="0"
                         HorizontalAlignment="Stretch"
-                        Padding="14,10"
-                        CornerRadius="14"
+                        HorizontalContentAlignment="Stretch"
+                        Padding="16,12"
+                        CornerRadius="16"
                         Background="#14FFFFFF"
                         BorderBrush="#1FFFFFFF"
                         BorderThickness="1"
+                        AutomationProperties.Name="Set Up Microphone"
                         Click="OnVadOnboardingClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                            <FontIcon
-                                Glyph="&#xE720;"
-                                FontSize="14"
-                                Foreground="#FF5E5CE6" />
-                            <TextBlock
-                                Text="Mic Setup (VAD)"
-                                FontSize="13"
-                                FontWeight="SemiBold" />
-                        </StackPanel>
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="28" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE720;" FontSize="18" Foreground="#FF5E5CE6" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Set Up Microphone" FontSize="13" FontWeight="SemiBold" />
+                                <TextBlock Text="Calibrate voice activation thresholds and microphone gain." FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="10" VerticalAlignment="Center"
+                                      Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        </Grid>
                     </Button>
 
                     <Button
                         x:Name="PreferencesButton"
-                        Grid.Column="1"
                         HorizontalAlignment="Stretch"
-                        Padding="14,10"
-                        CornerRadius="14"
+                        HorizontalContentAlignment="Stretch"
+                        Padding="16,12"
+                        CornerRadius="16"
                         Background="#14FFFFFF"
                         BorderBrush="#1FFFFFFF"
                         BorderThickness="1"
+                        AutomationProperties.Name="Open Full Preferences"
                         Click="OnPreferencesClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                            <FontIcon
-                                Glyph="&#xE713;"
-                                FontSize="14"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock
-                                Text="Preferences"
-                                FontSize="13"
-                                FontWeight="SemiBold" />
-                        </StackPanel>
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="28" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE713;" FontSize="18" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Open Full Preferences" FontSize="13" FontWeight="SemiBold" />
+                                <TextBlock Text="Configure audio devices, plugins, appearance, and notifications." FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="10" VerticalAlignment="Center"
+                                      Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        </Grid>
                     </Button>
-                </Grid>
+                </StackPanel>
                 <StackPanel x:Name="FavouritesPanel" Spacing="10">
                     <StackPanel x:Name="FavouritesListPanel" Spacing="8" />
 
                     <Border
                         x:Name="FavouritesEmptyCard"
                         CornerRadius="18"
-                        Padding="20,22"
+                        Padding="20,36"
                         Background="#14FFFFFF"
                         BorderBrush="#1FFFFFFF"
                         BorderThickness="1">
-                        <StackPanel Spacing="6" HorizontalAlignment="Center">
+                        <StackPanel Spacing="12" HorizontalAlignment="Center">
                             <FontIcon
                                 Glyph="&#xE734;"
                                 FontSize="26"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                 HorizontalAlignment="Center" />
                             <TextBlock
-                                Text="No Favourite Servers"
+                                Text="No Favourite Servers Yet"
                                 FontSize="14"
                                 FontWeight="SemiBold"
                                 HorizontalAlignment="Center"
                                 Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                             <TextBlock
-                                Text="Click Add to save a Mumbo server for one-click access."
+                                Text="Save servers you visit often for one-click access and live ping status."
                                 FontSize="12"
                                 TextAlignment="Center"
                                 TextWrapping="Wrap"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,4,0,0" HorizontalAlignment="Center">
+                                <Button Style="{StaticResource AccentButtonStyle}" CornerRadius="8" Click="OnAddFavouriteClicked">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                        <TextBlock Text="Add Server" FontSize="13" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Tag="1" Content="Quick Connect" FontSize="13" CornerRadius="8" Click="Navigate" />
+                            </StackPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>
-                <StackPanel x:Name="RecentPanel" Spacing="10">
-                    <TextBlock x:Name="RecentHeading" Text="Recent" FontWeight="SemiBold" />
-                    <StackPanel x:Name="RecentsListPanel" Spacing="8" />
-
-                    <TextBlock
-                        x:Name="RecentsEmptyText"
-                        Text="No recent connections."
-                        FontSize="12"
-                        HorizontalAlignment="Center"
-                        Margin="0,4,0,8"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                </StackPanel>
+                <Border
+                    x:Name="RecentPanel"
+                    CornerRadius="18"
+                    Padding="16"
+                    BorderThickness="1">
+                    <StackPanel Spacing="10">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE823;" FontSize="14" />
+                            <TextBlock Text="Recent Connections" FontSize="14" FontWeight="SemiBold" />
+                        </StackPanel>
+                        <StackPanel x:Name="RecentsListPanel" Spacing="8" />
+                        <TextBlock
+                            x:Name="RecentsEmptyText"
+                            Text="No recent connections yet."
+                            FontSize="12"
+                            HorizontalAlignment="Center"
+                            Margin="0,16,0,16"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Border>
             </StackPanel>
             </Grid>
         </ScrollViewer>

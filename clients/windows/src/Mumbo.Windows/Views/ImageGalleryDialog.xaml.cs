@@ -16,11 +16,15 @@ namespace Mumbo.Windows.Views;
 /// (<c>docs/ui-reference/neomumble/screenshots/macos-image-gallery-{light,dark}.png</c>) and
 /// Space Quick Look preview (<c>docs/ui-reference/imessage-chat/</c>).
 /// Supports <c>1x-4x</c> zoom (double-click toggles <c>1x/2x</c>), <c>Left</c>/<c>Right</c>/<c>Space</c>/<c>Esc</c>
-/// keyboard navigation, scale-morph open/close transitions from <c>OriginBounds</c> (opacity-only when
+/// keyboard navigation, scale-morph open/close transitions from the live thumbnail bounds (opacity-only when
 /// <c>UISettings.AnimationsEnabled == false</c>), retry on failure, metadata footer, and full cleanup on close.
 /// </summary>
 public sealed partial class ImageGalleryDialog : ContentDialog
 {
+    // Top/bottom bars and horizontal stage margins around the image.
+    private const double StageChromeWidth = 24.0;
+    private const double StageChromeHeight = 104.0;
+
     private readonly IReadOnlyList<string> _attachmentIds;
     private readonly Func<string, AttachmentResponse?> _metadataProvider;
     private readonly Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> _loadDataAsync;
@@ -31,12 +35,12 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private readonly Func<bool>? _shouldMuteLivePhotoByDefault;
     private readonly Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
     private readonly Func<string, OriginalDownloadState>? _originalStateProvider;
-    private readonly global::Windows.Foundation.Rect? _originBounds;
+    private readonly Func<string, global::Windows.Foundation.Rect?>? _originBoundsResolver;
     private readonly Action? _onCleanup;
     private readonly Dictionary<string, BitmapImage> _loadedImages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _expiredIds = new(StringComparer.Ordinal);
-    private readonly List<byte[]> _ephemeralBuffers = new();
+    private readonly Dictionary<string, byte[]> _ephemeralBuffers = new(StringComparer.Ordinal);
 
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _liveVideoCts;
@@ -54,7 +58,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         Func<string, AttachmentResponse?> metadataProvider,
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> loadDataAsync,
         Action? onCleanup = null,
-        global::Windows.Foundation.Rect? originBounds = null,
+        Func<string, global::Windows.Foundation.Rect?>? originBoundsResolver = null,
         Func<string, byte[]?>? preloadedBytesProvider = null,
         Func<string, (int Width, int Height)?>? dimensionsProvider = null,
         Func<string, string?>? preloadedFilePathProvider = null,
@@ -79,7 +83,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _retentionPolicyProvider = retentionPolicyProvider;
         _originalStateProvider = originalStateProvider;
         _onCleanup = onCleanup;
-        _originBounds = originBounds;
+        _originBoundsResolver = originBoundsResolver;
 
         InitializeComponent();
         // Keep pure black lightbox canvas untouched for image color accuracy; apply specular rim + G2 clip to chrome frame only.
@@ -295,7 +299,11 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private (double Scale, double OffsetX, double OffsetY) ComputeOriginTransform()
     {
-        if (_originBounds is not { Width: > 0, Height: > 0 } origin || XamlRoot is null)
+        // Read the thumbnail of the image on screen now: it may have scrolled, or the user may have
+        // stepped to another image. Without a visible thumbnail the gallery fades in place.
+        if (CurrentAttachmentId is not string id
+            || _originBoundsResolver?.Invoke(id) is not { Width: > 0, Height: > 0 } origin
+            || XamlRoot is null)
         {
             return (0.92, 0.0, 12.0);
         }
@@ -411,18 +419,61 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         double viewportH = XamlRoot is { Size.Height: > 0 } ? XamlRoot.Size.Height : 900.0;
         double backingScale = XamlRoot is { RasterizationScale: > 0 } ? XamlRoot.RasterizationScale : 1.0;
 
-        (double panelW, double panelH) = PhotoStackMath.ComputeQuickLookSize(
+        (double panelW, double panelH) = PhotoStackMath.ComputeQuickLookPanelSize(
             dims?.Width ?? 0.0,
             dims?.Height ?? 0.0,
             backingScale,
             viewportW,
-            viewportH);
+            viewportH,
+            StageChromeWidth,
+            StageChromeHeight);
 
         GalleryRootGrid.Width = panelW;
         GalleryRootGrid.Height = panelH;
-        // Reserve chrome height (~104px top/bottom bars) and horizontal margin (24px) for the image stage.
-        GalleryImage.MaxWidth = Math.Max(PhotoStackMetrics.QuickLookMinWidth - 24.0, panelW - 24.0);
-        GalleryImage.MaxHeight = Math.Max(PhotoStackMetrics.QuickLookMinHeight - 104.0, panelH - 104.0);
+        GalleryImage.MaxWidth = panelW - StageChromeWidth;
+        GalleryImage.MaxHeight = panelH - StageChromeHeight;
+        if (dims is { Width: > 0, Height: > 0 } size)
+        {
+            // Never upscale small images past 100%.
+            GalleryImage.MaxWidth = Math.Min(GalleryImage.MaxWidth, Math.Ceiling(size.Width / backingScale));
+            GalleryImage.MaxHeight = Math.Min(GalleryImage.MaxHeight, Math.Ceiling(size.Height / backingScale));
+        }
+    }
+
+    private void ImageContextFlyout_Opening(object sender, object e)
+    {
+        CopyImageMenuItem.IsEnabled = CurrentAttachmentId is string id && _loadedImages.ContainsKey(id);
+    }
+
+    private async void CopyImageMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (CurrentAttachmentId is not string id)
+        {
+            return;
+        }
+
+        try
+        {
+            byte[]? bytes = _preloadedBytesProvider?.Invoke(id);
+            if (bytes is not { Length: > 0 })
+            {
+                _ephemeralBuffers.TryGetValue(id, out bytes);
+            }
+
+            if (bytes is not { Length: > 0 } && _preloadedFilePathProvider?.Invoke(id) is string path)
+            {
+                bytes = await File.ReadAllBytesAsync(path);
+            }
+
+            if (bytes is { Length: > 0 })
+            {
+                await ClipboardImageWriter.TryCopyAsync(bytes);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The cached original was evicted while the menu was open.
+        }
     }
 
     private async Task LoadCurrentImageAsync(string attachmentId)
@@ -522,7 +573,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
                 return;
             }
 
-            _ephemeralBuffers.Add(bytes);
+            _ephemeralBuffers[attachmentId] = bytes;
             BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes, cts.Token);
             if (cts.IsCancellationRequested || _cleanedUp)
             {
@@ -935,7 +986,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _loadedImages.Clear();
         _failedIds.Clear();
         _expiredIds.Clear();
-        foreach (byte[] buf in _ephemeralBuffers)
+        foreach (byte[] buf in _ephemeralBuffers.Values)
         {
             Array.Clear(buf, 0, buf.Length);
         }

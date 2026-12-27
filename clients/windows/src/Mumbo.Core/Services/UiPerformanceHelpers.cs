@@ -821,6 +821,9 @@ public enum SessionPropertyRoute
 
     /// <summary>Structural state change requiring <c>MainWindow.UpdateUi()</c>.</summary>
     FullUi = 8,
+
+    /// <summary>Channel switch progress routed solely to the progress bar and status capsule.</summary>
+    ChannelSwitchProgress = 9,
 }
 
 /// <summary>
@@ -862,6 +865,8 @@ public static class SessionPropertyRouter
             or nameof(MumboSessionStore.AudioBitrateBps)
             or nameof(MumboSessionStore.HiResAudioEnabled)
             or nameof(MumboSessionStore.AutoGainControlEnabled) => SessionPropertyRoute.AudioDeviceSync,
+
+        nameof(MumboSessionStore.ChannelSwitchStatus) => SessionPropertyRoute.ChannelSwitchProgress,
 
         _ => SessionPropertyRoute.FullUi,
     };
