@@ -218,33 +218,119 @@ public extension JoinTokenResponse {
     }
 }
 
+/// Resolved per-component audio processing backend reported by the media engine.
+public enum AudioProcessingBackendImplementation: String, Codable, Equatable, Hashable, Sendable {
+    case unknown
+    case disabled
+    case software
+    case platform
+    case softwareAndPlatform = "software_and_platform"
+}
+
+/// High-level summary of the active voice processing backend for truthful UI display.
+public enum AudioProcessingBackendSummary: String, Codable, Equatable, Hashable, Sendable {
+    case bypassed
+    case softwareAEC3 = "software_aec3"
+    case platformVPIO = "platform_vpio"
+    case hybridSoftwareAndPlatform = "hybrid_software_and_platform"
+    case unknown
+}
+
+/// Redacted, read-only snapshot of the live audio processing backend reported by
+/// `LiveKit.AudioManager` while connected to a voice session.
+public struct AudioProcessingBackendStatus: Codable, Equatable, Hashable, Sendable {
+    public let isPlatformVoiceProcessingAllowed: Bool
+    public let echoCancellation: AudioProcessingBackendImplementation
+    public let noiseSuppression: AudioProcessingBackendImplementation
+    public let autoGainControl: AudioProcessingBackendImplementation
+    public let highpassFilter: AudioProcessingBackendImplementation
+    public let isPlatformVPIOActive: Bool
+    public let isPlatformVPIOBypassed: Bool
+
+    public init(
+        isPlatformVoiceProcessingAllowed: Bool,
+        echoCancellation: AudioProcessingBackendImplementation = .unknown,
+        noiseSuppression: AudioProcessingBackendImplementation = .unknown,
+        autoGainControl: AudioProcessingBackendImplementation = .unknown,
+        highpassFilter: AudioProcessingBackendImplementation = .unknown,
+        isPlatformVPIOActive: Bool = false,
+        isPlatformVPIOBypassed: Bool = false
+    ) {
+        self.isPlatformVoiceProcessingAllowed = isPlatformVoiceProcessingAllowed
+        self.echoCancellation = echoCancellation
+        self.noiseSuppression = noiseSuppression
+        self.autoGainControl = autoGainControl
+        self.highpassFilter = highpassFilter
+        self.isPlatformVPIOActive = isPlatformVPIOActive
+        self.isPlatformVPIOBypassed = isPlatformVPIOBypassed
+    }
+
+    /// True whenever Apple system Voice Processing I/O (VPIO) is active or part of the effective pipeline.
+    public var usesPlatformVPIO: Bool {
+        (isPlatformVPIOActive && !isPlatformVPIOBypassed)
+            || echoCancellation == .platform
+            || echoCancellation == .softwareAndPlatform
+            || noiseSuppression == .platform
+            || noiseSuppression == .softwareAndPlatform
+    }
+
+    /// Truthful high-level verdict: never reports pure software AEC3 while platform VPIO is active.
+    public var resolvedSummary: AudioProcessingBackendSummary {
+        if echoCancellation == .softwareAndPlatform || noiseSuppression == .softwareAndPlatform {
+            return .hybridSoftwareAndPlatform
+        }
+        if usesPlatformVPIO {
+            return .platformVPIO
+        }
+        if echoCancellation == .software || noiseSuppression == .software {
+            return .softwareAEC3
+        }
+        if echoCancellation == .disabled && noiseSuppression == .disabled && highpassFilter == .disabled {
+            return .bypassed
+        }
+        return .unknown
+    }
+}
+
 /// User-selected audio fidelity preferences layered onto channel presets without
 /// violating channel policy ceilings.
 public struct UserAudioQualityPreferences: Codable, Equatable, Hashable, Sendable {
+    #if os(macOS)
+    /// macOS desktop defaults to non-ducking mode (in-app WebRTC software AEC3/NS/HPF).
+    public static let defaultPreferNonDuckingVoiceMode = true
+    #else
+    /// iOS / iPadOS strictly preserves Call Mode with Apple platform VPIO.
+    public static let defaultPreferNonDuckingVoiceMode = false
+    #endif
+
     public static let `default` = UserAudioQualityPreferences()
 
     public var targetBitrateBps: Int
     public var hiResAudioEnabled: Bool
     public var voiceProcessingEnabled: Bool
     public var voiceEnhancementTier: VoiceEnhancementTier
+    public var preferNonDuckingVoiceMode: Bool
 
     enum CodingKeys: String, CodingKey {
         case targetBitrateBps
         case hiResAudioEnabled
         case voiceProcessingEnabled
         case voiceEnhancementTier
+        case preferNonDuckingVoiceMode
     }
 
     public init(
         targetBitrateBps: Int = AudioProfilePreset.defaultVoiceBitrateBps,
         hiResAudioEnabled: Bool = false,
         voiceProcessingEnabled: Bool = true,
-        voiceEnhancementTier: VoiceEnhancementTier = .standard
+        voiceEnhancementTier: VoiceEnhancementTier = .standard,
+        preferNonDuckingVoiceMode: Bool = UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
     ) {
         self.targetBitrateBps = AudioProfilePreset.clampBitrateBps(targetBitrateBps)
         self.hiResAudioEnabled = hiResAudioEnabled
         self.voiceProcessingEnabled = voiceProcessingEnabled
         self.voiceEnhancementTier = voiceEnhancementTier
+        self.preferNonDuckingVoiceMode = preferNonDuckingVoiceMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -253,7 +339,9 @@ public struct UserAudioQualityPreferences: Codable, Equatable, Hashable, Sendabl
             targetBitrateBps: try container.decode(Int.self, forKey: .targetBitrateBps),
             hiResAudioEnabled: try container.decode(Bool.self, forKey: .hiResAudioEnabled),
             voiceProcessingEnabled: try container.decode(Bool.self, forKey: .voiceProcessingEnabled),
-            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier) ?? .standard
+            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier) ?? .standard,
+            preferNonDuckingVoiceMode: try container.decodeIfPresent(Bool.self, forKey: .preferNonDuckingVoiceMode)
+                ?? Self.defaultPreferNonDuckingVoiceMode
         )
     }
 }
@@ -275,6 +363,10 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     public var red: Bool
     public var inBandFEC: Bool
     public var voiceEnhancementTier: VoiceEnhancementTier
+    /// When `true`, forces in-app WebRTC software AEC3/NS/HPF and disallows Apple
+    /// platform VPIO to avoid ducking other desktop apps. Defaults `true` on macOS,
+    /// `false` on iOS/iPadOS.
+    public var preferNonDuckingVoiceMode: Bool
 
     enum CodingKeys: String, CodingKey {
         case profile
@@ -289,6 +381,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         case red
         case inBandFEC
         case voiceEnhancementTier
+        case preferNonDuckingVoiceMode
     }
 
     /// Mirrors LiveKit's `TF_NO_DTX` track feature flag.
@@ -324,7 +417,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         dtx: Bool = true,
         red: Bool = true,
         inBandFEC: Bool = true,
-        voiceEnhancementTier: VoiceEnhancementTier? = nil
+        voiceEnhancementTier: VoiceEnhancementTier? = nil,
+        preferNonDuckingVoiceMode: Bool = UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
     ) {
         self.profile = profile
         self.noiseCancellationMode = noiseCancellationMode
@@ -338,6 +432,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         self.red = red
         self.inBandFEC = inBandFEC
         self.voiceEnhancementTier = voiceEnhancementTier ?? (profile == .musicHiFi ? .off : .standard)
+        self.preferNonDuckingVoiceMode = preferNonDuckingVoiceMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -355,7 +450,9 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             dtx: try container.decode(Bool.self, forKey: .dtx),
             red: try container.decode(Bool.self, forKey: .red),
             inBandFEC: try container.decodeIfPresent(Bool.self, forKey: .inBandFEC) ?? true,
-            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier)
+            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier),
+            preferNonDuckingVoiceMode: try container.decodeIfPresent(Bool.self, forKey: .preferNonDuckingVoiceMode)
+                ?? UserAudioQualityPreferences.defaultPreferNonDuckingVoiceMode
         )
     }
 
@@ -428,7 +525,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             dtx: dtx,
             red: red,
             inBandFEC: inBandFEC,
-            voiceEnhancementTier: voiceEnhancementTier
+            voiceEnhancementTier: voiceEnhancementTier,
+            preferNonDuckingVoiceMode: preferNonDuckingVoiceMode
         )
     }
 
@@ -445,6 +543,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         let clampedBitrate = min(AudioProfilePreset.clampBitrateBps(preferences.targetBitrateBps), effectiveCeiling)
         var next = normalized()
         next.maxBitrateBps = clampedBitrate
+        next.preferNonDuckingVoiceMode = preferences.preferNonDuckingVoiceMode
 
         if preferences.hiResAudioEnabled {
             next.stereo = true
@@ -501,7 +600,9 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         guard let preset = joinToken.resolvedAudioPreset else { return normalized() }
         let preservedPluginMode: NoiseCancellationMode? =
             (noiseCancellationMode == .pluginOptional) ? .pluginOptional : nil
-        return .from(preset: preset, noiseCancellationMode: preservedPluginMode)
+        var next = AudioProcessingConfig.from(preset: preset, noiseCancellationMode: preservedPluginMode)
+        next.preferNonDuckingVoiceMode = preferNonDuckingVoiceMode
+        return next
     }
 
     /// Resolves the effective configuration for a `JoinTokenResponse` and layers optional

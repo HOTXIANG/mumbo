@@ -423,6 +423,7 @@ public protocol VoiceTransport: AnyObject {
     var selectedOutputDeviceID: String? { get }
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
     var audioProcessingConfig: AudioProcessingConfig { get }
+    var audioProcessingBackendStatus: AudioProcessingBackendStatus? { get }
     var connectionOptions: VoiceConnectionOptions { get set }
     var videoPublishDefaults: VideoPublishDefaults { get set }
     var channelMediaACL: ChannelMediaACL { get }
@@ -577,6 +578,7 @@ public extension VoiceTransport {
 
     var isServerMuted: Bool { false }
     var isServerDeafened: Bool { false }
+    var audioProcessingBackendStatus: AudioProcessingBackendStatus? { nil }
     var localInputMonitorLevel: Float { localAudioLevel }
     var localInputMonitorDBFS: Float { MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel) }
     var isLocalInputCaptureActive: Bool { !isMuted && !isDeafened && !isServerMuted && !isServerDeafened }
@@ -757,6 +759,9 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var selectedOutputDeviceID: String? = "default-out"
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    public var audioProcessingBackendStatus: AudioProcessingBackendStatus? {
+        didSet { onStateChange?() }
+    }
     private var baseChannelAudioProcessingConfig: AudioProcessingConfig = .preset(.voice)
     private var activePolicyCeilingBps: Int?
     public private(set) var lastAudioQualityPreferences: UserAudioQualityPreferences?
