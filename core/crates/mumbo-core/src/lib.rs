@@ -293,6 +293,49 @@ pub const DIRECT_MESSAGE_DELETED_EVENT_TYPE: &str = "direct_message_deleted";
 /// SSE event type name for ephemeral typing-indicator updates.
 pub const TYPING_UPDATED_EVENT_TYPE: &str = "typing_updated";
 
+/// SSE event type name for message emoji reaction updates.
+pub const MESSAGE_REACTIONS_UPDATED_EVENT_TYPE: &str = "message_reactions_updated";
+
+/// Aggregated emoji reaction summary attached to a message response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionSummary {
+    pub emoji: String,
+    pub count: usize,
+    pub reacted_by_me: bool,
+}
+
+/// Response payload from `PUT` / `DELETE` message reaction endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReactionResponse {
+    pub message_id: String,
+    pub scope: MessageScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    pub emoji: String,
+    pub count: usize,
+    pub action: String,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummary>,
+}
+
+/// Real-time SSE payload for `message_reactions_updated` events.
+/// Intentionally omits `reacted_by_me`, which differs per viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReactionsUpdatedPayload {
+    pub message_id: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity: Option<String>,
+    pub emoji: String,
+    pub count: usize,
+    pub actor: String,
+    pub action: String,
+    pub updated_at: String,
+}
+
 /// Persisted control-plane chat message aligned with `protocol/openapi.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -325,6 +368,8 @@ pub struct ChatMessage {
     pub edited_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummary>,
 }
 
 /// Request payload for `PATCH` edit routes on channel and direct messages.
@@ -3991,6 +4036,7 @@ mod tests {
                 created_at: "2026-12-26T01:05:00Z".to_string(),
                 edited_at: None,
                 deleted_at: None,
+                reactions: Vec::new(),
             },
         };
         let ev_val = serde_json::to_value(&dm_event).expect("serialize dm_event");
@@ -4006,6 +4052,51 @@ mod tests {
         assert!(!ev_dbg.contains("Secret Sender"));
         assert!(!ev_dbg.contains("ultra private DM body"));
         assert!(ev_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn message_reactions_dtos_round_trip_and_omit_empty() {
+        let mut msg = test_message("msg-rx", 10, "alice");
+        let empty_val = serde_json::to_value(&msg).expect("serialize msg without reactions");
+        assert!(empty_val.get("reactions").is_none());
+
+        msg.reactions = vec![ReactionSummary {
+            emoji: "👍".to_string(),
+            count: 2,
+            reacted_by_me: true,
+        }];
+        let with_rx = serde_json::to_value(&msg).expect("serialize msg with reactions");
+        let decoded: ChatMessage = serde_json::from_value(with_rx).expect("deserialize msg");
+        assert_eq!(decoded, msg);
+
+        let rx_event: MessageReactionsUpdatedPayload = serde_json::from_value(serde_json::json!({
+            "message_id": "msg-rx",
+            "scope": "channel",
+            "channel_id": "general",
+            "emoji": "👍",
+            "count": 2,
+            "actor": "bob",
+            "action": "added",
+            "updated_at": "2026-12-27T03:05:00Z"
+        }))
+        .expect("deserialize reaction updated payload");
+        assert_eq!(rx_event.count, 2);
+        let rx_event_json = serde_json::to_string(&rx_event).expect("serialize reaction payload");
+        assert!(!rx_event_json.contains("reacted_by_me"));
+
+        let rx_resp: MessageReactionResponse = serde_json::from_value(serde_json::json!({
+            "message_id": "msg-rx",
+            "scope": "channel",
+            "channel_id": "general",
+            "emoji": "👍",
+            "count": 2,
+            "action": "added",
+            "changed": true,
+            "reactions": [{"emoji": "👍", "count": 2, "reacted_by_me": true}]
+        }))
+        .expect("deserialize reaction response");
+        assert!(rx_resp.changed);
+        assert_eq!(rx_resp.reactions.len(), 1);
     }
 
     fn test_message(id: &str, seq: u64, sender_identity: &str) -> ChatMessage {
@@ -4028,6 +4119,7 @@ mod tests {
             created_at: "2026-12-25T00:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -4991,6 +5083,7 @@ mod tests {
             created_at: "2026-12-26T08:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 

@@ -335,6 +335,30 @@ var migrations = []migration{
 			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_at TEXT NULL`,
 		},
 	},
+	{
+		version: 6,
+		name:    "add_message_reactions",
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS message_reactions (
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				emoji TEXT NOT NULL,
+				identity TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (message_id, emoji, identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions(message_id)`,
+		},
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS message_reactions (
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				emoji TEXT NOT NULL,
+				identity TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (message_id, emoji, identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions(message_id)`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.

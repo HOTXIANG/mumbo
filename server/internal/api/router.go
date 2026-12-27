@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -497,6 +498,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
 	mux.HandleFunc("PATCH /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_update", s.messageLimiter, s.handleUpdateChannelMessage))
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}", s.rateLimitMiddleware("message_delete", s.messageLimiter, s.handleDeleteChannelMessage))
+	mux.HandleFunc("PUT /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("message_reaction_add", s.messageLimiter, s.handleAddChannelReaction))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("message_reaction_remove", s.messageLimiter, s.handleRemoveChannelReaction))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
@@ -507,6 +510,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("PATCH /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_update", s.messageLimiter, s.handleUpdateDirectMessage))
 	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}", s.rateLimitMiddleware("direct_message_delete", s.messageLimiter, s.handleDeleteDirectMessage))
+	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("direct_message_reaction_add", s.messageLimiter, s.handleAddDirectReaction))
+	mux.HandleFunc("DELETE /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}", s.rateLimitMiddleware("direct_message_reaction_remove", s.messageLimiter, s.handleRemoveDirectReaction))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}/typing", s.handleSetDirectTyping)
@@ -566,6 +571,11 @@ func NewHandlerWithOptions(
 					s.publicEvents.PublishMessageDeleted(msg, ch.RoomName())
 				}
 			},
+			OnMessageReactionsUpdated: func(msg message.Message, emoji string, count int, actor, action string) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishChannelMessageReactionsUpdated(msg, ch.RoomName(), emoji, count, actor, action)
+				}
+			},
 			WebhookDiag: webhookDiagFn,
 			StartedAt:   s.startedAt,
 		})
@@ -599,7 +609,35 @@ func NewHandlerWithOptions(
 		}
 	}
 
-	return s.loggingMiddleware(s.metricsMiddleware(mux))
+	return s.loggingMiddleware(s.metricsMiddleware(rejectMalformedReactionEmojiMiddleware(mux)))
+}
+
+// rejectMalformedReactionEmojiMiddleware rejects empty, slash-containing (including %2F),
+// backslash-containing, or malformed percent-encoded {emoji} path segments on reaction routes
+// with HTTP 400 before http.ServeMux turns %2F into a generic 404.
+func rejectMalformedReactionEmojiMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			raw := r.URL.RawPath
+			if raw == "" {
+				raw = r.URL.Path
+			}
+			if idx := strings.LastIndex(raw, "/reactions/"); idx >= 0 &&
+				(strings.HasPrefix(raw, "/api/v1/channels/") || strings.HasPrefix(raw, "/api/v1/direct-messages/")) {
+				seg := raw[idx+len("/reactions/"):]
+				if seg == "" || strings.Contains(seg, "/") {
+					writeError(w, http.StatusBadRequest, "invalid_message", "emoji path segment must be a single non-empty emoji sequence")
+					return
+				}
+				decoded, err := url.PathUnescape(seg)
+				if err != nil || strings.ContainsAny(decoded, `/\`) {
+					writeError(w, http.StatusBadRequest, "invalid_message", "emoji path segment contains invalid encoding or path separator")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) resolvedAdminUIHandler() http.Handler {

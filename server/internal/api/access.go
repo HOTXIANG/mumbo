@@ -102,12 +102,14 @@ func (s *Server) canReceivePublicEvent(ctx context.Context, viewer channelViewer
 	case PublicEventChannelCreated, PublicEventChannelUpdated, PublicEventChannelDeleted,
 		PublicEventPresenceUpdated,
 		PublicEventLiveStreamStarted, PublicEventLiveStreamUpdated, PublicEventLiveStreamEnded,
-		PublicEventDirectMessageCreated:
+		PublicEventDirectMessageCreated, PublicEventDirectMessageUpdated, PublicEventDirectMessageDeleted:
 		return true
 	}
 	// Every other type counts as channel content, so new types are filtered
 	// unless listed above. Direct events are routed to their participants by the hub.
-	if (ev.ReadCursor != nil && ev.ReadCursor.Scope == "direct") || (ev.Typing != nil && ev.Typing.Scope == "direct") {
+	if (ev.ReadCursor != nil && ev.ReadCursor.Scope == "direct") ||
+		(ev.Typing != nil && ev.Typing.Scope == "direct") ||
+		(ev.Reaction != nil && ev.Reaction.Scope == "direct") {
 		return true
 	}
 	if viewer.identity == "" || s.channels == nil {

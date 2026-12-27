@@ -27,21 +27,22 @@ const (
 // PublicEventType enumerates the client-facing real-time event types pushed
 // over GET /api/v1/events.
 const (
-	PublicEventChannelCreated       = "channel_created"
-	PublicEventChannelUpdated       = "channel_updated"
-	PublicEventChannelDeleted       = "channel_deleted"
-	PublicEventPresenceUpdated      = "presence_updated"
-	PublicEventMessageCreated       = "message_created"
-	PublicEventMessageUpdated       = "message_updated"
-	PublicEventMessageDeleted       = "message_deleted"
-	PublicEventDirectMessageCreated = "direct_message_created"
-	PublicEventDirectMessageUpdated = "direct_message_updated"
-	PublicEventDirectMessageDeleted = "direct_message_deleted"
-	PublicEventLiveStreamStarted    = "live_stream_started"
-	PublicEventLiveStreamUpdated    = "live_stream_updated"
-	PublicEventLiveStreamEnded      = "live_stream_ended"
-	PublicEventReadCursorUpdated    = "read_cursor_updated"
-	PublicEventTypingUpdated        = "typing_updated"
+	PublicEventChannelCreated          = "channel_created"
+	PublicEventChannelUpdated          = "channel_updated"
+	PublicEventChannelDeleted          = "channel_deleted"
+	PublicEventPresenceUpdated         = "presence_updated"
+	PublicEventMessageCreated          = "message_created"
+	PublicEventMessageUpdated          = "message_updated"
+	PublicEventMessageDeleted          = "message_deleted"
+	PublicEventDirectMessageCreated    = "direct_message_created"
+	PublicEventDirectMessageUpdated    = "direct_message_updated"
+	PublicEventDirectMessageDeleted    = "direct_message_deleted"
+	PublicEventLiveStreamStarted       = "live_stream_started"
+	PublicEventLiveStreamUpdated       = "live_stream_updated"
+	PublicEventLiveStreamEnded         = "live_stream_ended"
+	PublicEventReadCursorUpdated       = "read_cursor_updated"
+	PublicEventTypingUpdated           = "typing_updated"
+	PublicEventMessageReactionsUpdated = "message_reactions_updated"
 )
 
 // ReaderProfile holds optional API-resolved reader profile metadata attached to
@@ -81,6 +82,20 @@ type TypingUpdatedPayload struct {
 	AvatarETag   string     `json:"avatar_etag,omitempty"`
 }
 
+// MessageReactionsUpdatedPayload is emitted inside message_reactions_updated SSE events.
+// It intentionally omits reacted_by_me because that value differs per viewer.
+type MessageReactionsUpdatedPayload struct {
+	MessageID    string    `json:"message_id"`
+	Scope        string    `json:"scope"` // "channel" | "direct"
+	ChannelID    string    `json:"channel_id,omitempty"`
+	PeerIdentity string    `json:"peer_identity,omitempty"`
+	Emoji        string    `json:"emoji"`
+	Count        int       `json:"count"`
+	Actor        string    `json:"actor"`
+	Action       string    `json:"action"` // "added" | "removed"
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
 // GET /api/v1/events. It intentionally contains only public channel metadata,
 // public channel/tree messages, participant presence snapshots, sanitized
@@ -90,19 +105,20 @@ type TypingUpdatedPayload struct {
 // authenticated DM participants; never secrets, JWTs, stream keys, WHIP
 // URLs, or admin telemetry).
 type PublicEvent struct {
-	ID           uint64                    `json:"id"`
-	Timestamp    time.Time                 `json:"timestamp"`
-	Type         string                    `json:"type"`
-	ChannelID    string                    `json:"channel_id,omitempty"`
-	RoomName     string                    `json:"room_name,omitempty"`
-	Identity     string                    `json:"identity,omitempty"`
-	Action       string                    `json:"action,omitempty"`
-	Channel      *channel.Channel          `json:"channel,omitempty"`
-	Participants *[]presence.Participant   `json:"participants,omitempty"`
-	Message      *message.Message          `json:"message,omitempty"`
-	LiveStream   *presence.LiveStream      `json:"live_stream,omitempty"`
-	ReadCursor   *ReadCursorUpdatedPayload `json:"read_cursor,omitempty"`
-	Typing       *TypingUpdatedPayload     `json:"typing,omitempty"`
+	ID           uint64                          `json:"id"`
+	Timestamp    time.Time                       `json:"timestamp"`
+	Type         string                          `json:"type"`
+	ChannelID    string                          `json:"channel_id,omitempty"`
+	RoomName     string                          `json:"room_name,omitempty"`
+	Identity     string                          `json:"identity,omitempty"`
+	Action       string                          `json:"action,omitempty"`
+	Channel      *channel.Channel                `json:"channel,omitempty"`
+	Participants *[]presence.Participant         `json:"participants,omitempty"`
+	Message      *message.Message                `json:"message,omitempty"`
+	LiveStream   *presence.LiveStream            `json:"live_stream,omitempty"`
+	ReadCursor   *ReadCursorUpdatedPayload       `json:"read_cursor,omitempty"`
+	Typing       *TypingUpdatedPayload           `json:"typing,omitempty"`
+	Reaction     *MessageReactionsUpdatedPayload `json:"reaction,omitempty"`
 }
 
 type publicEventSub struct {
@@ -199,6 +215,9 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 		return PublicEvent{}
 	}
 	if ev.Typing != nil {
+		return PublicEvent{}
+	}
+	if ev.Reaction != nil && (ev.Reaction.Scope == "direct" || ev.Reaction.PeerIdentity != "") {
 		return PublicEvent{}
 	}
 
@@ -486,6 +505,66 @@ func (h *PublicEventHub) PublishDirectMessageDeleted(msg message.Message) {
 		Type:      PublicEventDirectMessageDeleted,
 		Identity:  msg.SenderIdentity,
 		Message:   &copied,
+	}
+	h.deliverPrivateEvent(ev, msg.SenderIdentity, msg.RecipientIdentity)
+}
+
+// PublishChannelMessageReactionsUpdated broadcasts a public channel/tree message
+// reaction change on GET /api/v1/events. Direct messages are strictly refused.
+// The payload intentionally omits reacted_by_me.
+func (h *PublicEventHub) PublishChannelMessageReactionsUpdated(msg message.Message, roomName, emoji string, count int, actor, action string) {
+	if h == nil || msg.Scope == message.ScopeDirect || msg.RecipientIdentity != "" || msg.ChannelID == "" {
+		return
+	}
+	now := h.now()
+	h.Publish(PublicEvent{
+		Type:      PublicEventMessageReactionsUpdated,
+		ChannelID: msg.ChannelID,
+		RoomName:  roomName,
+		Identity:  actor,
+		Action:    action,
+		Reaction: &MessageReactionsUpdatedPayload{
+			MessageID: msg.ID,
+			Scope:     "channel",
+			ChannelID: msg.ChannelID,
+			Emoji:     emoji,
+			Count:     count,
+			Actor:     actor,
+			Action:    action,
+			UpdatedAt: now,
+		},
+	})
+}
+
+// PublishDirectMessageReactionsUpdated delivers an ephemeral message_reactions_updated
+// event exclusively to authenticated SSE subscribers of the two DM participants.
+// It never enters the ring buffer, never increments nextID, and never logs.
+// The payload intentionally omits reacted_by_me.
+func (h *PublicEventHub) PublishDirectMessageReactionsUpdated(msg message.Message, emoji string, count int, actor, action string) {
+	if h == nil || msg.Scope != message.ScopeDirect || msg.SenderIdentity == "" || msg.RecipientIdentity == "" {
+		return
+	}
+	peerIdentity := msg.RecipientIdentity
+	if actor == msg.RecipientIdentity {
+		peerIdentity = msg.SenderIdentity
+	}
+	now := h.now()
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: now,
+		Type:      PublicEventMessageReactionsUpdated,
+		Identity:  actor,
+		Action:    action,
+		Reaction: &MessageReactionsUpdatedPayload{
+			MessageID:    msg.ID,
+			Scope:        "direct",
+			PeerIdentity: peerIdentity,
+			Emoji:        emoji,
+			Count:        count,
+			Actor:        actor,
+			Action:       action,
+			UpdatedAt:    now,
+		},
 	}
 	h.deliverPrivateEvent(ev, msg.SenderIdentity, msg.RecipientIdentity)
 }
@@ -932,7 +1011,8 @@ func isAllowedPublicEventType(evType string) bool {
 		PublicEventLiveStreamStarted,
 		PublicEventLiveStreamUpdated,
 		PublicEventLiveStreamEnded,
-		PublicEventReadCursorUpdated:
+		PublicEventReadCursorUpdated,
+		PublicEventMessageReactionsUpdated:
 		return true
 	default:
 		return false
@@ -986,6 +1066,11 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 			tp.ExpiresAt = &v
 		}
 		ev.Typing = &tp
+	}
+	if ev.Reaction != nil {
+		rx := *ev.Reaction
+		rx.UpdatedAt = rx.UpdatedAt.UTC()
+		ev.Reaction = &rx
 	}
 	return ev
 }

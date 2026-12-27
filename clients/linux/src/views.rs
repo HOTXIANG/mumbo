@@ -9771,6 +9771,7 @@ fn build_message_bubble_row(
             created_at: msg.timestamp_label.clone(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         is_message_mentioning_user(&core_msg, local_id)
     } else {

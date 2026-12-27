@@ -1420,7 +1420,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Caller is not the message author or is blocked by access policy
+          description: Caller is not the message author, lacks access to the channel, or is blocked by access policy
           content:
             application/json:
               schema:
@@ -1495,6 +1495,156 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Channel or message not found in the specified channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}:
+    put:
+      tags: [messages]
+      operationId: addChannelMessageReaction
+      summary: Add an emoji reaction to a channel or tree broadcast message
+      description: |
+        Requires a valid `Authorization: Bearer <join JWT>` with channel enter,
+        membership (for password-protected channels), and `text_message` permissions.
+        Accepts a single Unicode emoji grapheme sequence (URL-encoded when needed),
+        including skin tones, variation selector `FE0F`, keycaps, regional indicator
+        flag pairs, subdivision tag sequences, and ZWJ sequences. Limited to 20
+        distinct emoji per message (`409 reaction_limit_exceeded` when adding a
+        new distinct emoji past the limit; reacting with an emoji already present
+        on the message does not consume a new slot). Idempotent: adding the same
+        reaction twice succeeds and publishes at most one
+        `message_reactions_updated` event on `GET /api/v1/events`. Uses the message
+        rate limiter. Reacting to a deleted message returns `404`.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: emoji
+          in: path
+          required: true
+          description: Single Unicode emoji grapheme sequence (max 64 UTF-8 bytes, percent-encoded in URLs).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        "200":
+          description: Reaction added or already present (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageReactionResponse"
+        "400":
+          description: Invalid, empty, multi-emoji, plain-text, malformed URL-encoded, or oversized emoji
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Policy, account, channel membership, or `text_message` ACL denial
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or message not found (including deleted tombstones)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Message already has 20 distinct emoji reactions (`reaction_limit_exceeded`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [messages]
+      operationId: removeChannelMessageReaction
+      summary: Remove caller's emoji reaction from a channel or tree broadcast message
+      description: |
+        Requires a valid `Authorization: Bearer <join JWT>` with channel enter,
+        membership (for password-protected channels), and `text_message` permissions.
+        Idempotent: removing a reaction that is not present succeeds with
+        `changed: false` and publishes no event. Uses the message rate limiter.
+        Reacting to a deleted message returns `404`.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: emoji
+          in: path
+          required: true
+          description: Single Unicode emoji grapheme sequence (max 64 UTF-8 bytes, percent-encoded in URLs).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        "200":
+          description: Reaction removed or already absent (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageReactionResponse"
+        "400":
+          description: Invalid, empty, multi-emoji, plain-text, malformed URL-encoded, or oversized emoji
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Policy, account, channel membership, or `text_message` ACL denial
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or message not found (including deleted tombstones)
           content:
             application/json:
               schema:
@@ -2028,7 +2178,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Caller is not the message author or attempted third-party access
+          description: "Caller is not the message author, attempted third-party access, or is not signed in while `MUMBO_GUEST_DIRECT_MESSAGES` is off (`account_required`)"
           content:
             application/json:
               schema:
@@ -2096,13 +2246,162 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Caller is not the message author or attempted third-party access
+          description: "Caller is not the message author, attempted third-party access, or is not signed in while `MUMBO_GUEST_DIRECT_MESSAGES` is off (`account_required`)"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Message not found in the specified direct-message conversation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}:
+    put:
+      tags: [messages]
+      operationId: addDirectMessageReaction
+      summary: Add an emoji reaction to a direct message
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>` belonging to one of the two
+        participants (and a signed-in account unless guest DMs are enabled).
+        Always sets `Cache-Control: no-store`. Accepts a single Unicode emoji
+        grapheme sequence (max 64 UTF-8 bytes) and enforces the 20 distinct
+        emoji cap (`409 reaction_limit_exceeded`). Idempotent: publishes at most
+        one ephemeral `message_reactions_updated` event exclusively to the two
+        participants. Uses the message rate limiter. Reacting to a deleted
+        message returns `404`.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: emoji
+          in: path
+          required: true
+          description: Single Unicode emoji grapheme sequence (max 64 UTF-8 bytes, percent-encoded in URLs).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        "200":
+          description: Reaction added or already present (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageReactionResponse"
+        "400":
+          description: Invalid, empty, multi-emoji, plain-text, malformed URL-encoded, or oversized emoji
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party access, policy denial, or account required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Direct message not found in conversation (including deleted tombstones)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Message already has 20 distinct emoji reactions (`reaction_limit_exceeded`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [messages]
+      operationId: removeDirectMessageReaction
+      summary: Remove caller's emoji reaction from a direct message
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>` belonging to one of the two
+        participants. Always sets `Cache-Control: no-store`. Idempotent:
+        removing an absent reaction succeeds with `changed: false` and
+        publishes no event. Uses the message rate limiter. Reacting to a deleted
+        message returns `404`.
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: emoji
+          in: path
+          required: true
+          description: Single Unicode emoji grapheme sequence (max 64 UTF-8 bytes, percent-encoded in URLs).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        "200":
+          description: Reaction removed or already absent (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageReactionResponse"
+        "400":
+          description: Invalid, empty, multi-emoji, plain-text, malformed URL-encoded, or oversized emoji
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party access, policy denial, or account required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Direct message not found in conversation (including deleted tombstones)
           content:
             application/json:
               schema:
@@ -10118,6 +10417,82 @@ components:
           type: string
           format: date-time
           description: Present when the message has been deleted as a tombstone; `body`, mentions, and `attachment_ids` are cleared.
+        reactions:
+          type: array
+          description: Aggregated emoji reactions sorted deterministically by first-added timestamp ASC then emoji ASC (omitted when empty).
+          items:
+            $ref: "#/components/schemas/ReactionSummary"
+
+    ReactionSummary:
+      type: object
+      additionalProperties: false
+      required: [emoji, count, reacted_by_me]
+      properties:
+        emoji:
+          type: string
+          minLength: 1
+          maxLength: 64
+        count:
+          type: integer
+          minimum: 1
+        reacted_by_me:
+          type: boolean
+
+    MessageReactionResponse:
+      type: object
+      additionalProperties: false
+      required: [message_id, scope, emoji, count, action, changed, reactions]
+      properties:
+        message_id:
+          type: string
+        scope:
+          type: string
+          enum: [channel, direct]
+        channel_id:
+          type: string
+        emoji:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+        action:
+          type: string
+          enum: [added, removed]
+        changed:
+          type: boolean
+        reactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReactionSummary"
+
+    MessageReactionsUpdatedPayload:
+      type: object
+      additionalProperties: false
+      description: Reaction update payload carried on `message_reactions_updated` SSE events. Intentionally omits `reacted_by_me`, which differs per viewer.
+      required: [message_id, scope, emoji, count, actor, action, updated_at]
+      properties:
+        message_id:
+          type: string
+        scope:
+          type: string
+          enum: [channel, direct]
+        channel_id:
+          type: string
+        peer_identity:
+          type: string
+        emoji:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+        actor:
+          type: string
+        action:
+          type: string
+          enum: [added, removed]
+        updated_at:
+          type: string
+          format: date-time
 
     AttachmentResponse:
       type: object
@@ -10796,6 +11171,38 @@ components:
           type: string
         message:
           $ref: "#/components/schemas/Message"
+
+    MessageReactionsUpdatedEvent:
+      type: object
+      description: >-
+        SSE event emitted on `/api/v1/events` when a reaction is added to or
+        removed from a message. Channel events carry sequential `id >= 1` and
+        are replay-buffered; direct-message events are strictly ephemeral
+        (`id: 0`) and delivered exclusively to the two participants. Never
+        contains `reacted_by_me`.
+      required: [id, timestamp, type, identity, action, reaction]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [message_reactions_updated]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        action:
+          type: string
+          enum: [added, removed]
+        reaction:
+          $ref: "#/components/schemas/MessageReactionsUpdatedPayload"
 
     AdminLiveListResponse:
       type: object

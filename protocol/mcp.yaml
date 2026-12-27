@@ -238,6 +238,48 @@ server:
           message_id:
             type: string
             minLength: 1
+    - name: add_channel_reaction
+      description: Add a single Unicode emoji reaction to a public channel or tree broadcast message (max 20 distinct emoji per message). Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, identity, emoji]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
+    - name: remove_channel_reaction
+      description: Remove a user's emoji reaction from a public channel or tree broadcast message. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, message_id, identity, emoji]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          message_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          emoji:
+            type: string
+            minLength: 1
+            maxLength: 64
     - name: list_presence
       description: Inspect active LiveKit rooms and participants reconciled from webhooks.
       input_schema:
