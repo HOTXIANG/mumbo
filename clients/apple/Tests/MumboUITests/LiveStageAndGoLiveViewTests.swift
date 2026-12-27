@@ -207,46 +207,14 @@ final class LiveStageAndGoLiveViewTests: XCTestCase {
             createdAt: "2026-12-25T00:00:00Z"
         )
 
+        let harness = MacReferenceScreenshotHarness()
+
         func savePNG<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String, scheme: ColorScheme) throws {
-            let framed = view
-                .frame(width: width, height: height)
-                .background(scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color(red: 0.96, green: 0.96, blue: 0.97))
-                .environment(\.colorScheme, scheme)
-            let hosting = NSHostingView(rootView: framed)
-            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
+            let options = MacReferenceCaptureOptions(
+                size: NSSize(width: width, height: height),
+                scheme: scheme
             )
-            window.appearance = hosting.appearance
-            window.contentView = hosting
-            window.setContentSize(NSSize(width: width, height: height))
-            window.displayIfNeeded()
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            let bounds = hosting.bounds
-            let scale: CGFloat = 2.0
-            let rep = try XCTUnwrap(
-                NSBitmapImageRep(
-                    bitmapDataPlanes: nil,
-                    pixelsWide: Int(bounds.width * scale),
-                    pixelsHigh: Int(bounds.height * scale),
-                    bitsPerSample: 8,
-                    samplesPerPixel: 4,
-                    hasAlpha: true,
-                    isPlanar: false,
-                    colorSpaceName: .deviceRGB,
-                    bytesPerRow: 0,
-                    bitsPerPixel: 0
-                )
-            )
-            rep.size = bounds.size
-            hosting.cacheDisplay(in: bounds, to: rep)
-            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            try png.write(to: dirURL.appendingPathComponent(name))
-            window.orderOut(nil)
+            try harness.capture(view, to: dirURL.appendingPathComponent(name), options: options)
         }
 
         for scheme in [ColorScheme.light, ColorScheme.dark] {

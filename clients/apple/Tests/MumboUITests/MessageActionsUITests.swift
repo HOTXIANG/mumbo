@@ -141,75 +141,14 @@ final class MessageActionsUITests: XCTestCase {
             )
         ]
 
+        let harness = MacReferenceScreenshotHarness()
+
         func savePNG<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String, scheme: ColorScheme) throws {
-            let bg = scheme == .dark
-                ? Color(red: 0.11, green: 0.11, blue: 0.12)
-                : Color(red: 0.96, green: 0.96, blue: 0.97)
-            let framed = view
-                .frame(width: width, height: height)
-                .background(bg)
-                .environment(\.colorScheme, scheme)
-            let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-            let hosting = NSHostingView(rootView: framed)
-            hosting.appearance = appearance
-            let window = NSWindow(
-                contentRect: NSRect(x: 120, y: 120, width: width, height: height),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
+            let options = MacReferenceCaptureOptions(
+                size: NSSize(width: width, height: height),
+                scheme: scheme
             )
-            window.isReleasedWhenClosed = false
-            window.appearance = appearance
-            window.backgroundColor = scheme == .dark
-                ? NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
-                : NSColor(calibratedRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
-            window.contentView = hosting
-            window.setContentSize(NSSize(width: width, height: height))
-            window.orderFront(nil)
-            window.display()
-            hosting.layoutSubtreeIfNeeded()
-            for _ in 0..<8 {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                hosting.layoutSubtreeIfNeeded()
-                window.displayIfNeeded()
-            }
-            defer { window.orderOut(nil) }
-
-            let destURL = outDir.appendingPathComponent(name)
-            // Prefer real WindowServer capture so NSTextView / ScrollView / Dark Mode layers match onscreen rendering.
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            process.arguments = ["-x", "-o", "-l", String(window.windowNumber), destURL.path]
-            try? process.run()
-            process.waitUntilExit()
-            if process.terminationStatus == 0,
-               let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path),
-               let size = attrs[.size] as? Int, size > 2048 {
-                return
-            }
-
-            let bounds = hosting.bounds
-            let scale: CGFloat = 2.0
-            let rep = try XCTUnwrap(
-                NSBitmapImageRep(
-                    bitmapDataPlanes: nil,
-                    pixelsWide: Int(bounds.width * scale),
-                    pixelsHigh: Int(bounds.height * scale),
-                    bitsPerSample: 8,
-                    samplesPerPixel: 4,
-                    hasAlpha: true,
-                    isPlanar: false,
-                    colorSpaceName: .deviceRGB,
-                    bytesPerRow: 0,
-                    bitsPerPixel: 0
-                )
-            )
-            rep.size = bounds.size
-            appearance?.performAsCurrentDrawingAppearance {
-                hosting.cacheDisplay(in: bounds, to: rep)
-            }
-            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            try png.write(to: destURL)
+            try harness.capture(view, to: outDir.appendingPathComponent(name), options: options)
         }
 
         for scheme in [ColorScheme.light, ColorScheme.dark] {
