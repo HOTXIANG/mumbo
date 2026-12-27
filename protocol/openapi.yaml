@@ -54,6 +54,8 @@ tags:
     description: Fail-closed operator authentication and redacted runtime configuration API
   - name: profiles
     description: Authenticated user profiles and pluggable avatar file/object storage with ETag caching
+  - name: invites
+    description: Member-created channel invite links
 
 paths:
   /healthz:
@@ -1072,6 +1074,151 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/invites:
+    get:
+      tags: [invites]
+      operationId: listChannelInvites
+      summary: List the caller's invites for a channel
+      description: |
+        Returns the invites that the caller created for this channel and has not
+        revoked, including expired and used-up ones (`active: false`). Codes are
+        never returned. Needs an account access token (`mbs_`), not a join token.
+      security:
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The caller's invites, newest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelInviteListResponse"
+        "401":
+          description: Missing, invalid, or expired account session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Guest session, or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [invites]
+      operationId: createChannelInvite
+      summary: Create an invite link for a channel
+      description: |
+        Needs an account access token (`mbs_`), not a join token, and the
+        `create_invite` permission in the channel. Member and higher roles have it
+        by default. Registered accounts without a user directory entry count as
+        members here. Guests cannot create invites.
+
+        The invite lets a new user create a session on this server. It grants no
+        roles and does not replace a channel password. Deleting the channel
+        revokes it. Each account may create 10 invites per hour.
+      security:
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateChannelInviteRequest"
+      responses:
+        "201":
+          description: Invite created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateChannelInviteResponse"
+        "400":
+          description: Lifetime or use count out of range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired account session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Guest session, missing `create_invite` permission, or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Invite creation limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/invites/{id}:
+    delete:
+      tags: [invites]
+      operationId: revokeOwnInvite
+      summary: Revoke an invite that the caller created
+      description: |
+        Revoking an already revoked invite succeeds. Administrators manage all
+        invites through `/api/v1/admin/invites`.
+      security:
+        - adminBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Invite revoked
+        "401":
+          description: Missing, invalid, or expired account session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Guest session, or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No such invite, or the caller did not create it
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels/{id}/messages:
     get:
       tags: [messages]
@@ -1222,6 +1369,97 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/messages/search:
+    get:
+      tags: [messages]
+      operationId: searchChannelMessages
+      summary: Search messages inside a single channel (newest-first)
+      description: |
+        Performs an escaped, case-insensitive literal substring search strictly
+        within one channel (`scope` in `channel`, `tree`). Supports Chinese,
+        English, and mixed queries. `%`, `_`, and `\` are matched literally.
+        Deleted and expired messages (per effective message retention TTL) are
+        excluded. Requires a valid `Authorization: Bearer <join JWT>` header,
+        channel enter permission (or channel-scoped token for password-protected
+        channels), and enforces message rate limiting. Search query text `q` is
+        never written to logs, metrics, or audit entries.
+      security:
+        - joinBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          description: Literal search text (1-100 Unicode characters; whitespace-only rejected with 400).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: from
+          in: query
+          description: Optional sender identity filter.
+          schema:
+            type: string
+            maxLength: 128
+        - name: has
+          in: query
+          description: Optional attachment filter (only `image` is supported).
+          schema:
+            type: string
+            enum: [image]
+        - name: before
+          in: query
+          description: Pagination cursor returned as `next_cursor` by the previous page (or positive integer sequence).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated matching channel messages (newest-first with reactions attached)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageListResponse"
+        "400":
+          description: Empty or overlong `q`, unsupported `has`, invalid `from`, invalid `limit`, or invalid `before` cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Channel access denied or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded (`rate_limited`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/channels/{id}/messages/{messageId}:
     patch:
       tags: [messages]
@@ -1980,6 +2218,91 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/direct-messages/{identity}/search:
+    get:
+      tags: [messages]
+      operationId: searchDirectMessages
+      summary: Search messages inside a direct-message conversation (newest-first)
+      description: |
+        Performs an escaped, case-insensitive literal substring search strictly
+        within the direct-message conversation between the authenticated caller
+        and `{identity}`. Supports Chinese, English, and mixed queries. `%`, `_`,
+        and `\` are matched literally. Deleted and expired messages (per
+        effective message retention TTL) are excluded. `from` is permitted only
+        for one of the two conversation participants; third-party values return
+        HTTP `403`. Always sets `Cache-Control: no-store`. Search query text `q`
+        is never written to logs, metrics, or audit entries.
+      security:
+        - joinBearerAuth: []
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          description: Literal search text (1-100 Unicode characters; whitespace-only rejected with 400).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: from
+          in: query
+          description: Optional sender identity filter (must be either the caller or `{identity}`).
+          schema:
+            type: string
+            maxLength: 128
+        - name: has
+          in: query
+          description: Optional attachment filter (only `image` is supported).
+          schema:
+            type: string
+            enum: [image]
+        - name: before
+          in: query
+          description: Pagination cursor returned as `next_cursor` by the previous page (or positive integer sequence).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated matching direct messages (newest-first with reactions attached)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectMessageListResponse"
+        "400":
+          description: Empty or overlong `q`, unsupported `has`, invalid `from`, invalid `limit`, or invalid `before` cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party identity/sender filter, `account_required`, or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded (`rate_limited`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/direct-messages/{identity}/messages/{messageId}:
     patch:
       tags: [messages]
@@ -7433,6 +7756,7 @@ components:
         - write_acl
         - move
         - manage_messages
+        - create_invite
 
     ACLTargetType:
       type: string
@@ -7514,6 +7838,10 @@ components:
         manage_messages:
           type: boolean
           default: false
+        create_invite:
+          type: boolean
+          default: false
+          description: May create invite links for this channel.
 
     ChannelACLResponse:
       type: object
@@ -11849,6 +12177,9 @@ components:
           minimum: 0
         created_by:
           type: string
+        channel_id:
+          type: string
+          description: Set only on invites that members create for a channel.
         created_at:
           type: string
           format: date-time
@@ -11868,6 +12199,47 @@ components:
           format: int64
         active:
           type: boolean
+
+    ChannelInviteListResponse:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminInvite"
+
+    CreateChannelInviteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expires_in_seconds:
+          type: integer
+          minimum: 60
+          maximum: 604800
+          default: 86400
+        max_uses:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 10
+
+    CreateChannelInviteResponse:
+      type: object
+      required: [invite, code, link]
+      properties:
+        invite:
+          $ref: "#/components/schemas/AdminInvite"
+        code:
+          type: string
+          description: Plaintext invite code, returned only here.
+        link:
+          type: string
+          format: uri
+          description: |
+            `/join` link on the address of this request, following the deep link
+            contract above. It is `https` when the request arrived over TLS or
+            with `X-Forwarded-Proto: https`.
 
     AdminInviteListResponse:
       type: object

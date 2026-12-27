@@ -121,16 +121,44 @@ Measured directly using `scripts/perf_budget.py` against the published rolling `
 
 | Platform | Artifact | Entries | Baseline Compressed | Budget Compressed | Headroom | Baseline Unpacked | Budget Unpacked | Headroom |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `windows-x64` | `mumbo-windows-x64.zip` | 449 | `81,883,233 B` (78.09 MiB / 81.88 MB) | `94,371,840 B` (90 MiB) | +15.25% | `206,582,171 B` (197.01 MiB / 206.58 MB) | `238,026,752 B` (227 MiB) | +15.22% |
+| `windows-x64` | `mumbo-windows-x64.zip` | 279 | `77,292,732 B` (73.71 MiB / 77.29 MB) | `89,128,960 B` (85 MiB) | +15.31% | `201,784,271 B` (192.44 MiB / 201.78 MB) | `232,783,872 B` (222 MiB) | +15.36% |
 | `macos-arm64` | `mumbo-macos-arm64.zip` | 134 | `27,492,207 B` (26.22 MiB / 27.49 MB) | `32,505,856 B` (31 MiB) | +18.24% | `82,516,684 B` (78.69 MiB / 82.52 MB) | `95,420,416 B` (91 MiB) | +15.64% |
 | `linux-x64` | `mumbo-linux-x64.tar.gz` | 5 | `17,184,525 B` (16.39 MiB / 17.18 MB) | `19,922,944 B` (19 MiB) | +15.94% | `49,222,627 B` (46.94 MiB / 49.22 MB) | `56,623,104 B` (54 MiB) | +15.03% |
 
 ### 3.1 Largest Unpacked Entries (Baseline Reference)
 
-- **`windows-x64`** (top 5 of 449): `mumbo_voice.dll` (`32,004,096 B`), `Microsoft.Windows.SDK.NET.dll` (`24,877,600 B`), `Microsoft.ui.xaml.dll` (`14,377,504 B`), `System.Private.CoreLib.dll` (`13,174,568 B`), `System.Private.Xml.dll` (`7,997,264 B`).
-  - *Follow-up:* Issue `#699` targets reducing `mumbo-windows-x64.zip` to ≤ 50 MB and lowering the Windows budget once achieved.
+- **`windows-x64`** (top 5 of 279, post-#699 CI run `52047435987`): `mumbo_voice.dll` (`29,741,056 B`), `Microsoft.Windows.SDK.NET.dll` (`24,877,600 B`), `Microsoft.ui.xaml.dll` (`14,377,504 B`), `System.Private.CoreLib.dll` (`13,174,568 B`), `System.Private.Xml.dll` (`7,997,264 B`).
+  - *Issue `#699` safe reductions (vs. `preview` `81,883,296 B` / 449 entries, updated `2026-12-27T02:39:25Z`):* pruned 2 `.pdb` files, pruned 84 unused locale dirs (168 `.mui` files, keeping `en-US` and `zh-CN`/`zh-Hans`), added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, preserving `panic = "unwind"` for C-ABI `catch_unwind`), and switched zip packaging to DEFLATE level 9. Total savings: **`-4,590,564 B` (`-4.59 MB` / `-5.61%`) compressed**, **`-4,798,004 B` (`-4.80 MB` / `-2.32%`) unpacked**, **-170 entries**.
+  - *Why `<= 50 MB` was not forced here:* See Section 3.2 below for the exact component-level before/after breakdown and remaining requirements for a safe follow-up `PublishTrimmed` + `JsonSerializerContext` PR.
 - **`macos-arm64`** (top 5 of 134): `Mumbo.app/Contents/MacOS/MumboApp` (`46,144,528 B`), `LiveKitWebRTC` (`30,277,552 B`), `RustLiveKitFFI` (`4,357,280 B`), `TransparentLogoPurpleGlass.png` (`517,790 B`), `TransparentLogoDarkGlass.png` (`368,903 B`).
 - **`linux-x64`** (all 5): `libmumbo_voice.so` (`41,518,400 B`), `mumbo-linux` (`6,151,424 B`), `libmumbo_core.so` (`1,519,952 B`), `mumbo_voice.h` (`20,997 B`), `mumbo_core.h` (`11,854 B`).
+
+### 3.2 Windows x64 Before / After Component Breakdown (Issue `#699`)
+
+Measured directly from the published `preview` `mumbo-windows-x64.zip` (`81,883,296 B`, 449 entries, updated `2026-12-27T02:39:25Z`) and PR CI `Rolling Preview Release` run `52047435987` (`77,292,732 B`, 279 entries):
+
+| Component | Files (B→A) | Unpacked Before → After (MB) | Compressed in Zip Before → After (MB) | Compressed Δ (Bytes) |
+| --- | :---: | ---: | ---: | ---: |
+| `.NET 8 Runtime & BCL (incl. CRT & diag)` | 180 → 180 | 73.38 → 73.38 | 33.97 → 32.80 | `-1,172,680` |
+| `Windows App SDK / WinUI 3 / WebView2 / WinUIEdit` | 62 → 62 | 63.79 → 63.80 | 23.69 → 22.90 | `-787,356` |
+| `Rust native DLLs (mumbo_core + mumbo_voice)` | 2 → 2 | 33.18 → 30.87 | 13.63 → 12.40 | `-1,239,556` |
+| `CsWinRT (SDK.NET + WinRT.Runtime)` | 2 → 2 | 25.41 → 25.41 | 6.62 → 6.31 | `-313,145` |
+| `Win2D (Microsoft.Graphics.Canvas.*)` | 2 → 2 | 2.91 → 2.91 | 0.98 → 0.94 | `-36,568` |
+| `Mumbo app (.NET exe/dll/json)` | 5 → 5 | 2.85 → 2.87 | 0.91 → 0.90 | `-11,566` |
+| `WinMD metadata` | 19 → 19 | 2.27 → 2.27 | 0.80 → 0.76 | `-39,877` |
+| `App Assets` | 3 → 3 | 0.24 → 0.24 | 0.24 → 0.24 | `-204` |
+| `Kept locales (en-us, zh-CN)` | 4 → 4 | 0.03 → 0.03 | 0.01 → 0.01 | `-26` |
+| `Unused locales (84 langs, .mui only)` | 168 → 0 | 1.76 → 0.00 | 0.56 → 0.00 | `-563,359` |
+| `Debug symbols (.pdb)` | 2 → 0 | 0.76 → 0.00 | 0.40 → 0.00 | `-401,543` |
+| **Total zip on disk (incl. zip headers)** | **449 → 279** | **206.58 → 201.78** | **81.88 → 77.29** | **`-4,590,564` (-5.61%)** |
+
+Key native binary reductions (unpacked): `mumbo_voice.dll` `32,004,096 B` → `29,741,056 B` (`-2,263,040 B` / `-7.07%`); `mumbo_core.dll` `1,178,112 B` → `1,126,400 B` (`-51,712 B` / `-4.39%`).
+
+**Remaining gap to 50 MB (~27.29 MB):** Safe untrimmed self-contained packaging cannot reach `<= 50 MB`:
+
+- Manual deletion of WinAppSDK/WinUI components is unsafe (`Win2D` is actively used by `LiquidGlassBrush.cs` and `G2CornerClipHelper.cs`; `Mumbo.Windows.dll` embeds an unpackaged SxS manifest referencing `Widgets`, `AppNotification`, and `PushNotification`; `Microsoft.UI.Xaml.Controls.dll` references `WebView2`; `Microsoft.ui.xaml.dll` references `WinUIEdit`), and manual removal of `.NET` diagnostic DLLs (`mscordaccore*`, `mscordbi.dll`, `Microsoft.DiaSymReader.Native.amd64.dll`, `createdump.exe`, `clretwrc.dll`; `2.94 MB` comp) is unsupported on untrimmed self-contained publishes.
+- Enabling `PublishTrimmed=true` requires migrating **40 reflection-based `JsonSerializer` call sites across 13 files** to `JsonSerializerContext` source generation, configuring `Microsoft.Windows.CsWinRT 2.1.1+` with zero `IL2*`/`IL3*` trim warnings, validating `Win2D` trim safety, and running clean Windows 10/11 launch smoke tests. (All XAML bindings are already code-behind — `0` `{Binding}` occurrences — so a dedicated follow-up Issue is feasible.)
+- **Interim safe budget:** `85 MiB` (`89,128,960 B`) compressed / `222 MiB` (`232,783,872 B`) unpacked (`+15%` headroom over the verified `77.29 MB` / `201.78 MB` build). Re-evaluate toward `50–55 MB` only after the dedicated trimming follow-up lands and passes clean Win10/Win11 QA.
 
 ---
 

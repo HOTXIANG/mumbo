@@ -8,11 +8,11 @@
       "artifact_name": "mumbo-windows-x64.zip",
       "fallback_artifact_name": "mumbo-core-windows-x64.zip",
       "size": {
-        "compressed_bytes_max": 94371840,
-        "unpacked_bytes_max": 238026752,
-        "baseline_compressed_bytes": 81883233,
-        "baseline_unpacked_bytes": 206582171,
-        "headroom_note": "+15% rounded up to next MiB (90 MiB compressed, 227 MiB unpacked); Issue #699 tracks reducing compressed size to <= 50 MB and lowering this budget."
+        "compressed_bytes_max": 89128960,
+        "unpacked_bytes_max": 232783872,
+        "baseline_compressed_bytes": 77292732,
+        "baseline_unpacked_bytes": 201784271,
+        "headroom_note": "+15% rounded up to next MiB (85 MiB compressed, 222 MiB unpacked); lowered from 90/227 MiB after Issue #699 safe optimizations (PDB/locale pruning, Rust thin LTO + strip, DEFLATE-9). Reaching <= 50 MB safely requires a follow-up PublishTrimmed + JsonSerializerContext + CsWinRT 2.1.1+ effort."
       },
       "runtime": {
         "memory_metric": "private_working_set",

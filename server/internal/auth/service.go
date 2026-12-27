@@ -565,7 +565,7 @@ func (s *Service) HasUser(ctx context.Context, userID string) (bool, error) {
 	return ok, err
 }
 
-// CreateInvite creates a new admin invite code, persisting only its SHA-256 hash.
+// CreateInvite creates a new invite code, persisting only its SHA-256 hash.
 // The plaintext code is returned exactly once in CreateInviteResult.Code.
 func (s *Service) CreateInvite(ctx context.Context, input CreateInviteInput) (CreateInviteResult, error) {
 	label := strings.TrimSpace(input.Label)
@@ -604,6 +604,7 @@ func (s *Service) CreateInvite(ctx context.Context, input CreateInviteInput) (Cr
 		MaxUses:   input.MaxUses,
 		Uses:      0,
 		CreatedBy: strings.TrimSpace(input.CreatedBy),
+		ChannelID: strings.TrimSpace(input.ChannelID),
 		CreatedAt: now,
 		ExpiresAt: exp,
 		UpdatedAt: now,
@@ -700,6 +701,40 @@ func (s *Service) RevokeInvite(ctx context.Context, inviteID, revokedBy string, 
 		return PublicInvite{}, err
 	}
 	return updated.Public(now), nil
+}
+
+// ListChannelInvites returns the unrevoked invites that creator made for a channel.
+func (s *Service) ListChannelInvites(ctx context.Context, channelID, creator string) ([]PublicInvite, error) {
+	all, err := s.ListInvites(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	out := []PublicInvite{}
+	for _, inv := range all {
+		if inv.ChannelID == channelID && inv.CreatedBy == creator {
+			out = append(out, inv)
+		}
+	}
+	return out, nil
+}
+
+// RevokeOwnInvite revokes a channel invite that creator made. Any other invite
+// is reported as not found, so that callers cannot probe for invite IDs.
+func (s *Service) RevokeOwnInvite(ctx context.Context, inviteID, creator string) (PublicInvite, error) {
+	inv, err := s.GetInvite(ctx, inviteID)
+	if err != nil {
+		return PublicInvite{}, err
+	}
+	// The channel and creator of an invite never change.
+	if inv.ChannelID == "" || inv.CreatedBy != creator {
+		return PublicInvite{}, ErrInviteNotFound
+	}
+	return s.RevokeInvite(ctx, inviteID, creator, 0)
+}
+
+// RevokeChannelInvites revokes every invite for a channel and returns their IDs.
+func (s *Service) RevokeChannelInvites(ctx context.Context, channelID, revokedBy string) ([]string, error) {
+	return s.store.RevokeChannelInvites(ctx, channelID, revokedBy, s.now())
 }
 
 // DeleteInvite permanently removes an invite code record.

@@ -53,6 +53,8 @@ data class EffectivePermissions(
     @SerialName("write_acl")
     val writeAcl: Boolean = false,
     val move: Boolean = false,
+    @SerialName("create_invite")
+    val createInvite: Boolean = false,
 )
 
 @Serializable

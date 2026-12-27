@@ -966,7 +966,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Full server ownership and administrative authority.",
       rank: 100,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -978,7 +978,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Server administration, channel ACLs, and user management.",
       rank: 80,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -990,7 +990,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Room moderation and full participation permissions.",
       rank: 60,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera"],
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -1002,7 +1002,7 @@ function buildInitialRoles(): RBACRole[] {
       description: "Standard registered server member.",
       rank: 40,
       is_system: true,
-      allow: ["traverse", "enter", "speak", "text_message"],
+      allow: ["traverse", "enter", "speak", "text_message", "create_invite"],
       deny: [],
       version: 1,
       created_at: MOCK_REFERENCE_TIME,
@@ -2699,6 +2699,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
       screen_share_audio: ch.allow_screen_share ?? true,
       camera: ch.allow_video ?? true,
       write_acl: hasRole(this.#role, "admin") || opts?.role === "admin",
+      create_invite: opts?.role !== undefined && opts.role !== "guest",
     };
     if (existing) {
       return clone({ ...existing, effective_summary: effective });
@@ -2761,6 +2762,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
         screen_share_audio: ch.allow_screen_share ?? true,
         camera: ch.allow_video ?? true,
         write_acl: true,
+        create_invite: true,
       },
     };
     this.#channelACLs[channelId] = saved;
