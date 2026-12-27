@@ -55,6 +55,9 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
     ) : MumboApiException("HTTP $statusCode ($code): $detailMessage") {
         val isAttachmentExpired: Boolean
             get() = statusCode == 410 || code == "attachment_expired"
+
+        val isStreamNotSplit: Boolean
+            get() = statusCode == 409 && code == "stream_not_split"
     }
 
     class DecodingError(reason: String, cause: Throwable? = null) :
@@ -297,6 +300,42 @@ interface MumboControlPlaneClient {
         bearerToken: String? = null,
     ): ChannelLiveResponse {
         throw UnsupportedOperationException("listChannelLiveStreams is not implemented")
+    }
+
+    /**
+     * Mints a scoped LiveKit join token for a split channel Live-Stream room via
+     * `POST /api/v1/channels/{id}/live/token`. Throws [MumboApiException.HttpError] with
+     * `statusCode == 409` and `code == "stream_not_split"` when the channel shares one node.
+     */
+    suspend fun requestLiveStreamToken(
+        channelId: String,
+        bearerToken: String,
+        request: LiveStreamTokenRequest = LiveStreamTokenRequest(),
+    ): LiveStreamTokenResponse {
+        throw UnsupportedOperationException("requestLiveStreamToken is not implemented")
+    }
+
+    /**
+     * Lists registered distributed media nodes (redacted; no `api_secret` / raw `api_key`)
+     * via `GET /api/v1/admin/nodes`.
+     */
+    suspend fun listMediaNodes(
+        adminBearerToken: String? = null,
+    ): List<MediaNodeSummary> {
+        throw UnsupportedOperationException("listMediaNodes is not implemented")
+    }
+
+    /**
+     * Updates a channel via `PATCH /api/v1/admin/channels/{id}` (when [adminBearerToken] is
+     * provided, supporting `voice_node_id` / `stream_node_id` bindings) or
+     * `PATCH /api/v1/channels/{id}`.
+     */
+    suspend fun updateChannel(
+        id: String,
+        request: UpdateChannelRequest,
+        adminBearerToken: String? = null,
+    ): Channel {
+        throw UnsupportedOperationException("updateChannel is not implemented")
     }
 
     /**
@@ -912,6 +951,63 @@ class MumboApiClient(
         cleanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
         val body = execute(reqBuilder.build(), cleanToken)
         return decode(ChannelLiveResponse.serializer(), body)
+    }
+
+    override suspend fun requestLiveStreamToken(
+        channelId: String,
+        bearerToken: String,
+        request: LiveStreamTokenRequest,
+    ): LiveStreamTokenResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val encoded = json.encodeToString(LiveStreamTokenRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "live", "token"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(LiveStreamTokenResponse.serializer(), body)
+    }
+
+    override suspend fun listMediaNodes(
+        adminBearerToken: String?,
+    ): List<MediaNodeSummary> {
+        val cleanToken = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "admin", "nodes"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .get()
+        cleanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        val body = execute(reqBuilder.build(), redactSecret = cleanToken)
+        return decode(MediaNodeListResponse.serializer(), body).items
+    }
+
+    override suspend fun updateChannel(
+        id: String,
+        request: UpdateChannelRequest,
+        adminBearerToken: String?,
+    ): Channel {
+        require(id.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val encoded = json.encodeToString(UpdateChannelRequest.serializer(), request)
+        val url = if (cleanToken != null) {
+            buildUrl("api", "v1", "admin", "channels", id)
+        } else {
+            buildUrl("api", "v1", "channels", id)
+        }
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .patch(encoded.toRequestBody(JSON_MEDIA_TYPE))
+        cleanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        val body = execute(reqBuilder.build(), redactSecret = cleanToken)
+        return decode(Channel.serializer(), body)
     }
 
     override suspend fun createWhipIngress(

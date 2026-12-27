@@ -18,6 +18,7 @@ import com.mumbo.core.mcp.MediaICEState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.mcp.MediaTransportType
 import com.mumbo.core.network.JoinTokenResponse
+import com.mumbo.core.network.LiveStreamTokenResponse
 import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.AudioOptions
 import io.livekit.android.ConnectOptions
@@ -280,11 +281,39 @@ class LiveKitVoiceTransport(
     @Volatile
     private var switchGeneration: Long = 0L
     private var activeServerOrigin: String? = null
+    private var activeVoiceNodeUrl: String? = null
     private var room: Room? = null
     private var audioHandler: AudioSwitchHandler? = null
     private var sharedAudioHandler: SharedAudioHandler? = null
     private val audioDeviceListener: (List<AudioDevice>, AudioDevice?) -> Unit = { devices, selected ->
         updateAudioDevices(devices, selected)
+    }
+    private val splitStreamManager = SplitNodeStreamRoomManager(
+        roomFactory = LiveKitSplitStreamRoomFactory(appContext),
+        onStateChange = { syncSplitStreamState() },
+        onMediaChange = { syncSplitStreamState() },
+    )
+    private var primaryLiveVideoTracks: List<LiveVideoTrackInfo> = emptyList()
+    private val splitRenderers: java.util.WeakHashMap<View, Boolean> = java.util.WeakHashMap()
+
+    override val activeVoiceServerUrl: String?
+        get() = activeVoiceNodeUrl
+
+    override val activeStreamServerUrl: String?
+        get() = splitStreamManager.activeUrl
+
+    override val isStreamSplitActive: Boolean
+        get() = splitStreamManager.isActive
+
+    override suspend fun connectSplitStreamRoom(liveToken: LiveStreamTokenResponse) {
+        splitStreamManager.setParentDeafened(_state.value.isDeafened)
+        splitStreamManager.setPreferredScreenSharePreset(preferredScreenSharePreset)
+        splitStreamManager.connect(liveToken)
+    }
+
+    override suspend fun disconnectSplitStreamRoom() {
+        splitStreamManager.disconnectAndRelease()
+        syncSplitStreamState()
     }
     private var keyProvider: BaseKeyProvider? = null
     private var activeE2EEConfig: E2EEConfig? = null
@@ -356,6 +385,7 @@ class LiveKitVoiceTransport(
         }
 
         activeServerOrigin = nextOrigin
+        activeVoiceNodeUrl = joinToken.url
         activeChannelId = joinToken.channelId
         activeRoomName = joinToken.roomName
         lastConnectionQuality = MediaConnectionQuality.UNKNOWN
@@ -703,6 +733,7 @@ class LiveKitVoiceTransport(
         microphoneUplink?.pause()
         val nextMuted = if (deafened) true else _state.value.isMuted
         _state.update { it.copy(isDeafened = deafened, isMuted = nextMuted) }
+        splitStreamManager.setParentDeafened(deafened)
         val activeRoom = room
         if (activeRoom != null) {
             if (deafened) {
@@ -739,6 +770,24 @@ class LiveKitVoiceTransport(
         VoiceForegroundService.screenShareGuard.requireCanStartCapture()
         preferredScreenSharePreset = preset
         return try {
+            if (splitStreamManager.isConnected) {
+                val started = splitStreamManager.startScreenShare(
+                    permissionResultData = permissionResultData,
+                    preset = preset,
+                    onStop = {
+                        VoiceForegroundService.screenShareGuard.reset()
+                        _state.update { it.copy(isScreenSharing = false) }
+                    },
+                )
+                if (!started) {
+                    VoiceForegroundService.screenShareGuard.reset()
+                    _state.update { it.copy(isScreenSharing = false) }
+                    return false
+                }
+                VoiceForegroundService.screenShareGuard.onCaptureStarted()
+                _state.update { it.copy(isScreenSharing = true, screenSharePreset = preset) }
+                return true
+            }
             val params = ScreenCaptureParams(
                 mediaProjectionPermissionResultData = permissionResultData,
                 notificationId = VoiceForegroundService.NOTIFICATION_ID,
@@ -760,11 +809,17 @@ class LiveKitVoiceTransport(
 
     override fun setPreferredScreenSharePreset(preset: ScreenSharePreset) {
         preferredScreenSharePreset = preset
+        splitStreamManager.setPreferredScreenSharePreset(preset)
         _state.update { it.copy(screenSharePreset = preset) }
     }
 
     override fun setVideoTrackSubscribed(trackSid: String, subscribed: Boolean) {
         if (trackSid.isBlank()) return
+        if (splitStreamManager.isActive) {
+            splitStreamManager.setVideoTrackSubscribed(trackSid, subscribed)
+            syncSplitStreamState()
+            return
+        }
         if (subscribed) {
             requestedVideoTrackSids.add(trackSid)
         } else {
@@ -785,6 +840,10 @@ class LiveKitVoiceTransport(
 
     override fun setStreamAudioVolume(trackSid: String, volume: Float) {
         if (trackSid.isBlank()) return
+        if (splitStreamManager.isActive) {
+            splitStreamManager.setStreamAudioVolume(trackSid, volume)
+            return
+        }
         val clamped = volume.coerceIn(StreamAudioOverride.MIN_VOLUME, StreamAudioOverride.MAX_VOLUME)
         val existing = streamAudioOverrides[trackSid] ?: StreamAudioOverride()
         streamAudioOverrides[trackSid] = existing.copy(volume = clamped)
@@ -793,12 +852,25 @@ class LiveKitVoiceTransport(
 
     override fun setStreamAudioMuted(trackSid: String, muted: Boolean) {
         if (trackSid.isBlank()) return
+        if (splitStreamManager.isActive) {
+            splitStreamManager.setStreamAudioMuted(trackSid, muted)
+            return
+        }
         val existing = streamAudioOverrides[trackSid] ?: StreamAudioOverride()
         streamAudioOverrides[trackSid] = existing.copy(isMuted = muted)
         room?.let { applyRemoteAudioVolume(it, deafened = _state.value.isDeafened) }
     }
 
     override fun createVideoRendererView(context: Context): View? {
+        if (splitStreamManager.isConnected) {
+            val view = splitStreamManager.createVideoRendererView(context)
+            if (view != null) {
+                synchronized(splitRenderers) {
+                    splitRenderers[view] = true
+                }
+                return view
+            }
+        }
         val activeRoom = room ?: return null
         val renderer = TextureViewRenderer(context)
         return runCatching {
@@ -814,6 +886,11 @@ class LiveKitVoiceTransport(
     }
 
     override fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? {
+        val isSplitOwned = synchronized(splitRenderers) { splitRenderers[rendererView] == true }
+        if (isSplitOwned || splitStreamManager.isConnected) {
+            val unbind = splitStreamManager.bindVideoRenderer(trackSid, rendererView)
+            if (unbind != null) return unbind
+        }
         val activeRoom = room ?: return null
         val renderer = rendererView as? TextureViewRenderer ?: return null
         val isInitializedForRoom = synchronized(initializedRenderers) {
@@ -835,6 +912,11 @@ class LiveKitVoiceTransport(
     }
 
     override fun releaseVideoRendererView(rendererView: View) {
+        val isSplitOwned = synchronized(splitRenderers) { splitRenderers.remove(rendererView) == true }
+        if (isSplitOwned) {
+            splitStreamManager.releaseVideoRendererView(rendererView)
+            return
+        }
         val renderer = rendererView as? TextureViewRenderer ?: return
         synchronized(initializedRenderers) {
             initializedRenderers.remove(renderer)
@@ -843,6 +925,9 @@ class LiveKitVoiceTransport(
     }
 
     override suspend fun stopScreenShare() {
+        if (splitStreamManager.isScreenSharingOnSplitRoom) {
+            splitStreamManager.stopScreenShare()
+        }
         val activeRoom = room
         if (activeRoom != null) {
             runCatching { activeRoom.localParticipant.setScreenShareEnabled(false) }
@@ -995,13 +1080,23 @@ class LiveKitVoiceTransport(
         qosJob = ensureScope().launch {
             while (isActive && room === targetRoom) {
                 val snapshot = collectQoSSnapshot(targetRoom)
-                val videoQoS = collectVideoQoSSnapshots(targetRoom)
+                val primaryVideoQoS = collectVideoQoSSnapshots(targetRoom)
+                val splitVideoQoS = if (splitStreamManager.isConnected) {
+                    splitStreamManager.collectVideoQoS()
+                } else {
+                    emptyMap()
+                }
+                val mergedVideoQoS = if (splitVideoQoS.isEmpty()) {
+                    primaryVideoQoS
+                } else {
+                    primaryVideoQoS + splitVideoQoS
+                }
                 if (room === targetRoom) {
                     val sanitized = snapshot?.let { ClientMcpBridge.sanitizeMediaQoS(it) }
                     _state.update { current ->
                         current.copy(
                             mediaQoS = sanitized ?: current.mediaQoS,
-                            videoQoSByTrackSid = videoQoS,
+                            videoQoSByTrackSid = mergedVideoQoS,
                         )
                     }
                     if (sanitized != null) {
@@ -1233,11 +1328,17 @@ class LiveKitVoiceTransport(
         }
         room = null
         if (!keepAudioHandler) {
+            splitStreamManager.disconnectAndRelease()
             sharedAudioHandler?.forceStop()
             sharedAudioHandler = null
             audioHandler?.unregisterAudioDeviceChangeListener(audioDeviceListener)
             audioHandler = null
             activeServerOrigin = null
+            activeVoiceNodeUrl = null
+        }
+        primaryLiveVideoTracks = emptyList()
+        synchronized(splitRenderers) {
+            splitRenderers.clear()
         }
         keyProvider = null
         activeE2EEConfig?.zeroize()
@@ -1370,6 +1471,7 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.Disconnected -> {
+                splitStreamManager.disconnectAndRelease()
                 microphoneUplink?.reset()
                 micPublishJob?.cancel()
                 micPublishJob = null
@@ -1381,6 +1483,8 @@ class LiveKitVoiceTransport(
                 }
                 activeChannelId = ""
                 activeRoomName = ""
+                activeVoiceNodeUrl = null
+                primaryLiveVideoTracks = emptyList()
                 VoiceForegroundService.screenShareGuard.reset()
                 stopLocalInputMonitorInternal()
                 requestedVideoTrackSids.clear()
@@ -1399,6 +1503,7 @@ class LiveKitVoiceTransport(
                         participants = emptyList(),
                         micPublishError = null,
                         switchStatus = ChannelSwitchStatus(generation = switchGeneration),
+                        splitStreamState = SplitStreamRoomState.DISCONNECTED,
                         localInputMonitorLevel = 0f,
                         localInputMonitorDbfs = -60f,
                     )
@@ -1563,7 +1668,47 @@ class LiveKitVoiceTransport(
                 )
             }
         }
-        _state.update { it.copy(liveVideoTracks = tracks) }
+        primaryLiveVideoTracks = tracks
+        val mergedTracks = if (splitStreamManager.isActive) {
+            (tracks + splitStreamManager.remoteVideoTracks).distinctBy { it.trackSid }
+        } else {
+            tracks
+        }
+        _state.update {
+            it.copy(
+                liveVideoTracks = mergedTracks,
+                splitStreamState = splitStreamManager.state.value,
+            )
+        }
+    }
+
+    private fun syncSplitStreamState() {
+        val splitState = splitStreamManager.state.value
+        val mergedTracks = if (splitStreamManager.isActive) {
+            (primaryLiveVideoTracks + splitStreamManager.remoteVideoTracks).distinctBy { it.trackSid }
+        } else {
+            primaryLiveVideoTracks
+        }
+        val primaryScreenShareActive = room?.localParticipant
+            ?.getTrackPublication(Track.Source.SCREEN_SHARE)
+            ?.let { !it.muted } == true
+        val splitLostScreenShare = !splitStreamManager.isScreenSharingOnSplitRoom &&
+            splitState.status != SplitStreamStatus.CONNECTED &&
+            !primaryScreenShareActive
+        if (splitLostScreenShare && splitState.status == SplitStreamStatus.FAILED) {
+            VoiceForegroundService.screenShareGuard.reset()
+        }
+        _state.update { current ->
+            current.copy(
+                liveVideoTracks = mergedTracks,
+                splitStreamState = splitState,
+                isScreenSharing = if (splitLostScreenShare && splitState.status == SplitStreamStatus.FAILED) {
+                    false
+                } else {
+                    current.isScreenSharing
+                },
+            )
+        }
     }
 
     private suspend fun collectVideoQoSSnapshots(targetRoom: Room): Map<String, VideoQoSSnapshot> {

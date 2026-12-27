@@ -14,8 +14,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AltRoute
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
@@ -38,6 +42,9 @@ import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -113,6 +120,151 @@ fun LiveBadgePill(
 }
 
 /**
+ * Static/scroll-safe split-node routing badge faithfully replicating Apple's
+ * `SplitNodeRoutingBadge` (`docs/ui-reference/distributed-media-nodes/README.md` §3).
+ * Uses flat tinted fills and a 1dp hairline border with zero blur or AGSL shaders.
+ */
+@Composable
+fun SplitNodeRoutingBadge(
+    label: String,
+    isError: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val tint = if (isError) palette.warningOrange else palette.accentBlue
+    val fill = tint.copy(alpha = 0.14f)
+    val borderColor = tint.copy(alpha = 0.28f)
+    val icon = if (isError) Icons.Default.Warning else Icons.Default.AltRoute
+    val accessibility = if (isError) "Split Live-Stream node error: $label" else "Routed to $label"
+
+    Surface(
+        shape = CircleShape,
+        color = fill,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier.semantics { contentDescription = accessibility },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(11.dp),
+            )
+            Text(
+                text = label,
+                color = tint,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Compact non-destructive banner shown when the secondary Live-Stream node (Node B) is
+ * unavailable while primary Voice (Node A) remains connected.
+ * Replicates `docs/ui-reference/distributed-media-nodes/screenshots/live-stage-stream-error-{light,dark}.png`.
+ */
+@Composable
+internal fun SplitStreamErrorBanner(
+    message: String,
+    splitNodeBadgeLabel: String?,
+    onRetry: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val bannerShape = glassRoundedShape(NeoMumbleTokens.LiveCardCornerRadius)
+    val tintAlpha = if (palette.isDark) 0.14f else 0.10f
+
+    Surface(
+        shape = bannerShape,
+        color = palette.glassSurface,
+        border = BorderStroke(1.dp, palette.warningOrange.copy(alpha = 0.32f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics {
+                contentDescription = "Live-Stream node unavailable. Voice remains connected."
+            },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.warningOrange.copy(alpha = tintAlpha))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = palette.warningOrange,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Live-Stream node unavailable",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                        SplitNodeRoutingBadge(
+                            label = splitNodeBadgeLabel,
+                            isError = true,
+                        )
+                    }
+                }
+                Text(
+                    text = "Voice remains connected. $message",
+                    fontSize = 11.sp,
+                    color = palette.labelSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (onRetry != null) {
+                Spacer(modifier = Modifier.width(2.dp))
+                Button(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.warningOrange,
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .height(30.dp)
+                        .semantics { contentDescription = "Retry Live-Stream node connection" },
+                ) {
+                    Text(
+                        text = "Retry",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Native Compose LiveStage viewer replicating `docs/ui-reference/live-stage-whip/README.md`
  * and Apple's `LiveStageView.swift` (on-demand Watch cards by default, up to 2 concurrent
  * stream switcher thumbnails, independent stream audio volume/mute, theatre/fullscreen modes,
@@ -136,9 +288,14 @@ fun LiveStageView(
     onStreamVolumeChange: (String, Float) -> Unit,
     onStreamMuteChange: (String, Boolean) -> Unit,
     videoContent: (@Composable (trackSid: String, modifier: Modifier) -> Unit)? = null,
+    voiceNodeBadgeLabel: String? = null,
+    splitNodeBadgeLabel: String? = null,
+    splitStreamErrorMessage: String? = null,
+    onRetrySplitStream: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    if (streams.isEmpty()) return
+    val cleanSplitError = splitStreamErrorMessage?.trim()?.takeIf { it.isNotEmpty() }
+    if (streams.isEmpty() && cleanSplitError == null) return
 
     var isTheatreMode by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
@@ -160,10 +317,22 @@ fun LiveStageView(
             .then(sizeModifier),
         verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.LiveControlSpacing),
     ) {
+        if (cleanSplitError != null) {
+            SplitStreamErrorBanner(
+                message = cleanSplitError,
+                splitNodeBadgeLabel = splitNodeBadgeLabel,
+                onRetry = onRetrySplitStream,
+            )
+        }
+        if (streams.isEmpty()) {
+            return@Column
+        }
         if (watchedStream == null) {
             OnDemandWatchShelf(
                 channelName = channelName,
                 streams = streams,
+                voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                splitNodeBadgeLabel = splitNodeBadgeLabel,
                 onWatchStream = onWatchStream,
             )
         } else {
@@ -189,6 +358,8 @@ fun LiveStageView(
                 isTheatreMode = isTheatreMode,
                 isFullscreen = false,
                 reducedMotion = reducedMotion,
+                voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                splitNodeBadgeLabel = splitNodeBadgeLabel,
                 onToggleStats = { showStatsHud = !showStatsHud },
                 onToggleTheatre = { isTheatreMode = !isTheatreMode },
                 onToggleFullscreen = { isFullscreen = true },
@@ -254,6 +425,8 @@ fun LiveStageView(
                     isTheatreMode = false,
                     isFullscreen = true,
                     reducedMotion = reducedMotion,
+                    voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                    splitNodeBadgeLabel = splitNodeBadgeLabel,
                     onToggleStats = { showStatsHud = !showStatsHud },
                     onToggleTheatre = {},
                     onToggleFullscreen = { isFullscreen = false },
@@ -275,6 +448,8 @@ fun LiveStageView(
 private fun OnDemandWatchShelf(
     channelName: String,
     streams: List<LiveStream>,
+    voiceNodeBadgeLabel: String?,
+    splitNodeBadgeLabel: String?,
     onWatchStream: (String) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -294,27 +469,83 @@ private fun OnDemandWatchShelf(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LiveBadgePill(count = streams.size)
-                Text(
-                    text = "${streams.size} live in $channelName",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.labelPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "On-demand · tap Watch",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.labelSecondary,
-                    maxLines = 1,
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isCompact = maxWidth < 460.dp
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LiveBadgePill(count = streams.size)
+                        Text(
+                            text = "${streams.size} live in $channelName",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = if (isCompact) Modifier.weight(1f) else Modifier.weight(1f, fill = false),
+                        )
+                        if (!isCompact) {
+                            if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                                SplitNodeRoutingBadge(label = splitNodeBadgeLabel)
+                            } else if (!voiceNodeBadgeLabel.isNullOrBlank()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.countBadgeBackground,
+                                ) {
+                                    Text(
+                                        text = voiceNodeBadgeLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                        Text(
+                            text = if (isCompact) "Tap Watch" else "On-demand · tap Watch",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.labelSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (isCompact && (!splitNodeBadgeLabel.isNullOrBlank() || !voiceNodeBadgeLabel.isNullOrBlank())) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                                SplitNodeRoutingBadge(label = splitNodeBadgeLabel)
+                            }
+                            if (!voiceNodeBadgeLabel.isNullOrBlank() && splitNodeBadgeLabel.isNullOrBlank()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = palette.countBadgeBackground,
+                                ) {
+                                    Text(
+                                        text = voiceNodeBadgeLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Row(
@@ -437,6 +668,8 @@ private fun LiveStagePlayerCard(
     isTheatreMode: Boolean,
     isFullscreen: Boolean,
     reducedMotion: Boolean,
+    voiceNodeBadgeLabel: String? = null,
+    splitNodeBadgeLabel: String? = null,
     onToggleStats: () -> Unit,
     onToggleTheatre: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -541,6 +774,22 @@ private fun LiveStagePlayerCard(
                         ),
                     )
                 }
+                if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = NeoMumbleTokens.LiveCyanAccent.copy(alpha = 0.18f),
+                    ) {
+                        Text(
+                            text = splitNodeBadgeLabel,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NeoMumbleTokens.LiveCyanAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -615,7 +864,11 @@ private fun LiveStagePlayerCard(
                 .align(Alignment.BottomStart)
                 .padding(start = 10.dp, bottom = 52.dp),
         ) {
-            VideoQoSHud(qos = qos)
+            VideoQoSHud(
+                qos = qos,
+                voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                splitNodeBadgeLabel = splitNodeBadgeLabel,
+            )
         }
 
         // Bottom-right independent stream audio pill (0–200% + mute toggle)
@@ -682,7 +935,11 @@ private fun LiveStagePlayerCard(
 }
 
 @Composable
-private fun VideoQoSHud(qos: VideoQoSSnapshot?) {
+private fun VideoQoSHud(
+    qos: VideoQoSSnapshot?,
+    voiceNodeBadgeLabel: String? = null,
+    splitNodeBadgeLabel: String? = null,
+) {
     val hudShape = glassRoundedShape(NeoMumbleTokens.LiveStatsHudCornerRadius)
     val resText = if (qos?.width != null && qos.height != null) "${qos.width}×${qos.height}" else "—"
     val fpsText = qos?.fps?.toString() ?: "—"
@@ -722,6 +979,19 @@ private fun VideoQoSHud(qos: VideoQoSSnapshot?) {
                     fontWeight = FontWeight.Bold,
                     color = NeoMumbleTokens.LiveCyanAccent,
                 )
+            }
+            if (!splitNodeBadgeLabel.isNullOrBlank() || !voiceNodeBadgeLabel.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (!voiceNodeBadgeLabel.isNullOrBlank()) {
+                        StatsMetricCell(label = "VOICE", value = voiceNodeBadgeLabel.removePrefix("Voice · "))
+                    }
+                    if (!splitNodeBadgeLabel.isNullOrBlank()) {
+                        StatsMetricCell(label = "STREAM", value = splitNodeBadgeLabel.removePrefix("Stream · "))
+                    }
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 StatsMetricCell(label = "RES", value = resText)
