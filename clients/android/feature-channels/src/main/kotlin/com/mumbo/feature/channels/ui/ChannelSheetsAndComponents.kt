@@ -1,5 +1,8 @@
 package com.mumbo.feature.channels.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
@@ -86,6 +89,7 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
@@ -244,6 +248,9 @@ import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatTimelineContentType
 import com.mumbo.feature.channels.ComposerQuickEditKey
 import com.mumbo.feature.channels.ComposerQuickEditKeyAction
+import com.mumbo.feature.channels.EmojiOnlyMessageClassifier
+import com.mumbo.feature.channels.EmojiOnlyMessageKind
+import com.mumbo.feature.channels.EmojiOnlyMessageStyle
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
 import com.mumbo.feature.channels.LocalInputMonitorState
@@ -2785,6 +2792,7 @@ private fun ChatBubbleGroupItem(
     },
 ) {
     val palette = rememberNeoMumblePalette()
+    val context = LocalContext.current
     val density = LocalDensity.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
@@ -2810,6 +2818,25 @@ private fun ChatBubbleGroupItem(
     val canInspectReaders = !message.isSystem &&
         message.deliveryState == MessageDeliveryState.SENT &&
         onInspectReaders != null
+    val emojiKind = remember(
+        message.body,
+        message.isSystem,
+        message.deletedAt,
+        message.attachmentIds,
+        message.deliveryState,
+    ) {
+        if (message.isSystem) {
+            EmojiOnlyMessageKind.STANDARD
+        } else {
+            EmojiOnlyMessageClassifier.classify(
+                body = message.body,
+                isDeleted = !message.deletedAt.isNullOrBlank(),
+                hasAttachments = message.attachmentIds.isNotEmpty(),
+                isFailed = message.deliveryState == MessageDeliveryState.FAILED,
+            )
+        }
+    }
+    val isEmojiOnly = emojiKind != EmojiOnlyMessageKind.STANDARD
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
     val showsTail = IMessageChatPresentation.effectiveShowsTail(
         position = position,
@@ -3190,11 +3217,18 @@ private fun ChatBubbleGroupItem(
                     canInspectReaders,
                     canEdit,
                     isChinese,
+                    message.body,
                     onInspectReaders,
                     onEdit,
                     onToggleTimestampReveal,
                 ) {
                     buildList {
+                        add(
+                            CustomAccessibilityAction(if (isChinese) "复制" else "Copy") {
+                                copyMessageBodyToClipboard(context, message.body)
+                                true
+                            },
+                        )
                         if (canEdit && onEdit != null) {
                             add(
                                 CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
@@ -3250,6 +3284,25 @@ private fun ChatBubbleGroupItem(
                                 DropdownMenuItem(
                                     text = {
                                         Text(
+                                            text = if (isChinese) "复制" else "Copy",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = null,
+                                            tint = palette.labelSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOwnMessageMenu = false
+                                        copyMessageBodyToClipboard(context, message.body)
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
                                             text = if (isChinese) "编辑" else "Edit",
                                             color = palette.labelPrimary,
                                         )
@@ -3269,88 +3322,140 @@ private fun ChatBubbleGroupItem(
                             }
                         }
                     }
-                    Box(
-                        modifier = bubbleModifier
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached) {
-                                    currentOnBubbleBoundsChanged(coords.boundsInRoot())
-                                }
-                            }
-                            .semantics {
-                                customActions = bubbleCustomActions
-                            }
-                            .pointerInput(
-                                message.id,
-                                formattedBody,
-                                mentionDisplayNameLookup,
-                                onTapMentionUser,
-                            ) {
-                                // Only observe tap here so `SelectionContainer` owns long-press text
-                                // selection cleanly, while `RoomChatPane` latches `startedInBubble`.
-                                detectTapGestures(
-                                    onTap = { tapOffset ->
-                                        val layout = bodyTextLayout
-                                        val tapHandler = onTapMentionUser
-                                        if (layout != null && tapHandler != null) {
-                                            val padStartPx = with(density) {
-                                                (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
-                                            }
-                                            val padTopPx = with(density) { 9.dp.toPx() }
-                                            val accentPx = if (isMentionHighlight) {
-                                                with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
-                                            } else {
-                                                0f
-                                            }
-                                            val adjusted = Offset(
-                                                x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
-                                                y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
-                                            )
-                                            val offset = layout.getOffsetForPosition(adjusted)
-                                            val hit = formattedBody.getStringAnnotations(
-                                                tag = MENTION_USER_ANNOTATION_TAG,
-                                                start = offset,
-                                                end = offset,
-                                            ).firstOrNull()
-                                            if (hit != null) {
-                                                val display = mentionDisplayNameLookup(hit.item) ?: hit.item
-                                                tapHandler(hit.item, display)
-                                                return@detectTapGestures
-                                            }
-                                        }
-                                        onToggleTimestampReveal()
-                                    },
-                                )
-                            },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                    if (isEmojiOnly) {
+                        val displayEmoji = remember(message.body) {
+                            EmojiOnlyMessageClassifier.normalizeForDisplay(message.body)
+                        }
+                        val emojiFontSize = if (emojiKind == EmojiOnlyMessageKind.SINGLE_LARGE) {
+                            EmojiOnlyMessageStyle.SingleLargeFontSize
+                        } else {
+                            EmojiOnlyMessageStyle.MultiMediumFontSize
+                        }
+                        val emojiLineHeight = if (emojiKind == EmojiOnlyMessageKind.SINGLE_LARGE) {
+                            62.sp
+                        } else {
+                            46.sp
+                        }
+                        Box(
                             modifier = Modifier
-                                .height(IntrinsicSize.Min)
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        currentOnBubbleBoundsChanged(coords.boundsInRoot())
+                                    }
+                                }
+                                .semantics {
+                                    customActions = bubbleCustomActions
+                                }
+                                .pointerInput(message.id, onToggleTimestampReveal) {
+                                    // Preserve tap-to-reveal timestamps and SelectionContainer long-press
+                                    // without adding any bubble fill, border, shadow, tail, or shader.
+                                    detectTapGestures(
+                                        onTap = { onToggleTimestampReveal() },
+                                    )
+                                }
                                 .padding(
-                                    start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
-                                    end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
-                                    top = 9.dp,
-                                    bottom = 9.dp,
+                                    start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                                    end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                                    top = EmojiOnlyMessageStyle.VerticalSpacing,
+                                    bottom = EmojiOnlyMessageStyle.VerticalSpacing,
                                 ),
                         ) {
-                            if (isMentionHighlight) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(MentionTokens.HighlightAccentBarWidth)
-                                        .fillMaxHeight()
-                                        .heightIn(min = 18.dp)
-                                        .clip(CircleShape)
-                                        .background(MentionTokens.accentBarColor(palette.isDark)),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                            }
                             SelectionContainer {
                                 Text(
-                                    text = formattedBody,
-                                    color = textColor,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    text = displayEmoji,
+                                    fontSize = emojiFontSize,
+                                    lineHeight = emojiLineHeight,
                                     onTextLayout = { bodyTextLayout = it },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = message.body
+                                    },
                                 )
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = bubbleModifier
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        currentOnBubbleBoundsChanged(coords.boundsInRoot())
+                                    }
+                                }
+                                .semantics {
+                                    customActions = bubbleCustomActions
+                                }
+                                .pointerInput(
+                                    message.id,
+                                    formattedBody,
+                                    mentionDisplayNameLookup,
+                                    onTapMentionUser,
+                                ) {
+                                    // Only observe tap here so `SelectionContainer` owns long-press text
+                                    // selection cleanly, while `RoomChatPane` latches `startedInBubble`.
+                                    detectTapGestures(
+                                        onTap = { tapOffset ->
+                                            val layout = bodyTextLayout
+                                            val tapHandler = onTapMentionUser
+                                            if (layout != null && tapHandler != null) {
+                                                val padStartPx = with(density) {
+                                                    (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
+                                                }
+                                                val padTopPx = with(density) { 9.dp.toPx() }
+                                                val accentPx = if (isMentionHighlight) {
+                                                    with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
+                                                } else {
+                                                    0f
+                                                }
+                                                val adjusted = Offset(
+                                                    x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
+                                                    y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
+                                                )
+                                                val offset = layout.getOffsetForPosition(adjusted)
+                                                val hit = formattedBody.getStringAnnotations(
+                                                    tag = MENTION_USER_ANNOTATION_TAG,
+                                                    start = offset,
+                                                    end = offset,
+                                                ).firstOrNull()
+                                                if (hit != null) {
+                                                    val display = mentionDisplayNameLookup(hit.item) ?: hit.item
+                                                    tapHandler(hit.item, display)
+                                                    return@detectTapGestures
+                                                }
+                                            }
+                                            onToggleTimestampReveal()
+                                        },
+                                    )
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .height(IntrinsicSize.Min)
+                                    .padding(
+                                        start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                                        end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                                        top = 9.dp,
+                                        bottom = 9.dp,
+                                    ),
+                            ) {
+                                if (isMentionHighlight) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(MentionTokens.HighlightAccentBarWidth)
+                                            .fillMaxHeight()
+                                            .heightIn(min = 18.dp)
+                                            .clip(CircleShape)
+                                            .background(MentionTokens.accentBarColor(palette.isDark)),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                SelectionContainer {
+                                    Text(
+                                        text = formattedBody,
+                                        color = textColor,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        onTextLayout = { bodyTextLayout = it },
+                                    )
+                                }
                             }
                         }
                     }
@@ -3637,6 +3742,14 @@ private fun ChatBubbleGroupItem(
             }
         }
     }
+}
+
+private fun copyMessageBodyToClipboard(
+    context: Context,
+    body: String,
+) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText("Message", body))
 }
 
 private data class EditingMessageDraft(
