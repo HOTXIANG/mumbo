@@ -2625,7 +2625,7 @@ export function ChatPane({
                   metaKey: e.metaKey,
                   ctrlKey: e.ctrlKey,
                   isMentionPopoverOpen,
-                  draftLength: draft.length,
+                  draftLength: (e.currentTarget as HTMLTextAreaElement).value.length,
                   pendingAttachmentCount: pendingAttachments.length,
                   isEditing: Boolean(editingMessage),
                   canCompose,

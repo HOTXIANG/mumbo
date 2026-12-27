@@ -3614,6 +3614,8 @@ export class MumboWebClientController {
           ? {
               ...m,
               ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
               attachmentIds:
                 canonical.attachmentIds && canonical.attachmentIds.length > 0
                   ? canonical.attachmentIds
@@ -3777,6 +3779,8 @@ export class MumboWebClientController {
           ? {
               ...m,
               ...canonical,
+              mentionIdentities: canonical.mentionIdentities,
+              mentionAll: canonical.mentionAll,
               attachmentIds:
                 canonical.attachmentIds && canonical.attachmentIds.length > 0
                   ? canonical.attachmentIds

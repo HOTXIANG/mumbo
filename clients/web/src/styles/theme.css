@@ -8373,8 +8373,12 @@ textarea:focus-visible {
   user-select: none;
 }
 
-.chat-item.self .chat-bubble .chat-edited-badge {
-  color: rgba(255, 255, 255, 0.78);
+.chat-item.self .chat-bubble:not(.pm):not(.friend):not(.failed) .chat-edited-badge {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.chat-bubble.failed .chat-edited-badge {
+  color: var(--bubble-failed-text);
 }
 
 /* Context menu divider for Edit | Read by... */
