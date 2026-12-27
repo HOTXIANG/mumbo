@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
-use gtk4::{cairo, gdk, gdk_pixbuf, glib};
+use gtk4::{cairo, gdk, gdk_pixbuf, gio, glib};
 
 use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
@@ -33,16 +33,16 @@ use crate::attachments::{
 };
 use crate::chat_presentation::{
     compute_proportional_quick_look_size, compute_scroll_edge_fade, decide_quick_look_key_action,
-    gallery_transition_frame, resolve_quick_look_bounds, transition_source_rect,
-    QuickLookKeyAction, SharedQuickLookBoundsRegistry, ThumbnailBoundsEntry,
-    GALLERY_TRANSITION_DURATION_MS, QUICK_LOOK_CHROME_HEIGHT, QUICK_LOOK_MIN_HEIGHT,
-    QUICK_LOOK_MIN_WIDTH, REDUCED_MOTION_FADE_DURATION_MS, SCROLL_EDGE_FADE_BAND_PX,
-    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
+    gallery_stage_origin_rect, gallery_transition_frame, logical_image_dimension,
+    resolve_quick_look_bounds, transition_source_rect, GalleryStageGeometry, QuickLookKeyAction,
+    SharedQuickLookBoundsRegistry, ThumbnailBoundsEntry, GALLERY_TRANSITION_DURATION_MS,
+    QUICK_LOOK_CHROME_HEIGHT, QUICK_LOOK_MIN_HEIGHT, QUICK_LOOK_MIN_WIDTH,
+    REDUCED_MOTION_FADE_DURATION_MS, SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
 };
 use crate::photo_stack::{
     apply_live_audio_button_state, build_expired_media_placeholder, build_hdr_badge_pill,
     build_live_audio_toggle_button, build_live_badge_pill, set_live_badge_playing,
-    start_media_file_playback, stop_media_file,
+    start_media_file_playback, stop_media_file, widget_bounds_in_window,
 };
 
 static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -835,6 +835,14 @@ fn present_gallery_with_preloaded<F>(
         .as_ref()
         .and_then(|(bytes, _)| resolve_image_dimensions_from_bytes(bytes))
         .or_else(|| opts.metadata.get(&initial_id).map(|m| (m.width, m.height)));
+    // 100% scale means one image pixel per device pixel, not per logical pixel.
+    let scale_factor = parent.scale_factor();
+    let preloaded_dims = preloaded_dims.map(|(w, h)| {
+        (
+            logical_image_dimension(w, scale_factor),
+            logical_image_dimension(h, scale_factor),
+        )
+    });
     let (monitor_w, monitor_h) = active_monitor_geometry(parent);
     let (init_win_w, init_win_h) = compute_proportional_quick_look_size(
         preloaded_dims.map(|(w, _)| w),
@@ -849,7 +857,8 @@ fn present_gallery_with_preloaded<F>(
     window.set_transient_for(Some(parent));
     window.set_default_size(init_win_w, init_win_h);
     window.set_size_request(QUICK_LOOK_MIN_WIDTH, QUICK_LOOK_MIN_HEIGHT);
-    window.add_css_class("mumbo-gallery-backdrop");
+    // The window itself stays transparent so only `root` fades: no black flash.
+    window.add_css_class("mumbo-gallery-window");
 
     // Top bar: `N / M` capsule pill + `LIVE` / `HDR` badges + replay / audio + `32×32` close button.
     let counter_label = gtk::Label::new(None);
@@ -1077,6 +1086,8 @@ fn present_gallery_with_preloaded<F>(
         next_button: next_button.clone(),
     });
 
+    attach_gallery_context_menu(&state);
+
     // Close button & cleanup handler.
     let cleanup = Rc::new(on_cleanup);
     let st_btn_close = Rc::clone(&state);
@@ -1191,6 +1202,10 @@ fn present_gallery_with_preloaded<F>(
         let has_mods = mods.contains(gdk::ModifierType::CONTROL_MASK)
             || mods.contains(gdk::ModifierType::ALT_MASK)
             || mods.contains(gdk::ModifierType::SUPER_MASK);
+        if mods.contains(gdk::ModifierType::CONTROL_MASK) && matches!(name.as_str(), "c" | "C") {
+            copy_current_image(&st_key);
+            return glib::Propagation::Stop;
+        }
         match decide_quick_look_key_action(name.as_str(), false, true, false, has_mods) {
             QuickLookKeyAction::Prev => {
                 step_gallery(&st_key, -1);
@@ -1372,18 +1387,26 @@ fn cleanup_gallery_resources(state: &GalleryState) {
     }
 }
 
+/// Logical size of the displayed image; `initial_img_dims` is already logical.
 fn current_image_dims(state: &GalleryState) -> Option<(u32, u32)> {
+    let scale_factor = state.window.scale_factor();
+    let logical = |w: u32, h: u32| {
+        Some((
+            logical_image_dimension(w, scale_factor),
+            logical_image_dimension(h, scale_factor),
+        ))
+    };
     if let Some(id) = current_id(state) {
         if let Some(meta) = state.metadata.get(&id) {
             if meta.width > 0 && meta.height > 0 {
-                return Some((meta.width, meta.height));
+                return logical(meta.width, meta.height);
             }
         }
         if let Some(tex) = state.textures.borrow().get(&id) {
             let w = tex.width();
             let h = tex.height();
             if w > 0 && h > 0 {
-                return Some((w as u32, h as u32));
+                return logical(w as u32, h as u32);
             }
         }
     }
@@ -1416,8 +1439,33 @@ fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
         }),
     };
     let img_dims = current_image_dims(state);
-    let exact_origin = resolved_entry.map(|entry| {
-        transition_source_rect(entry, img_dims.map(|(w, _)| w), img_dims.map(|(_, h)| h))
+    let exact_origin = resolved_entry.and_then(|entry| {
+        let (x, y, w, h) =
+            transition_source_rect(entry, img_dims.map(|(w, _)| w), img_dims.map(|(_, h)| h));
+        let thumbnail = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+        let parent_size = state
+            .window
+            .transient_for()
+            .map(|p| (p.width(), p.height()))?;
+        // The stage carries the animated transform, so derive its resting offset
+        // from the untransformed root and top bar.
+        let root_y = widget_bounds_in_window(&state.root, &state.window).map_or(0, |(_, y, ..)| y);
+        let top_bar_h = state.root.first_child().map_or(0, |bar| {
+            bar.margin_top() + bar.height() + bar.margin_bottom()
+        });
+        let stage_rect = (0, root_y + top_bar_h, target_w, target_h);
+        gallery_stage_origin_rect(
+            thumbnail,
+            img_dims,
+            GalleryStageGeometry {
+                parent_size,
+                window_size: (
+                    state.window.width().max(state.target_win_w),
+                    state.window.height().max(state.target_win_h),
+                ),
+                stage_rect,
+            },
+        )
     });
     let frame = gallery_transition_frame(
         exact_origin,
@@ -1496,6 +1544,67 @@ fn begin_close_gallery(state: &Rc<GalleryState>) {
         return;
     }
     run_gallery_transition(state, true);
+}
+
+/// Copies the displayed image to the clipboard, if it has loaded.
+fn copy_current_image(state: &GalleryState) {
+    let texture = current_id(state).and_then(|id| state.textures.borrow().get(&id).cloned());
+    if let Some(texture) = texture {
+        state.window.clipboard().set_texture(&texture);
+    }
+}
+
+/// Adds a right-click `Copy Image` menu to the gallery stage.
+fn attach_gallery_context_menu(state: &Rc<GalleryState>) {
+    let copy_action = gio::SimpleAction::new("copy-image", None);
+    let state_copy = Rc::downgrade(state);
+    copy_action.connect_activate(move |_, _| {
+        if let Some(state) = state_copy.upgrade() {
+            copy_current_image(&state);
+        }
+    });
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&copy_action);
+    state
+        .stage_overlay
+        .insert_action_group("gallery", Some(&actions));
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(gdk::BUTTON_SECONDARY);
+    let state_menu = Rc::downgrade(state);
+    right_click.connect_pressed(move |gesture, _, x, y| {
+        let Some(state) = state_menu.upgrade() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        copy_action.set_enabled(
+            current_id(&state).is_some_and(|id| state.textures.borrow().contains_key(&id)),
+        );
+        let menu = gio::Menu::new();
+        menu.append(
+            Some(if state.is_zh_hans {
+                "复制图片"
+            } else {
+                "Copy Image"
+            }),
+            Some("gallery.copy-image"),
+        );
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(&state.stage_overlay);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|p| {
+            // Unparent after the chosen action has run.
+            let p = p.clone();
+            glib::idle_add_local_once(move || {
+                if p.parent().is_some() {
+                    p.unparent();
+                }
+            });
+        });
+        popover.popup();
+    });
+    state.stage_overlay.add_controller(right_click);
 }
 
 fn current_id(state: &GalleryState) -> Option<String> {

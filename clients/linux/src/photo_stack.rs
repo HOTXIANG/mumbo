@@ -36,12 +36,12 @@ use crate::attachments::{
 };
 use crate::chat_presentation::{
     classify_photo_stack_drag, clip_rect_to_viewport, decide_quick_look_key_action,
-    sample_bottom_corner_gradient_argb32, CornerTailGradient, PhotoStackDragLock, PhotoStackMode,
-    PhotoStackState, PhotoStackWheelAccumulator, QuickLookKeyAction, ResolvedBounds,
-    SharedQuickLookBoundsRegistry, PHOTO_STACK_CARD_MAX_HEIGHT, PHOTO_STACK_CARD_MAX_WIDTH,
-    PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT, PHOTO_STACK_GRID_TILE_WIDTH,
-    PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX,
-    PHOTO_STACK_V_MARGIN, TAIL_HEIGHT, TAIL_WIDTH,
+    sample_bottom_corner_gradient_argb32, CornerTailGradient, ImageDimensionMemory,
+    PhotoStackDragLock, PhotoStackMode, PhotoStackState, PhotoStackWheelAccumulator,
+    QuickLookKeyAction, ResolvedBounds, SharedQuickLookBoundsRegistry, PHOTO_STACK_CARD_MAX_HEIGHT,
+    PHOTO_STACK_CARD_MAX_WIDTH, PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT,
+    PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS,
+    PHOTO_STACK_SWIPE_THRESHOLD_PX, PHOTO_STACK_V_MARGIN, TAIL_HEIGHT, TAIL_WIDTH,
 };
 use crate::image_gallery::{
     decode_texture_async, fetch_attachment_async, fetch_live_video_async, texture_from_bytes,
@@ -54,6 +54,16 @@ type ObserverBatchFn = Box<dyn FnMut(Vec<OriginalDownloadStateChange>) -> bool>;
 
 thread_local! {
     static OBSERVER_SINKS: RefCell<HashMap<u64, ObserverBatchFn>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    static IMAGE_DIMENSIONS: RefCell<ImageDimensionMemory> =
+        RefCell::new(ImageDimensionMemory::default());
+}
+
+/// Forgets remembered image sizes on disconnect or server switch.
+pub fn clear_remembered_image_dimensions() {
+    IMAGE_DIMENSIONS.with(|m| m.borrow_mut().clear());
 }
 
 /// Clears cached corner-tail gradient samples on disconnect, server switch, or channel switch.
@@ -861,8 +871,13 @@ pub struct PhotoStackOptions {
     /// Notified (`true` / `false`) during pointer hover or horizontal deck drag
     /// so the parent timeline suppresses swipe-for-timestamp reveal.
     pub on_drag_active: Option<Rc<dyn Fn(bool)>>,
+    /// Called with the card and its height change (px) when a decoded image turns
+    /// out to need a different size than the row had reserved.
+    pub on_height_change: Option<HeightChangeFn>,
 }
 
+/// Callback receiving a resized card and its height delta in px.
+pub type HeightChangeFn = Rc<dyn Fn(&gtk::Widget, i32)>;
 /// Payload emitted when a thumbnail card, stack card, or grid tile opens Quick Look.
 pub struct GalleryOpenRequest {
     pub attachment_ids: Vec<String>,
@@ -982,7 +997,12 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     on_open: &OpenGalleryFn,
 ) -> gtk::Overlay {
     let att_id = opts.attachment_ids[0].clone();
-    let known_dims = opts.metadata.get(&att_id).map(|m| (m.width, m.height));
+    let known_dims = opts
+        .metadata
+        .get(&att_id)
+        .map(|m| (m.width, m.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .or_else(|| IMAGE_DIMENSIONS.with(|m| m.borrow_mut().get(&att_id)));
     let (init_w, init_h) = known_dims
         .and_then(|(w, h)| {
             compute_aspect_fit_dimensions(w, h, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT)
@@ -1140,6 +1160,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let hdr_weak_thumb = hdr_pill.downgrade();
     let live_weak_thumb = live_pill.downgrade();
     let still_thumb = Rc::clone(&still_tex);
+    let height_change_thumb = opts.on_height_change.clone();
     let att_id_thumb = att_id.clone();
     let corner_grad_thumb = Rc::clone(&corner_gradient);
     let tail_weak_thumb = tail_area_weak.clone();
@@ -1204,6 +1225,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                         let tw_dec = tail_weak_thumb.clone();
                         let grad_dec = Rc::clone(&corner_grad_thumb);
                         let still_dec = Rc::clone(&still_thumb);
+                        let height_change = height_change_thumb.clone();
                         decode_texture_async(
                             bytes,
                             Some(mime),
@@ -1236,6 +1258,13 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                                 }
                                 if let Some(tex) = maybe_tex {
                                     if !has_known_dims {
+                                        IMAGE_DIMENSIONS.with(|m| {
+                                            m.borrow_mut().remember(
+                                                &att_dec,
+                                                tex.width().max(0) as u32,
+                                                tex.height().max(0) as u32,
+                                            );
+                                        });
                                         if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
                                             tex.width().max(0) as u32,
                                             tex.height().max(0) as u32,
@@ -1252,10 +1281,14 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                                                 btn.set_size_request(tap_w, tap_h);
                                             }
                                             if let Some(outer) = outer_dec.upgrade() {
+                                                let delta = tap_h - outer.height_request();
                                                 outer.set_size_request(
                                                     tap_w + tail_pad_start + tail_pad_end,
                                                     tap_h,
                                                 );
+                                                if let Some(ref notify) = height_change {
+                                                    notify(outer.upcast_ref(), delta);
+                                                }
                                             }
                                         }
                                     }
@@ -1808,6 +1841,10 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let card_h = PHOTO_STACK_CARD_MAX_HEIGHT as i32;
 
     let mode_stack = gtk::Stack::new();
+    // Size to the visible page so the taller grid leaves no gap under the deck.
+    mode_stack.set_vhomogeneous(false);
+    mode_stack.set_hhomogeneous(false);
+    mode_stack.set_interpolate_size(!reduced_motion);
     mode_stack.set_transition_type(if reduced_motion {
         gtk::StackTransitionType::None
     } else {
@@ -2060,7 +2097,9 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         pic.set_can_shrink(true);
         pic.set_size_request(PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_GRID_TILE_HEIGHT);
         pic.set_visible(false);
-        tile_overlay.set_child(Some(&pic));
+        // Unmeasured overlay for the same reason as the stack cards.
+        tile_overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        tile_overlay.add_overlay(&pic);
 
         let sp = gtk::Spinner::new();
         sp.set_halign(gtk::Align::Center);
@@ -2902,7 +2941,10 @@ fn build_stack_card_button(
     picture.set_can_shrink(true);
     picture.set_size_request(card_w, card_h);
     picture.set_visible(false);
-    overlay.set_child(Some(&picture));
+    // The picture is an unmeasured overlay: as the main child its natural
+    // (texture) size would stretch the deck across the whole row.
+    overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+    overlay.add_overlay(&picture);
 
     let spinner = gtk::Spinner::new();
     spinner.set_halign(gtk::Align::Center);

@@ -27,6 +27,8 @@ pub mod live_stage_view;
 #[cfg(feature = "gui")]
 pub mod photo_stack;
 #[cfg(feature = "gui")]
+pub mod toast_banner;
+#[cfg(feature = "gui")]
 pub mod update_view;
 #[cfg(feature = "gui")]
 pub mod views;

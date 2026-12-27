@@ -5,6 +5,7 @@
 //! [`VoiceTransport`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -76,6 +77,74 @@ pub enum PreferencesTab {
     General,
     Audio,
     About,
+}
+
+/// Channel switch progress milestones matching Apple's `joinChannel` flow.
+pub const SWITCH_PROGRESS_REQUESTED: f32 = 0.15;
+pub const SWITCH_PROGRESS_TOKEN_RECEIVED: f32 = 0.28;
+pub const SWITCH_PROGRESS_TRANSPORT_READY: f32 = 0.40;
+pub const SWITCH_PROGRESS_CONNECTING: f32 = 0.50;
+pub const SWITCH_PROGRESS_FINALIZING: f32 = 0.96;
+/// Interval between timed milestones while the media handshake is opaque.
+pub const SWITCH_PROGRESS_STEP_MS: u64 = 110;
+/// Timed milestones; they stop at `0.93` and never claim completion.
+pub const SWITCH_PROGRESS_CONNECT_STEPS: [f32; 10] =
+    [0.57, 0.64, 0.70, 0.76, 0.81, 0.85, 0.88, 0.90, 0.92, 0.93];
+
+/// Stage of an active channel switch, ordered by how far it has progressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwitchStage {
+    Requested,
+    TokenReceived,
+    TransportReady,
+    ConnectingMedia,
+}
+
+impl SwitchStage {
+    /// Progress to display `elapsed_ms` after entering this stage.
+    pub fn progress(self, elapsed_ms: u64) -> f32 {
+        match self {
+            Self::Requested => SWITCH_PROGRESS_REQUESTED,
+            Self::TokenReceived => SWITCH_PROGRESS_TOKEN_RECEIVED,
+            Self::TransportReady => SWITCH_PROGRESS_TRANSPORT_READY,
+            Self::ConnectingMedia => {
+                let steps = (elapsed_ms / SWITCH_PROGRESS_STEP_MS) as usize;
+                match steps.min(SWITCH_PROGRESS_CONNECT_STEPS.len()) {
+                    0 => SWITCH_PROGRESS_CONNECTING,
+                    n => SWITCH_PROGRESS_CONNECT_STEPS[n - 1],
+                }
+            }
+        }
+    }
+}
+
+/// Lock-free stage signal from the join worker to the UI thread.
+///
+/// The worker holds the session lock for the whole media handshake, so the UI
+/// can't read progress from the session. Generation and stage share one atomic,
+/// which keeps updates monotonic and drops those of superseded switches.
+#[derive(Debug, Default)]
+pub struct SwitchStageSignal(AtomicU64);
+
+impl SwitchStageSignal {
+    pub fn advance(&self, generation: u64, stage: SwitchStage) {
+        self.0
+            .fetch_max((generation << 2) | stage as u64, Ordering::Relaxed);
+    }
+
+    /// Stage reached by `generation`, or `Requested` when nothing was signalled.
+    pub fn stage(&self, generation: u64) -> SwitchStage {
+        let raw = self.0.load(Ordering::Relaxed);
+        if raw >> 2 != generation {
+            return SwitchStage::Requested;
+        }
+        match raw & 0b11 {
+            0 => SwitchStage::Requested,
+            1 => SwitchStage::TokenReceived,
+            2 => SwitchStage::TransportReady,
+            _ => SwitchStage::ConnectingMedia,
+        }
+    }
 }
 
 /// Track strip descriptor for the standalone Audio Mixer workspace page
@@ -5120,7 +5189,7 @@ impl MumboSessionState {
         self.switch_status = ChannelSwitchStatus {
             phase: ChannelSwitchPhase::RequestingToken,
             switch_generation: gen,
-            progress: 0.15,
+            progress: SWITCH_PROGRESS_REQUESTED,
             target_channel_id: Some(channel_id.to_string()),
             target_room_name: (!target_room_name.trim().is_empty()).then_some(target_room_name),
             warm_audio_retained: same_server,
@@ -5926,7 +5995,7 @@ impl MumboSessionState {
                 .as_deref()
                 .is_some_and(|cur| is_same_server_origin(cur, &token.url));
         self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
-        self.switch_status.progress = 0.55;
+        self.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
         self.switch_status.same_server = same_server;
         self.switch_status.warm_audio_retained = same_server;
         self.switch_status.updated_at_ms = current_unix_ms();
@@ -6758,6 +6827,38 @@ impl MumboSessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_stage_progress_is_monotonic_and_never_claims_completion() {
+        let mut previous = 0.0;
+        for (stage, elapsed_ms) in [
+            (SwitchStage::Requested, 9_000),
+            (SwitchStage::TokenReceived, 0),
+            (SwitchStage::TransportReady, 0),
+            (SwitchStage::ConnectingMedia, 0),
+            (SwitchStage::ConnectingMedia, 110),
+            (SwitchStage::ConnectingMedia, 550),
+            (SwitchStage::ConnectingMedia, 60_000),
+        ] {
+            let progress = stage.progress(elapsed_ms);
+            assert!(progress > previous);
+            previous = progress;
+        }
+        assert_eq!(previous, 0.93);
+    }
+
+    #[test]
+    fn switch_stage_signal_ignores_regressions_and_superseded_generations() {
+        let signal = SwitchStageSignal::default();
+        assert_eq!(signal.stage(7), SwitchStage::Requested);
+        signal.advance(7, SwitchStage::ConnectingMedia);
+        signal.advance(7, SwitchStage::TokenReceived);
+        assert_eq!(signal.stage(7), SwitchStage::ConnectingMedia);
+        signal.advance(8, SwitchStage::TokenReceived);
+        signal.advance(7, SwitchStage::ConnectingMedia);
+        assert_eq!(signal.stage(8), SwitchStage::TokenReceived);
+        assert_eq!(signal.stage(7), SwitchStage::Requested);
+    }
     use crate::api::{HttpRequest, HttpResponse};
     use crate::voice::MockVoiceTransport;
     use std::sync::Mutex;
