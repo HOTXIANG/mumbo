@@ -200,6 +200,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
     public let camera: Bool
     public let writeACL: Bool
     public let move: Bool
+    public let manageMessages: Bool
 
     enum CodingKeys: String, CodingKey {
         case traverse
@@ -211,6 +212,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         case camera
         case writeACL = "write_acl"
         case move
+        case manageMessages = "manage_messages"
     }
 
     public init(
@@ -222,7 +224,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         screenShareAudio: Bool = false,
         camera: Bool = false,
         writeACL: Bool = false,
-        move: Bool = false
+        move: Bool = false,
+        manageMessages: Bool = false
     ) {
         self.traverse = traverse
         self.enter = enter
@@ -233,6 +236,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = camera
         self.writeACL = writeACL
         self.move = move
+        self.manageMessages = manageMessages
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +250,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = try container.decode(Bool.self, forKey: .camera)
         self.writeACL = try container.decode(Bool.self, forKey: .writeACL)
         self.move = try container.decodeIfPresent(Bool.self, forKey: .move) ?? false
+        self.manageMessages = try container.decodeIfPresent(Bool.self, forKey: .manageMessages) ?? false
     }
 }
 
@@ -1284,6 +1289,111 @@ public enum MumboMessageFormat: String, Codable, Equatable, Sendable {
     case markdown
 }
 
+/// Aggregated emoji reaction summary attached to message responses.
+public struct MumboReactionSummary: Codable, Equatable, Hashable, Sendable {
+    public let emoji: String
+    public let count: Int
+    public let reactedByMe: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case emoji
+        case count
+        case reactedByMe = "reacted_by_me"
+    }
+
+    public init(emoji: String, count: Int, reactedByMe: Bool = false) {
+        self.emoji = emoji
+        self.count = max(0, count)
+        self.reactedByMe = reactedByMe
+    }
+}
+
+/// Pure helpers for quick reactions, optimistic toggling, and fail-closed DM reaction SSE filtering.
+public enum MumboReactionPolicy {
+    public static let quickEmojis: [String] = ["👍", "❤️", "😂", "🎉", "😮", "😢"]
+
+    /// Applies an optimistic toggle for `emoji`, returning the updated reactions list
+    /// and whether the toggle represents an addition (`true`) or removal (`false`).
+    public static func applyOptimisticToggle(
+        to reactions: [MumboReactionSummary],
+        emoji: String
+    ) -> (next: [MumboReactionSummary], isAdding: Bool) {
+        var next = reactions
+        if let idx = next.firstIndex(where: { $0.emoji == emoji }) {
+            let current = next[idx]
+            if current.reactedByMe {
+                let updatedCount = current.count - 1
+                if updatedCount <= 0 {
+                    next.remove(at: idx)
+                } else {
+                    next[idx] = MumboReactionSummary(emoji: emoji, count: updatedCount, reactedByMe: false)
+                }
+                return (next, false)
+            } else {
+                next[idx] = MumboReactionSummary(emoji: emoji, count: current.count + 1, reactedByMe: true)
+                return (next, true)
+            }
+        } else {
+            next.append(MumboReactionSummary(emoji: emoji, count: 1, reactedByMe: true))
+            return (next, true)
+        }
+    }
+
+    /// Merges an incoming `message_reactions_updated` SSE event into an existing summary array.
+    /// Preserves the viewer's `reactedByMe` flag when `actor != localIdentity`.
+    public static func applyingServerEvent(
+        to reactions: [MumboReactionSummary],
+        emoji: String,
+        count: Int,
+        actor: String,
+        action: String,
+        localIdentity: String?
+    ) -> [MumboReactionSummary] {
+        var next = reactions
+        let normalizedLocal = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isSelfActor = !normalizedLocal.isEmpty && actor.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedLocal
+
+        if count <= 0 {
+            next.removeAll { $0.emoji == emoji }
+            return next
+        }
+
+        if let idx = next.firstIndex(where: { $0.emoji == emoji }) {
+            let reactedByMe = isSelfActor ? (action == "added") : next[idx].reactedByMe
+            next[idx] = MumboReactionSummary(emoji: emoji, count: count, reactedByMe: reactedByMe)
+        } else {
+            let reactedByMe = isSelfActor && (action == "added")
+            next.append(MumboReactionSummary(emoji: emoji, count: count, reactedByMe: reactedByMe))
+        }
+        return next
+    }
+
+    /// Fail-closed check for `scope == "direct"` SSE `message_reactions_updated` events.
+    /// On the server, `payload.peerIdentity` is computed relative to `payload.actor`, so
+    /// the viewer's conversation peer is `peerIdentity` when `actor == localIdentity` and
+    /// `actor` otherwise.
+    public static func resolveAuthorizedDirectPeer(
+        for payload: MumboMessageReactionsUpdatedPayload,
+        localIdentity: String?
+    ) -> String? {
+        guard payload.scope == "direct",
+              let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return nil
+        }
+        let actor = payload.actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let peerField = payload.peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !actor.isEmpty, !peerField.isEmpty else { return nil }
+        if actor == local {
+            return peerField
+        }
+        if peerField == local {
+            return actor
+        }
+        return nil
+    }
+}
+
 public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let seq: UInt64
@@ -1301,6 +1411,9 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let mentionIdentities: [String]?
     public let mentionAll: Bool?
     public let createdAt: String
+    public let editedAt: String?
+    public let deletedAt: String?
+    public let reactions: [MumboReactionSummary]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1319,6 +1432,9 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         case mentionIdentities = "mention_identities"
         case mentionAll = "mention_all"
         case createdAt = "created_at"
+        case editedAt = "edited_at"
+        case deletedAt = "deleted_at"
+        case reactions
     }
 
     public init(
@@ -1337,7 +1453,10 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         attachmentIDs: [String]? = nil,
         mentionIdentities: [String]? = nil,
         mentionAll: Bool? = nil,
-        createdAt: String
+        createdAt: String,
+        editedAt: String? = nil,
+        deletedAt: String? = nil,
+        reactions: [MumboReactionSummary]? = nil
     ) {
         self.id = id
         self.seq = seq
@@ -1355,6 +1474,146 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         self.mentionIdentities = mentionIdentities
         self.mentionAll = mentionAll
         self.createdAt = createdAt
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.reactions = reactions
+    }
+}
+
+/// Request payload for `PATCH` edit routes on channel and direct messages.
+public struct UpdateMessageRequest: Codable, Equatable, Sendable {
+    public let body: String
+    public let format: MumboMessageFormat?
+    public let mentionIdentities: [String]?
+    public let mentionAll: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case body
+        case format
+        case mentionIdentities = "mention_identities"
+        case mentionAll = "mention_all"
+    }
+
+    public init(
+        body: String,
+        format: MumboMessageFormat? = nil,
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
+    ) {
+        self.body = body
+        self.format = format
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
+    }
+}
+
+/// Response payload from `DELETE` message tombstone routes.
+public struct MessageDeleteResponse: Codable, Equatable, Sendable {
+    public let message: MumboMessage
+    public let deleted: Bool
+    public let alreadyDeleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case message
+        case deleted
+        case alreadyDeleted = "already_deleted"
+    }
+
+    public init(message: MumboMessage, deleted: Bool, alreadyDeleted: Bool) {
+        self.message = message
+        self.deleted = deleted
+        self.alreadyDeleted = alreadyDeleted
+    }
+}
+
+/// Response payload from `PUT` / `DELETE` message reaction endpoints.
+public struct MessageReactionResponse: Codable, Equatable, Sendable {
+    public let messageID: String
+    public let scope: MumboMessageScope
+    public let channelID: String?
+    public let emoji: String
+    public let count: Int
+    public let action: String
+    public let changed: Bool
+    public let reactions: [MumboReactionSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case scope
+        case channelID = "channel_id"
+        case emoji
+        case count
+        case action
+        case changed
+        case reactions
+    }
+
+    public init(
+        messageID: String,
+        scope: MumboMessageScope,
+        channelID: String? = nil,
+        emoji: String,
+        count: Int,
+        action: String,
+        changed: Bool,
+        reactions: [MumboReactionSummary]
+    ) {
+        self.messageID = messageID
+        self.scope = scope
+        self.channelID = channelID
+        self.emoji = emoji
+        self.count = count
+        self.action = action
+        self.changed = changed
+        self.reactions = reactions
+    }
+}
+
+/// Real-time SSE payload for `message_reactions_updated` events.
+/// Intentionally omits `reacted_by_me`, which differs per viewer.
+public struct MumboMessageReactionsUpdatedPayload: Codable, Equatable, Sendable {
+    public let messageID: String
+    public let scope: String
+    public let channelID: String?
+    public let peerIdentity: String?
+    public let emoji: String
+    public let count: Int
+    public let actor: String
+    public let action: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case scope
+        case channelID = "channel_id"
+        case peerIdentity = "peer_identity"
+        case emoji
+        case count
+        case actor
+        case action
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        messageID: String,
+        scope: String,
+        channelID: String? = nil,
+        peerIdentity: String? = nil,
+        emoji: String,
+        count: Int,
+        actor: String,
+        action: String,
+        updatedAt: String
+    ) {
+        self.messageID = messageID
+        self.scope = scope
+        self.channelID = channelID
+        self.peerIdentity = peerIdentity
+        self.emoji = emoji
+        self.count = count
+        self.actor = actor
+        self.action = action
+        self.updatedAt = updatedAt
     }
 }
 
@@ -2914,6 +3173,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let liveStream: LiveStream?
     public let readCursor: MumboReadCursorEventPayload?
     public let typing: TypingUpdatedPayload?
+    public let reaction: MumboMessageReactionsUpdatedPayload?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -2931,6 +3191,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case liveStream = "live_stream"
         case readCursor = "read_cursor"
         case typing
+        case reaction
         case reason
         case dropped
     }
@@ -2949,6 +3210,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         liveStream: LiveStream? = nil,
         readCursor: MumboReadCursorEventPayload? = nil,
         typing: TypingUpdatedPayload? = nil,
+        reaction: MumboMessageReactionsUpdatedPayload? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -2965,6 +3227,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.liveStream = liveStream
         self.readCursor = readCursor
         self.typing = typing
+        self.reaction = reaction
         self.reason = reason
         self.dropped = dropped
     }
@@ -3048,6 +3311,7 @@ public struct MumboSSEEventParser: Sendable {
             liveStream: decoded.liveStream,
             readCursor: decoded.readCursor,
             typing: decoded.typing,
+            reaction: decoded.reaction,
             reason: decoded.reason,
             dropped: decoded.dropped
         )
@@ -3262,6 +3526,18 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     public let mentionAll: Bool
     public let systemEventKey: String?
     public let sentAt: Date
+    public let replyToID: String?
+    public let editedAt: Date?
+    public let deletedAt: Date?
+    public let reactions: [MumboReactionSummary]
+
+    public var isEdited: Bool {
+        editedAt != nil && deletedAt == nil
+    }
+
+    public var isDeleted: Bool {
+        deletedAt != nil
+    }
 
     /// Canonical deduplication key reserved for merging live Text Streams with
     /// persistent history (#216).
@@ -3301,6 +3577,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         case mentionAll = "mention_all"
         case systemEventKey
         case sentAt
+        case replyToID = "reply_to_id"
+        case editedAt = "edited_at"
+        case deletedAt = "deleted_at"
+        case reactions
     }
 
     public init(
@@ -3322,7 +3602,11 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         mentionIdentities: [String] = [],
         mentionAll: Bool = false,
         systemEventKey: String? = nil,
-        sentAt: Date = Date()
+        sentAt: Date = Date(),
+        replyToID: String? = nil,
+        editedAt: Date? = nil,
+        deletedAt: Date? = nil,
+        reactions: [MumboReactionSummary] = []
     ) {
         self.id = id
         let resolvedClientMsgID = (clientMsgID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
@@ -3346,6 +3630,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         self.mentionAll = (kind == .directMessage) ? false : mentionAll
         self.systemEventKey = systemEventKey
         self.sentAt = sentAt
+        self.replyToID = (replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.reactions = reactions
     }
 
     public init(from decoder: Decoder) throws {
@@ -3369,6 +3657,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         let mentionAll = try container.decodeIfPresent(Bool.self, forKey: .mentionAll) ?? false
         let systemEventKey = try container.decodeIfPresent(String.self, forKey: .systemEventKey)
         let sentAt = try container.decode(Date.self, forKey: .sentAt)
+        let replyToID = try container.decodeIfPresent(String.self, forKey: .replyToID)
+        let editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
+        let deletedAt = try container.decodeIfPresent(Date.self, forKey: .deletedAt)
+        let reactions = try container.decodeIfPresent([MumboReactionSummary].self, forKey: .reactions) ?? []
         self.init(
             id: id,
             clientMsgID: clientMsgID,
@@ -3388,7 +3680,11 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             mentionIdentities: mentionIdentities,
             mentionAll: mentionAll,
             systemEventKey: systemEventKey,
-            sentAt: sentAt
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
         )
     }
 
@@ -3412,12 +3708,108 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             mentionIdentities: mentionIdentities,
             mentionAll: mentionAll,
             systemEventKey: systemEventKey,
-            sentAt: sentAt
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
+        )
+    }
+
+    public func applyingEdit(
+        body: String,
+        format: MumboMessageFormat? = nil,
+        editedAt: Date = Date(),
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
+    ) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format ?? self.format,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities ?? self.mentionIdentities,
+            mentionAll: kind == .directMessage ? false : (mentionAll ?? self.mentionAll),
+            systemEventKey: systemEventKey,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
+        )
+    }
+
+    public func applyingDeletion(deletedAt: Date = Date()) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: "",
+            format: .plain,
+            deliveryState: .sent,
+            failureReason: nil,
+            kind: kind,
+            attachmentIDs: [],
+            mentionIdentities: [],
+            mentionAll: false,
+            systemEventKey: nil,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: []
+        )
+    }
+
+    public func withReactions(_ reactions: [MumboReactionSummary]) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            systemEventKey: systemEventKey,
+            sentAt: sentAt,
+            replyToID: replyToID,
+            editedAt: editedAt,
+            deletedAt: deletedAt,
+            reactions: reactions
         )
     }
 
     public func reconciled(with serverMessage: MumboMessage) -> MumboChatMessage {
         let parsedDate = Self.parseISO8601Date(serverMessage.createdAt) ?? sentAt
+        let parsedEditedAt = serverMessage.editedAt.flatMap(Self.parseISO8601Date) ?? editedAt
+        let parsedDeletedAt = serverMessage.deletedAt.flatMap(Self.parseISO8601Date) ?? deletedAt
         let resolvedName: String = {
             if let name = serverMessage.senderDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
                !name.isEmpty {
@@ -3426,6 +3818,7 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             return senderName
         }()
         let resolvedKind = Self.kind(for: serverMessage.scope)
+        let isTombstone = (parsedDeletedAt != nil)
         return MumboChatMessage(
             id: id,
             clientMsgID: serverMessage.clientMsgID,
@@ -3436,16 +3829,20 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             recipientID: serverMessage.recipientIdentity ?? recipientID,
             recipientName: recipientName,
             channelID: serverMessage.channelID ?? channelID,
-            body: serverMessage.body,
-            format: serverMessage.format,
+            body: isTombstone ? "" : serverMessage.body,
+            format: isTombstone ? .plain : serverMessage.format,
             deliveryState: .sent,
             failureReason: nil,
             kind: resolvedKind,
-            attachmentIDs: serverMessage.attachmentIDs ?? attachmentIDs,
-            mentionIdentities: serverMessage.mentionIdentities ?? mentionIdentities,
-            mentionAll: resolvedKind == .directMessage ? false : (serverMessage.mentionAll ?? mentionAll),
+            attachmentIDs: isTombstone ? [] : (serverMessage.attachmentIDs ?? attachmentIDs),
+            mentionIdentities: isTombstone ? [] : (serverMessage.mentionIdentities ?? mentionIdentities),
+            mentionAll: (isTombstone || resolvedKind == .directMessage) ? false : (serverMessage.mentionAll ?? mentionAll),
             systemEventKey: nil,
-            sentAt: parsedDate
+            sentAt: parsedDate,
+            replyToID: serverMessage.replyToID ?? replyToID,
+            editedAt: parsedEditedAt,
+            deletedAt: parsedDeletedAt,
+            reactions: isTombstone ? [] : (serverMessage.reactions ?? reactions)
         )
     }
 
@@ -3467,7 +3864,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             $0.isEmpty ? nil : $0
         } ?? defaultChannelID
         let parsedDate = parseISO8601Date(message.createdAt) ?? Date()
+        let parsedEditedAt = message.editedAt.flatMap(parseISO8601Date)
+        let parsedDeletedAt = message.deletedAt.flatMap(parseISO8601Date)
         let resolvedKind = kind(for: message.scope)
+        let isTombstone = (parsedDeletedAt != nil)
         return MumboChatMessage(
             id: parsedUUID,
             clientMsgID: normalizedClientID.isEmpty ? parsedUUID.uuidString.lowercased() : normalizedClientID,
@@ -3478,16 +3878,20 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             recipientID: message.recipientIdentity,
             recipientName: recipientName ?? message.recipientIdentity,
             channelID: resolvedChannelID,
-            body: message.body,
-            format: message.format,
+            body: isTombstone ? "" : message.body,
+            format: isTombstone ? .plain : message.format,
             deliveryState: .sent,
             failureReason: nil,
             kind: resolvedKind,
-            attachmentIDs: message.attachmentIDs ?? [],
-            mentionIdentities: message.mentionIdentities ?? [],
-            mentionAll: resolvedKind == .directMessage ? false : (message.mentionAll ?? false),
+            attachmentIDs: isTombstone ? [] : (message.attachmentIDs ?? []),
+            mentionIdentities: isTombstone ? [] : (message.mentionIdentities ?? []),
+            mentionAll: (isTombstone || resolvedKind == .directMessage) ? false : (message.mentionAll ?? false),
             systemEventKey: nil,
-            sentAt: parsedDate
+            sentAt: parsedDate,
+            replyToID: message.replyToID,
+            editedAt: parsedEditedAt,
+            deletedAt: parsedDeletedAt,
+            reactions: isTombstone ? [] : (message.reactions ?? [])
         )
     }
 

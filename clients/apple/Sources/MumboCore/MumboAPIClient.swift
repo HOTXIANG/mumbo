@@ -635,6 +635,150 @@ public struct MumboAPIClient: Sendable {
         return try decode(MessageMutationResponse.self, from: data)
     }
 
+    // MARK: - Message edit, delete & emoji reactions (#693 / #694 / #695)
+
+    public func editChannelMessage(
+        channelID: String,
+        messageID: String,
+        request: UpdateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)",
+            bodyData: bodyData,
+            bearerToken: bearerToken
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func deleteChannelMessage(
+        channelID: String,
+        messageID: String,
+        bearerToken: String
+    ) async throws -> MessageDeleteResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageDeleteResponse.self, from: data)
+    }
+
+    public func editDirectMessage(
+        peerIdentity: String,
+        messageID: String,
+        request: UpdateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func deleteDirectMessage(
+        peerIdentity: String,
+        messageID: String,
+        bearerToken: String
+    ) async throws -> MessageDeleteResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageDeleteResponse.self, from: data)
+    }
+
+    public func addChannelReaction(
+        channelID: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func removeChannelReaction(
+        channelID: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedChannel = Self.encodePathSegment(channelID)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedChannel)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            bearerToken: bearerToken
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func addDirectReaction(
+        peerIdentity: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
+    public func removeDirectReaction(
+        peerIdentity: String,
+        messageID: String,
+        emoji: String,
+        bearerToken: String
+    ) async throws -> MessageReactionResponse {
+        let encodedPeer = Self.encodePathSegment(peerIdentity)
+        let encodedMessage = Self.encodePathSegment(messageID)
+        let encodedEmoji = Self.encodePathSegment(emoji)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/direct-messages/\(encodedPeer)/messages/\(encodedMessage)/reactions/\(encodedEmoji)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(MessageReactionResponse.self, from: data)
+    }
+
     public func getReadCursor(
         channelID: String,
         bearerToken: String
