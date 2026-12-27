@@ -501,6 +501,16 @@ def parse_args() -> argparse.Namespace:
         help="LiveKit API secret",
     )
     p.add_argument("--timeout", type=int, default=120, help="Overall probe timeout in seconds")
+    p.add_argument(
+        "--perf-output",
+        default="",
+        help="Optional path to save Windows Private Working Set & CPU sample JSON while clients are joined (reuses scripts/perf_budget.py).",
+    )
+    p.add_argument(
+        "--perf-process-name",
+        default="dotnet",
+        help="Process name to sample when --perf-output is set (default: dotnet for WinRealUserProbe).",
+    )
     return p.parse_args()
 
 
@@ -595,6 +605,22 @@ def main() -> int:
                     str(ready_info["room"]),
                     str(ready_info["client_a"]),
                 )
+                if args.perf_output:
+                    try:
+                        import perf_budget
+
+                        perf_sample = perf_budget.sample_process_tree(
+                            platform="windows-x64",
+                            win_host=args.win_host,
+                            process_name=args.perf_process_name,
+                            duration_seconds=3.0,
+                            interval_seconds=1.0,
+                        )
+                        with open(args.perf_output, "w", encoding="utf-8") as pf:
+                            json.dump(perf_sample, pf, indent=2)
+                            pf.write("\n")
+                    except Exception as exc:
+                        print(f"WARN: optional perf sampling failed: {exc}", file=sys.stderr)
                 if proc.stdin is not None:
                     try:
                         proc.stdin.write("CONTINUE\n")

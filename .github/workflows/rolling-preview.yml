@@ -90,6 +90,17 @@ jobs:
           }
           Get-ChildItem dist
 
+      - name: Check Windows package size budget
+        shell: pwsh
+        run: |
+          if (Test-Path "dist/mumbo-windows-x64.zip") {
+            $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+            & $py -B scripts/perf_budget.py size --platform windows-x64 --artifact dist/mumbo-windows-x64.zip
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Fallback core bundle packaged; skipping full client size budget check."
+          }
+
       - name: Upload Windows preview artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -192,6 +203,14 @@ jobs:
             exit 1
           fi
           ls -lh dist
+
+      - name: Check macOS package size budget
+        run: |
+          if [[ -f "dist/mumbo-macos-arm64.zip" ]]; then
+            python3 -B scripts/perf_budget.py size --platform macos-arm64 --artifact dist/mumbo-macos-arm64.zip
+          else
+            echo "Fallback CLI bundle packaged; skipping full client size budget check."
+          fi
 
       - name: Upload macOS preview artifacts
         uses: actions/upload-artifact@v7
@@ -388,6 +407,14 @@ jobs:
             rm -rf dist/mumbo-core-linux-x64
           fi
           ls -lh dist
+
+      - name: Check Linux package size budget
+        run: |
+          if [[ -f "dist/mumbo-linux-x64.tar.gz" ]]; then
+            python3 -B scripts/perf_budget.py size --platform linux-x64 --artifact dist/mumbo-linux-x64.tar.gz
+          else
+            echo "Fallback core bundle packaged; skipping full client size budget check."
+          fi
 
       # Enforce required (non-weak) GLIBC symbols <= 2.35 on mumbo-linux so
       # regressions beyond the existing GLIBC_2.34 baseline are caught early.
