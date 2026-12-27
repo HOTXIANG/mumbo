@@ -332,6 +332,88 @@ export type AudioProfile = "voice" | "low_bandwidth" | "music_hifi";
 
 export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
 
+export type MediaNodeCapability = "voice" | "stream";
+
+export type MediaNodeHealthStatus = "unknown" | "healthy" | "degraded" | "unhealthy";
+
+export interface MediaNode {
+  id: string;
+  name: string;
+  region?: string;
+  ws_url: string;
+  api_url?: string;
+  public_whip_url?: string;
+  has_api_key: boolean;
+  api_key_hint?: string;
+  has_api_secret: boolean;
+  capabilities: MediaNodeCapability[];
+  enabled: boolean;
+  is_default: boolean;
+  priority: number;
+  max_rooms: number;
+  health_status: MediaNodeHealthStatus;
+  health_latency_ms: number;
+  last_probe_at?: string;
+  voice_channel_count?: number;
+  stream_channel_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaNodeListResponse {
+  items: MediaNode[];
+}
+
+export interface CreateMediaNodeRequest {
+  id: string;
+  name: string;
+  region?: string;
+  ws_url: string;
+  api_url?: string;
+  public_whip_url?: string;
+  api_key: string;
+  api_secret: string;
+  capabilities: MediaNodeCapability[];
+  enabled?: boolean;
+  priority?: number;
+  max_rooms?: number;
+}
+
+export interface UpdateMediaNodeRequest {
+  name?: string;
+  region?: string;
+  ws_url?: string;
+  api_url?: string;
+  public_whip_url?: string;
+  api_key?: string;
+  api_secret?: string;
+  capabilities?: MediaNodeCapability[];
+  enabled?: boolean;
+  priority?: number;
+  max_rooms?: number;
+}
+
+export interface DeleteMediaNodeOptions {
+  reassign_to?: string;
+  force?: boolean;
+}
+
+export interface DeleteMediaNodeResponse {
+  deleted: boolean;
+  node_id: string;
+  reassigned_channels: number;
+  reassigned_to?: string;
+}
+
+export interface MediaNodeProbeResponse {
+  node_id: string;
+  status: MediaNodeHealthStatus;
+  latency_ms: number;
+  room_count: number;
+  error_message?: string;
+  probed_at: string;
+}
+
 export interface Channel {
   id: string;
   parent_id: string | null;
@@ -345,6 +427,8 @@ export interface Channel {
   allow_screen_share?: boolean;
   allow_video?: boolean;
   room_name: string;
+  voice_node_id?: string | null;
+  stream_node_id?: string | null;
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   created_at: string;
@@ -367,6 +451,8 @@ export interface UpdateChannelRequest {
   e2ee_enabled?: boolean;
   allow_screen_share?: boolean;
   allow_video?: boolean;
+  voice_node_id?: string | null;
+  stream_node_id?: string | null;
 }
 
 export interface AdminRoomSummary {
