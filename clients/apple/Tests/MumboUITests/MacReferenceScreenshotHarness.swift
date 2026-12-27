@@ -502,10 +502,159 @@ final class MacReferenceScreenshotHarness {
             captureWindow.displayIfNeeded()
         }
 
+        if !options.allowUnfocusedState {
+            let preCheck = MacReferenceFocusGate.evaluatePreCapture(
+                appIsActive: probe.isAppActive,
+                windowIsKey: probe.isWindowKey,
+                windowNumber: probe.windowNumber,
+                hasRetried: false
+            )
+            if case .retryOnce = preCheck {
+                probe.activateIgnoringOtherApps()
+                probe.makeKeyAndOrderFront()
+                if captureWindow.canBecomeMain {
+                    probe.makeMain()
+                }
+                var reacquireElapsed: TimeInterval = 0
+                while !(probe.isAppActive && probe.isWindowKey) && reacquireElapsed + 1e-9 < timeout {
+                    let step = min(pollInterval, timeout - reacquireElapsed)
+                    probe.waitStep(duration: step)
+                    reacquireElapsed += step
+                    hosting.layoutSubtreeIfNeeded()
+                    captureWindow.displayIfNeeded()
+                }
+            }
+            let finalPreCheck = MacReferenceFocusGate.evaluatePreCapture(
+                appIsActive: probe.isAppActive,
+                windowIsKey: probe.isWindowKey,
+                windowNumber: probe.windowNumber,
+                hasRetried: true
+            )
+            if case .fail = finalPreCheck {
+                throw MacReferenceCaptureError.windowFailedToGainFocus(
+                    windowNumber: probe.windowNumber,
+                    appIsActive: probe.isAppActive,
+                    windowIsKey: probe.isWindowKey,
+                    timeoutSeconds: options.focusTimeoutSeconds
+                )
+            }
+        }
+
         try captureBackend.capture(
             windowNumber: probe.windowNumber,
             to: destinationURL,
             minimumBytes: options.minimumPNGBytes
+        )
+
+        if !options.allowUnfocusedState {
+            let postCheck = MacReferenceFocusGate.evaluatePostCapture(
+                appIsActive: probe.isAppActive,
+                windowIsKey: probe.isWindowKey,
+                windowNumber: probe.windowNumber
+            )
+            if case .fail = postCheck {
+                try? FileManager.default.removeItem(at: destinationURL)
+                throw MacReferenceCaptureError.windowFailedToGainFocus(
+                    windowNumber: probe.windowNumber,
+                    appIsActive: probe.isAppActive,
+                    windowIsKey: probe.isWindowKey,
+                    timeoutSeconds: options.focusTimeoutSeconds
+                )
+            }
+        }
+    }
+}
+
+enum MacReferenceFocusGateDecision: Equatable {
+    case pass
+    case retryOnce
+    case fail(reason: String)
+}
+
+enum MacReferenceFocusGate {
+    static func evaluatePreCapture(
+        appIsActive: Bool,
+        windowIsKey: Bool,
+        windowNumber: Int,
+        hasRetried: Bool
+    ) -> MacReferenceFocusGateDecision {
+        guard windowNumber > 0 else {
+            return .fail(reason: "Invalid target windowNumber: \(windowNumber)")
+        }
+        if appIsActive && windowIsKey {
+            return .pass
+        }
+        if !hasRetried {
+            return .retryOnce
+        }
+        return .fail(reason: "Window lost focus before capture (appIsActive=\(appIsActive), windowIsKey=\(windowIsKey))")
+    }
+
+    static func evaluatePostCapture(
+        appIsActive: Bool,
+        windowIsKey: Bool,
+        windowNumber: Int
+    ) -> MacReferenceFocusGateDecision {
+        guard windowNumber > 0 else {
+            return .fail(reason: "Invalid target windowNumber: \(windowNumber)")
+        }
+        guard appIsActive && windowIsKey else {
+            return .fail(reason: "Window lost focus during capture (appIsActive=\(appIsActive), windowIsKey=\(windowIsKey))")
+        }
+        return .pass
+    }
+}
+
+struct MacReferenceWatchdogDiagnostics: Equatable {
+    let timeoutSeconds: TimeInterval
+    let elapsedSeconds: TimeInterval
+    let didStartCapture: Bool
+    let appIsActive: Bool
+    let visibleWindows: [String]
+}
+
+final class MacReferenceCaptureWatchdog {
+    private let lock = NSLock()
+    private let timeoutSeconds: TimeInterval
+    private let startedAt: Date
+    private var isCancelled = false
+    private var didFire = false
+    private var didStartCapture = false
+    private var appIsActive = false
+    private var visibleWindows: [String] = []
+
+    init(timeoutSeconds: TimeInterval, startedAt: Date = Date()) {
+        self.timeoutSeconds = max(0.05, timeoutSeconds)
+        self.startedAt = startedAt
+    }
+
+    func update(didStartCapture: Bool, appIsActive: Bool, visibleWindows: [String]) {
+        lock.lock()
+        self.didStartCapture = didStartCapture
+        self.appIsActive = appIsActive
+        self.visibleWindows = visibleWindows
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        lock.unlock()
+    }
+
+    func consumeFireIfExpired(now: Date = Date()) -> MacReferenceWatchdogDiagnostics? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled, !didFire else { return nil }
+        let elapsed = now.timeIntervalSince(startedAt)
+        guard elapsed >= timeoutSeconds else { return nil }
+        didFire = true
+        return MacReferenceWatchdogDiagnostics(
+            timeoutSeconds: timeoutSeconds,
+            elapsedSeconds: elapsed,
+            didStartCapture: didStartCapture,
+            appIsActive: appIsActive,
+            visibleWindows: visibleWindows
         )
     }
 }

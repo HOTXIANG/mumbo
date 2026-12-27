@@ -32,6 +32,7 @@ SCHEME="both"
 OUT_DIR=""
 BACKDROP="none"
 NO_BUILD=0
+TIMEOUT_SECONDS="${MUMBO_CAPTURE_TIMEOUT_SECONDS:-45}"
 
 usage() {
   cat <<'EOF'
@@ -42,6 +43,7 @@ Options:
   --scheme <light|dark|both>       Color scheme to capture (default: both)
   --out-dir <dir>                  Output directory for PNG captures (required)
   --backdrop <none|gradient|solid> Synthetic backdrop behind window (default: none)
+  --timeout <seconds>              Per-scenario watchdog timeout in seconds (default: $MUMBO_CAPTURE_TIMEOUT_SECONDS or 45)
   --no-build                       Reuse existing debug MumboApp binary
   -h, --help                       Show this help message
 EOF
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --backdrop)
       BACKDROP="${2:-}"
+      shift 2
+      ;;
+    --timeout)
+      TIMEOUT_SECONDS="${2:-}"
       shift 2
       ;;
     --no-build)
@@ -108,6 +114,21 @@ case "${BACKDROP}" in
     exit 2
     ;;
 esac
+
+if ! python3 - "${TIMEOUT_SECONDS}" <<'PY'
+import math, sys
+raw = sys.argv[1]
+try:
+    val = float(raw)
+except ValueError:
+    sys.exit(1)
+if not math.isfinite(val) or val <= 0:
+    sys.exit(1)
+PY
+then
+  echo "Error: invalid --timeout '${TIMEOUT_SECONDS}' (expected positive number of seconds)." >&2
+  exit 2
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Error: capture-macos-ui-reference.sh requires macOS with an active WindowServer session." >&2
@@ -444,14 +465,154 @@ if sig != b"\x89PNG\r\n\x1a\n":
 PY
 }
 
+run_capture_with_watchdog() {
+  local timeout_sec="$1"
+  local out_file="$2"
+  shift 2
+  python3 - "${timeout_sec}" "${out_file}" "$@" <<'PY'
+import json, os, signal, subprocess, sys, tempfile
+
+timeout_sec = float(sys.argv[1])
+out_file = sys.argv[2]
+cmd = sys.argv[3:]
+
+env = os.environ.copy()
+env["MUMBO_UI_REFERENCE_CAPTURE"] = "1"
+env["MUMBO_APPLE_MCP_DISABLED"] = "1"
+
+def remove_output() -> None:
+    try:
+        if os.path.exists(out_file):
+            os.remove(out_file)
+    except OSError:
+        pass
+
+def terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+with tempfile.NamedTemporaryFile(prefix="mumbo-ui-ref-stdout-", delete=False) as stdout_tmp:
+    stdout_path = stdout_tmp.name
+
+try:
+    with open(stdout_path, "wb") as stdout_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=stdout_fh,
+            stderr=None,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            terminate_process_group(proc)
+            remove_output()
+            print(
+                f"Error: capture watchdog timed out after {timeout_sec:g}s and terminated process group (pid={proc.pid}).",
+                file=sys.stderr,
+            )
+            sys.exit(124)
+
+    with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
+        stdout_text = f.read()
+
+    if stdout_text:
+        sys.stdout.write(stdout_text)
+        sys.stdout.flush()
+
+    if returncode != 0:
+        remove_output()
+        sys.exit(returncode)
+
+    provenance = None
+    for raw_line in reversed(stdout_text.splitlines()):
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict):
+            provenance = candidate
+            break
+
+    if provenance is None:
+        remove_output()
+        print("Error: capture stdout missing valid JSON provenance line (fail-closed).", file=sys.stderr)
+        sys.exit(1)
+
+    app_is_active = provenance.get("appIsActive")
+    window_is_key = provenance.get("windowIsKey")
+    window_number = provenance.get("windowNumber")
+
+    if type(app_is_active) is not bool or app_is_active is not True:
+        remove_output()
+        print(
+            f"Error: capture provenance assertion failed: appIsActive must be true (found {app_is_active!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if type(window_is_key) is not bool or window_is_key is not True:
+        remove_output()
+        print(
+            f"Error: capture provenance assertion failed: windowIsKey must be true (found {window_is_key!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if type(window_number) is not int or window_number <= 0:
+        remove_output()
+        print(
+            f"Error: capture provenance assertion failed: windowNumber must be > 0 (found {window_number!r}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+finally:
+    try:
+        os.remove(stdout_path)
+    except OSError:
+        pass
+PY
+}
+
 for scenario_id in "${SCENARIOS[@]}"; do
   for scheme_id in "${SCHEMES[@]}"; do
     out_file="${OUT_DIR}/${scenario_id}-${scheme_id}.png"
     rm -f "${out_file}"
-    echo "Capturing ${scenario_id} (${scheme_id}, backdrop=${BACKDROP}) -> ${out_file}" >&2
-    MUMBO_UI_REFERENCE_CAPTURE=1 \
-    MUMBO_APPLE_MCP_DISABLED=1 \
+    echo "Capturing ${scenario_id} (${scheme_id}, backdrop=${BACKDROP}, timeout=${TIMEOUT_SECONDS}s) -> ${out_file}" >&2
+    run_capture_with_watchdog \
+      "${TIMEOUT_SECONDS}" \
+      "${out_file}" \
       "${STAGED_APP_BIN}" \
+      -ApplePersistenceIgnoreState YES \
       --ui-reference-scenario "${scenario_id}" \
       --ui-reference-scheme "${scheme_id}" \
       --ui-reference-out "${out_file}" \

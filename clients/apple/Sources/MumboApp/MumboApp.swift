@@ -61,6 +61,7 @@ struct MumboApp: App {
             _rackManager = StateObject(wrappedValue: context.rackManager)
             self.videoViewProvider = context.videoViewProvider
             self.captureContext = context
+            MumboReferenceCaptureContext.activeLaunchContext = context
             NSApplication.shared.setActivationPolicy(.regular)
             NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
             return
@@ -148,7 +149,7 @@ struct MumboApp: App {
                 .onAppear {
                     #if os(macOS) && DEBUG
                     if let captureContext {
-                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        captureContext.activateApplicationForCapture()
                         captureContext.startCaptureIfNeeded()
                         return
                     }
@@ -600,6 +601,12 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
+        #if DEBUG
+        if let captureContext = MumboReferenceCaptureContext.activeLaunchContext {
+            captureContext.handleDidFinishLaunching()
+            return
+        }
+        #endif
         ensureStatusItem()
         refreshStatusItem()
     }
