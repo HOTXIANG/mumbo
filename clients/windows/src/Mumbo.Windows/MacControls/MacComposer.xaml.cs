@@ -52,7 +52,11 @@ public sealed partial class MacComposer : UserControl
         set => PlusButton.Flyout = value;
     }
 
-    public void FocusInput() => Input.Focus(FocusState.Programmatic);
+    public void FocusInput()
+    {
+        Input.Focus(FocusState.Programmatic);
+        Input.SelectionStart = Input.Text.Length;
+    }
 
     private void Submit()
     {

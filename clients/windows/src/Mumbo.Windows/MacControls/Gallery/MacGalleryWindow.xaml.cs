@@ -64,6 +64,11 @@ public sealed partial class MacGalleryWindow : Window
         Host.Loaded += (_, _) =>
         {
             UpdateCaptionButtons();
+
+            // ResizeClient still adds a title bar that this window draws itself, so take the extra height back.
+            int extra = (int)Math.Round((Host.ActualHeight * Host.XamlRoot.RasterizationScale) - (SceneHeight * pixels));
+            AppWindow.Resize(new global::Windows.Graphics.SizeInt32(AppWindow.Size.Width, AppWindow.Size.Height - extra));
+
             if (Environment.GetEnvironmentVariable("MUMBO_GALLERY_DRAFT") is { Length: > 0 } draft)
             {
                 Composer.Text = draft;
