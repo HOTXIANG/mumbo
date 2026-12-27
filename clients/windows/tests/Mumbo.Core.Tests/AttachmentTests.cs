@@ -1881,4 +1881,369 @@ public sealed class AttachmentTests
         await session.LeaveChannelAsync();
         Assert.False(File.Exists(videoPath));
     }
+
+    [Fact]
+    public async Task UploadPendingAttachmentAsync_EnforcesMutuallyExclusiveChannelAndDirectMessageTargets()
+    {
+        byte[] imageBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+        var uploads = new List<(string? ChannelId, string? RecipientIdentity)>();
+        var sentMessages = new List<string>();
+        int nextAtt = 1;
+
+        using var handler = new StubHandler(async req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.2.0", "1", "ws://127.0.0.1:7880", "root", 2));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse(
+                [
+                    new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z"),
+                    new Channel("room2", "root", "Room 2", "", 1, 0, "mumbo-room2", "2026-12-25T00:00:00Z"),
+                ]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    "ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/attachments")
+            {
+                string? chan = null;
+                string? recipient = null;
+                var multipart = Assert.IsType<MultipartFormDataContent>(req.Content);
+                foreach (HttpContent part in multipart)
+                {
+                    string? fieldName = part.Headers.ContentDisposition?.Name?.Trim('"');
+                    if (fieldName == "channel_id")
+                    {
+                        chan = await part.ReadAsStringAsync();
+                    }
+                    else if (fieldName == "recipient_identity")
+                    {
+                        recipient = await part.ReadAsStringAsync();
+                    }
+                }
+
+                uploads.Add((chan, recipient));
+                string attId = MakeId(nextAtt++);
+                return JsonResp(HttpStatusCode.Created, MakeAttachment(attId));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/channels/root/messages")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-chan",
+                        Seq: 1,
+                        ClientMsgId: "11111111-1111-1111-1111-111111111111",
+                        Scope: "channel",
+                        SenderIdentity: "alice",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        ChannelId: "root",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(1)]),
+                    Deduplicated: false));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/direct-messages/bob")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-dm",
+                        Seq: 2,
+                        ClientMsgId: "22222222-2222-2222-2222-222222222222",
+                        Scope: "direct",
+                        SenderIdentity: "alice",
+                        RecipientIdentity: "bob",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(2)]),
+                    Deduplicated: false));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("b1", "Local", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        // Channel upload sends channel_id only.
+        AttachmentResponse channelUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "chan.jpg", channelId: "root");
+        Assert.True(await session.SendChatMessageAsync("root", "", [channelUploaded.Id]));
+
+        // Direct message upload sends recipient_identity only.
+        AttachmentResponse dmUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "dm.jpg", recipientIdentity: "bob");
+        Assert.True(await session.SendDirectMessageAsync("bob", "", [dmUploaded.Id]));
+
+        // Implicit target when DM conversation is focused sends recipient_identity only.
+        session.OpenDirectConversation("carol");
+        _ = await session.UploadPendingAttachmentAsync(imageBytes, "image/jpeg", "implicit-dm.jpg");
+
+        // Passing both channelId and recipientIdentity throws and sends no HTTP request.
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            session.UploadPendingAttachmentAsync(
+                imageBytes, "image/jpeg", "both.jpg", channelId: "root", recipientIdentity: "bob"));
+
+        Assert.Equal(3, uploads.Count);
+        Assert.Equal(("root", null), uploads[0]);
+        Assert.Equal((null, "bob"), uploads[1]);
+        Assert.Equal((null, "carol"), uploads[2]);
+        Assert.Equal(["/api/v1/channels/root/messages", "/api/v1/direct-messages/bob"], sentMessages);
+    }
+
+    [Fact]
+    public async Task UploadPendingAttachmentAsync_BindsTargetAcrossConversationSwitchAndBlocksCrossSend()
+    {
+        byte[] imageBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+        var uploads = new List<(string? ChannelId, string? RecipientIdentity)>();
+        var sentMessages = new List<string>();
+        var uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUpload = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateNextUpload = true;
+        int nextAtt = 11;
+
+        using var handler = new StubHandler(async req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.2.0", "1", "ws://127.0.0.1:7880", "root", 2));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse(
+                [
+                    new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z"),
+                ]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    "ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/attachments")
+            {
+                string? chan = null;
+                string? recipient = null;
+                var multipart = Assert.IsType<MultipartFormDataContent>(req.Content);
+                foreach (HttpContent part in multipart)
+                {
+                    string? fieldName = part.Headers.ContentDisposition?.Name?.Trim('"');
+                    if (fieldName == "channel_id")
+                    {
+                        chan = await part.ReadAsStringAsync();
+                    }
+                    else if (fieldName == "recipient_identity")
+                    {
+                        recipient = await part.ReadAsStringAsync();
+                    }
+                }
+
+                uploads.Add((chan, recipient));
+                if (gateNextUpload)
+                {
+                    gateNextUpload = false;
+                    uploadStarted.TrySetResult();
+                    return await releaseUpload.Task;
+                }
+
+                return JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(nextAtt++)));
+            }
+
+            if (req.Method == HttpMethod.Post && path.StartsWith("/api/v1/direct-messages/", StringComparison.Ordinal))
+            {
+                sentMessages.Add(path);
+                string peer = path["/api/v1/direct-messages/".Length..];
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: $"msg-{peer}",
+                        Seq: 1,
+                        ClientMsgId: "33333333-3333-3333-3333-333333333333",
+                        Scope: "direct",
+                        SenderIdentity: "alice",
+                        RecipientIdentity: peer,
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(10)]),
+                    Deduplicated: false));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/channels/root/messages")
+            {
+                sentMessages.Add(path);
+                return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                    new MessageDto(
+                        Id: "msg-chan",
+                        Seq: 2,
+                        ClientMsgId: "44444444-4444-4444-4444-444444444444",
+                        Scope: "channel",
+                        SenderIdentity: "alice",
+                        Body: "",
+                        Format: "plain",
+                        CreatedAt: "2026-12-25T00:00:00Z",
+                        ChannelId: "root",
+                        SenderDisplayName: "Alice",
+                        AttachmentIds: [MakeId(11)]),
+                    Deduplicated: false));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("b1", "Local", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        // 1. In-flight DM upload for bob keeps target=bob even after switching to carol.
+        session.OpenDirectConversation("bob");
+        Task<AttachmentResponse> bobUploadTask = session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "bob.jpg", recipientIdentity: "bob");
+        await uploadStarted.Task;
+
+        session.OpenDirectConversation("carol");
+        releaseUpload.SetResult(JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(10))));
+        AttachmentResponse bobUploaded = await bobUploadTask;
+
+        Assert.Equal((null, "bob"), uploads[0]);
+        // Must not be sent to carol or to channel root.
+        Assert.False(await session.SendDirectMessageAsync("carol", "", [bobUploaded.Id]));
+        Assert.False(await session.SendChatMessageAsync("root", "", [bobUploaded.Id]));
+        Assert.Empty(sentMessages);
+
+        // Sending to its bound target bob still succeeds.
+        session.OpenDirectConversation("bob");
+        Assert.True(await session.SendDirectMessageAsync("bob", "", [bobUploaded.Id]));
+        Assert.Equal(["/api/v1/direct-messages/bob"], sentMessages);
+
+        // 2. Channel-bound upload cannot be sent in a DM.
+        session.CloseDirectConversation();
+        AttachmentResponse rootUploaded = await session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "root.jpg", channelId: "root");
+        Assert.Equal(("root", null), uploads[1]);
+
+        session.OpenDirectConversation("bob");
+        Assert.False(await session.SendDirectMessageAsync("bob", "", [rootUploaded.Id]));
+        Assert.Equal(["/api/v1/direct-messages/bob"], sentMessages);
+
+        // 3. Stale upload finishing after LeaveChannelAsync does not repopulate metadata.
+        uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseUpload = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateNextUpload = true;
+        Task<AttachmentResponse> staleTask = session.UploadPendingAttachmentAsync(
+            imageBytes, "image/jpeg", "stale.jpg", recipientIdentity: "bob");
+        await uploadStarted.Task;
+
+        await session.LeaveChannelAsync();
+        releaseUpload.SetResult(JsonResp(HttpStatusCode.Created, MakeAttachment(MakeId(12))));
+        _ = await staleTask;
+        Assert.Null(session.GetAttachmentMetadata(MakeId(12)));
+    }
+
+    [Fact]
+    public void FormatAttachmentUploadFailureMessage_MapsErrorsWithoutLeakingSecretsOrPaths()
+    {
+        const string winPath = @"C:\Users\alice\private\photo.png";
+        const string posixPath = "/Users/alice/private/photo.png";
+        const string dmBody = "secret direct message body";
+        string rawDetails = $"{winPath} {posixPath} {TestJwt} {dmBody}";
+
+        string[] messages =
+        [
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new TimeoutException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new TaskCanceledException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Unauthorized, "unauthorized", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Forbidden, "forbidden", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "direct_messages_disabled", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "e2ee_attachment_plaintext_forbidden", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.Conflict, "attachment_scope_mismatch", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.RequestEntityTooLarge, "payload_too_large", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.UnsupportedMediaType, "unsupported_media_type", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.TooManyRequests, "rate_limited", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(
+                new MumboApiException(HttpStatusCode.InternalServerError, "server_error", rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new HttpRequestException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new InvalidDataException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new UnauthorizedAccessException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new IOException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new InvalidOperationException(rawDetails)),
+            MumboSessionStore.FormatAttachmentUploadFailureMessage(new ArgumentException(rawDetails)),
+        ];
+
+        Assert.Contains("expired", messages[2], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Direct messages are disabled", messages[4], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("encrypted channel", messages[5], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("upload limit", messages[7], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("PNG, JPEG, GIF, and WebP", messages[8], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("500", messages[10], StringComparison.OrdinalIgnoreCase);
+
+        foreach (string msg in messages)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(msg));
+            Assert.DoesNotContain(winPath, msg);
+            Assert.DoesNotContain(posixPath, msg);
+            Assert.DoesNotContain(TestJwt, msg);
+            Assert.DoesNotContain(dmBody, msg);
+        }
+    }
 }

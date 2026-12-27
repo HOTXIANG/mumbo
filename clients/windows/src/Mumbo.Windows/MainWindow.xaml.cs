@@ -279,8 +279,22 @@ public sealed partial class MainWindow : Window
         LiveStageView.FullscreenToggleRequested += LiveStageView_FullscreenToggleRequested;
 
         MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
-        MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, ct) =>
-            _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.ActiveChannelId, ct);
+        MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, target, ct) =>
+            target.IsDirect
+                ? _session.UploadPendingAttachmentAsync(
+                    bytes,
+                    mime,
+                    fileName,
+                    channelId: null,
+                    recipientIdentity: target.RecipientIdentity,
+                    cancellationToken: ct)
+                : _session.UploadPendingAttachmentAsync(
+                    bytes,
+                    mime,
+                    fileName,
+                    channelId: target.ChannelId,
+                    recipientIdentity: null,
+                    cancellationToken: ct);
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
@@ -2553,6 +2567,7 @@ public sealed partial class MainWindow : Window
                 request.MentionIdentities,
                 request.MentionAll)
             && !_isClosed
+            && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
             && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
             MessagesPane.ClearComposer();
