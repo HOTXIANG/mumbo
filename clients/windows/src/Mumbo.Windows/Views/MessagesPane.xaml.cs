@@ -1978,7 +1978,14 @@ public sealed partial class MessagesPane : UserControl
 
         // Bound the Auto column on its first measure, before the row has an ActualWidth.
         ResizeBubble(Math.Max(180, MessagesListPanel.ActualWidth - 48));
-        rowGrid.SizeChanged += (_, args) => ResizeBubble(args.NewSize.Width);
+        rowGrid.SizeChanged += (_, args) =>
+        {
+            // A reflow changes only the height; resizing again then would undo the hover width.
+            if (args.NewSize.Width != args.PreviousSize.Width)
+            {
+                ResizeBubble(args.NewSize.Width);
+            }
+        };
         rowGrid.PointerEntered += (_, _) =>
         {
             hovering = true;
@@ -2932,6 +2939,7 @@ public sealed partial class MessagesPane : UserControl
 
     private Button CreateSenderHeader(ChatMessage message, bool isLocal)
     {
+        const double SenderPillHeight = 30.0; // 24 px avatar plus a 3 px inset, as on macOS.
         const double borderThickness = 1.0;
         string displayName = string.IsNullOrWhiteSpace(message.SenderDisplayName)
             ? message.SenderIdentity
@@ -2939,7 +2947,7 @@ public sealed partial class MessagesPane : UserControl
         string initial = WorkspaceFormatting.GetAvatarInitial(message.SenderDisplayName, message.SenderIdentity);
 
         ConcentricSenderPillMetrics metrics = ConcentricSenderPillMath.Compute(
-            contentHeight: ConcentricSenderPillMath.DefaultContentHeight,
+            contentHeight: SenderPillHeight,
             uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
             borderThickness: borderThickness,
             trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
