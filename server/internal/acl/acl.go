@@ -42,6 +42,8 @@ const (
 	PermCamera           Permission = "camera"
 	PermWriteACL         Permission = "write_acl"
 	PermMove             Permission = "move"
+	// PermCreateInvite allows creating invite links for a channel.
+	PermCreateInvite Permission = "create_invite"
 )
 
 var allPermissions = []Permission{
@@ -54,6 +56,7 @@ var allPermissions = []Permission{
 	PermCamera,
 	PermWriteACL,
 	PermMove,
+	PermCreateInvite,
 }
 
 var validPermissionSet = map[Permission]struct{}{
@@ -66,6 +69,7 @@ var validPermissionSet = map[Permission]struct{}{
 	PermCamera:           {},
 	PermWriteACL:         {},
 	PermMove:             {},
+	PermCreateInvite:     {},
 }
 
 // AllPermissions returns a copy of all supported permission identifiers in canonical order.
@@ -155,6 +159,7 @@ type EffectivePermissions struct {
 	Camera           bool `json:"camera"`
 	WriteACL         bool `json:"write_acl"`
 	Move             bool `json:"move"`
+	CreateInvite     bool `json:"create_invite"`
 }
 
 // Get returns the boolean value of permission p.
@@ -178,6 +183,8 @@ func (e EffectivePermissions) Get(p Permission) bool {
 		return e.WriteACL
 	case PermMove:
 		return e.Move
+	case PermCreateInvite:
+		return e.CreateInvite
 	default:
 		return false
 	}
@@ -204,6 +211,8 @@ func (e *EffectivePermissions) Set(p Permission, allowed bool) {
 		e.WriteACL = allowed
 	case PermMove:
 		e.Move = allowed
+	case PermCreateInvite:
+		e.CreateInvite = allowed
 	}
 }
 

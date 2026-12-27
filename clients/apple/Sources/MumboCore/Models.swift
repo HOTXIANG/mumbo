@@ -200,6 +200,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
     public let camera: Bool
     public let writeACL: Bool
     public let move: Bool
+    public let createInvite: Bool
 
     enum CodingKeys: String, CodingKey {
         case traverse
@@ -211,6 +212,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         case camera
         case writeACL = "write_acl"
         case move
+        case createInvite = "create_invite"
     }
 
     public init(
@@ -222,7 +224,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         screenShareAudio: Bool = false,
         camera: Bool = false,
         writeACL: Bool = false,
-        move: Bool = false
+        move: Bool = false,
+        createInvite: Bool = false
     ) {
         self.traverse = traverse
         self.enter = enter
@@ -233,6 +236,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = camera
         self.writeACL = writeACL
         self.move = move
+        self.createInvite = createInvite
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +250,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.camera = try container.decode(Bool.self, forKey: .camera)
         self.writeACL = try container.decode(Bool.self, forKey: .writeACL)
         self.move = try container.decodeIfPresent(Bool.self, forKey: .move) ?? false
+        self.createInvite = try container.decodeIfPresent(Bool.self, forKey: .createInvite) ?? false
     }
 }
 

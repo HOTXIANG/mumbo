@@ -28,6 +28,7 @@ const ALL_PERMISSIONS: ReadonlyArray<ACLPermission> = [
   "screen_share_audio",
   "camera",
   "write_acl",
+  "create_invite",
 ];
 
 export function RolesView({ client, role, locale }: RolesViewProps) {
