@@ -2891,6 +2891,141 @@ pub enum IceTransportPolicy {
     Relay,
 }
 
+/// Audio session role controlling OS ducking and Bluetooth profile behavior.
+///
+/// Desktop clients default to [`Self::NonDuckingMedia`] to avoid OS
+/// communications ducking and unwanted Bluetooth HFP/HSP downgrades:
+/// - **Windows**: hosts resolve the concrete WASAPI `eConsole` endpoint ID
+///   (`WinRtAudioDeviceRole.Default`, not `Communications`) and pass it to
+///   `set_input_device` / `set_output_device` (`livekit-0.15.0` /
+///   `webrtc-sys-0.4.2` do not expose `WindowsDeviceType` over Rust FFI).
+/// - **Linux**: non-`phone` PulseAudio/PipeWire properties returned by
+///   [`linux_audio_role_env_vars`] must be set before the first
+///   `PlatformAudio::new()` call.
+///
+/// Mobile clients (iOS/iPadOS and Android) retain [`Self::SystemCallMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRole {
+    /// Non-ducking media/console role (`WASAPI eConsole`, PipeWire/PulseAudio non-`phone`).
+    #[default]
+    NonDuckingMedia,
+    /// OS communications/call role (opt-in on desktop; standard on iOS/Android).
+    SystemCallMode,
+}
+
+impl AudioRole {
+    /// Parses a wire audio role string (`"non_ducking_media"` or `"system_call_mode"`).
+    /// Rejects empty or unknown values.
+    pub fn parse(raw: &str) -> Result<Self, VoiceError> {
+        match raw.trim() {
+            "non_ducking_media" => Ok(Self::NonDuckingMedia),
+            "system_call_mode" => Ok(Self::SystemCallMode),
+            other => Err(VoiceError::Unsupported(format!(
+                "unsupported audio_role: {other}"
+            ))),
+        }
+    }
+
+    /// Returns the canonical snake_case wire identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NonDuckingMedia => "non_ducking_media",
+            Self::SystemCallMode => "system_call_mode",
+        }
+    }
+}
+
+/// Truthful active acoustic echo cancellation (AEC) mode.
+///
+/// Computed via [`resolve_active_aec_mode`] from
+/// [`VoiceMediaOptions::effective_voice_processing`] and platform hardware AEC
+/// availability rather than blindly trusting `PlatformAudio::active_aec_type()`,
+/// which always returns `AudioProcessingType::Software` on desktop in
+/// `livekit-0.15.0` even when echo cancellation is disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveAecMode {
+    /// Echo cancellation is inactive (disconnected, `music_hifi`, `hi_res_audio`, or user opt-out).
+    #[default]
+    None,
+    /// WebRTC software AEC3 echo cancellation is active.
+    SoftwareAec3,
+    /// Platform/hardware built-in echo cancellation is active.
+    Hardware,
+}
+
+/// Strictly redacted diagnostic snapshot for desktop [`AudioRole`] and AEC3 state.
+///
+/// Contains only enum values, booleans, and static mechanism identifiers —
+/// never full process environment variables, OS user paths, device IDs, or tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRoleStatus {
+    pub audio_role: AudioRole,
+    pub applied_mechanism: String,
+    pub linux_pre_adm_env_applied: bool,
+    pub windows_endpoint_pinned: bool,
+    pub active_aec_mode: ActiveAecMode,
+    pub effective_echo_cancellation: bool,
+}
+
+impl Default for AudioRoleStatus {
+    fn default() -> Self {
+        Self {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "uninitialized".to_string(),
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::None,
+            effective_echo_cancellation: true,
+        }
+    }
+}
+
+/// Returns the static PulseAudio / PipeWire environment variable pairs that a
+/// Linux desktop host should apply *before* the very first `PlatformAudio::new()`
+/// call (never overwriting explicit user overrides).
+///
+/// - [`AudioRole::NonDuckingMedia`] yields non-`phone` properties
+///   (`PULSE_PROP_media.role=game` and `PIPEWIRE_PROPS={ media.role = Game }`).
+/// - [`AudioRole::SystemCallMode`] yields an empty slice.
+pub fn linux_audio_role_env_vars(role: AudioRole) -> &'static [(&'static str, &'static str)] {
+    match role {
+        AudioRole::NonDuckingMedia => &[
+            ("PULSE_PROP_media.role", "game"),
+            ("PIPEWIRE_PROPS", "{ media.role = Game }"),
+        ],
+        AudioRole::SystemCallMode => &[],
+    }
+}
+
+/// Resolves the truthful [`ActiveAecMode`] from effective voice-processing
+/// options and whether the active audio backend reports hardware AEC support.
+///
+/// Always returns [`ActiveAecMode::None`] when `effective_echo_cancellation`
+/// is `false` (`music_hifi`, `hi_res_audio`, or user-disabled AEC), avoiding
+/// `livekit-0.15.0`'s `PlatformAudio::active_aec_type()` bug on desktop.
+pub fn resolve_active_aec_mode(
+    effective_echo_cancellation: bool,
+    hardware_aec_available: bool,
+) -> ActiveAecMode {
+    if !effective_echo_cancellation {
+        ActiveAecMode::None
+    } else if hardware_aec_available {
+        ActiveAecMode::Hardware
+    } else {
+        ActiveAecMode::SoftwareAec3
+    }
+}
+
+/// Returns `true` when either selected input or output device ID carries a
+/// concrete normalized WASAPI MMDevice endpoint identifier.
+#[allow(dead_code)]
+pub(crate) fn is_wasapi_endpoint_pinned(input_id: Option<&str>, output_id: Option<&str>) -> bool {
+    input_id.is_some_and(|id| extract_wasapi_endpoint_id(id).is_some())
+        || output_id.is_some_and(|id| extract_wasapi_endpoint_id(id).is_some())
+}
+
 /// Media and policy options applied when joining or updating a voice session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceMediaOptions {
@@ -2919,6 +3054,9 @@ pub struct VoiceMediaOptions {
     /// Enables Hi-Res audio publish options (`48 kHz`, stereo, `dtx: false`, `red: true`, `in_band_fec: true`).
     #[serde(default)]
     pub hi_res_audio: bool,
+    /// Desktop audio session role (`non_ducking_media` by default for backward compatibility).
+    #[serde(default)]
+    pub audio_role: AudioRole,
 }
 
 impl VoiceMediaOptions {
@@ -2968,6 +3106,7 @@ impl Default for VoiceMediaOptions {
             force_relay: false,
             target_bitrate_bps: None,
             hi_res_audio: false,
+            audio_role: AudioRole::default(),
         }
     }
 }
@@ -3265,6 +3404,39 @@ pub trait VoiceTransport: Send + Sync {
         _auto_gain_control: bool,
     ) -> Result<(), VoiceError> {
         Ok(())
+    }
+
+    /// Returns the configured session [`AudioRole`].
+    fn audio_role(&self) -> AudioRole {
+        self.media_options().audio_role
+    }
+
+    /// Updates the session [`AudioRole`] (defaults to no-op for external implementors).
+    fn set_audio_role(&mut self, _role: AudioRole) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns a strictly redacted [`AudioRoleStatus`] snapshot.
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        let opts = self.media_options();
+        let effective_aec = opts.effective_voice_processing().0;
+        let active_aec_mode = if matches!(self.state(), VoiceConnectionState::Connected) {
+            resolve_active_aec_mode(effective_aec, false)
+        } else {
+            ActiveAecMode::None
+        };
+        AudioRoleStatus {
+            audio_role: opts.audio_role,
+            applied_mechanism: if opts.audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "default".to_string()
+            },
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode,
+            effective_echo_cancellation: effective_aec,
+        }
     }
 
     /// Returns the current participant roster known to the transport.
@@ -3824,6 +3996,39 @@ impl VoiceTransport for MockVoiceTransport {
         self.options.hi_res_audio = hi_res_audio;
         self.options.auto_gain_control = auto_gain_control;
         Ok(())
+    }
+
+    fn audio_role(&self) -> AudioRole {
+        self.options.audio_role
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        self.options.audio_role = role;
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        let effective_aec = self.options.effective_voice_processing().0;
+        let active_aec_mode = if matches!(self.state, VoiceConnectionState::Connected) {
+            resolve_active_aec_mode(effective_aec, false)
+        } else {
+            ActiveAecMode::None
+        };
+        AudioRoleStatus {
+            audio_role: self.options.audio_role,
+            applied_mechanism: if self.options.audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "mock".to_string()
+            },
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: is_wasapi_endpoint_pinned(
+                self.selected_input_id.as_deref(),
+                self.selected_output_id.as_deref(),
+            ),
+            active_aec_mode,
+            effective_echo_cancellation: effective_aec,
+        }
     }
 
     fn participants(&self) -> Vec<ParticipantState> {
@@ -5625,5 +5830,134 @@ mod tests {
         meter.observe_level(0.7, 1_000);
         assert!(meter.fresh_level(1_000 + AUDIO_PCM_STALE_MS) > 0.0);
         assert_eq!(meter.fresh_level(1_000 + AUDIO_PCM_STALE_MS + 1), 0.0);
+    }
+
+    #[test]
+    fn audio_role_defaults_serde_backcompat_and_parse() {
+        assert_eq!(AudioRole::default(), AudioRole::NonDuckingMedia);
+        assert_eq!(AudioRole::NonDuckingMedia.as_str(), "non_ducking_media");
+        assert_eq!(AudioRole::SystemCallMode.as_str(), "system_call_mode");
+        assert_eq!(
+            AudioRole::parse(" non_ducking_media ").unwrap(),
+            AudioRole::NonDuckingMedia
+        );
+        assert_eq!(
+            AudioRole::parse("system_call_mode").unwrap(),
+            AudioRole::SystemCallMode
+        );
+        assert!(AudioRole::parse("").is_err());
+        assert!(AudioRole::parse("phone").is_err());
+
+        // Legacy payloads omitting `audio_role` default to `NonDuckingMedia`.
+        let legacy = serde_json::json!({
+            "muted": false,
+            "deafened": false,
+            "echo_cancellation": true,
+            "noise_suppression": true,
+            "auto_gain_control": true,
+            "e2ee_enabled": false,
+            "e2ee_mode": "none",
+            "allow_screen_share": false,
+            "allow_video": false
+        });
+        let opts: VoiceMediaOptions = serde_json::from_value(legacy).expect("legacy serde");
+        assert_eq!(opts.audio_role, AudioRole::NonDuckingMedia);
+
+        let serialized = serde_json::to_value(&opts).expect("serialize");
+        assert_eq!(serialized["audio_role"], "non_ducking_media");
+    }
+
+    #[test]
+    fn linux_audio_role_env_vars_avoid_phone_role() {
+        let non_ducking = linux_audio_role_env_vars(AudioRole::NonDuckingMedia);
+        assert_eq!(non_ducking.len(), 2);
+        assert!(non_ducking
+            .iter()
+            .any(|(k, v)| *k == "PULSE_PROP_media.role" && !v.eq_ignore_ascii_case("phone")));
+        assert!(non_ducking
+            .iter()
+            .any(|(k, v)| *k == "PIPEWIRE_PROPS" && !v.to_ascii_lowercase().contains("phone")));
+        assert!(linux_audio_role_env_vars(AudioRole::SystemCallMode).is_empty());
+    }
+
+    #[test]
+    fn resolve_active_aec_mode_respects_effective_echo_cancellation() {
+        assert_eq!(resolve_active_aec_mode(false, false), ActiveAecMode::None);
+        assert_eq!(resolve_active_aec_mode(false, true), ActiveAecMode::None);
+        assert_eq!(
+            resolve_active_aec_mode(true, false),
+            ActiveAecMode::SoftwareAec3
+        );
+        assert_eq!(resolve_active_aec_mode(true, true), ActiveAecMode::Hardware);
+
+        let music = VoiceMediaOptions {
+            audio_profile: AudioProfile::MusicHiFi,
+            echo_cancellation: true,
+            ..VoiceMediaOptions::default()
+        };
+        assert_eq!(
+            resolve_active_aec_mode(music.effective_voice_processing().0, false),
+            ActiveAecMode::None
+        );
+
+        let hi_res = VoiceMediaOptions {
+            hi_res_audio: true,
+            echo_cancellation: true,
+            ..VoiceMediaOptions::default()
+        };
+        assert_eq!(
+            resolve_active_aec_mode(hi_res.effective_voice_processing().0, true),
+            ActiveAecMode::None
+        );
+
+        let disabled = VoiceMediaOptions {
+            echo_cancellation: false,
+            ..VoiceMediaOptions::default()
+        };
+        assert_eq!(
+            resolve_active_aec_mode(disabled.effective_voice_processing().0, false),
+            ActiveAecMode::None
+        );
+    }
+
+    #[test]
+    fn mock_transport_audio_role_and_wasapi_pinning_status() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.audio_role(), AudioRole::NonDuckingMedia);
+        let disconnected = transport.audio_role_status();
+        assert_eq!(disconnected.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(disconnected.active_aec_mode, ActiveAecMode::None);
+        assert!(!disconnected.windows_endpoint_pinned);
+        assert!(!disconnected.linux_pre_adm_env_applied);
+        assert!(disconnected.effective_echo_cancellation);
+
+        transport
+            .connect(
+                sample_join("general", "mumbo-general"),
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect");
+        let connected = transport.audio_role_status();
+        assert_eq!(connected.active_aec_mode, ActiveAecMode::SoftwareAec3);
+
+        transport
+            .set_audio_quality(None, true, false)
+            .expect("enable hi-res");
+        let hi_res = transport.audio_role_status();
+        assert_eq!(hi_res.active_aec_mode, ActiveAecMode::None);
+        assert!(!hi_res.effective_echo_cancellation);
+
+        transport
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("set role");
+        assert_eq!(transport.audio_role(), AudioRole::SystemCallMode);
+        assert_eq!(
+            transport.audio_role_status().applied_mechanism,
+            "system_call_mode"
+        );
+
+        let wasapi_id = r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        assert!(is_wasapi_endpoint_pinned(None, Some(wasapi_id)));
+        assert!(!is_wasapi_endpoint_pinned(Some("mock-input-default"), None));
     }
 }

@@ -73,15 +73,17 @@ use crate::video_stage::{
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
-    local_meter_dbfs, match_audio_device_index, normalize_audio_device_id, resolve_local_speaking,
+    is_wasapi_endpoint_pinned, local_meter_dbfs, match_audio_device_index,
+    normalize_audio_device_id, resolve_active_aec_mode, resolve_local_speaking,
     sanitize_audio_level, validate_server_loopback_params, zeroize_bytes, zeroize_string,
-    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioProfile,
-    AudioPublishParams, AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck,
-    ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode,
-    E2eeKeyStatus, E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs,
-    LockFreeSpscRingBuffer, LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState,
-    ReconnectPolicy, RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState,
-    VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
+    ActiveAecMode, AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList,
+    AudioProfile, AudioPublishParams, AudioQoSStats, AudioRole, AudioRoleStatus,
+    AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
+    ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
+    E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs, LockFreeSpscRingBuffer,
+    LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState, ReconnectPolicy,
+    RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState, VoiceError,
+    VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
     E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
@@ -528,6 +530,12 @@ struct SharedRoomState {
     recording_active: bool,
     selected_input_device_id: Option<String>,
     selected_output_device_id: Option<String>,
+    audio_role_applied_pre_adm: bool,
+    linux_pre_adm_env: Option<LinuxPreAdmEnvObservation>,
+    windows_endpoint_pinned: bool,
+    platform_audio_initialized: bool,
+    hardware_aec_available: bool,
+    active_aec_mode: ActiveAecMode,
     last_audio_error: Option<String>,
     input_gate: AudioTransmitGate,
     input_gate_processed: bool,
@@ -556,6 +564,12 @@ impl SharedRoomState {
             recording_active: false,
             selected_input_device_id: None,
             selected_output_device_id: None,
+            audio_role_applied_pre_adm: false,
+            linux_pre_adm_env: None,
+            windows_endpoint_pinned: false,
+            platform_audio_initialized: false,
+            hardware_aec_available: false,
+            active_aec_mode: ActiveAecMode::None,
             last_audio_error: None,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
             input_gate_processed: false,
@@ -691,6 +705,21 @@ impl SharedRoomState {
         }
     }
 
+    fn refresh_active_aec_mode(&mut self) {
+        if !self.platform_audio_initialized {
+            self.active_aec_mode = ActiveAecMode::None;
+            return;
+        }
+        let effective_aec = self.options.effective_voice_processing().0;
+        self.active_aec_mode = resolve_active_aec_mode(effective_aec, self.hardware_aec_available);
+    }
+
+    fn clear_platform_audio_state(&mut self) {
+        self.platform_audio_initialized = false;
+        self.hardware_aec_available = false;
+        self.active_aec_mode = ActiveAecMode::None;
+    }
+
     fn clear_session(&mut self) {
         self.reset_uplink();
         self.reconnect_attempt = 0;
@@ -703,6 +732,7 @@ impl SharedRoomState {
         self.qos = None;
         self.transmitting = false;
         self.recording_active = false;
+        self.clear_platform_audio_state();
         self.input_gate.reset_session();
         self.input_gate_processed = false;
         self.loopback_active = false;
@@ -1827,6 +1857,7 @@ impl LiveKitVoiceAdapter {
         loopback_active_flag.store(true, Ordering::Release);
         let audio = match get_or_init_platform_audio(
             &self.platform_audio,
+            &self.shared,
             &loopback_active_flag,
             media_opts.as_ref(),
             preferred_input.as_deref(),
@@ -1968,6 +1999,9 @@ impl LiveKitVoiceAdapter {
             if self.room.is_none() {
                 self.stop_noise_suppression();
                 take_and_stop_platform_audio(&self.platform_audio);
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.clear_platform_audio_state();
+                }
             }
         }
         if let Some(sub_room) = self.loopback.sub_room.take() {
@@ -2471,6 +2505,7 @@ impl LiveKitVoiceAdapter {
                 }
             }
             shared.options = options.clone();
+            shared.refresh_active_aec_mode();
             shared.input_gate.sync_options(&options);
             shared
                 .input_gate
@@ -2882,6 +2917,7 @@ impl LiveKitVoiceAdapter {
                 }
                 take_and_stop_platform_audio(&self.platform_audio);
                 if let Ok(mut shared) = self.shared.lock() {
+                    shared.clear_platform_audio_state();
                     shared.e2ee.clear_and_zeroize();
                     shared.recording_active = false;
                     shared.state = VoiceConnectionState::Failed {
@@ -2961,6 +2997,7 @@ impl LiveKitVoiceAdapter {
                 }
             }
             shared.options = options.clone();
+            shared.refresh_active_aec_mode();
             shared.input_gate.sync_options(&options);
             shared
                 .input_gate
@@ -3278,6 +3315,7 @@ impl LiveKitVoiceAdapter {
             .unwrap_or((None, None));
         let audio = get_or_init_platform_audio(
             &self.platform_audio,
+            &self.shared,
             &self.session_active,
             Some(options),
             preferred_input.as_deref(),
@@ -3288,6 +3326,8 @@ impl LiveKitVoiceAdapter {
         // WebRTC pre-VAD capture AGC is unconditionally disabled so it never
         // attenuates continuous speech below the VAD threshold or pumps silence;
         // Mumbo runs speech-only post-VAD AGC inside `AudioTransmitGate`.
+        // `prefer_hardware_processing` stays `false` on desktop so WebRTC uses
+        // software AEC3 rather than OS communications hooks.
         let apm_opts = AudioProcessingOptions {
             echo_cancellation: effective_aec,
             noise_suppression: effective_ns,
@@ -3298,6 +3338,10 @@ impl LiveKitVoiceAdapter {
             let _ = audio_for_apm.configure_audio_processing(apm_opts);
             Ok(())
         });
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.active_aec_mode =
+                resolve_active_aec_mode(effective_aec, shared.hardware_aec_available);
+        }
 
         self.start_noise_suppression();
 
@@ -3966,8 +4010,176 @@ fn apply_preferred_devices(
     }
 }
 
+/// Read-only boolean summary of Linux `PULSE_PROP_media.role` and
+/// `PIPEWIRE_PROPS` captured *once* before the very first `PlatformAudio::new()`.
+///
+/// Storing only booleans ensures raw environment strings are never retained or
+/// exposed via diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+struct LinuxPreAdmEnvObservation {
+    pulse_set: bool,
+    pulse_non_phone: bool,
+    pipewire_set: bool,
+    pipewire_non_phone: bool,
+}
+
+impl LinuxPreAdmEnvObservation {
+    #[cfg(any(target_os = "linux", test))]
+    fn from_raw(pulse_role: Option<&str>, pipewire_props: Option<&str>) -> Self {
+        let pulse_trimmed = pulse_role.map(str::trim).filter(|s| !s.is_empty());
+        let pw_trimmed = pipewire_props.map(str::trim).filter(|s| !s.is_empty());
+        Self {
+            pulse_set: pulse_trimmed.is_some(),
+            pulse_non_phone: pulse_trimmed.is_some_and(|v| !v.eq_ignore_ascii_case("phone")),
+            pipewire_set: pw_trimmed.is_some(),
+            pipewire_non_phone: pw_trimmed.is_some_and(pipewire_props_has_non_phone_role),
+        }
+    }
+
+    fn non_phone_ready(self) -> bool {
+        self.pulse_non_phone && self.pipewire_non_phone
+    }
+}
+
+/// Checks whether a `PIPEWIRE_PROPS` string specifies at least one non-empty,
+/// non-`phone` `media.role` value and never specifies `media.role = phone`.
+#[cfg(any(target_os = "linux", test))]
+fn pipewire_props_has_non_phone_role(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let needle = b"media.role";
+    let mut found_valid = false;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let matches = bytes[i..i + needle.len()].eq_ignore_ascii_case(needle);
+        let boundary_before = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b',' | b';' | b'"' | b'\''
+            );
+        if matches && boundary_before {
+            let mut j = i + needle.len();
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let start = j;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    let is_end = match quote {
+                        Some(q) => b == q,
+                        None => {
+                            b.is_ascii_whitespace()
+                                || matches!(b, b',' | b'}' | b';' | b'"' | b'\'')
+                        }
+                    };
+                    if is_end {
+                        break;
+                    }
+                    j += 1;
+                }
+                let value = raw[start..j].trim();
+                if value.is_empty() || value.eq_ignore_ascii_case("phone") {
+                    return false;
+                }
+                found_valid = true;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found_valid
+}
+
+/// Captures Linux pre-ADM env state once prior to the first `PlatformAudio::new()`.
+///
+/// Strictly read-only: never overwrites explicit user env overrides and never
+/// calls `std::env::set_var` from worker threads or after audio initialization.
+#[cfg(target_os = "linux")]
+fn observe_linux_pre_adm_env_once() -> LinuxPreAdmEnvObservation {
+    use std::sync::OnceLock;
+    static OBSERVATION: OnceLock<LinuxPreAdmEnvObservation> = OnceLock::new();
+    *OBSERVATION.get_or_init(|| {
+        let pulse = std::env::var("PULSE_PROP_media.role").ok();
+        let pipewire = std::env::var("PIPEWIRE_PROPS").ok();
+        LinuxPreAdmEnvObservation::from_raw(pulse.as_deref(), pipewire.as_deref())
+    })
+}
+
+fn resolve_applied_mechanism(
+    role: AudioRole,
+    linux_obs: Option<LinuxPreAdmEnvObservation>,
+    windows_endpoint_pinned: bool,
+) -> &'static str {
+    if role == AudioRole::SystemCallMode {
+        return "system_call_mode";
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = linux_obs;
+        if windows_endpoint_pinned {
+            "wasapi_endpoint_pinned"
+        } else {
+            "wasapi_default_unpinned"
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = windows_endpoint_pinned;
+        match linux_obs {
+            Some(obs) if obs.non_phone_ready() => "linux_pre_adm_env",
+            Some(obs)
+                if (obs.pulse_set && !obs.pulse_non_phone)
+                    || (obs.pipewire_set && !obs.pipewire_non_phone) =>
+            {
+                "linux_pre_adm_env_user_override"
+            }
+            Some(_) => "linux_pre_adm_env_missing",
+            None => "linux_pre_adm_env_pending",
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = linux_obs;
+        if windows_endpoint_pinned {
+            "wasapi_endpoint_pinned"
+        } else {
+            "desktop_non_ducking_default"
+        }
+    }
+}
+
+/// Initializes or returns the cached [`PlatformAudio`] instance.
+///
+/// Verified `livekit-0.15.0` / `webrtc-sys-0.4.2` constraints:
+/// - **Linux**: observes `PULSE_PROP_media.role` / `PIPEWIRE_PROPS` read-only
+///   via a `OnceLock` *before* the very first `PlatformAudio::new()` (never
+///   overwriting user overrides or mutating process env on worker threads).
+/// - **Windows**: `WindowsDeviceType` is not exposed over Rust FFI, so hosts
+///   resolve concrete `eConsole` endpoint IDs and pass them via
+///   `set_input_device` / `set_output_device`.
+/// - **AEC reporting**: derives [`ActiveAecMode`] from
+///   [`VoiceMediaOptions::effective_voice_processing`] and
+///   `PlatformAudio::is_hardware_aec_available()` instead of blindly trusting
+///   `PlatformAudio::active_aec_type()` (which always returns `Software` on desktop).
 fn get_or_init_platform_audio(
     slot: &Arc<Mutex<Option<PlatformAudio>>>,
+    shared: &Arc<Mutex<SharedRoomState>>,
     session_active: &AtomicBool,
     options: Option<&VoiceMediaOptions>,
     preferred_input: Option<&str>,
@@ -3983,9 +4195,15 @@ fn get_or_init_platform_audio(
     let owned_options = options.cloned();
     let owned_input = preferred_input.map(ToOwned::to_owned);
     let owned_output = preferred_output.map(ToOwned::to_owned);
-    let created = run_on_mta_audio_thread("PlatformAudio::new", move || {
+    let (created, hw_aec, linux_obs) = run_on_mta_audio_thread("PlatformAudio::new", move || {
+        #[cfg(target_os = "linux")]
+        let linux_obs = Some(observe_linux_pre_adm_env_once());
+        #[cfg(not(target_os = "linux"))]
+        let linux_obs: Option<LinuxPreAdmEnvObservation> = None;
+
         let created = PlatformAudio::new()
             .map_err(|e| VoiceError::Transport(format!("PlatformAudio::new failed: {e}")))?;
+        let hw_aec = created.is_hardware_aec_available();
         if let Some(opts) = owned_options.as_ref() {
             let (effective_aec, effective_ns) = opts.effective_voice_processing();
             let _ = created.configure_audio_processing(AudioProcessingOptions {
@@ -3996,22 +4214,35 @@ fn get_or_init_platform_audio(
             });
         }
         apply_preferred_devices(&created, owned_input.as_deref(), owned_output.as_deref());
-        Ok(created)
+        Ok((created, hw_aec, linux_obs))
     })?;
 
-    let stored = match slot.lock() {
+    let (stored, inserted) = match slot.lock() {
         Ok(mut guard) => {
             if !session_active.load(Ordering::Acquire) {
-                None
+                (None, false)
             } else if let Some(existing) = guard.as_ref() {
-                Some(existing.clone())
+                (Some(existing.clone()), false)
             } else {
                 *guard = Some(created.clone());
-                Some(created.clone())
+                (Some(created.clone()), true)
             }
         }
-        Err(_) => None,
+        Err(_) => (None, false),
     };
+
+    if inserted {
+        if let Ok(mut state) = shared.lock() {
+            state.platform_audio_initialized = true;
+            state.hardware_aec_available = hw_aec;
+            if linux_obs.is_some() {
+                state.linux_pre_adm_env = linux_obs;
+                state.audio_role_applied_pre_adm =
+                    linux_obs.is_some_and(LinuxPreAdmEnvObservation::non_phone_ready);
+            }
+            state.refresh_active_aec_mode();
+        }
+    }
 
     match stored {
         Some(audio) => Ok(audio),
@@ -4054,6 +4285,7 @@ fn subscribe_livekit_audio_track(
         .unwrap_or_else(|| (None, Instant::now(), None, None));
     if let Err(err) = get_or_init_platform_audio(
         platform_audio,
+        shared,
         session_active,
         options.as_ref(),
         preferred_input.as_deref(),
@@ -4570,17 +4802,19 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         hi_res_audio: bool,
         auto_gain_control: bool,
     ) -> Result<(), VoiceError> {
-        let (connected, old_params, new_params, new_options, was_transmitting) = {
+        let (connected, old_params, new_params, new_options, was_transmitting, prev_vp) = {
             let mut shared = self
                 .shared
                 .lock()
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            let prev_vp = shared.options.effective_voice_processing();
             let old_params = AudioPublishParams::from_media_options(&shared.options);
             shared.options.target_bitrate_bps = target_bitrate_bps.map(crate::clamp_bitrate_bps);
             shared.options.hi_res_audio = hi_res_audio;
             shared.options.auto_gain_control = auto_gain_control;
             let effective_agc = shared.options.effective_post_vad_agc();
             shared.input_gate.set_post_vad_agc_enabled(effective_agc);
+            shared.refresh_active_aec_mode();
             let new_params = AudioPublishParams::from_media_options(&shared.options);
             if old_params != new_params {
                 shared.reset_uplink();
@@ -4592,8 +4826,25 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 new_params,
                 shared.options.clone(),
                 shared.transmitting,
+                prev_vp,
             )
         };
+
+        let next_vp = new_options.effective_voice_processing();
+        if next_vp != prev_vp {
+            if let Some(audio) = clone_platform_audio(&self.platform_audio) {
+                let apm_opts = AudioProcessingOptions {
+                    echo_cancellation: next_vp.0,
+                    noise_suppression: next_vp.1,
+                    auto_gain_control: false,
+                    prefer_hardware_processing: false,
+                };
+                let _ = run_on_mta_audio_thread("configure_audio_processing", move || {
+                    let _ = audio.configure_audio_processing(apm_opts);
+                    Ok(())
+                });
+            }
+        }
 
         if connected && self.local_audio_pub.is_some() && old_params != new_params {
             let room = self.room.clone().ok_or(VoiceError::NotConnected)?;
@@ -4619,6 +4870,47 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             sync_noise_suppression(&self.shared, &self.noise_suppression_enabled);
         }
         Ok(())
+    }
+
+    fn audio_role(&self) -> AudioRole {
+        self.shared
+            .lock()
+            .map(|s| s.options.audio_role)
+            .unwrap_or_default()
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        let mut shared = self
+            .shared
+            .lock()
+            .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+        shared.options.audio_role = role;
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        let Ok(shared) = self.shared.lock() else {
+            return AudioRoleStatus::default();
+        };
+        let effective_aec = shared.options.effective_voice_processing().0;
+        let active_aec_mode = if shared.platform_audio_initialized {
+            resolve_active_aec_mode(effective_aec, shared.hardware_aec_available)
+        } else {
+            ActiveAecMode::None
+        };
+        let applied_mechanism = resolve_applied_mechanism(
+            shared.options.audio_role,
+            shared.linux_pre_adm_env,
+            shared.windows_endpoint_pinned,
+        );
+        AudioRoleStatus {
+            audio_role: shared.options.audio_role,
+            applied_mechanism: applied_mechanism.to_string(),
+            linux_pre_adm_env_applied: shared.audio_role_applied_pre_adm,
+            windows_endpoint_pinned: shared.windows_endpoint_pinned,
+            active_aec_mode,
+            effective_echo_cancellation: effective_aec,
+        }
     }
 
     fn participants(&self) -> Vec<ParticipantState> {
@@ -4752,7 +5044,11 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
         let active_audio = clone_platform_audio(&self.platform_audio);
-        let is_transmitting = self.shared.lock().map(|s| s.transmitting).unwrap_or(false);
+        let (is_transmitting, audio_role) = self
+            .shared
+            .lock()
+            .map(|s| (s.transmitting, s.options.audio_role))
+            .unwrap_or((false, AudioRole::NonDuckingMedia));
 
         let result = run_on_mta_audio_thread("set_input_device", move || match normalized {
             Some(requested_id) => {
@@ -4810,12 +5106,32 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 Ok(Some(canonical_id))
             }
             None => {
-                if let Some(audio) = active_audio {
-                    if let Some(default_dev) = audio.recording_devices().next() {
-                        if is_transmitting {
-                            audio
-                                .switch_recording_device(&default_dev.id)
-                                .map_err(|e| {
+                // Under Windows NonDuckingMedia, never silently assume enumerated
+                // index `0` equals WASAPI `eConsole` when resetting without a
+                // host-resolved endpoint ID.
+                #[cfg(windows)]
+                let skip_index_zero_reset = audio_role == AudioRole::NonDuckingMedia;
+                #[cfg(not(windows))]
+                let skip_index_zero_reset = {
+                    let _ = audio_role;
+                    false
+                };
+                if !skip_index_zero_reset {
+                    if let Some(audio) = active_audio {
+                        if let Some(default_dev) = audio.recording_devices().next() {
+                            if is_transmitting {
+                                audio
+                                    .switch_recording_device(&default_dev.id)
+                                    .map_err(|e| {
+                                        format_audio_device_error(
+                                            AudioDeviceKind::Input,
+                                            "reset to default",
+                                            None,
+                                            e,
+                                        )
+                                    })?;
+                            } else {
+                                audio.set_recording_device(&default_dev.id).map_err(|e| {
                                     format_audio_device_error(
                                         AudioDeviceKind::Input,
                                         "reset to default",
@@ -4823,15 +5139,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                                         e,
                                     )
                                 })?;
-                        } else {
-                            audio.set_recording_device(&default_dev.id).map_err(|e| {
-                                format_audio_device_error(
-                                    AudioDeviceKind::Input,
-                                    "reset to default",
-                                    None,
-                                    e,
-                                )
-                            })?;
+                            }
                         }
                     }
                 }
@@ -4843,6 +5151,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             Ok(selected_id) => {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.selected_input_device_id = selected_id;
+                    shared.windows_endpoint_pinned = is_wasapi_endpoint_pinned(
+                        shared.selected_input_device_id.as_deref(),
+                        shared.selected_output_device_id.as_deref(),
+                    );
                     shared.last_audio_error = None;
                 }
                 Ok(())
@@ -4860,6 +5172,11 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
         let active_audio = clone_platform_audio(&self.platform_audio);
+        let audio_role = self
+            .shared
+            .lock()
+            .map(|s| s.options.audio_role)
+            .unwrap_or(AudioRole::NonDuckingMedia);
 
         let result = run_on_mta_audio_thread("set_output_device", move || match normalized {
             Some(requested_id) => {
@@ -4906,16 +5223,28 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 Ok(Some(canonical_id))
             }
             None => {
-                if let Some(audio) = active_audio {
-                    if let Some(default_dev) = audio.playout_devices().next() {
-                        audio.switch_playout_device(&default_dev.id).map_err(|e| {
-                            format_audio_device_error(
-                                AudioDeviceKind::Output,
-                                "reset to default",
-                                None,
-                                e,
-                            )
-                        })?;
+                // Under Windows NonDuckingMedia, never silently assume enumerated
+                // index `0` equals WASAPI `eConsole` when resetting without a
+                // host-resolved endpoint ID.
+                #[cfg(windows)]
+                let skip_index_zero_reset = audio_role == AudioRole::NonDuckingMedia;
+                #[cfg(not(windows))]
+                let skip_index_zero_reset = {
+                    let _ = audio_role;
+                    false
+                };
+                if !skip_index_zero_reset {
+                    if let Some(audio) = active_audio {
+                        if let Some(default_dev) = audio.playout_devices().next() {
+                            audio.switch_playout_device(&default_dev.id).map_err(|e| {
+                                format_audio_device_error(
+                                    AudioDeviceKind::Output,
+                                    "reset to default",
+                                    None,
+                                    e,
+                                )
+                            })?;
+                        }
                     }
                 }
                 Ok(None)
@@ -4926,6 +5255,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             Ok(selected_id) => {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.selected_output_device_id = selected_id;
+                    shared.windows_endpoint_pinned = is_wasapi_endpoint_pinned(
+                        shared.selected_input_device_id.as_deref(),
+                        shared.selected_output_device_id.as_deref(),
+                    );
                     shared.last_audio_error = None;
                 }
                 Ok(())
@@ -6059,5 +6392,194 @@ mod tests {
         assert!(!alice.is_speaking);
         assert_eq!(alice.audio_level, 0.0);
         assert_remote_untouched(&state);
+    }
+
+    #[test]
+    fn linux_pre_adm_env_observation_rejects_phone_and_respects_overrides() {
+        assert!(!LinuxPreAdmEnvObservation::from_raw(None, None).non_phone_ready());
+        assert!(
+            LinuxPreAdmEnvObservation::from_raw(Some("game"), Some("{ media.role = Game }"))
+                .non_phone_ready()
+        );
+        assert!(LinuxPreAdmEnvObservation::from_raw(
+            Some("music"),
+            Some(r#"{"media.role":"Music"}"#)
+        )
+        .non_phone_ready());
+        assert!(
+            !LinuxPreAdmEnvObservation::from_raw(Some("phone"), Some("{ media.role = Game }"))
+                .non_phone_ready()
+        );
+        assert!(
+            !LinuxPreAdmEnvObservation::from_raw(Some("game"), Some("{ media.role = phone }"))
+                .non_phone_ready()
+        );
+        assert!(
+            !LinuxPreAdmEnvObservation::from_raw(Some("game"), Some("{ media.role = PHONE }"))
+                .non_phone_ready()
+        );
+        assert!(!LinuxPreAdmEnvObservation::from_raw(
+            Some("game"),
+            Some("{ node.latency = 256/48000 }")
+        )
+        .non_phone_ready());
+        assert!(!LinuxPreAdmEnvObservation::from_raw(
+            Some("game"),
+            Some("{ media.role = game, media.role = phone }")
+        )
+        .non_phone_ready());
+        assert!(!pipewire_props_has_non_phone_role(
+            "{ mymedia.role = game }"
+        ));
+        assert!(!pipewire_props_has_non_phone_role("{ media.role = }"));
+        assert!(pipewire_props_has_non_phone_role("media.role=game"));
+    }
+
+    #[test]
+    fn livekit_adapter_audio_role_status_truthful_aec_and_pinning() {
+        let mut adapter = LiveKitVoiceAdapter::default();
+        assert_eq!(adapter.audio_role(), AudioRole::NonDuckingMedia);
+        let initial = adapter.audio_role_status();
+        assert_eq!(initial.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(initial.active_aec_mode, ActiveAecMode::None);
+        assert!(!initial.windows_endpoint_pinned);
+        assert!(initial.effective_echo_cancellation);
+
+        // Simulate initialized PlatformAudio with desktop software AEC3.
+        if let Ok(mut shared) = adapter.shared.lock() {
+            shared.platform_audio_initialized = true;
+            shared.hardware_aec_available = false;
+            shared.refresh_active_aec_mode();
+        }
+        assert_eq!(
+            adapter.audio_role_status().active_aec_mode,
+            ActiveAecMode::SoftwareAec3
+        );
+
+        // Disabling AEC via hi_res_audio reports None (not SoftwareAec3).
+        adapter
+            .set_audio_quality(None, true, false)
+            .expect("enable hi-res");
+        let hi_res_status = adapter.audio_role_status();
+        assert_eq!(hi_res_status.active_aec_mode, ActiveAecMode::None);
+        assert!(!hi_res_status.effective_echo_cancellation);
+
+        // MusicHiFi also forces None even when hi_res_audio is off.
+        adapter
+            .set_audio_quality(None, false, true)
+            .expect("disable hi-res");
+        if let Ok(mut shared) = adapter.shared.lock() {
+            shared.options.audio_profile = AudioProfile::MusicHiFi;
+            shared.refresh_active_aec_mode();
+        }
+        assert_eq!(
+            adapter.audio_role_status().active_aec_mode,
+            ActiveAecMode::None
+        );
+
+        // Switching back to Voice restores SoftwareAec3; SystemCallMode updates mechanism.
+        if let Ok(mut shared) = adapter.shared.lock() {
+            shared.options.audio_profile = AudioProfile::Voice;
+            shared.refresh_active_aec_mode();
+        }
+        assert_eq!(
+            adapter.audio_role_status().active_aec_mode,
+            ActiveAecMode::SoftwareAec3
+        );
+        adapter
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("set system call mode");
+        assert_eq!(
+            adapter.audio_role_status().applied_mechanism,
+            "system_call_mode"
+        );
+    }
+
+    #[test]
+    fn webrtc_software_aec3_attenuates_delayed_far_end_echo() {
+        use livekit::webrtc::native::apm::AudioProcessingModule;
+
+        const SAMPLE_RATE_HZ: i32 = 48_000;
+        const CHANNELS: i32 = 1;
+        const FRAME_SAMPLES: usize = 480; // 10 ms at 48 kHz mono
+        const DELAY_MS: i32 = 20;
+        const DELAY_SAMPLES: usize = (SAMPLE_RATE_HZ as usize / 1000) * DELAY_MS as usize;
+        const TOTAL_FRAMES: usize = 250; // 2.5 s total
+        const MEASURE_START_FRAME: usize = 150; // Measure tail 1.0 s after convergence
+        const ECHO_GAIN: f64 = 0.5;
+
+        let mut apm = AudioProcessingModule::new(true, false, true, false);
+        apm.set_stream_delay_ms(DELAY_MS)
+            .expect("set_stream_delay_ms");
+
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_sample = || -> f64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let centered = ((rng >> 40) as f64) / ((1u64 << 24) as f64) * 2.0 - 1.0;
+            centered * 12_000.0
+        };
+
+        let mut delay_line = vec![0_i16; DELAY_SAMPLES];
+        let mut delay_pos = 0_usize;
+        let mut in_energy = 0.0_f64;
+        let mut out_energy = 0.0_f64;
+        let mut lp_state = 0.0_f64;
+
+        for frame_idx in 0..TOTAL_FRAMES {
+            let mut far_frame = [0_i16; FRAME_SAMPLES];
+            let mut near_frame = [0_i16; FRAME_SAMPLES];
+            let mut raw_echo_frame = [0_i16; FRAME_SAMPLES];
+
+            for i in 0..FRAME_SAMPLES {
+                // Smooth speech-band pseudo-noise far-end reference.
+                lp_state = 0.72 * lp_state + 0.28 * next_sample();
+                let far = lp_state.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                far_frame[i] = far;
+
+                let delayed_far = delay_line[delay_pos] as f64;
+                delay_line[delay_pos] = far;
+                delay_pos = (delay_pos + 1) % DELAY_SAMPLES;
+
+                // Brief synthetic near-end double-talk early on, then echo-only tail for ERLE.
+                let near_speech = if (30..50).contains(&frame_idx) {
+                    let t = (frame_idx * FRAME_SAMPLES + i) as f64 / SAMPLE_RATE_HZ as f64;
+                    1_800.0 * (2.0 * std::f64::consts::PI * 330.0 * t).sin()
+                } else {
+                    0.0
+                };
+                let mic = (ECHO_GAIN * delayed_far + near_speech)
+                    .round()
+                    .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                near_frame[i] = mic;
+                raw_echo_frame[i] = mic;
+            }
+
+            apm.process_reverse_stream(&mut far_frame, SAMPLE_RATE_HZ, CHANNELS)
+                .expect("process_reverse_stream");
+            apm.process_stream(&mut near_frame, SAMPLE_RATE_HZ, CHANNELS)
+                .expect("process_stream");
+
+            if frame_idx >= MEASURE_START_FRAME {
+                in_energy += raw_echo_frame
+                    .iter()
+                    .map(|&s| (s as f64) * (s as f64))
+                    .sum::<f64>();
+                out_energy += near_frame
+                    .iter()
+                    .map(|&s| (s as f64) * (s as f64))
+                    .sum::<f64>();
+            }
+        }
+
+        let erle_db = 10.0 * (in_energy / out_energy.max(1.0)).log10();
+        eprintln!("[mumbo-voice] AEC3 synthetic 48kHz mono ERLE = {erle_db:.2} dB");
+        assert!(
+            in_energy > 0.0,
+            "synthetic far-end echo input energy must be positive"
+        );
+        assert!(
+            erle_db >= 10.0,
+            "expected software AEC3 ERLE >= 10.0 dB after convergence, got {erle_db:.2} dB"
+        );
     }
 }
