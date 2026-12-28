@@ -75,6 +75,25 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
  */
 interface MumboControlPlaneClient {
     suspend fun healthz(): HealthResponse
+
+    /**
+     * Lightweight anonymous public status probe (`GET /api/v1/status`).
+     * Default fallback calls [healthz] without fabricating user counts (`null`).
+     */
+    suspend fun getPublicStatus(): PublicStatusResponse {
+        val health = healthz()
+        return PublicStatusResponse(
+            status = health.status,
+            version = "",
+            channelCount = 0,
+            activeUsers = null,
+            maxUsers = null,
+            allowAnonymous = false,
+            serverLoopbackEnabled = null,
+            serverTime = "",
+        )
+    }
+
     suspend fun getServerInfo(): ServerInfo
     suspend fun listChannels(): List<Channel>
     suspend fun listChannels(bearerToken: String?): List<Channel> = listChannels()
@@ -444,6 +463,36 @@ class MumboApiClient(
 
     override suspend fun healthz(): HealthResponse {
         return get(HealthResponse.serializer(), "healthz")
+    }
+
+    override suspend fun getPublicStatus(): PublicStatusResponse {
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "status"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+        return try {
+            val body = execute(request)
+            decode(PublicStatusResponse.serializer(), body)
+        } catch (err: MumboApiException.HttpError) {
+            if (err.statusCode == 404) {
+                val health = healthz()
+                PublicStatusResponse(
+                    status = health.status,
+                    version = "",
+                    channelCount = 0,
+                    activeUsers = null,
+                    maxUsers = null,
+                    allowAnonymous = false,
+                    serverLoopbackEnabled = null,
+                    serverTime = "",
+                )
+            } else {
+                // Propagate HTTP 429 and all other non-404 errors without internal retry loops.
+                throw err
+            }
+        }
     }
 
     override suspend fun getServerInfo(): ServerInfo {

@@ -11,6 +11,24 @@ data class HealthResponse(
 )
 
 @Serializable
+data class PublicStatusResponse(
+    val status: String,
+    val version: String,
+    @SerialName("channel_count")
+    val channelCount: Int,
+    @SerialName("active_users")
+    val activeUsers: Int? = null,
+    @SerialName("max_users")
+    val maxUsers: Int? = null,
+    @SerialName("allow_anonymous")
+    val allowAnonymous: Boolean,
+    @SerialName("server_loopback_enabled")
+    val serverLoopbackEnabled: Boolean? = null,
+    @SerialName("server_time")
+    val serverTime: String,
+)
+
+@Serializable
 data class RetentionPolicyInfo(
     @SerialName("message_retention_seconds")
     val messageRetentionSeconds: Long,

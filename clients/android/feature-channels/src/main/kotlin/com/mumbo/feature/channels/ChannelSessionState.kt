@@ -33,6 +33,9 @@ import com.mumbo.core.voice.VideoQoSSnapshot
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import java.net.URI
+import java.net.URISyntaxException
+import java.util.Locale
 import kotlin.math.abs
 
 enum class TransmitMode {
@@ -582,9 +585,89 @@ data class SidebarSearchState(
     }
 }
 
+/**
+ * Normalizes an HTTP(S) server base URL for anonymous status probe deduplication and cache keys.
+ * Lowercases scheme/host, strips default ports (`80`/`443`), trims trailing slashes, preserves
+ * non-default ports and path prefixes, strips query/fragment, and rejects non-`http(s)` schemes,
+ * missing hosts, whitespace/control chars, backslashes, invalid ports, and embedded userinfo.
+ */
+fun normalizeServerStatusUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty() || trimmed.contains('\\')) return null
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    val schemeSep = trimmed.indexOf("://")
+    if (schemeSep <= 0) return null
+    val afterScheme = trimmed.substring(schemeSep + 3)
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        .takeIf { it >= 0 } ?: afterScheme.length
+    val authority = afterScheme.substring(0, authorityEnd)
+    if (authority.isEmpty() || authority.contains('@')) return null
+    val uri = try {
+        URI(trimmed).parseServerAuthority()
+    } catch (_: IllegalArgumentException) {
+        return null
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    if (uri.rawUserInfo != null) return null
+    val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+    val port = uri.port
+    val portSuffix = when {
+        port == -1 -> ""
+        scheme == "http" && port == 80 -> ""
+        scheme == "https" && port == 443 -> ""
+        port in 1..65535 -> ":$port"
+        else -> return null
+    }
+    val rawPath = uri.rawPath.orEmpty().trimEnd('/')
+    return "$scheme://$host$portSuffix$rawPath"
+}
+
+/**
+ * Pre-connect public server status snapshot produced by anonymous `GET /api/v1/status`
+ * (with HTTP `404` fallback to `GET /healthz`), matching `docs/ui-reference/welcome-server-status/README.md`.
+ */
+@Immutable
+data class ServerStatusProbeSnapshot(
+    val rttMs: Long? = null,
+    val activeUsers: Int? = null,
+    val maxUsers: Int? = null,
+    val isProbing: Boolean = false,
+    val failed: Boolean = false,
+) {
+    /** True only when the server enforces a positive capacity and `activeUsers >= maxUsers`. */
+    val isFull: Boolean
+        get() = maxUsers != null && maxUsers > 0 && activeUsers != null && activeUsers >= maxUsers
+
+    /**
+     * Returns `null` when [activeUsers] is absent (pill hidden; never fabricate `"0"`),
+     * `"0"` when `activeUsers == 0` (unlimited), `"N"` when `maxUsers <= 0`, and
+     * `"N/Max"` when `maxUsers > 0`.
+     */
+    fun formatUserCountLabel(): String? {
+        val users = activeUsers ?: return null
+        val safe = users.coerceAtLeast(0)
+        val cap = maxUsers
+        return if (cap != null && cap > 0) "$safe/$cap" else safe.toString()
+    }
+
+    /** Accessibility label matching Apple's `"%lld online"` / `"%lld of %lld online"`. */
+    fun formatUserCountAccessibilityLabel(): String? {
+        val users = activeUsers ?: return null
+        val safe = users.coerceAtLeast(0)
+        val cap = maxUsers
+        return if (cap != null && cap > 0) "$safe of $cap online" else "$safe online"
+    }
+}
+
 @Immutable
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
+    // In-memory recent connections and pre-connect server status snapshots (never persisted/authenticated).
+    val recentBookmarks: List<ServerBookmark> = emptyList(),
+    val serverStatusByUrl: Map<String, ServerStatusProbeSnapshot> = emptyMap(),
     val activeBookmark: ServerBookmark? = null,
     val serverInfo: ServerInfo? = null,
     val channels: List<Channel> = emptyList(),
@@ -779,6 +862,11 @@ data class ChannelSessionUiState(
 
     fun userAudioOverride(userId: String): UserAudioOverride =
         userAudioOverrides[userId] ?: UserAudioOverride()
+
+    fun serverStatusForUrl(rawUrl: String): ServerStatusProbeSnapshot? {
+        val normalized = normalizeServerStatusUrl(rawUrl) ?: return null
+        return serverStatusByUrl[normalized]
+    }
 
     fun unreadCountForChannel(channelId: String): Int =
         unreadCountsByChannel[channelId] ?: 0

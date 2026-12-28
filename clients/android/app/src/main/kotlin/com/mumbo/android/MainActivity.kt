@@ -260,6 +260,9 @@ class MainActivity : ComponentActivity() {
                             onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
                             onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
                             onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onRefreshServerStatuses = { viewModel.refreshServerStatuses(force = true) },
+                            onQuickConnectUrlChanged = viewModel::probeQuickConnectUrl,
+                            onServerHubForegroundChanged = viewModel::setServerHubForeground,
                         )
                     } else {
                         ChannelTreeScreen(
