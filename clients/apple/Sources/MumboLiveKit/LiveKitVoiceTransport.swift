@@ -2992,10 +2992,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {
+        let previous = inputChannelMapping
         let channelCount = selectedInputDeviceChannelCount()
-        inputChannelMapping = mapping.clamped(forDeviceChannelCount: channelCount)
-        syncInputChannelMappingToBridge()
-        onStateChange?()
+        let clamped = mapping.clamped(forDeviceChannelCount: channelCount)
+        inputChannelMapping = clamped
+        LiveKitAudioRackBridge.shared.syncInputChannelMapping(clamped, deviceChannelCount: channelCount)
+        if clamped != previous {
+            onStateChange?()
+        }
     }
 
     private func selectedInputDeviceChannelCount() -> Int {
