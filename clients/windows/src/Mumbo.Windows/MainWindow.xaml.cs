@@ -1117,6 +1117,10 @@ public sealed partial class MainWindow : Window
                 _session.HiResAudioEnabled,
                 _session.AutoGainControlEnabled,
                 _session.AudioQualityProfile);
+            _preferencesWindow.View.SetAudioRoleState(
+                _session.AudioRole,
+                _session.AudioRoleStatus,
+                connected);
         }
     }
 
@@ -1800,6 +1804,10 @@ public sealed partial class MainWindow : Window
             _session.HiResAudioEnabled,
             _session.AutoGainControlEnabled,
             _session.AudioQualityProfile);
+        view.SetAudioRoleState(
+            _session.AudioRole,
+            _session.AudioRoleStatus,
+            _session.IsConnected);
         view.SetDevicesLoading(_session.IsRefreshingAudioDevices);
 
         if (!string.IsNullOrWhiteSpace(_session.LastAudioDeviceError))
@@ -3176,6 +3184,10 @@ public sealed partial class MainWindow : Window
             _session.HiResAudioEnabled,
             _session.AutoGainControlEnabled,
             _session.AudioQualityProfile);
+        view.SetAudioRoleState(
+            _session.AudioRole,
+            _session.AudioRoleStatus,
+            _session.IsConnected);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
         view.UpdateSocialLists(_session.SocialLists);
@@ -3230,6 +3242,7 @@ public sealed partial class MainWindow : Window
         view.AudioBitrateChanged += PreferencesView_AudioBitrateChanged;
         view.HiResAudioChanged += PreferencesView_HiResAudioChanged;
         view.AutoGainControlChanged += PreferencesView_AutoGainControlChanged;
+        view.AudioRoleChanged += PreferencesView_AudioRoleChanged;
         view.TransmitModeChanged += PreferencesView_TransmitModeChanged;
         view.VadThresholdsChanged += PreferencesView_VadThresholdsChanged;
         view.VadTutorialRequested += PreferencesView_VadTutorialRequested;
@@ -3268,6 +3281,7 @@ public sealed partial class MainWindow : Window
             view.AudioBitrateChanged -= PreferencesView_AudioBitrateChanged;
             view.HiResAudioChanged -= PreferencesView_HiResAudioChanged;
             view.AutoGainControlChanged -= PreferencesView_AutoGainControlChanged;
+            view.AudioRoleChanged -= PreferencesView_AudioRoleChanged;
             view.TransmitModeChanged -= PreferencesView_TransmitModeChanged;
             view.VadThresholdsChanged -= PreferencesView_VadThresholdsChanged;
             view.VadTutorialRequested -= PreferencesView_VadTutorialRequested;
@@ -3844,6 +3858,30 @@ public sealed partial class MainWindow : Window
                     _session.AutoGainControlEnabled,
                     _session.AudioQualityProfile);
                 ToastBanner.Show(ToastKind.Error, "AGC toggle failed", ex.Message);
+            }
+        }
+    }
+
+    private async void PreferencesView_AudioRoleChanged(object? sender, AudioRole role)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetAudioRoleAsync(role);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetAudioRoleState(
+                    _session.AudioRole,
+                    _session.AudioRoleStatus,
+                    _session.IsConnected);
+                ToastBanner.Show(ToastKind.Error, "Audio role update failed", ex.Message);
             }
         }
     }

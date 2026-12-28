@@ -100,6 +100,13 @@ public interface IVoiceTransport
         CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 
+    AudioRole AudioRole => AudioRole.NonDuckingMedia;
+
+    AudioRoleStatus AudioRoleStatus => AudioRoleStatus.CreateDefault(AudioRole);
+
+    Task SetAudioRoleAsync(AudioRole role, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
     LoopbackMode LoopbackMode => LoopbackMode.Off;
 
     double LoopbackGain => LoopbackDefaults.DefaultGain;
@@ -275,6 +282,10 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public bool HiResAudioEnabled { get; private set; }
 
     public bool AutoGainControlEnabled { get; private set; } = true;
+
+    public AudioRole AudioRole { get; private set; } = AudioRole.NonDuckingMedia;
+
+    public AudioRoleStatus AudioRoleStatus => BuildAudioRoleStatus();
 
     public LoopbackMode LoopbackMode { get; private set; } = LoopbackMode.Off;
 
@@ -473,6 +484,34 @@ public sealed class MockVoiceTransport : IVoiceTransport
         AudioQualityProfile = AudioQualityDefaults.InferProfile(AudioBitrateBps, HiResAudioEnabled);
         RaiseStateChanged();
         return Task.CompletedTask;
+    }
+
+    public Task SetAudioRoleAsync(AudioRole role, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        AudioRole = role;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    private AudioRoleStatus BuildAudioRoleStatus()
+    {
+        bool effectiveEc = !HiResAudioEnabled;
+        ActiveAecMode aecMode = ConnectionState == VoiceConnectionState.Disconnected
+            ? ActiveAecMode.None
+            : AudioRoleDefaults.ResolveActiveAecMode(effectiveEc, hardwareAecAvailable: false);
+        bool pinned = AudioRoleDefaults.IsWasapiEndpointId(SelectedInputDeviceId)
+            || AudioRoleDefaults.IsWasapiEndpointId(SelectedOutputDeviceId);
+        string mechanism = AudioRole == AudioRole.SystemCallMode
+            ? "system_call_mode"
+            : (pinned ? "wasapi_endpoint_pinned" : "wasapi_default_unpinned");
+        return new AudioRoleStatus(
+            AudioRole: AudioRole,
+            AppliedMechanism: mechanism,
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: pinned,
+            ActiveAecMode: aecMode,
+            EffectiveEchoCancellation: effectiveEc);
     }
 
     public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)

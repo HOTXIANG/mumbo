@@ -121,6 +121,7 @@ public sealed partial class PreferencesView : UserControl
     private readonly List<DevicePickerItem> _outputItems = [];
     private readonly List<ProfilePickerItem> _profileItems = [];
     private readonly List<BitratePickerItem> _bitrateItems = [];
+    private readonly List<AudioRolePickerItem> _audioRoleItems = [];
     private readonly List<RackPresetPickerItem> _rackPresetItems = [];
     private readonly FontFamily _rackMonospaceFont = new("Cascadia Mono, Consolas");
 
@@ -135,6 +136,9 @@ public sealed partial class PreferencesView : UserControl
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
+    private AudioRole _audioRole = AudioRole.NonDuckingMedia;
+    private AudioRoleStatus _audioRoleStatus = AudioRoleStatus.CreateDefault(AudioRole.NonDuckingMedia);
+    private bool _isVoiceConnected;
     private float _lastBgLowerThreshold = float.NaN;
     private float _lastBgUpperThreshold = float.NaN;
     private int _vadHoldMilliseconds = 100;
@@ -181,10 +185,12 @@ public sealed partial class PreferencesView : UserControl
         PopulateDefaultDevicePickers();
         PopulateAudioProfilePicker(_audioQualityProfile);
         PopulateAudioBitratePicker(_audioBitrateBps);
+        PopulateAudioRolePicker(_audioRole);
         PopulateRackPresetPicker(_rackState.ActivePresetId);
         SelectRackBufferSize(_rackState.BufferSizeFrames);
         RebuildRackSlotsUi();
         UpdateAudioQualityVisuals();
+        UpdateAudioRoleVisuals();
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
@@ -288,6 +294,9 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when the user toggles speech-only post-VAD Auto Gain Control.</summary>
     public event EventHandler<bool>? AutoGainControlChanged;
+
+    /// <summary>Raised when the user changes the desktop audio session role (<c>NonDuckingMedia</c> / <c>SystemCallMode</c>).</summary>
+    public event EventHandler<AudioRole>? AudioRoleChanged;
 
     /// <summary>Raised when the user removes a friend from the inline Social Lists card.</summary>
     public event EventHandler<string>? SocialRemoveFriendRequested;
@@ -1560,6 +1569,7 @@ public sealed partial class PreferencesView : UserControl
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
+        UpdateAudioRoleVisuals();
         UpdateProfileBioTabVisuals();
         RebuildRackSlotsUi();
     }
@@ -1714,6 +1724,163 @@ public sealed partial class PreferencesView : UserControl
             _audioBitrateBps,
             _hiResAudioEnabled,
             effectiveAgc);
+        UpdateAudioRoleVisuals();
+    }
+
+    /// <summary>Updates the desktop audio role selector, software AEC3 toggle, and truthful telemetry readout without firing change events.</summary>
+    public void SetAudioRoleState(AudioRole role, AudioRoleStatus status, bool isConnected)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        _isUpdatingControls = true;
+        try
+        {
+            _audioRole = role;
+            _audioRoleStatus = status;
+            _isVoiceConnected = isConnected;
+            SelectAudioRole(role);
+            SoftwareAecToggle.IsOn = role == AudioRole.NonDuckingMedia;
+            UpdateAudioRoleVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    private void PopulateAudioRolePicker(AudioRole selectedRole)
+    {
+        _audioRoleItems.Clear();
+        AudioRole[] roles =
+        [
+            AudioRole.NonDuckingMedia,
+            AudioRole.SystemCallMode,
+        ];
+        int selectedIndex = 0;
+        for (int i = 0; i < roles.Length; i++)
+        {
+            AudioRole r = roles[i];
+            _audioRoleItems.Add(new AudioRolePickerItem(r, AudioRoleDefaults.FormatAudioRoleLabel(r)));
+            if (r == selectedRole)
+            {
+                selectedIndex = i;
+            }
+        }
+
+        AudioRoleComboBox.ItemsSource = null;
+        AudioRoleComboBox.ItemsSource = _audioRoleItems;
+        AudioRoleComboBox.SelectedIndex = selectedIndex;
+    }
+
+    private void SelectAudioRole(AudioRole role)
+    {
+        if (_audioRoleItems.Count == 0)
+        {
+            PopulateAudioRolePicker(role);
+            return;
+        }
+
+        for (int i = 0; i < _audioRoleItems.Count; i++)
+        {
+            if (_audioRoleItems[i].Role == role)
+            {
+                AudioRoleComboBox.SelectedIndex = i;
+                return;
+            }
+        }
+    }
+
+    private void UpdateAudioRoleVisuals()
+    {
+        bool isNonDucking = _audioRole == AudioRole.NonDuckingMedia;
+        SoftwareAecToggle.IsEnabled = !_hiResAudioEnabled;
+        string description = AudioRoleDefaults.FormatAudioRoleDescription(_audioRole, _hiResAudioEnabled);
+        AudioRoleDescriptionText.Text = AudioRoleDefaults.FormatAudioRoleDescription(_audioRole, hiResAudioEnabled: false);
+        SoftwareAecToggleDescriptionText.Text = description;
+
+        ActiveAecModeText.Text = AudioRoleDefaults.FormatActiveAecReadout(
+            _audioRoleStatus,
+            _hiResAudioEnabled,
+            _isVoiceConnected);
+
+        bool warnBackend = !_hiResAudioEnabled
+            && ((_audioRole == AudioRole.SystemCallMode && _isVoiceConnected)
+                || (isNonDucking && _audioRoleStatus.AudioRole == AudioRole.SystemCallMode));
+        ActiveAecModeText.Foreground = warnBackend
+            ? ResolveBrush("PrefOrangeBrush", BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A))
+            : ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+
+        EndpointPinBadgeText.Text = AudioRoleDefaults.FormatEndpointPinBadge(_audioRoleStatus);
+        if (_audioRoleStatus.WindowsEndpointPinned && isNonDucking)
+        {
+            EndpointPinBadge.Background = ResolveBrush("PrefVadGreenBgBrush", BrushFromArgb(0x33, 0x30, 0xD1, 0x58));
+            EndpointPinBadge.BorderBrush = ResolveBrush("PrefGreenBrush", BrushFromArgb(0xFF, 0x30, 0xD1, 0x58));
+            EndpointPinBadgeText.Foreground = ResolveBrush("PrefGreenBrush", BrushFromArgb(0xFF, 0x30, 0xD1, 0x58));
+        }
+        else if (!isNonDucking || (_isVoiceConnected && !_audioRoleStatus.WindowsEndpointPinned))
+        {
+            EndpointPinBadge.Background = ResolveBrush("PrefContinuousBannerBgBrush", BrushFromArgb(0x2E, 0xFF, 0x9F, 0x0A));
+            EndpointPinBadge.BorderBrush = ResolveBrush("PrefContinuousBannerBorderBrush", BrushFromArgb(0x66, 0xFF, 0x9F, 0x0A));
+            EndpointPinBadgeText.Foreground = ResolveBrush("PrefOrangeBrush", BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A));
+        }
+        else
+        {
+            EndpointPinBadge.Background = ResolveBrush("PrefSubCardBrush", BrushFromArgb(0x66, 0x26, 0x26, 0x2B));
+            EndpointPinBadge.BorderBrush = ResolveBrush("PrefCardBorderBrush", BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+            EndpointPinBadgeText.Foreground = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        }
+    }
+
+    private void AudioRoleComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (AudioRoleComboBox.SelectedItem is AudioRolePickerItem item && item.Role != _audioRole)
+        {
+            _isUpdatingControls = true;
+            try
+            {
+                _audioRole = item.Role;
+                SoftwareAecToggle.IsOn = item.Role == AudioRole.NonDuckingMedia;
+                UpdateAudioRoleVisuals();
+            }
+            finally
+            {
+                _isUpdatingControls = false;
+            }
+
+            AudioRoleChanged?.Invoke(this, item.Role);
+        }
+    }
+
+    private void SoftwareAecToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        AudioRole nextRole = SoftwareAecToggle.IsOn ? AudioRole.NonDuckingMedia : AudioRole.SystemCallMode;
+        if (nextRole == _audioRole)
+        {
+            return;
+        }
+
+        _isUpdatingControls = true;
+        try
+        {
+            _audioRole = nextRole;
+            SelectAudioRole(nextRole);
+            UpdateAudioRoleVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        AudioRoleChanged?.Invoke(this, nextRole);
     }
 
     private void AudioProfileComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -3209,6 +3376,11 @@ public sealed partial class PreferencesView : UserControl
     }
 
     private sealed record ProfilePickerItem(AudioQualityProfile Profile, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record AudioRolePickerItem(AudioRole Role, string DisplayName)
     {
         public override string ToString() => DisplayName;
     }

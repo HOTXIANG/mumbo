@@ -1407,6 +1407,109 @@
                                               AutomationProperties.Name="Auto Gain Control"
                                               Toggled="AutoGainControlToggle_Toggled" />
                             </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <!-- Audio Role & Software AEC3 (Apple #738 / desktop-non-ducking-audio parity) -->
+                            <Grid ColumnSpacing="16" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Audio Role:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <ComboBox x:Name="AudioRoleComboBox"
+                                          Grid.Row="0" Grid.Column="1"
+                                          MinWidth="240"
+                                          HorizontalAlignment="Left"
+                                          AutomationProperties.Name="Audio Role"
+                                          SelectionChanged="AudioRoleComboBox_SelectionChanged" />
+                                <TextBlock x:Name="AudioRoleDescriptionText"
+                                           Grid.Row="1" Grid.Column="1"
+                                           Text="Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps)."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Non-Ducking Desktop Voice Mode"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock x:Name="SoftwareAecToggleDescriptionText"
+                                               Text="Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps)."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="SoftwareAecToggle"
+                                              Grid.Column="1"
+                                              IsOn="True"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Non-Ducking Desktop Voice Mode"
+                                              Toggled="SoftwareAecToggle_Toggled" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="16" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Voice Processing Backend:"
+                                           FontSize="12"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <TextBlock x:Name="ActiveAecModeText"
+                                           Grid.Row="0" Grid.Column="1"
+                                           Text="Configured: WebRTC software AEC3 (non-ducking when connected)"
+                                           FontSize="11"
+                                           FontFamily="Consolas"
+                                           HorizontalAlignment="Right"
+                                           TextAlignment="Right"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center"
+                                           AutomationProperties.Name="Voice Processing Backend"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+
+                                <Border x:Name="EndpointPinBadge"
+                                        Grid.Row="1" Grid.Column="1"
+                                        HorizontalAlignment="Right"
+                                        CornerRadius="8"
+                                        Padding="8,2"
+                                        BorderThickness="1"
+                                        Background="{ThemeResource PrefSubCardBrush}"
+                                        BorderBrush="{ThemeResource PrefCardBorderBrush}">
+                                    <TextBlock x:Name="EndpointPinBadgeText"
+                                               Text="System default (unpinned)"
+                                               FontSize="11"
+                                               FontWeight="Medium"
+                                               AutomationProperties.Name="Windows Endpoint Pin Status"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </Border>
+                            </Grid>
                         </StackPanel>
                     </Border>
 
