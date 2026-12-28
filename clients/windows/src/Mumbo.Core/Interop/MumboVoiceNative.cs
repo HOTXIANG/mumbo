@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_noise_suppression_status_json"/>, <see cref="mumbo_voice_audio_role_status_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, and <see cref="mumbo_voice_live_tracks_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_noise_suppression_status_json"/>, <see cref="mumbo_voice_audio_role_status_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, <see cref="mumbo_voice_live_tracks_json"/>, and <see cref="mumbo_voice_stream_room_status_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -240,6 +240,15 @@ public static partial class MumboVoiceNative
         nint handle,
         [MarshalAs(UnmanagedType.I1)] bool enabled,
         nint presetJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_connect_stream_room")]
+    private static partial int mumbo_voice_connect_stream_room(nint handle, nint tokenJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_disconnect_stream_room")]
+    private static partial int mumbo_voice_disconnect_stream_room(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_stream_room_status_json")]
+    private static partial nint mumbo_voice_stream_room_status_json(nint handle);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
@@ -1066,6 +1075,101 @@ public static partial class MumboVoiceNative
                 Marshal.FreeHGlobal(presetPtr);
             }
         }
+    }
+
+    /// <summary>
+    /// Connects an independent secondary Live-Stream room on a split media node using
+    /// UTF-8 JSON matching <c>StreamRoomJoinParams</c>. Never starts microphone capture;
+    /// zeroes the temporary UTF-8 token buffer before releasing memory on every exit path.
+    /// Returns <see cref="ErrTransport"/> gracefully when an older or missing native library lacks this export.
+    /// </summary>
+    public static unsafe int ConnectStreamRoom(nint handle, string tokenJson)
+    {
+        if (handle == nint.Zero || string.IsNullOrWhiteSpace(tokenJson))
+        {
+            return handle == nint.Zero ? ErrNull : ErrInvalidArg;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(tokenJson);
+        nint jsonPtr = nint.Zero;
+        try
+        {
+            jsonPtr = Marshal.AllocHGlobal(utf8.Length + 1);
+            Marshal.Copy(utf8, 0, jsonPtr, utf8.Length);
+            Marshal.WriteByte(jsonPtr, utf8.Length, 0);
+            return mumbo_voice_connect_stream_room(handle, jsonPtr);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(utf8);
+            if (jsonPtr != nint.Zero)
+            {
+                new Span<byte>((void*)jsonPtr, utf8.Length + 1).Clear();
+                Marshal.FreeHGlobal(jsonPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Disconnects the secondary Live-Stream room without disturbing the active primary voice session.
+    /// Returns <see cref="ErrTransport"/> gracefully when an older or missing native library lacks this export.
+    /// </summary>
+    public static int DisconnectStreamRoom(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        try
+        {
+            return mumbo_voice_disconnect_stream_room(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>StreamRoomStatusSnapshot</c> JSON from <paramref name="handle"/>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c> inside <c>try/finally</c>.
+    /// Returns <see langword="null"/> gracefully when unavailable or on older/missing native libraries.
+    /// </summary>
+    public static string? GetStreamRoomStatusJson(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return null;
+        }
+
+        nint ptr;
+        try
+        {
+            ptr = mumbo_voice_stream_room_status_json(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+
+        return ReadAndFreeNativeString(ptr);
     }
 
     private static string? ReadAndFreeNativeString(nint ptr)

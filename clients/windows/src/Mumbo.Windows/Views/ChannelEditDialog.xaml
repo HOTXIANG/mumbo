@@ -250,6 +250,116 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Admin-Only Distributed Media Nodes Card (mirrors Apple ChannelEditSheet) -->
+                <Border
+                    x:Name="MediaNodesCardBorder"
+                    Visibility="Collapsed"
+                    CornerRadius="12"
+                    Padding="14"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <TextBlock
+                                Grid.Column="0"
+                                Text="Media Nodes"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                VerticalAlignment="Center" />
+
+                            <Border
+                                x:Name="SplitLiveIndicatorPill"
+                                Grid.Column="1"
+                                Visibility="Collapsed"
+                                CornerRadius="999"
+                                Padding="7,2.5"
+                                Background="#24007AFF"
+                                BorderBrush="#47007AFF"
+                                BorderThickness="1"
+                                VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE8AB;" FontSize="9.5" Foreground="#FF007AFF" VerticalAlignment="Center" />
+                                    <TextBlock
+                                        x:Name="SplitLiveIndicatorText"
+                                        Text="Split Live"
+                                        FontSize="10"
+                                        FontWeight="SemiBold"
+                                        Foreground="#FF007AFF"
+                                        VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" Spacing="4">
+                                <TextBlock
+                                    Text="Voice Node"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <ComboBox
+                                    x:Name="VoiceNodeComboBox"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="8"
+                                    AutomationProperties.Name="Voice Node"
+                                    SelectionChanged="OnMediaNodeSelectionChanged" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="1" Spacing="4">
+                                <TextBlock
+                                    Text="Live-Stream Node"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <ComboBox
+                                    x:Name="StreamNodeComboBox"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="8"
+                                    AutomationProperties.Name="Live-Stream Node"
+                                    SelectionChanged="OnMediaNodeSelectionChanged" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border
+                            x:Name="SplitRoutingCallout"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            Padding="10,7"
+                            Background="#1A007AFF"
+                            BorderBrush="#3D007AFF"
+                            BorderThickness="1">
+                            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE8AB;" FontSize="12" Foreground="#FF007AFF" VerticalAlignment="Center" />
+                                <TextBlock
+                                    x:Name="SplitRoutingCalloutText"
+                                    Text="Live streams will run in an isolated secondary room on the selected stream node."
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                    TextWrapping="Wrap"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock
+                            Text="Leave on Default Node to keep voice and live streams together, or select a separate Live-Stream node to offload screen share and WHIP ingress."
+                            FontSize="11"
+                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
                 <!-- Danger Zone: Delete Channel with Inline Confirmation Toggle -->
                 <Border
                     x:Name="DeleteCardBorder"

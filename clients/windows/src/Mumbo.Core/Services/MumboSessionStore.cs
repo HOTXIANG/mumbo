@@ -253,6 +253,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _screenShareIncludeCursor = true;
     private string? _localScreenShareError;
     private LiveTracksSnapshot _liveTracksSnapshot = LiveTracksSnapshot.Empty;
+    private IReadOnlyList<MediaNode> _adminMediaNodes = [];
+    private string? _activeVoiceNodeId;
+    private string? _activeVoiceNodeRegion;
+    private string? _activeStreamNodeId;
+    private string? _activeStreamNodeRegion;
+    private bool _isActiveChannelStreamSplit;
+    private string? _activeLiveRoomName;
+    private LiveStreamTokenRole? _activeLiveTokenRole;
+    private StreamRoomStatusSnapshot _splitStreamStatus = StreamRoomStatusSnapshot.Disconnected;
+    private string? _splitStreamError;
+    private ulong _splitStreamGeneration;
+    private CancellationTokenSource? _splitStreamCts;
     private EphemeralWhipSession? _ephemeralWhipSession;
     private bool _isGoLiveDialogOpen;
     private bool _isWhipBusy;
@@ -743,6 +755,187 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             lock (_stateSync)
             {
                 return _liveTracksSnapshot;
+            }
+        }
+    }
+
+    /// <summary>Whether an admin/moderator bearer or CSRF session is currently authenticated.</summary>
+    public bool IsAdminAuthenticated
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _adminBearerToken is not null || _adminCsrfToken is not null;
+            }
+        }
+    }
+
+    /// <summary>Cached read-only media node list from <c>GET /api/v1/admin/nodes</c>.</summary>
+    public IReadOnlyList<MediaNode> AdminMediaNodes
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _adminMediaNodes;
+            }
+        }
+    }
+
+    public string? ActiveVoiceNodeId
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeVoiceNodeId;
+            }
+        }
+    }
+
+    public string? ActiveVoiceNodeRegion
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeVoiceNodeRegion;
+            }
+        }
+    }
+
+    public string? ActiveStreamNodeId
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeStreamNodeId;
+            }
+        }
+    }
+
+    public string? ActiveStreamNodeRegion
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeStreamNodeRegion;
+            }
+        }
+    }
+
+    public bool IsActiveChannelStreamSplit
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _isActiveChannelStreamSplit;
+            }
+        }
+    }
+
+    public string? ActiveLiveRoomName
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeLiveRoomName;
+            }
+        }
+    }
+
+    public LiveStreamTokenRole? ActiveLiveTokenRole
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeLiveTokenRole;
+            }
+        }
+    }
+
+    /// <summary>Strictly redacted connection snapshot for the secondary Live-Stream room.</summary>
+    public StreamRoomStatusSnapshot SplitStreamStatus
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _splitStreamStatus;
+            }
+        }
+    }
+
+    /// <summary>Non-destructive redacted Node B error displayed while primary Voice stays connected.</summary>
+    public string? SplitStreamError
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _splitStreamError;
+            }
+        }
+    }
+
+    /// <summary>Compact read-only split badge label matching Apple <c>Stream · &lt;region&gt;</c>.</summary>
+    public string? SplitNodeBadgeLabel
+    {
+        get
+        {
+            bool split;
+            string? streamRegion;
+            string? streamNodeId;
+            string? activeChannelId;
+            lock (_stateSync)
+            {
+                split = _isActiveChannelStreamSplit;
+                streamRegion = _activeStreamNodeRegion;
+                streamNodeId = _activeStreamNodeId;
+                activeChannelId = _transport.ActiveChannelId ?? _selectedChannelId;
+                if (!split && !string.IsNullOrEmpty(activeChannelId)
+                    && _liveConfigByChannel.TryGetValue(activeChannelId, out ChannelLiveResponse? cfg))
+                {
+                    return cfg.SplitBadgeLabel;
+                }
+            }
+
+            return StreamRoomStatusSnapshot.FormatSplitBadgeLabel(split, streamRegion, streamNodeId);
+        }
+    }
+
+    /// <summary>Compact read-only voice node badge label (<c>Voice · &lt;region&gt;</c>).</summary>
+    public string? ActiveVoiceNodeBadgeLabel
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return StreamRoomStatusSnapshot.FormatVoiceBadgeLabel(_activeVoiceNodeRegion, _activeVoiceNodeId);
+            }
+        }
+    }
+
+    /// <summary>Concise non-secret routing origin metadata for the LiveStage stats HUD.</summary>
+    public string SplitStreamOriginMetadata
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return StreamRoomStatusSnapshot.FormatOriginMetadata(
+                    _isActiveChannelStreamSplit,
+                    _activeVoiceNodeRegion,
+                    _activeVoiceNodeId,
+                    _activeStreamNodeRegion,
+                    _activeStreamNodeId,
+                    _activeLiveRoomName);
             }
         }
     }
@@ -2040,6 +2233,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         bool next = !IsScreenShareEnabled;
         var options = new ScreenSharePresetOptions(_screenSharePreset, _screenShareIncludeCursor);
+        if (next && IsActiveChannelStreamSplit && ActiveLiveTokenRole != LiveStreamTokenRole.Broadcaster)
+        {
+            // Upgrade to a broadcaster token on Node B asynchronously without blocking the UI thread.
+            _ = SetScreenShareEnabledAsync(true, options, CancellationToken.None);
+            return true;
+        }
+
+        if (!next && IsActiveChannelStreamSplit)
+        {
+            _ = SetScreenShareEnabledAsync(false, null, CancellationToken.None);
+            return false;
+        }
+
         Task<int> task = _transport.SetScreenShareEnabledAsync(next, next ? options : null, CancellationToken.None);
         if (task.IsCompletedSuccessfully)
         {
@@ -2290,6 +2496,58 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             ScreenSharePreset = effective.Preset;
             ScreenShareIncludeCursor = effective.IncludeCursor;
+            if (IsActiveChannelStreamSplit && ActiveLiveTokenRole != LiveStreamTokenRole.Broadcaster && channel is not null)
+            {
+                string? voiceToken = GetActiveJoinToken();
+                if (string.IsNullOrEmpty(voiceToken))
+                {
+                    const string msg = "Join a voice channel before sharing your screen.";
+                    LocalScreenShareError = msg;
+                    PushToast("Screen share unavailable", msg, ToastSeverity.Warning);
+                    return false;
+                }
+
+                BroadcasterUpgradeOutcome upgrade;
+                try
+                {
+                    upgrade = await EnsureSplitStreamBroadcasterConnectionAsync(
+                        channel.Id,
+                        voiceToken,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (MumboApiException ex) when (ex.IsE2eeLiveSplitForbidden)
+                {
+                    const string msg = "Split-node live broadcasting is disabled for end-to-end encrypted channels.";
+                    LocalScreenShareError = msg;
+                    SetSplitStreamError(msg, StreamRoomConnectionPhase.Failed);
+                    PushToast("Screen share unavailable", msg, ToastSeverity.Warning);
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    string safe = ChannelSwitchStatus.SanitizeError(ex.Message);
+                    LocalScreenShareError = safe;
+                    SetSplitStreamError(safe, StreamRoomConnectionPhase.Failed);
+                    PushToast("Live-Stream node unavailable", safe, ToastSeverity.Error);
+                    return false;
+                }
+
+                if (upgrade == BroadcasterUpgradeOutcome.Superseded)
+                {
+                    return false;
+                }
+
+                if (upgrade == BroadcasterUpgradeOutcome.NotSplit)
+                {
+                    // Server reported 409 stream_not_split; fall back cleanly to primary room.
+                    await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
         }
 
         int status = await _transport.SetScreenShareEnabledAsync(enabled, enabled ? effective : null, cancellationToken)
@@ -2305,6 +2563,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         LocalScreenShareError = null;
         IsScreenShareEnabled = enabled;
         RefreshLiveTracksSnapshot();
+        if (!enabled)
+        {
+            await TeardownSplitStreamRoomIfIdleAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         if (channel is not null)
         {
             PushToast(
@@ -2354,6 +2617,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 $"You can watch at most {maxAllowed} live streams at the same time. Stop one to watch another.",
                 ToastSeverity.Warning);
             return false;
+        }
+
+        if (IsActiveChannelStreamSplit && !SplitStreamStatus.IsConnected)
+        {
+            string? activeChannelId = ActiveChannelId;
+            string? voiceToken = GetActiveJoinToken();
+            if (!string.IsNullOrEmpty(activeChannelId) && !string.IsNullOrEmpty(voiceToken))
+            {
+                bool ready = await ConnectSplitStreamRoomNowAsync(
+                    activeChannelId,
+                    voiceToken,
+                    ActiveLiveTokenRole ?? LiveStreamTokenRole.Viewer,
+                    expectedSwitchGeneration: Volatile.Read(ref _switchGeneration),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (!ready && IsActiveChannelStreamSplit)
+                {
+                    return false;
+                }
+            }
         }
 
         int status = await _transport.SetVideoTrackSubscribedAsync(resolvedTrackSid, true, cancellationToken)
@@ -2450,6 +2732,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         RefreshLiveTracksSnapshot();
+        await TeardownSplitStreamRoomIfIdleAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Switches the focused primary stream among currently subscribed streams.</summary>
@@ -2717,6 +3000,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             "e2ee_ingress_forbidden" => "WHIP ingest is disabled in end-to-end encrypted channels. Use Quick Share instead.",
             "live_stream_limit_reached" => "This channel has reached its maximum number of concurrent live streams.",
             "screen_share_forbidden" => "You do not have permission to broadcast in this channel.",
+            "stream_not_split" => "This channel is using single-node routing instead of a split Live-Stream node.",
+            "e2ee_live_split_forbidden" => "Split-node live streaming is disabled for end-to-end encrypted channels.",
             "channel_password_required" => "This channel requires a password to start a WHIP stream.",
             "invalid_channel_password" => "The channel password you entered is incorrect.",
             "ingress_unavailable" => "WHIP live streaming is currently unavailable on this server.",
@@ -2782,6 +3067,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         OnPropertyChanged(nameof(LiveConfigByChannel));
         OnPropertyChanged(nameof(LiveStreamsByChannel));
+        OnPropertyChanged(nameof(SplitNodeBadgeLabel));
     }
 
     private void UpsertLiveStream(LiveStream stream)
@@ -4526,6 +4812,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
+        await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
         ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: switchingServerOrIdentity);
         ClearModeratorSession();
         _activeVoiceServerUrl = null;
@@ -4844,6 +5131,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
+        await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
         await StopEventStreamAsync().ConfigureAwait(false);
         ClearJoinTokenAndAttachmentState(restartEventStream: false);
         ClearModeratorSession();
@@ -5044,9 +5332,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationTokenSource? previousMicCts;
         double? serverConnectMs;
         bool hasActiveConnection = _transport.ConnectionState != VoiceConnectionState.Disconnected;
+        string? currentVoiceOrigin = _activeVoiceServerUrl ?? _transport.ActiveVoiceServerUrl;
         bool sameServerHint = hasActiveConnection
             && !string.IsNullOrWhiteSpace(targetServerUrl)
-            && (_activeVoiceServerUrl is null || ChannelSwitchStatus.IsSameServerOrigin(_activeVoiceServerUrl, targetServerUrl));
+            && !string.IsNullOrWhiteSpace(currentVoiceOrigin)
+            && ChannelSwitchStatus.IsSameServerOrigin(currentVoiceOrigin, targetServerUrl);
 
         lock (_stateSync)
         {
@@ -5179,8 +5469,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ChannelSwitchPhase.RequestingToken,
                 ChannelSwitchPhaseExtensions.AudioPreparedProgress);
 
+            string? activeOrigin = _activeVoiceServerUrl ?? _transport.ActiveVoiceServerUrl;
             bool isSameServerOrigin = hasActiveConnection
-                && ChannelSwitchStatus.IsSameServerOrigin(_activeVoiceServerUrl ?? targetServerUrl, token.Url);
+                && ChannelSwitchStatus.IsSameServerOrigin(activeOrigin, token.Url);
             UpdateChannelSwitchPhase(
                 generation,
                 ChannelSwitchPhase.ConnectingMedia,
@@ -5216,6 +5507,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             bool warmSwitchAllowed = hasActiveConnection && transportGen > 0UL && isSameServerOrigin;
+            bool shouldTeardownOldSplit = ShouldTeardownSplitStreamOnSwitch(isSameServerOrigin, token);
+            if (shouldTeardownOldSplit)
+            {
+                await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, switchToken)
+                    .ConfigureAwait(false);
+                if (!IsCurrentSwitchGeneration(generation, switchToken))
+                {
+                    if (transportGen != 0UL)
+                    {
+                        await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    }
+
+                    return;
+                }
+            }
+
             var mediaSw = Stopwatch.StartNew();
             if (warmSwitchAllowed)
             {
@@ -5277,6 +5584,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
             SetActiveJoinToken(token.Token, channelId);
             _activeVoiceServerUrl = token.Url;
+            ApplyActiveChannelNodeMetadata(token);
             SelectedChannelId = channelId;
 
             string displayChannelName = ActiveChannel?.Name ?? targetDisplayName;
@@ -5326,6 +5634,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation);
             _ = LoadChannelHistorySilentAsync(channelId);
             _ = RefreshChannelReadCursorsPostJoinAsync(channelId, generation);
+            if (token.StreamSplit)
+            {
+                ScheduleSplitStreamRoomConnect(channelId, token.Token, LiveStreamTokenRole.Viewer, generation);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -5502,6 +5814,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: false);
+        await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
         ClearJoinTokenAndAttachmentState();
         ClearModeratorSession();
         _activeVoiceServerUrl = null;
@@ -5878,6 +6191,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationTokenSource? micCts;
         CancellationTokenSource? prewarmCts;
         CancellationTokenSource? audioRefreshCts;
+        CancellationTokenSource? splitStreamCts;
         PendingSpeculativeJoinToken? speculative;
         lock (_stateSync)
         {
@@ -5897,11 +6211,24 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _micPublishCts = null;
             prewarmCts = _prewarmCts;
             _prewarmCts = null;
+            splitStreamCts = _splitStreamCts;
+            _splitStreamCts = null;
+            _splitStreamGeneration++;
             speculative = _speculativeJoinToken;
             _speculativeJoinToken = null;
             _switchGeneration++;
             _channelSwitchStatus = ChannelSwitchStatus.Idle;
             _activeVoiceServerUrl = null;
+            _activeVoiceNodeId = null;
+            _activeVoiceNodeRegion = null;
+            _activeStreamNodeId = null;
+            _activeStreamNodeRegion = null;
+            _isActiveChannelStreamSplit = false;
+            _activeLiveRoomName = null;
+            _activeLiveTokenRole = null;
+            _splitStreamStatus = StreamRoomStatusSnapshot.Disconnected;
+            _splitStreamError = null;
+            _adminMediaNodes = [];
             _serverParticipants = [];
             _participantsByChannel = new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
             _chatSessionEpoch++;
@@ -5953,12 +6280,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TryCancel(micCts);
         TryCancel(prewarmCts);
         TryCancel(audioRefreshCts);
+        TryCancel(splitStreamCts);
         if (speculative is not null)
         {
             TryCancel(speculative.Cts);
             speculative.Cts.Dispose();
         }
         prewarmCts?.Dispose();
+        splitStreamCts?.Dispose();
+        try
+        {
+            _ = _transport.DisconnectStreamRoomAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Ignore teardown errors during disposal.
+        }
 
         Interlocked.Increment(ref _attachmentSessionEpoch);
         _attachmentCache.Clear();
@@ -6283,6 +6620,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         CancelActiveSwitch();
                         WipeEphemeralWhipSession();
                         ResetLiveStageLocalState(clearChannelStreams: false);
+                        await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken)
+                            .ConfigureAwait(false);
                         ClearJoinTokenAndAttachmentState();
                         _activeVoiceServerUrl = null;
                         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -7576,6 +7915,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 WipeEphemeralWhipSession();
                 ResetLiveStageLocalState(clearChannelStreams: false);
+                bool hasTransportStream = _transport.ActiveStreamServerUrl is not null
+                    || _transport.StreamRoomStatus.Phase != StreamRoomConnectionPhase.Disconnected;
+                ResetSplitStreamState(clearRoutingMetadata: true, cancelInFlight: true);
+                if (hasTransportStream)
+                {
+                    try
+                    {
+                        _ = _transport.DisconnectStreamRoomAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // Best-effort secondary stream teardown on disconnect.
+                    }
+                }
+
                 ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
                 _activeVoiceServerUrl = null;
                 IsScreenShareEnabled = false;
@@ -12069,20 +12423,619 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         OnPropertyChanged(nameof(CanModerateParticipants));
+        OnPropertyChanged(nameof(IsAdminAuthenticated));
     }
 
     /// <summary>Clears any cached moderator credentials.</summary>
     public void ClearModeratorSession()
     {
+        bool hadNodes;
         lock (_stateSync)
         {
             _adminBearerToken = null;
             _adminCsrfToken = null;
             _canModerateParticipants = false;
+            hadNodes = _adminMediaNodes.Count > 0;
+            _adminMediaNodes = [];
         }
 
         OnPropertyChanged(nameof(CanModerateParticipants));
+        OnPropertyChanged(nameof(IsAdminAuthenticated));
+        if (hadNodes)
+        {
+            OnPropertyChanged(nameof(AdminMediaNodes));
+        }
     }
+
+    /// <summary>
+    /// Refreshes the cached read-only distributed media node list from <c>GET /api/v1/admin/nodes</c>.
+    /// Returns an empty list cleanly when no admin bearer token is configured.
+    /// </summary>
+    public async Task<IReadOnlyList<MediaNode>> RefreshMediaNodesAsync(CancellationToken cancellationToken = default)
+    {
+        SessionScopeSnapshot scope;
+        string? adminBearer;
+        lock (_stateSync)
+        {
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            adminBearer = _adminBearerToken;
+        }
+
+        if (scope.Client is null || string.IsNullOrWhiteSpace(adminBearer))
+        {
+            bool changed;
+            lock (_stateSync)
+            {
+                changed = _adminMediaNodes.Count > 0;
+                _adminMediaNodes = [];
+            }
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(AdminMediaNodes));
+            }
+
+            return [];
+        }
+
+        MediaNodeListResponse response = await scope.Client
+            .AdminListMediaNodesAsync(adminBearer, cancellationToken)
+            .ConfigureAwait(false);
+        IReadOnlyList<MediaNode> items = response.Items ?? [];
+        bool applied = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false))
+            {
+                _adminMediaNodes = items;
+                applied = true;
+            }
+        }
+
+        if (applied)
+        {
+            OnPropertyChanged(nameof(AdminMediaNodes));
+        }
+
+        return items;
+    }
+
+    /// <summary>
+    /// Updates a channel via <c>PATCH /api/v1/admin/channels/{id}</c> (when admin session is active)
+    /// or <c>PATCH /api/v1/channels/{id}</c>, refreshing the local channel cache on success.
+    /// </summary>
+    public async Task<Channel> UpdateChannelAsync(
+        string channelId,
+        UpdateChannelRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        SessionScopeSnapshot scope;
+        string? adminBearer;
+        string? adminCsrf;
+        lock (_stateSync)
+        {
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            adminBearer = _adminBearerToken;
+            adminCsrf = _adminCsrfToken;
+        }
+
+        MumboApiClient client = scope.Client ?? RequireClient();
+        Channel updated = !string.IsNullOrWhiteSpace(adminBearer)
+            ? await client.AdminUpdateChannelAsync(channelId, request, adminBearer, adminCsrf, cancellationToken)
+                .ConfigureAwait(false)
+            : await client.UpdateChannelAsync(channelId, request, scope.JoinToken, cancellationToken)
+                .ConfigureAwait(false);
+
+        bool stillCurrent;
+        lock (_stateSync)
+        {
+            stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false);
+        }
+
+        if (stillCurrent)
+        {
+            UpsertChannel(updated);
+        }
+
+        return updated;
+    }
+
+    /// <summary>Retries connecting the secondary Live-Stream room on Node B without disturbing primary Voice.</summary>
+    public async Task RetrySplitStreamConnectionAsync(CancellationToken cancellationToken = default)
+    {
+        string? channelId = ActiveChannelId;
+        string? voiceToken = GetActiveJoinToken();
+        if (!IsActiveChannelStreamSplit || string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(voiceToken))
+        {
+            return;
+        }
+
+        LiveStreamTokenRole role = ActiveLiveTokenRole ?? LiveStreamTokenRole.Viewer;
+        ulong switchGen = Volatile.Read(ref _switchGeneration);
+        ClearSplitStreamError();
+        _ = await ConnectSplitStreamRoomNowAsync(
+            channelId,
+            voiceToken,
+            role,
+            switchGen,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ApplyActiveChannelNodeMetadata(JoinTokenResponse token)
+    {
+        lock (_stateSync)
+        {
+            _activeVoiceNodeId = NormalizeOptionalToken(token.VoiceNodeId);
+            _activeVoiceNodeRegion = NormalizeOptionalToken(token.VoiceNodeRegion);
+            _activeStreamNodeId = NormalizeOptionalToken(token.StreamNodeId);
+            _activeStreamNodeRegion = NormalizeOptionalToken(token.StreamNodeRegion);
+            _isActiveChannelStreamSplit = token.StreamSplit;
+            _activeLiveRoomName = token.StreamSplit ? NormalizeOptionalToken(token.LiveRoomName) : null;
+            _activeLiveTokenRole = null;
+            _splitStreamError = null;
+            if (!token.StreamSplit)
+            {
+                _splitStreamStatus = StreamRoomStatusSnapshot.Disconnected;
+            }
+        }
+
+        RaiseSplitStreamPropertiesChanged();
+    }
+
+    private bool ShouldTeardownSplitStreamOnSwitch(bool sameServer, JoinTokenResponse nextToken)
+    {
+        if (!sameServer || !nextToken.StreamSplit)
+        {
+            return true;
+        }
+
+        lock (_stateSync)
+        {
+            if (!_isActiveChannelStreamSplit && !_splitStreamStatus.IsConnected && _transport.ActiveStreamServerUrl is null)
+            {
+                return false;
+            }
+
+            if (!string.Equals(
+                    NormalizeOptionalToken(nextToken.StreamNodeId),
+                    _activeStreamNodeId,
+                    StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (!string.Equals(
+                    NormalizeOptionalToken(nextToken.LiveRoomName),
+                    _activeLiveRoomName,
+                    StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    private void ScheduleSplitStreamRoomConnect(
+        string channelId,
+        string voiceToken,
+        LiveStreamTokenRole role,
+        ulong expectedSwitchGeneration)
+    {
+        CancellationTokenSource? previousCts;
+        var nextCts = new CancellationTokenSource();
+        ulong splitGen;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                nextCts.Dispose();
+                return;
+            }
+
+            previousCts = _splitStreamCts;
+            _splitStreamCts = nextCts;
+            splitGen = ++_splitStreamGeneration;
+            _splitStreamError = null;
+            _splitStreamStatus = new StreamRoomStatusSnapshot(
+                Phase: StreamRoomConnectionPhase.Connecting,
+                StreamSplit: true,
+                StreamNodeId: _activeStreamNodeId,
+                StreamNodeRegion: _activeStreamNodeRegion,
+                RoomName: _activeLiveRoomName,
+                LastError: null);
+        }
+
+        TryCancel(previousCts);
+        previousCts?.Dispose();
+        RaiseSplitStreamPropertiesChanged();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _ = await ConnectSplitStreamRoomNowAsync(
+                    channelId,
+                    voiceToken,
+                    role,
+                    expectedSwitchGeneration,
+                    splitGen,
+                    nextCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Superseded by switch, leave, disconnect, or dispose.
+            }
+            finally
+            {
+                bool shouldDispose = false;
+                lock (_stateSync)
+                {
+                    if (ReferenceEquals(_splitStreamCts, nextCts))
+                    {
+                        _splitStreamCts = null;
+                        shouldDispose = true;
+                    }
+                }
+
+                if (shouldDispose)
+                {
+                    nextCts.Dispose();
+                }
+            }
+        });
+    }
+
+    private async Task<bool> ConnectSplitStreamRoomNowAsync(
+        string channelId,
+        string voiceToken,
+        LiveStreamTokenRole role,
+        ulong expectedSwitchGeneration,
+        ulong? expectedSplitGeneration = null,
+        CancellationToken cancellationToken = default)
+    {
+        MumboApiClient? client = _apiClient;
+        if (client is null || IsDisposed())
+        {
+            return false;
+        }
+
+        ulong splitGen;
+        lock (_stateSync)
+        {
+            splitGen = expectedSplitGeneration ?? ++_splitStreamGeneration;
+            _splitStreamStatus = new StreamRoomStatusSnapshot(
+                Phase: StreamRoomConnectionPhase.Connecting,
+                StreamSplit: true,
+                StreamNodeId: _activeStreamNodeId,
+                StreamNodeRegion: _activeStreamNodeRegion,
+                RoomName: _activeLiveRoomName,
+                LastError: null);
+        }
+
+        OnPropertyChanged(nameof(SplitStreamStatus));
+
+        try
+        {
+            LiveTokenResponse liveToken = await client
+                .RequestLiveJoinTokenAsync(channelId, voiceToken, role, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return false;
+            }
+
+            StreamRoomJoinParams joinParams = StreamRoomJoinParams.FromLiveTokenResponse(liveToken);
+            int code = await _transport.ConnectStreamRoomAsync(joinParams, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return false;
+            }
+
+            if (code != MumboVoiceNative.StatusOk)
+            {
+                StreamRoomStatusSnapshot transportSnap = _transport.GetStreamRoomStatus();
+                string rawErr = transportSnap.LastError ?? $"Live-Stream node unavailable (code {code}).";
+                SetSplitStreamError(ChannelSwitchStatus.SanitizeError(rawErr), StreamRoomConnectionPhase.Failed);
+                return false;
+            }
+
+            StreamRoomStatusSnapshot connectedSnap = _transport.GetStreamRoomStatus();
+            lock (_stateSync)
+            {
+                _activeStreamNodeId = NormalizeOptionalToken(liveToken.StreamNodeId) ?? _activeStreamNodeId;
+                _activeStreamNodeRegion = NormalizeOptionalToken(liveToken.StreamNodeRegion) ?? _activeStreamNodeRegion;
+                _activeLiveRoomName = NormalizeOptionalToken(liveToken.RoomName) ?? _activeLiveRoomName;
+                _activeLiveTokenRole = liveToken.RoleKind;
+                _splitStreamError = null;
+                _splitStreamStatus = connectedSnap.IsConnected
+                    ? connectedSnap
+                    : new StreamRoomStatusSnapshot(
+                        Phase: StreamRoomConnectionPhase.Connected,
+                        StreamSplit: true,
+                        StreamNodeId: _activeStreamNodeId,
+                        StreamNodeRegion: _activeStreamNodeRegion,
+                        RoomName: _activeLiveRoomName,
+                        LastError: null);
+            }
+
+            RaiseSplitStreamPropertiesChanged();
+            return true;
+        }
+        catch (MumboApiException ex) when (ex.IsStreamNotSplit)
+        {
+            if (IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
+            return false;
+        }
+        catch (MumboApiException ex) when (ex.IsE2eeLiveSplitForbidden)
+        {
+            if (IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                SetSplitStreamError(
+                    "Split-node live streaming is disabled for end-to-end encrypted channels.",
+                    StreamRoomConnectionPhase.Failed);
+            }
+
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                // Non-destructive Node B failure isolation: keep primary Voice on Node A connected.
+                SetSplitStreamError(ChannelSwitchStatus.SanitizeError(ex.Message), StreamRoomConnectionPhase.Failed);
+            }
+
+            return false;
+        }
+    }
+
+    private enum BroadcasterUpgradeOutcome
+    {
+        Upgraded,
+        NotSplit,
+        Superseded,
+    }
+
+    private async Task<BroadcasterUpgradeOutcome> EnsureSplitStreamBroadcasterConnectionAsync(
+        string channelId,
+        string voiceToken,
+        CancellationToken cancellationToken)
+    {
+        MumboApiClient client = RequireClient();
+        CancellationTokenSource? previousCts;
+        ulong splitGen;
+        ulong expectedSwitchGeneration = Volatile.Read(ref _switchGeneration);
+        lock (_stateSync)
+        {
+            previousCts = _splitStreamCts;
+            _splitStreamCts = null;
+            splitGen = ++_splitStreamGeneration;
+        }
+
+        TryCancel(previousCts);
+        previousCts?.Dispose();
+
+        try
+        {
+            LiveTokenResponse liveToken = await client
+                .RequestLiveJoinTokenAsync(channelId, voiceToken, LiveStreamTokenRole.Broadcaster, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
+            StreamRoomJoinParams joinParams = StreamRoomJoinParams.FromLiveTokenResponse(liveToken);
+            int code = await _transport.ConnectStreamRoomAsync(joinParams, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
+            if (code != MumboVoiceNative.StatusOk)
+            {
+                StreamRoomStatusSnapshot snap = _transport.GetStreamRoomStatus();
+                string err = ChannelSwitchStatus.SanitizeError(snap.LastError ?? $"Live-Stream node unavailable (code {code}).");
+                throw new InvalidOperationException(err);
+            }
+
+            lock (_stateSync)
+            {
+                if (_disposed
+                    || _switchGeneration != expectedSwitchGeneration
+                    || splitGen != _splitStreamGeneration
+                    || !string.Equals(_transport.ActiveChannelId, channelId, StringComparison.Ordinal))
+                {
+                    return BroadcasterUpgradeOutcome.Superseded;
+                }
+
+                _activeStreamNodeId = NormalizeOptionalToken(liveToken.StreamNodeId) ?? _activeStreamNodeId;
+                _activeStreamNodeRegion = NormalizeOptionalToken(liveToken.StreamNodeRegion) ?? _activeStreamNodeRegion;
+                _activeLiveRoomName = NormalizeOptionalToken(liveToken.RoomName) ?? _activeLiveRoomName;
+                _activeLiveTokenRole = LiveStreamTokenRole.Broadcaster;
+                _splitStreamError = null;
+                _splitStreamStatus = _transport.GetStreamRoomStatus();
+            }
+
+            RaiseSplitStreamPropertiesChanged();
+            return BroadcasterUpgradeOutcome.Upgraded;
+        }
+        catch (MumboApiException ex) when (ex.IsStreamNotSplit)
+        {
+            return IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId)
+                ? BroadcasterUpgradeOutcome.NotSplit
+                : BroadcasterUpgradeOutcome.Superseded;
+        }
+        catch (MumboApiException ex) when (ex.IsE2eeLiveSplitForbidden)
+        {
+            if (!IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
+            throw;
+        }
+        catch (Exception) when (!IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+        {
+            return BroadcasterUpgradeOutcome.Superseded;
+        }
+    }
+
+    private async Task TeardownSplitStreamRoomIfIdleAsync(CancellationToken cancellationToken)
+    {
+        bool isIdle;
+        lock (_stateSync)
+        {
+            isIdle = _isActiveChannelStreamSplit
+                && _subscribedStreamIds.Count == 0
+                && !_isScreenShareEnabled
+                && (_splitStreamStatus.IsConnected || _transport.ActiveStreamServerUrl is not null);
+        }
+
+        if (isIdle)
+        {
+            await TeardownSplitStreamRoomAsync(clearRoutingMetadata: false, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task TeardownSplitStreamRoomAsync(
+        bool clearRoutingMetadata,
+        CancellationToken cancellationToken = default)
+    {
+        ResetSplitStreamState(clearRoutingMetadata, cancelInFlight: true);
+        try
+        {
+            _ = await _transport.DisconnectStreamRoomAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Swallow cancellation during teardown so callers always leave state clean.
+        }
+        catch
+        {
+            // Best-effort secondary stream teardown; never block primary voice lifecycle.
+        }
+    }
+
+    private void ResetSplitStreamState(bool clearRoutingMetadata, bool cancelInFlight)
+    {
+        CancellationTokenSource? ctsToCancel = null;
+        lock (_stateSync)
+        {
+            if (cancelInFlight)
+            {
+                ctsToCancel = _splitStreamCts;
+                _splitStreamCts = null;
+                _splitStreamGeneration++;
+            }
+
+            _activeLiveTokenRole = null;
+            _splitStreamStatus = StreamRoomStatusSnapshot.Disconnected;
+            if (clearRoutingMetadata)
+            {
+                _activeVoiceNodeId = null;
+                _activeVoiceNodeRegion = null;
+                _activeStreamNodeId = null;
+                _activeStreamNodeRegion = null;
+                _isActiveChannelStreamSplit = false;
+                _activeLiveRoomName = null;
+                _splitStreamError = null;
+            }
+        }
+
+        if (ctsToCancel is not null)
+        {
+            TryCancel(ctsToCancel);
+            ctsToCancel.Dispose();
+        }
+
+        RaiseSplitStreamPropertiesChanged();
+    }
+
+    private void SetSplitStreamError(string redactedError, StreamRoomConnectionPhase phase)
+    {
+        string safe = ChannelSwitchStatus.SanitizeError(redactedError);
+        lock (_stateSync)
+        {
+            _splitStreamError = safe;
+            _splitStreamStatus = new StreamRoomStatusSnapshot(
+                Phase: phase,
+                StreamSplit: true,
+                StreamNodeId: _activeStreamNodeId,
+                StreamNodeRegion: _activeStreamNodeRegion,
+                RoomName: _activeLiveRoomName,
+                LastError: safe);
+        }
+
+        RaiseSplitStreamPropertiesChanged();
+    }
+
+    private void ClearSplitStreamError()
+    {
+        lock (_stateSync)
+        {
+            _splitStreamError = null;
+        }
+
+        OnPropertyChanged(nameof(SplitStreamError));
+    }
+
+    private bool IsCurrentSplitGeneration(ulong expectedSwitchGeneration, ulong splitGen, string channelId)
+    {
+        lock (_stateSync)
+        {
+            return !_disposed
+                && _switchGeneration == expectedSwitchGeneration
+                && _splitStreamGeneration == splitGen
+                && string.Equals(_transport.ActiveChannelId, channelId, StringComparison.Ordinal);
+        }
+    }
+
+    private void RaiseSplitStreamPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(ActiveVoiceNodeId));
+        OnPropertyChanged(nameof(ActiveVoiceNodeRegion));
+        OnPropertyChanged(nameof(ActiveStreamNodeId));
+        OnPropertyChanged(nameof(ActiveStreamNodeRegion));
+        OnPropertyChanged(nameof(IsActiveChannelStreamSplit));
+        OnPropertyChanged(nameof(ActiveLiveRoomName));
+        OnPropertyChanged(nameof(ActiveLiveTokenRole));
+        OnPropertyChanged(nameof(SplitStreamStatus));
+        OnPropertyChanged(nameof(SplitStreamError));
+        OnPropertyChanged(nameof(SplitNodeBadgeLabel));
+        OnPropertyChanged(nameof(ActiveVoiceNodeBadgeLabel));
+        OnPropertyChanged(nameof(SplitStreamOriginMetadata));
+    }
+
+    private static string? NormalizeOptionalToken(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
 
     /// <summary>Returns whether moving <paramref name="participant"/> from <paramref name="sourceChannelId"/> is permitted.</summary>
     public bool CanMoveParticipant(
