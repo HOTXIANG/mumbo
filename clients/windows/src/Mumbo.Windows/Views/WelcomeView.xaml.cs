@@ -3,10 +3,12 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 using Color = global::Windows.UI.Color;
 using VirtualKey = global::Windows.System.VirtualKey;
 
@@ -70,12 +72,27 @@ public sealed partial class WelcomeView : UserControl
     private static readonly SolidColorBrush DarkSelectedNavBg = new(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush TransparentBrush = new(Microsoft.UI.Colors.Transparent);
 
+    // Online user count pill tokens (flat scroll-safe tints matching Apple welcome-server-status spec).
+    private static readonly SolidColorBrush DarkUserPillBg = new(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush LightUserPillBg = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
+    private static readonly SolidColorBrush DarkUserPillFg = new(Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush LightUserPillFg = new(Color.FromArgb(0x99, 0x00, 0x00, 0x00));
+    private static readonly SolidColorBrush DarkUserPillFullBg = new(Color.FromArgb(0x24, 0xFF, 0x45, 0x3A));
+    private static readonly SolidColorBrush LightUserPillFullBg = new(Color.FromArgb(0x24, 0xFF, 0x3B, 0x30));
+
     private readonly List<WelcomeServerItem> _favourites = [];
     private readonly List<WelcomeServerItem> _recents = [];
-    private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _pingVisuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _favouritePingVisuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _recentPingVisuals = new(StringComparer.Ordinal);
     private bool _sectionSeeded;
     private bool _isBusy;
     private bool _sidebarHidden;
+    private string? _quickProbeUrl;
+    private long? _quickLatencyMs;
+    private bool _quickPingFailed;
+    private bool _quickIsProbing;
+    private int? _quickActiveUsers;
+    private int? _quickMaxUsers;
 
     public WelcomeView()
     {
@@ -101,8 +118,11 @@ public sealed partial class WelcomeView : UserControl
     /// <summary>Raised when the user requests to add a new favourite server.</summary>
     public event EventHandler? AddFavouriteRequested;
 
-    /// <summary>Raised when the user asks to measure the saved servers again.</summary>
+    /// <summary>Raised when the user asks to measure the saved, recent, and Quick Connect servers again.</summary>
     public event EventHandler? RefreshPingRequested;
+
+    /// <summary>Raised when the Quick Connect Server URL input text changes.</summary>
+    public event EventHandler<string>? QuickConnectUrlChanged;
 
     /// <summary>Raised when the user requests to edit an existing favourite server.</summary>
     public event EventHandler<ServerBookmark>? EditFavouriteRequested;
@@ -217,8 +237,26 @@ public sealed partial class WelcomeView : UserControl
         RebuildFavouriteCards();
     }
 
-    /// <summary>Updates the ping of one saved server in place, keeping focus and open menus.</summary>
-    public void UpdateServerPing(string bookmarkId, long? latencyMs, bool pingFailed)
+    /// <summary>Returns the validated canonical Quick Connect URL, or null when empty or invalid.</summary>
+    public string? GetValidatedQuickConnectUrl()
+    {
+        if (!FavouriteServerDialog.TryValidateServerUrl(QuickConnectUrlBox.Text, out string normalizedUrl, out _))
+        {
+            return null;
+        }
+
+        return ServerLatencyBoard.TryNormalizeProbeBaseUrl(normalizedUrl, out string? canonicalUrl)
+            ? canonicalUrl
+            : null;
+    }
+
+    /// <summary>Updates the ping and optional online user count of one saved server in place.</summary>
+    public void UpdateServerPing(
+        string bookmarkId,
+        long? latencyMs,
+        bool pingFailed,
+        int? activeUsers = null,
+        int? maxUsers = null)
     {
         int index = _favourites.FindIndex(i => string.Equals(i.Bookmark.Id, bookmarkId, StringComparison.Ordinal));
         if (index < 0)
@@ -226,12 +264,87 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
-        WelcomeServerItem item = _favourites[index] with { LatencyMs = latencyMs, PingFailed = pingFailed };
+        WelcomeServerItem item = _favourites[index] with
+        {
+            LatencyMs = latencyMs,
+            PingFailed = pingFailed,
+            UserCount = pingFailed ? null : activeUsers,
+            MaxUsers = pingFailed ? null : maxUsers,
+        };
         _favourites[index] = item;
-        if (_pingVisuals.TryGetValue(bookmarkId, out List<Action<WelcomeServerItem>>? visuals))
+        if (_favouritePingVisuals.TryGetValue(bookmarkId, out List<Action<WelcomeServerItem>>? visuals))
         {
             visuals.ForEach(apply => apply(item));
         }
+    }
+
+    /// <summary>Updates the ping and optional online user count of one recent server card in place.</summary>
+    public void UpdateRecentServerPing(
+        ServerBookmark bookmark,
+        long? latencyMs,
+        bool pingFailed,
+        int? activeUsers = null,
+        int? maxUsers = null)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        string key = BuildRecentVisualKey(bookmark);
+        int index = _recents.FindIndex(i => string.Equals(BuildRecentVisualKey(i.Bookmark), key, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            return;
+        }
+
+        WelcomeServerItem item = _recents[index] with
+        {
+            LatencyMs = latencyMs,
+            PingFailed = pingFailed,
+            UserCount = pingFailed ? null : activeUsers,
+            MaxUsers = pingFailed ? null : maxUsers,
+        };
+        _recents[index] = item;
+        if (_recentPingVisuals.TryGetValue(key, out List<Action<WelcomeServerItem>>? visuals))
+        {
+            visuals.ForEach(apply => apply(item));
+        }
+    }
+
+    /// <summary>Updates the Quick Connect header status pill and latency indicator if the URL still matches.</summary>
+    public void UpdateQuickConnectStatus(
+        string? probedUrl,
+        long? latencyMs,
+        bool pingFailed,
+        bool isProbing,
+        int? activeUsers = null,
+        int? maxUsers = null)
+    {
+        string? currentCanonical = GetValidatedQuickConnectUrl();
+        if (currentCanonical is null
+            || string.IsNullOrWhiteSpace(probedUrl)
+            || !ServerLatencyBoard.TryNormalizeProbeBaseUrl(probedUrl, out string? probedCanonical)
+            || !string.Equals(currentCanonical, probedCanonical, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _quickProbeUrl = probedCanonical;
+        _quickLatencyMs = latencyMs;
+        _quickPingFailed = pingFailed;
+        _quickIsProbing = isProbing;
+        _quickActiveUsers = pingFailed ? null : activeUsers;
+        _quickMaxUsers = pingFailed ? null : maxUsers;
+        ApplyQuickConnectStatusVisuals();
+    }
+
+    /// <summary>Clears and hides the Quick Connect header status pill and latency indicator.</summary>
+    public void ClearQuickConnectStatus()
+    {
+        _quickProbeUrl = null;
+        _quickLatencyMs = null;
+        _quickPingFailed = false;
+        _quickIsProbing = false;
+        _quickActiveUsers = null;
+        _quickMaxUsers = null;
+        ApplyQuickConnectStatusVisuals();
     }
 
     /// <summary>Shows the microphone setup as recommended until the user has calibrated it once.</summary>
@@ -324,7 +437,9 @@ public sealed partial class WelcomeView : UserControl
 
         ApplyNavigationSelection();
 
-        FavouriteActions.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        FavouriteActions.Visibility = index is 0 or 1 or 2 ? Visibility.Visible : Visibility.Collapsed;
+        AddFavouriteButton.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         RebuildRecentCards();
@@ -389,13 +504,14 @@ public sealed partial class WelcomeView : UserControl
             : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
         FavouritesEmptyCard.Background = isLight ? LightSubtleBg : DarkSubtleBg;
         FavouritesEmptyCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        ApplyQuickConnectStatusVisuals();
     }
 
     private void RebuildFavouriteCards()
     {
         FavouritesListPanel.Children.Clear();
-        _pingVisuals.Clear();
-        RefreshPingButton.IsEnabled = _favourites.Count > 0;
+        _favouritePingVisuals.Clear();
+        UpdateRefreshButtonsEnabled();
         bool hasItems = _favourites.Count > 0;
         FavouritesEmptyCard.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
         FavouritesCount.Text = _favourites.Count.ToString(CultureInfo.InvariantCulture);
@@ -425,6 +541,8 @@ public sealed partial class WelcomeView : UserControl
     private void RebuildRecentCards()
     {
         RecentsListPanel.Children.Clear();
+        _recentPingVisuals.Clear();
+        UpdateRefreshButtonsEnabled();
         bool hasItems = _recents.Count > 0;
         RecentsEmptyText.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
 
@@ -437,6 +555,13 @@ public sealed partial class WelcomeView : UserControl
         {
             RecentsListPanel.Children.Add(BuildServerCard(item, isRecent: true));
         }
+    }
+
+    private void UpdateRefreshButtonsEnabled()
+    {
+        bool canRefresh = _favourites.Count > 0 || _recents.Count > 0 || GetValidatedQuickConnectUrl() is not null;
+        RefreshPingButton.IsEnabled = canRefresh;
+        RecentRefreshButton.IsEnabled = canRefresh;
     }
 
     private FrameworkElement BuildServerCard(WelcomeServerItem item, bool isRecent)
@@ -482,21 +607,43 @@ public sealed partial class WelcomeView : UserControl
         Grid.SetColumn(info, 1);
         row.Children.Add(info);
 
-        if (!isRecent)
+        var statusCluster = new StackPanel
         {
-            var latency = new TextBlock
-            {
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            Grid.SetColumn(latency, 2);
-            row.Children.Add(latency);
-            var probing = new ProgressRing { Width = 16, Height = 16, MinWidth = 16, MinHeight = 16 };
-            Grid.SetColumn(probing, 2);
-            row.Children.Add(probing);
-            BindPing(item, statusDot, latency, probing);
-        }
+            Orientation = Orientation.Horizontal,
+            Spacing = isRecent ? 6 : 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        (Border userPill, FontIcon userIcon, TextBlock userText) = CreateUserCountPill(
+            iconSize: isRecent ? 9.0 : 9.5,
+            textSize: 11.0);
+        var latency = new TextBlock
+        {
+            FontSize = isRecent ? 11 : 12,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Typography.SetNumeralAlignment(latency, FontNumeralAlignment.Tabular);
+        statusCluster.Children.Add(userPill);
+        statusCluster.Children.Add(latency);
+        Grid.SetColumn(statusCluster, 2);
+        row.Children.Add(statusCluster);
+
+        var probing = new ProgressRing { Width = 16, Height = 16, MinWidth = 16, MinHeight = 16 };
+        Grid.SetColumn(probing, 2);
+        row.Children.Add(probing);
+
+        BindPing(
+            item,
+            isRecent ? null : statusDot,
+            latency,
+            probing,
+            userPill,
+            userIcon,
+            userText,
+            metaRow: null,
+            tintLatencyLabel: true,
+            visualRegistry: isRecent ? _recentPingVisuals : _favouritePingVisuals,
+            visualKey: isRecent ? BuildRecentVisualKey(bookmark) : bookmark.Id);
 
         var chevron = new FontIcon
         {
@@ -565,49 +712,231 @@ public sealed partial class WelcomeView : UserControl
         {
             FontSize = 11,
             Opacity = 0.65,
+            VerticalAlignment = VerticalAlignment.Center,
         };
+        Typography.SetNumeralAlignment(latency, FontNumeralAlignment.Tabular);
+        (Border userPill, FontIcon userIcon, TextBlock userText) = CreateUserCountPill(iconSize: 8.5, textSize: 10.0);
+        var metaRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        metaRow.Children.Add(latency);
+        metaRow.Children.Add(userPill);
         var text = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
         text.Children.Add(name);
-        text.Children.Add(latency);
+        text.Children.Add(metaRow);
         Grid.SetColumn(text, 1);
         row.Children.Add(text);
-        BindPing(item, statusDot, latency, probing: null);
+        BindPing(
+            item,
+            statusDot,
+            latency,
+            probing: null,
+            userPill,
+            userIcon,
+            userText,
+            metaRow,
+            tintLatencyLabel: false,
+            visualRegistry: _favouritePingVisuals,
+            visualKey: item.Bookmark.Id);
         return row;
     }
 
-    /// <summary>Shows the item's ping now and registers the visuals for <see cref="UpdateServerPing"/>.</summary>
-    private void BindPing(WelcomeServerItem item, Ellipse dot, TextBlock label, ProgressRing? probing)
+    private static (Border Pill, FontIcon Icon, TextBlock Text) CreateUserCountPill(double iconSize, double textSize)
+    {
+        var icon = new FontIcon
+        {
+            Glyph = "\uE716",
+            FontSize = iconSize,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var text = new TextBlock
+        {
+            FontSize = textSize,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Typography.SetNumeralAlignment(text, FontNumeralAlignment.Tabular);
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        content.Children.Add(icon);
+        content.Children.Add(text);
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(999),
+            Padding = new Thickness(6, 2, 6, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Child = content,
+        };
+        return (pill, icon, text);
+    }
+
+    private static void ApplyUserCountPill(
+        Border pill,
+        FontIcon icon,
+        TextBlock text,
+        int? activeUsers,
+        int? maxUsers,
+        bool isLight)
+    {
+        string? label = WorkspaceFormatting.FormatServerUserCountLabel(activeUsers, maxUsers);
+        if (label is null)
+        {
+            pill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        bool isFull = WorkspaceFormatting.IsServerFull(activeUsers, maxUsers);
+        SolidColorBrush bg = isFull
+            ? (isLight ? LightUserPillFullBg : DarkUserPillFullBg)
+            : (isLight ? LightUserPillBg : DarkUserPillBg);
+        SolidColorBrush fg = isFull
+            ? (isLight ? RedLight : RedDark)
+            : (isLight ? LightUserPillFg : DarkUserPillFg);
+
+        pill.Background = bg;
+        icon.Foreground = fg;
+        text.Foreground = fg;
+        text.FontWeight = isFull ? FontWeights.SemiBold : FontWeights.Normal;
+        text.Text = label;
+        pill.Visibility = Visibility.Visible;
+
+        string accessibleLabel = WorkspaceFormatting.FormatServerUserCountAccessibilityLabel(activeUsers, maxUsers) ?? label;
+        AutomationProperties.SetName(pill, accessibleLabel);
+        ToolTipService.SetToolTip(pill, accessibleLabel);
+    }
+
+    private void ApplyQuickConnectStatusVisuals()
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        if (string.IsNullOrWhiteSpace(_quickProbeUrl))
+        {
+            QuickConnectProbeRing.IsActive = false;
+            QuickConnectProbeRing.Visibility = Visibility.Collapsed;
+            QuickConnectLatencyText.Visibility = Visibility.Collapsed;
+            QuickConnectUserCountPill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (_quickIsProbing && _quickLatencyMs is null && !_quickPingFailed)
+        {
+            QuickConnectProbeRing.IsActive = true;
+            QuickConnectProbeRing.Visibility = Visibility.Visible;
+            QuickConnectLatencyText.Visibility = Visibility.Collapsed;
+            QuickConnectUserCountPill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        QuickConnectProbeRing.IsActive = false;
+        QuickConnectProbeRing.Visibility = Visibility.Collapsed;
+
+        if (_quickPingFailed)
+        {
+            QuickConnectLatencyText.Text = "Unreachable";
+            QuickConnectLatencyText.Foreground = isLight ? RedLight : RedDark;
+            QuickConnectLatencyText.Visibility = Visibility.Visible;
+            QuickConnectUserCountPill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (_quickLatencyMs is not null)
+        {
+            QuickConnectLatencyText.Text = WorkspaceFormatting.FormatLatencyLabel(_quickLatencyMs);
+            QuickConnectLatencyText.Foreground = GetLatencyBrush(_quickLatencyMs, pingFailed: false, isLight);
+            QuickConnectLatencyText.Visibility = Visibility.Visible;
+            ApplyUserCountPill(
+                QuickConnectUserCountPill,
+                QuickConnectUserCountIcon,
+                QuickConnectUserCountText,
+                _quickActiveUsers,
+                _quickMaxUsers,
+                isLight);
+            return;
+        }
+
+        QuickConnectLatencyText.Visibility = Visibility.Collapsed;
+        QuickConnectUserCountPill.Visibility = Visibility.Collapsed;
+    }
+
+    private static string BuildRecentVisualKey(ServerBookmark bookmark)
+    {
+        string normalized = ServerLatencyBoard.TryNormalizeProbeBaseUrl(bookmark.BaseUrl, out string? canonicalUrl)
+            ? canonicalUrl
+            : bookmark.BaseUrl.Trim().ToLowerInvariant();
+        return $"{normalized}\0{bookmark.Identity.Trim()}";
+    }
+
+    /// <summary>Shows the item's ping and user count now and registers visuals for in-place updates.</summary>
+    private void BindPing(
+        WelcomeServerItem item,
+        Ellipse? dot,
+        TextBlock label,
+        ProgressRing? probing,
+        Border userPill,
+        FontIcon userIcon,
+        TextBlock userText,
+        StackPanel? metaRow,
+        bool tintLatencyLabel,
+        Dictionary<string, List<Action<WelcomeServerItem>>> visualRegistry,
+        string visualKey)
     {
         void Apply(WelcomeServerItem current)
         {
-            SolidColorBrush brush = GetPingBrush(current, ActualTheme == ElementTheme.Light);
-            dot.Fill = brush;
+            bool isLight = ActualTheme == ElementTheme.Light;
+            SolidColorBrush brush = GetPingBrush(current, isLight);
             bool pending = current.LatencyMs is null && !current.PingFailed;
-            dot.Opacity = pending ? 0.45 : 1.0;
+            if (dot is not null)
+            {
+                dot.Fill = brush;
+                dot.Opacity = pending ? 0.45 : 1.0;
+            }
+
             label.Text = WorkspaceFormatting.FormatPingLabel(current.LatencyMs, current.PingFailed);
             label.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
+            if (tintLatencyLabel)
+            {
+                label.Foreground = brush;
+            }
+
+            int? pillActiveUsers = pending || current.PingFailed ? null : current.UserCount;
+            int? pillMaxUsers = pending || current.PingFailed ? null : current.MaxUsers;
+            ApplyUserCountPill(userPill, userIcon, userText, pillActiveUsers, pillMaxUsers, isLight);
+
+            if (metaRow is not null)
+            {
+                bool anyVisible = label.Visibility == Visibility.Visible || userPill.Visibility == Visibility.Visible;
+                metaRow.Visibility = anyVisible ? Visibility.Visible : Visibility.Collapsed;
+            }
+
             if (probing is not null)
             {
-                // Only the detail card tints its label and shows the spinner, as on macOS.
-                label.Foreground = brush;
                 probing.IsActive = pending;
                 probing.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
             }
         }
 
         Apply(item);
-        if (!_pingVisuals.TryGetValue(item.Bookmark.Id, out List<Action<WelcomeServerItem>>? visuals))
+        if (!visualRegistry.TryGetValue(visualKey, out List<Action<WelcomeServerItem>>? visuals))
         {
-            _pingVisuals[item.Bookmark.Id] = visuals = [];
+            visualRegistry[visualKey] = visuals = [];
         }
 
         visuals.Add(Apply);
     }
 
     private static SolidColorBrush GetPingBrush(WelcomeServerItem item, bool isLight) =>
-        WorkspaceFormatting.GetLatencyTier(item.LatencyMs) switch
+        GetLatencyBrush(item.LatencyMs, item.PingFailed, isLight);
+
+    private static SolidColorBrush GetLatencyBrush(long? latencyMs, bool pingFailed, bool isLight) =>
+        WorkspaceFormatting.GetLatencyTier(latencyMs) switch
         {
-            _ when item.PingFailed => isLight ? RedLight : RedDark,
+            _ when pingFailed => isLight ? RedLight : RedDark,
             LatencyTier.Good => isLight ? GreenLight : GreenDark,
             LatencyTier.Fair => isLight ? YellowLight : YellowDark,
             LatencyTier.Poor => isLight ? RedLight : RedDark,
@@ -689,6 +1018,19 @@ public sealed partial class WelcomeView : UserControl
         if (ErrorBanner.Visibility == Visibility.Visible)
         {
             ClearError();
+        }
+
+        if (ReferenceEquals(sender, QuickConnectUrlBox))
+        {
+            string? canonicalUrl = GetValidatedQuickConnectUrl();
+            UpdateRefreshButtonsEnabled();
+            bool sameAsCurrentProbe = canonicalUrl is not null
+                && string.Equals(canonicalUrl, _quickProbeUrl, StringComparison.Ordinal);
+            if (!sameAsCurrentProbe)
+            {
+                ClearQuickConnectStatus();
+                QuickConnectUrlChanged?.Invoke(this, QuickConnectUrlBox.Text);
+            }
         }
     }
 

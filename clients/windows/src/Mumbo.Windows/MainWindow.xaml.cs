@@ -50,8 +50,17 @@ public sealed partial class MainWindow : Window
 
     private AudioPluginRackState _audioRackState;
     private AudioAppearancePreferences _appearancePrefs;
+    private static readonly TimeSpan WelcomeRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan QuickConnectProbeDebounce = TimeSpan.FromMilliseconds(350);
+    private const string QuickConnectProbeId = "quick-connect";
+
     private readonly ServerLatencyBoard _serverLatency = new();
     private bool _welcomePingsFresh;
+    private bool _isWindowActive = true;
+    private DispatcherQueueTimer? _welcomeRefreshTimer;
+    private DispatcherQueueTimer? _quickConnectProbeTimer;
+    private CancellationTokenSource? _quickConnectProbeCts;
+    private ulong _quickConnectProbeGeneration;
 
     private PreferencesWindow? _preferencesWindow;
     private AudioMixerWindow? _audioMixerWindow;
@@ -161,6 +170,16 @@ public sealed partial class MainWindow : Window
             _audioMeterTimer.Interval = TimeSpan.FromMilliseconds(AudioMeterModel.RefreshIntervalMs);
             _audioMeterTimer.IsRepeating = true;
             _audioMeterTimer.Tick += AudioMeterTimer_Tick;
+
+            _welcomeRefreshTimer = queue.CreateTimer();
+            _welcomeRefreshTimer.Interval = WelcomeRefreshInterval;
+            _welcomeRefreshTimer.IsRepeating = true;
+            _welcomeRefreshTimer.Tick += WelcomeRefreshTimer_Tick;
+
+            _quickConnectProbeTimer = queue.CreateTimer();
+            _quickConnectProbeTimer.Interval = QuickConnectProbeDebounce;
+            _quickConnectProbeTimer.IsRepeating = false;
+            _quickConnectProbeTimer.Tick += QuickConnectProbeTimer_Tick;
         }
 
         UpdateCompactLayoutState(DefaultWindowWidth);
@@ -250,6 +269,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.QuickConnectRequested += WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested += WelcomeView_AddFavouriteRequested;
         WelcomeView.RefreshPingRequested += WelcomeView_RefreshPingRequested;
+        WelcomeView.QuickConnectUrlChanged += WelcomeView_QuickConnectUrlChanged;
         WelcomeView.EditFavouriteRequested += WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested += WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested += WelcomeView_DeleteRecentRequested;
@@ -369,6 +389,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.QuickConnectRequested -= WelcomeView_QuickConnectRequested;
         WelcomeView.AddFavouriteRequested -= WelcomeView_AddFavouriteRequested;
         WelcomeView.RefreshPingRequested -= WelcomeView_RefreshPingRequested;
+        WelcomeView.QuickConnectUrlChanged -= WelcomeView_QuickConnectUrlChanged;
         WelcomeView.EditFavouriteRequested -= WelcomeView_EditFavouriteRequested;
         WelcomeView.DeleteFavouriteRequested -= WelcomeView_DeleteFavouriteRequested;
         WelcomeView.DeleteRecentRequested -= WelcomeView_DeleteRecentRequested;
@@ -533,6 +554,22 @@ public sealed partial class MainWindow : Window
             _audioMeterTimer = null;
         }
 
+        if (_welcomeRefreshTimer is not null)
+        {
+            _welcomeRefreshTimer.Stop();
+            _welcomeRefreshTimer.Tick -= WelcomeRefreshTimer_Tick;
+            _welcomeRefreshTimer = null;
+        }
+
+        if (_quickConnectProbeTimer is not null)
+        {
+            _quickConnectProbeTimer.Stop();
+            _quickConnectProbeTimer.Tick -= QuickConnectProbeTimer_Tick;
+            _quickConnectProbeTimer = null;
+        }
+
+        CancelQuickConnectProbe();
+
         _preferencesHoldsMicPreview = false;
         _mixerHoldsMicPreview = false;
         _localMicPreviewLeaseCount = 0;
@@ -550,9 +587,26 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
-        if (!_isClosed && args.WindowActivationState == WindowActivationState.Deactivated)
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool isActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        bool wasActive = _isWindowActive;
+        _isWindowActive = isActive;
+
+        if (!isActive)
         {
             FloatingPtt.ForceRelease();
+            UpdateWelcomeRefreshTimerState();
+            return;
+        }
+
+        UpdateWelcomeRefreshTimerState();
+        if (!wasActive && CanAutoRefreshWelcome)
+        {
+            ProbeWelcomeServers(refresh: true);
         }
     }
 
@@ -919,6 +973,7 @@ public sealed partial class MainWindow : Window
         else
         {
             _welcomePingsFresh = false;
+            UpdateWelcomeRefreshTimerState();
             string? inboxScopeKey = _session.GetDirectInboxScopeKey();
             if (!string.IsNullOrEmpty(inboxScopeKey))
             {
@@ -1736,35 +1791,323 @@ public sealed partial class MainWindow : Window
 
     private void SyncWelcomeServers()
     {
-        var items = _session.Bookmarks
-            .Select(b => (Bookmark: b, Ping: _serverLatency.GetResult(b)))
+        var savedItems = _session.Bookmarks
+            .Select(b => (Bookmark: b, Ping: _serverLatency.GetResult(ToSavedProbeBookmark(b))))
             .Select(x => new WelcomeServerItem(
                 Bookmark: x.Bookmark,
                 LatencyMs: x.Ping?.RttMs,
+                UserCount: x.Ping?.Failed == true ? null : x.Ping?.ActiveUsers,
+                MaxUsers: x.Ping?.Failed == true ? null : x.Ping?.MaxUsers,
                 PingFailed: x.Ping?.Failed == true))
             .ToList();
 
-        WelcomeView.SetFavouriteServers(items);
+        var recentBookmarks = _recentStore.Load();
+        var recentItems = recentBookmarks
+            .Select(r => (Bookmark: r, Ping: _serverLatency.GetResult(ToRecentProbeBookmark(r))))
+            .Select(x => new WelcomeServerItem(
+                Bookmark: x.Bookmark,
+                LatencyMs: x.Ping?.RttMs,
+                UserCount: x.Ping?.Failed == true ? null : x.Ping?.ActiveUsers,
+                MaxUsers: x.Ping?.Failed == true ? null : x.Ping?.MaxUsers,
+                PingFailed: x.Ping?.Failed == true))
+            .ToList();
 
-        WelcomeView.SetRecentServers(_recentStore.Load());
+        WelcomeView.SetFavouriteServers(savedItems);
+        WelcomeView.SetRecentServers(recentItems);
 
         // Measure once per visit to Welcome; later calls only probe servers that were added or moved.
         bool refresh = !_welcomePingsFresh;
         _welcomePingsFresh = true;
         ProbeWelcomeServers(refresh);
+        UpdateWelcomeRefreshTimerState();
     }
 
-    private void ProbeWelcomeServers(bool refresh) =>
-        _ = _serverLatency.ProbeAsync(_session.Bookmarks, refresh, (bookmark, result) =>
+    private bool CanAutoRefreshWelcome =>
+        !_isClosed
+        && _isWindowActive
+        && !_session.IsConnected
+        && !_session.IsBusy
+        && WelcomeView.Visibility == Visibility.Visible;
+
+    private void UpdateWelcomeRefreshTimerState()
+    {
+        if (_welcomeRefreshTimer is null)
+        {
+            return;
+        }
+
+        if (CanAutoRefreshWelcome)
+        {
+            if (!_welcomeRefreshTimer.IsRunning)
+            {
+                _welcomeRefreshTimer.Start();
+            }
+        }
+        else
+        {
+            _welcomeRefreshTimer.Stop();
+            CancelQuickConnectProbe();
+        }
+    }
+
+    private void WelcomeRefreshTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (!CanAutoRefreshWelcome)
+        {
+            UpdateWelcomeRefreshTimerState();
+            return;
+        }
+
+        CancelQuickConnectProbe();
+        ProbeWelcomeServers(refresh: true);
+    }
+
+    private void ProbeWelcomeServers(bool refresh)
+    {
+        if (_isClosed || _session.IsConnected || _session.IsBusy)
+        {
+            return;
+        }
+
+        var targets = new List<ServerBookmark>();
+        var targetMap = new Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)>(StringComparer.Ordinal);
+
+        foreach (ServerBookmark bookmark in _session.Bookmarks)
+        {
+            ServerBookmark probeBookmark = ToSavedProbeBookmark(bookmark);
+            if (targetMap.TryAdd(probeBookmark.Id, (bookmark, IsRecent: false, IsQuickConnect: false)))
+            {
+                targets.Add(probeBookmark);
+            }
+        }
+
+        foreach (ServerBookmark recent in _recentStore.Load())
+        {
+            ServerBookmark probeBookmark = ToRecentProbeBookmark(recent);
+            if (targetMap.TryAdd(probeBookmark.Id, (recent, IsRecent: true, IsQuickConnect: false)))
+            {
+                targets.Add(probeBookmark);
+            }
+        }
+
+        string? quickUrl = WelcomeView.GetValidatedQuickConnectUrl();
+        if (quickUrl is not null)
+        {
+            var quickBookmark = new ServerBookmark(QuickConnectProbeId, quickUrl, quickUrl, string.Empty, string.Empty);
+            if (targetMap.TryAdd(quickBookmark.Id, (quickBookmark, IsRecent: false, IsQuickConnect: true)))
+            {
+                targets.Add(quickBookmark);
+            }
+        }
+
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        _ = _serverLatency.ProbeAsync(targets, refresh, (probeBookmark, result) =>
             DispatcherQueue?.TryEnqueue(() =>
             {
-                if (!_isClosed)
+                if (_isClosed || _session.IsConnected)
                 {
-                    WelcomeView.UpdateServerPing(bookmark.Id, result.RttMs, result.Failed);
+                    return;
+                }
+
+                if (!targetMap.TryGetValue(probeBookmark.Id, out (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect) target))
+                {
+                    return;
+                }
+
+                if (target.IsQuickConnect)
+                {
+                    WelcomeView.UpdateQuickConnectStatus(
+                        target.Bookmark.BaseUrl,
+                        result.RttMs,
+                        result.Failed,
+                        isProbing: false,
+                        result.ActiveUsers,
+                        result.MaxUsers);
+                }
+                else if (target.IsRecent)
+                {
+                    WelcomeView.UpdateRecentServerPing(
+                        target.Bookmark,
+                        result.RttMs,
+                        result.Failed,
+                        result.ActiveUsers,
+                        result.MaxUsers);
+                }
+                else
+                {
+                    WelcomeView.UpdateServerPing(
+                        target.Bookmark.Id,
+                        result.RttMs,
+                        result.Failed,
+                        result.ActiveUsers,
+                        result.MaxUsers);
                 }
             }));
+    }
 
-    private void WelcomeView_RefreshPingRequested(object? sender, EventArgs e) => ProbeWelcomeServers(refresh: true);
+    private void WelcomeView_RefreshPingRequested(object? sender, EventArgs e)
+    {
+        CancelQuickConnectProbe();
+        ProbeWelcomeServers(refresh: true);
+    }
+
+    private void WelcomeView_QuickConnectUrlChanged(object? sender, string text)
+    {
+        CancelQuickConnectProbe();
+        if (!CanAutoRefreshWelcome)
+        {
+            return;
+        }
+
+        string? canonicalUrl = WelcomeView.GetValidatedQuickConnectUrl();
+        if (canonicalUrl is null)
+        {
+            WelcomeView.ClearQuickConnectStatus();
+            return;
+        }
+
+        if (_quickConnectProbeTimer is not null)
+        {
+            _quickConnectProbeTimer.Start();
+        }
+        else
+        {
+            StartQuickConnectProbe(canonicalUrl);
+        }
+    }
+
+    private void QuickConnectProbeTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (!CanAutoRefreshWelcome)
+        {
+            return;
+        }
+
+        string? canonicalUrl = WelcomeView.GetValidatedQuickConnectUrl();
+        if (canonicalUrl is null)
+        {
+            WelcomeView.ClearQuickConnectStatus();
+            return;
+        }
+
+        StartQuickConnectProbe(canonicalUrl);
+    }
+
+    private void StartQuickConnectProbe(string canonicalUrl)
+    {
+        CancelQuickConnectProbe();
+        ulong generation = _quickConnectProbeGeneration;
+        var cts = new CancellationTokenSource();
+        _quickConnectProbeCts = cts;
+        CancellationToken token = cts.Token;
+
+        WelcomeView.UpdateQuickConnectStatus(canonicalUrl, latencyMs: null, pingFailed: false, isProbing: true);
+        _ = ProbeQuickConnectUrlAsync(canonicalUrl, generation, cts, token);
+    }
+
+    private async Task ProbeQuickConnectUrlAsync(
+        string canonicalUrl,
+        ulong generation,
+        CancellationTokenSource cts,
+        CancellationToken token)
+    {
+        try
+        {
+            ServerProbeResult result = await _serverLatency.ProbeOneUrlAsync(canonicalUrl, token);
+            if (token.IsCancellationRequested || _isClosed || _session.IsConnected)
+            {
+                return;
+            }
+
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (_isClosed
+                    || _session.IsConnected
+                    || token.IsCancellationRequested
+                    || _quickConnectProbeGeneration != generation
+                    || !string.Equals(WelcomeView.GetValidatedQuickConnectUrl(), canonicalUrl, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                WelcomeView.UpdateQuickConnectStatus(
+                    canonicalUrl,
+                    result.RttMs,
+                    result.Failed,
+                    isProbing: false,
+                    result.ActiveUsers,
+                    result.MaxUsers);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by URL edits, connecting, deactivation, or shutdown.
+        }
+        catch (Exception)
+        {
+            if (token.IsCancellationRequested || _isClosed || _session.IsConnected)
+            {
+                return;
+            }
+
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (_isClosed
+                    || _session.IsConnected
+                    || token.IsCancellationRequested
+                    || _quickConnectProbeGeneration != generation
+                    || !string.Equals(WelcomeView.GetValidatedQuickConnectUrl(), canonicalUrl, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                WelcomeView.UpdateQuickConnectStatus(canonicalUrl, latencyMs: null, pingFailed: true, isProbing: false);
+            });
+        }
+        finally
+        {
+            if (ReferenceEquals(_quickConnectProbeCts, cts))
+            {
+                _quickConnectProbeCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void CancelQuickConnectProbe()
+    {
+        _quickConnectProbeGeneration++;
+        _quickConnectProbeTimer?.Stop();
+        CancellationTokenSource? cts = _quickConnectProbeCts;
+        _quickConnectProbeCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by the probe task's finally block.
+            }
+        }
+    }
+
+    private static ServerBookmark ToSavedProbeBookmark(ServerBookmark bookmark) =>
+        bookmark with { Id = $"bookmark:{bookmark.Id}" };
+
+    private static ServerBookmark ToRecentProbeBookmark(ServerBookmark bookmark)
+    {
+        string normalized = ServerLatencyBoard.TryNormalizeProbeBaseUrl(bookmark.BaseUrl, out string? canonicalUrl)
+            ? canonicalUrl
+            : bookmark.BaseUrl.Trim().ToLowerInvariant();
+        return bookmark with { Id = $"recent:{normalized}\0{bookmark.Identity.Trim()}" };
+    }
 
     private void SyncToastBanner()
     {
@@ -2240,6 +2583,8 @@ public sealed partial class MainWindow : Window
 
     private async void WelcomeView_ConnectServerRequested(object? sender, ServerBookmark bookmark)
     {
+        _welcomeRefreshTimer?.Stop();
+        CancelQuickConnectProbe();
         WelcomeView.ClearError();
         WelcomeView.SetBusy(true);
         try
@@ -2256,12 +2601,15 @@ public sealed partial class MainWindow : Window
             if (!_isClosed)
             {
                 WelcomeView.SetBusy(_session.IsBusy);
+                UpdateWelcomeRefreshTimerState();
             }
         }
     }
 
     private async void WelcomeView_QuickConnectRequested(object? sender, QuickConnectRequest request)
     {
+        _welcomeRefreshTimer?.Stop();
+        CancelQuickConnectProbe();
         WelcomeView.ClearError();
         WelcomeView.SetBusy(true);
 
@@ -2286,6 +2634,7 @@ public sealed partial class MainWindow : Window
             if (!_isClosed)
             {
                 WelcomeView.SetBusy(_session.IsBusy);
+                UpdateWelcomeRefreshTimerState();
             }
         }
     }

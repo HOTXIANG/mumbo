@@ -15,16 +15,24 @@ namespace Mumbo.Core.Services;
 /// </summary>
 public sealed class MumboApiException : Exception
 {
-    public MumboApiException(HttpStatusCode statusCode, string code, string message)
+    public MumboApiException(
+        HttpStatusCode statusCode,
+        string code,
+        string message,
+        TimeSpan? retryAfter = null)
         : base($"Mumbo API error ({(int)statusCode} {code}): {message}")
     {
         StatusCode = statusCode;
         ErrorCode = code;
+        RetryAfter = retryAfter;
     }
 
     public HttpStatusCode StatusCode { get; }
 
     public string ErrorCode { get; }
+
+    /// <summary>Optional server-requested retry delay parsed from the HTTP <c>Retry-After</c> header.</summary>
+    public TimeSpan? RetryAfter { get; }
 
     public bool IsAttachmentExpired => StatusCode == HttpStatusCode.Gone;
 
@@ -82,6 +90,56 @@ public sealed class MumboApiClient
         using HttpResponseMessage response = await _httpClient.GetAsync(
             BuildUri("healthz"), cancellationToken).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<HealthResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Unauthenticated lightweight status probe (<c>GET /api/v1/status</c>) with <c>Cache-Control: no-store</c>.
+    /// Never sends <c>Authorization</c>, cookies, or user identity.
+    /// Falls back to <c>GET /healthz</c> strictly on HTTP <c>404 Not Found</c>, preserving
+    /// <see cref="PublicStatusResponse.ActiveUsers"/> and <see cref="PublicStatusResponse.MaxUsers"/> as <see langword="null"/>.
+    /// </summary>
+    public async Task<PublicStatusResponse> GetPublicStatusAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ServerLatencyBoard.TryNormalizeProbeBaseUrl(_baseUri.AbsoluteUri, out string? canonicalBaseUrl))
+        {
+            throw new InvalidOperationException(
+                "Status probe requires a valid http:// or https:// base URL without embedded credentials.");
+        }
+
+        Uri targetUri = new($"{canonicalBaseUrl}/api/v1/status");
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            using var healthRequest = new HttpRequestMessage(HttpMethod.Get, new Uri($"{canonicalBaseUrl}/healthz"));
+            healthRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            healthRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            using HttpResponseMessage healthResponse = await _httpClient.SendAsync(healthRequest, cancellationToken)
+                .ConfigureAwait(false);
+            HealthResponse health = await ReadJsonOrThrowAsync<HealthResponse>(healthResponse, cancellationToken)
+                .ConfigureAwait(false);
+            return new PublicStatusResponse(
+                Status: health.Status,
+                Version: string.Empty,
+                ChannelCount: 0,
+                AllowAnonymous: false,
+                ServerTime: string.Empty,
+                ActiveUsers: null,
+                MaxUsers: null,
+                ServerLoopbackEnabled: null);
+        }
+
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await ReadJsonOrThrowAsync<PublicStatusResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task<ServerInfo> GetServerInfoAsync(CancellationToken cancellationToken = default)
@@ -2104,12 +2162,35 @@ public sealed class MumboApiClient
             $"Server returned empty JSON body for {typeof(T).Name}.");
     }
 
+    private static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
+    {
+        RetryConditionHeaderValue? header = response.Headers.RetryAfter;
+        if (header is null)
+        {
+            return null;
+        }
+
+        if (header.Delta is TimeSpan delta)
+        {
+            return delta > TimeSpan.Zero ? delta : TimeSpan.Zero;
+        }
+
+        if (header.Date is DateTimeOffset date)
+        {
+            TimeSpan remaining = date - DateTimeOffset.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+
+        return null;
+    }
+
     private static async Task<MumboApiException> BuildApiExceptionAsync(
         HttpResponseMessage response,
         CancellationToken cancellationToken,
         string? redactedToken = null,
         string? extraSecret = null)
     {
+        TimeSpan? retryAfter = ParseRetryAfter(response);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -2119,7 +2200,8 @@ public sealed class MumboApiClient
                 return new MumboApiException(
                     response.StatusCode,
                     envelope.Error.Code,
-                    RedactToken(envelope.Error.Message, redactedToken, extraSecret));
+                    RedactToken(envelope.Error.Message, redactedToken, extraSecret),
+                    retryAfter);
             }
         }
         catch (JsonException)
@@ -2128,7 +2210,11 @@ public sealed class MumboApiClient
         }
 
         string fallback = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? "Request failed" : body;
-        return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken, extraSecret));
+        return new MumboApiException(
+            response.StatusCode,
+            "http_error",
+            RedactToken(fallback, redactedToken, extraSecret),
+            retryAfter);
     }
 
     #region Moderation Console Admin API
