@@ -4540,9 +4540,10 @@ fn wire_signals(
         };
         ctx.welcome_sidebar_mapped.set(false);
         cancel_welcome_probe_timers(&ctx);
-        if let Ok(mut guard) = ctx.session.lock() {
-            guard.invalidate_all_server_probes();
-        }
+        let _ = ctx
+            .session
+            .lock()
+            .map(|mut guard| guard.invalidate_all_server_probes());
     });
 
     let ctx_stack = Rc::downgrade(ctx);
@@ -4556,9 +4557,10 @@ fn wire_signals(
                 sync_welcome_probe_lifecycle(&ctx);
             } else {
                 cancel_welcome_probe_timers(&ctx);
-                if let Ok(mut guard) = ctx.session.lock() {
-                    guard.invalidate_all_server_probes();
-                }
+                let _ = ctx
+                    .session
+                    .lock()
+                    .map(|mut guard| guard.invalidate_all_server_probes());
             }
         });
 
