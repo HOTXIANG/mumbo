@@ -5601,6 +5601,42 @@ mod tests {
                 let post_switch = read_and_free(mumbo_voice_stream_room_status_json(handle));
                 assert_eq!(post_switch["state"], "Disconnected");
                 assert!(post_switch["stream_node_id"].is_null());
+
+                // Same-origin primary switch changing stream_node_id also tears down stream_room.
+                assert_eq!(
+                    mumbo_voice_connect_stream_room(handle, stream_join.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let same_url = CString::new("wss://node-c.example.com:7880").unwrap();
+                let gen2 = mumbo_voice_switch_begin(
+                    handle,
+                    target_ch.as_ptr(),
+                    target_room.as_ptr(),
+                    same_url.as_ptr(),
+                );
+                let same_origin_new_stream = CString::new(
+                    serde_json::json!({
+                        "url": "wss://node-c.example.com:7880",
+                        "token": "eyJhbGciOiJIUzI1NiJ9.nodec2.sig",
+                        "channel_id": "ch-2",
+                        "room_name": "mumbo-ch-2",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "voice_node_id": "node-c",
+                        "stream_node_id": "node-d",
+                        "stream_split": true,
+                        "live_room_name": "mumbo-live-ch-2"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_switch_connect(handle, gen2, same_origin_new_stream.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let post_same_origin = read_and_free(mumbo_voice_stream_room_status_json(handle));
+                assert_eq!(post_same_origin["state"], "Disconnected");
+                assert!(post_same_origin["stream_node_id"].is_null());
             }
 
             mumbo_voice_destroy(handle);

@@ -766,6 +766,29 @@ impl VideoStageController {
         self.stream_room_state = default_stream_room_state();
     }
 
+    /// Clears primary-room tracks while preserving entries owned by a retained
+    /// secondary `stream_room` (and optionally preserving local screen-share state).
+    pub fn reset_primary_tracks_preserving_stream(
+        &mut self,
+        keep_video_sids: &HashSet<String>,
+        keep_audio_sids: &HashSet<String>,
+        reset_local_screen: bool,
+    ) {
+        self.video_tracks
+            .retain(|sid, _| keep_video_sids.contains(sid));
+        self.screen_audio_tracks
+            .retain(|sid, _| keep_audio_sids.contains(sid));
+        self.pending_unknown_audio
+            .retain(|sid, _| keep_audio_sids.contains(sid));
+        self.microphone_track_sids.clear();
+        self.explicit_screen_audio_volumes
+            .retain(|sid, _| keep_audio_sids.contains(sid));
+        if reset_local_screen {
+            let preset = self.local_screen_share.preset;
+            self.local_screen_share = LocalScreenShareState::from_preset(preset);
+        }
+    }
+
     /// Registers or updates a discovered remote video track.
     ///
     /// Automatically promotes any previously discovered `TrackSource::Unknown`
@@ -1431,13 +1454,15 @@ pub mod livekit_runtime {
         }
 
         /// Generation-fenced publication handler for the secondary `stream_room`.
-        /// Registers video tracks (unsubscribed) and auto-subscribes only
+        /// Registers video tracks (unsubscribed) and registers only
         /// `ScreenshareAudio` / `Unknown` (WHIP) audio tracks; microphone tracks
-        /// are ignored to preserve primary voice isolation.
+        /// are ignored to preserve primary voice isolation. Audio auto-subscribe
+        /// only runs when `auto_subscribe_audio` is `true` (active primary voice).
         pub fn handle_stream_room_publication_discovered_fenced(
             &self,
             publication: &RemoteTrackPublication,
             participant: &RemoteParticipant,
+            auto_subscribe_audio: bool,
             expected_stream_gen: u64,
             stream_generation: &Arc<AtomicU64>,
         ) {
@@ -1455,9 +1480,24 @@ pub mod livekit_runtime {
                         return;
                     }
                     if let Ok(mut sids) = self.stream_room_audio_sids.lock() {
-                        sids.insert(sid);
+                        sids.insert(sid.clone());
                     }
-                    self.handle_remote_publication_discovered(publication, participant);
+                    if let Ok(mut ctrl) = self.controller.lock() {
+                        ctrl.register_audio_track(
+                            sid,
+                            participant.identity().0,
+                            false,
+                            source == TrackSource::ScreenshareAudio,
+                            source == TrackSource::Unknown,
+                            publication.is_muted(),
+                        );
+                    }
+                    if auto_subscribe_audio
+                        && !publication.is_subscribed()
+                        && !publication.is_desired()
+                    {
+                        publication.set_subscribed(true);
+                    }
                 }
                 TrackKind::Video => {
                     if stream_generation.load(Ordering::Acquire) != expected_stream_gen {
@@ -2022,6 +2062,57 @@ pub mod livekit_runtime {
             }
             if let Ok(mut ctrl) = self.controller.lock() {
                 ctrl.reset_session();
+            }
+        }
+
+        /// Resets primary-room video/audio tracks and (unless published on the
+        /// retained `stream_room`) local screen-share state without touching any
+        /// tracks owned by the secondary `stream_room`.
+        pub async fn reset_primary_room_tracks_async(&self, primary_room: Option<&Arc<Room>>) {
+            let local_on_stream = self
+                .local_screen_on_stream_room
+                .lock()
+                .ok()
+                .map(|flag| *flag)
+                .unwrap_or(false);
+            if !local_on_stream {
+                self.stop_screen_share_async(primary_room).await;
+            }
+            let keep_video = self
+                .stream_room_video_sids
+                .lock()
+                .ok()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            let keep_audio = self
+                .stream_room_audio_sids
+                .lock()
+                .ok()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            let primary_video_sids: Vec<String> = self
+                .video_tasks
+                .lock()
+                .ok()
+                .map(|map| {
+                    map.keys()
+                        .filter(|sid| !keep_video.contains(*sid))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for sid in &primary_video_sids {
+                self.stop_video_task(sid);
+            }
+            if let Ok(mut pubs) = self.video_pubs.lock() {
+                pubs.retain(|sid, _| keep_video.contains(sid));
+            }
+            if let Ok(mut ctrl) = self.controller.lock() {
+                ctrl.reset_primary_tracks_preserving_stream(
+                    &keep_video,
+                    &keep_audio,
+                    !local_on_stream,
+                );
             }
         }
 
@@ -2591,5 +2682,84 @@ mod tests {
         assert!(!sanitized.contains("sk_live_secret"));
         assert!(!sanitized.contains("eyJhbGci"));
         assert!(!sanitized.contains("abc123"));
+    }
+
+    #[test]
+    fn reset_primary_tracks_preserving_stream_keeps_stream_owned_state() {
+        let mut ctrl = VideoStageController::new();
+        ctrl.upsert_video_track(
+            "v-primary".to_string(),
+            "alice".to_string(),
+            "Alice".to_string(),
+            LiveVideoTrackSource::ScreenShare,
+            true,
+            false,
+            1280,
+            720,
+            false,
+        );
+        ctrl.upsert_video_track(
+            "v-stream".to_string(),
+            "bob".to_string(),
+            "Bob".to_string(),
+            LiveVideoTrackSource::ScreenShare,
+            true,
+            false,
+            1920,
+            1080,
+            false,
+        );
+        ctrl.register_audio_track(
+            "a-mic".to_string(),
+            "alice".to_string(),
+            true,
+            false,
+            false,
+            false,
+        );
+        ctrl.register_audio_track(
+            "a-primary-screen".to_string(),
+            "alice".to_string(),
+            false,
+            true,
+            false,
+            false,
+        );
+        ctrl.register_audio_track(
+            "a-stream-screen".to_string(),
+            "bob".to_string(),
+            false,
+            true,
+            false,
+            false,
+        );
+        ctrl.set_local_screen_share_state(
+            true,
+            ScreenSharePreset::P1080Fps60,
+            Some("local-stream-ss".to_string()),
+            None,
+        );
+
+        let keep_v = HashSet::from(["v-stream".to_string()]);
+        let keep_a = HashSet::from(["a-stream-screen".to_string()]);
+        ctrl.reset_primary_tracks_preserving_stream(&keep_v, &keep_a, false);
+
+        let snap = ctrl.snapshot(false);
+        assert_eq!(snap.video_tracks.len(), 1);
+        assert_eq!(snap.video_tracks[0].track_sid, "v-stream");
+        assert_eq!(snap.screen_audio_tracks.len(), 1);
+        assert_eq!(snap.screen_audio_tracks[0].track_sid, "a-stream-screen");
+        assert!(snap.local_screen_share.enabled);
+        assert_eq!(
+            snap.local_screen_share.track_sid.as_deref(),
+            Some("local-stream-ss")
+        );
+        assert_eq!(snap.subscribed_video_count, 1);
+
+        // When reset_local_screen == true, local screen share resets while stream tracks remain.
+        ctrl.reset_primary_tracks_preserving_stream(&keep_v, &keep_a, true);
+        let snap2 = ctrl.snapshot(false);
+        assert!(!snap2.local_screen_share.enabled);
+        assert_eq!(snap2.video_tracks.len(), 1);
     }
 }

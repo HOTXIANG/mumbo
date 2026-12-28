@@ -4367,14 +4367,16 @@ impl VoiceTransport for MockVoiceTransport {
             validate_stream_room_join_fields(&params.url, &params.room_name, token_guard.as_str())
         {
             let sanitized = sanitize_stream_room_error(&err.to_string());
-            self.stream_room_state = VoiceConnectionState::Failed {
-                reason: sanitized.clone(),
-            };
-            self.stream_room_url = None;
-            self.stream_room_name = None;
-            self.stream_room_node_id = None;
-            self.stream_room_node_region = None;
-            self.stream_room_last_error = Some(sanitized.clone());
+            if !matches!(self.stream_room_state, VoiceConnectionState::Connected) {
+                self.stream_room_state = VoiceConnectionState::Failed {
+                    reason: sanitized.clone(),
+                };
+                self.stream_room_url = None;
+                self.stream_room_name = None;
+                self.stream_room_node_id = None;
+                self.stream_room_node_region = None;
+                self.stream_room_last_error = Some(sanitized.clone());
+            }
             return Err(VoiceError::InvalidEndpoint(sanitized));
         }
 
@@ -6428,6 +6430,32 @@ mod tests {
         assert_eq!(status.stream_node_region.as_deref(), Some("eu-west"));
         assert_eq!(status.room_name.as_deref(), Some("mumbo-live-ch-1"));
         assert_eq!(status.last_error, None);
+
+        // Invalid parameters while stream_room is already Connected must NOT
+        // overwrite status to Failed or disturb the active Node B stream room.
+        let bad_rejoin = StreamRoomJoinParams {
+            url: "https://node-z.example.com:7880?access_token=eyJhbGciOiJIUzI1NiJ9.bad.sig"
+                .to_string(),
+            token: "eyJhbGciOiJIUzI1NiJ9.badtok.sig".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-live-ch-1".to_string(),
+            stream_node_id: Some("node-z".to_string()),
+            stream_node_region: None,
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            role: Some("publisher".to_string()),
+        };
+        let invalid_err = transport
+            .connect_stream_room(bad_rejoin)
+            .expect_err("invalid rejoin URL rejected");
+        assert!(!invalid_err.to_string().contains("eyJhbGci"));
+        assert!(!invalid_err.to_string().contains("badtok"));
+        let intact_status = transport.stream_room_status();
+        assert_eq!(intact_status.state, VoiceConnectionState::Connected);
+        assert_eq!(intact_status.stream_node_id.as_deref(), Some("node-b"));
+        assert_eq!(intact_status.room_name.as_deref(), Some("mumbo-live-ch-1"));
+        assert_eq!(intact_status.last_error, None);
+        assert_eq!(transport.stream_room_generation(), gen_connected);
 
         // Same-origin primary switch keeping identical stream target retains stream_room.
         let g1 =
