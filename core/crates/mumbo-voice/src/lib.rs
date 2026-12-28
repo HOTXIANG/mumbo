@@ -3120,6 +3120,191 @@ pub struct VoiceJoinParams {
     pub room_name: String,
     pub identity: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub stream_split: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_room_name: Option<String>,
+}
+
+/// Connection parameters returned by `POST /api/v1/channels/{id}/live/token`
+/// for joining an independent secondary Live-Stream room on a split media node.
+///
+/// The custom [`fmt::Debug`] implementation redacts `token` and strips URL
+/// userinfo/query strings so secrets are never written to logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamRoomJoinParams {
+    pub url: String,
+    pub token: String,
+    #[serde(default)]
+    pub channel_id: String,
+    pub room_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl fmt::Debug for StreamRoomJoinParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = channel_switch::sanitize_switch_error(&self.url);
+        f.debug_struct("StreamRoomJoinParams")
+            .field("url", &safe_url)
+            .field("token", &"[redacted]")
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name)
+            .field("stream_node_id", &self.stream_node_id)
+            .field("stream_node_region", &self.stream_node_region)
+            .field("identity", &self.identity)
+            .field("display_name", &self.display_name)
+            .field("role", &self.role)
+            .finish()
+    }
+}
+
+/// Strictly redacted status snapshot for the secondary Live-Stream room.
+///
+/// Never contains JWTs, raw tokens, WHIP stream keys, or URL query strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamRoomStatusSnapshot {
+    pub state: VoiceConnectionState,
+    pub stream_split: bool,
+    pub stream_node_id: Option<String>,
+    pub stream_node_region: Option<String>,
+    pub room_name: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for StreamRoomStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            state: VoiceConnectionState::Disconnected,
+            stream_split: false,
+            stream_node_id: None,
+            stream_node_region: None,
+            room_name: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Returns the static wire label for a [`VoiceConnectionState`] without
+/// exposing failure details or URLs.
+pub(crate) fn stream_room_state_label(state: &VoiceConnectionState) -> &'static str {
+    match state {
+        VoiceConnectionState::Disconnected => "disconnected",
+        VoiceConnectionState::Connecting => "connecting",
+        VoiceConnectionState::Connected => "connected",
+        VoiceConnectionState::Reconnecting { .. } => "reconnecting",
+        VoiceConnectionState::Failed { .. } => "failed",
+    }
+}
+
+/// Sanitizes stream-room errors by stripping URLs, query strings, userinfo,
+/// JWTs, bearer headers, and stream keys before surfacing via snapshots or FFI.
+pub(crate) fn sanitize_stream_room_error(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return "stream room operation failed".to_string();
+    }
+    let stage_clean = video_stage::sanitize_stage_error(raw);
+    if stage_clean.trim().is_empty() {
+        return "stream room operation failed".to_string();
+    }
+    let switch_clean = channel_switch::sanitize_switch_error(&stage_clean);
+    if switch_clean.trim().is_empty() || switch_clean == "channel switch failed" {
+        "stream room operation failed".to_string()
+    } else {
+        switch_clean
+    }
+}
+
+/// Validates secondary Live-Stream room join parameters (`ws://` or `wss://`
+/// URL, non-empty `room_name`, and non-empty `token`) without echoing secrets.
+pub(crate) fn validate_stream_room_join_fields(
+    url: &str,
+    room_name: &str,
+    token: &str,
+) -> Result<(), VoiceError> {
+    let url = url.trim();
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Err(VoiceError::InvalidEndpoint(
+            "stream room url must start with ws:// or wss://".to_string(),
+        ));
+    }
+    if room_name.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "stream room_name must be non-empty".to_string(),
+        ));
+    }
+    if token.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "stream room token must be non-empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates secondary Live-Stream room join parameters without echoing secrets.
+#[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+pub(crate) fn validate_stream_room_join_params(
+    params: &StreamRoomJoinParams,
+) -> Result<(), VoiceError> {
+    validate_stream_room_join_fields(&params.url, &params.room_name, &params.token)
+}
+
+/// Returns `true` when a primary voice channel switch must deterministically
+/// tear down any active secondary Live-Stream room.
+pub(crate) fn should_teardown_stream_room_on_switch(
+    same_server: bool,
+    next: &VoiceJoinParams,
+    active_stream_node_id: Option<&str>,
+    active_stream_room_name: Option<&str>,
+) -> bool {
+    if !same_server || !next.stream_split {
+        return true;
+    }
+    if next.stream_node_id.as_deref() != active_stream_node_id {
+        return true;
+    }
+    if next.live_room_name.as_deref() != active_stream_room_name {
+        return true;
+    }
+    false
+}
+
+/// Drop guard that volatile-zeroizes a sensitive `String` on every exit path,
+/// including early returns, async cancellation, and panics.
+#[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+pub(crate) struct ZeroizeStringGuard<'a>(&'a mut String);
+
+#[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+impl<'a> ZeroizeStringGuard<'a> {
+    pub(crate) fn new(secret: &'a mut String) -> Self {
+        Self(secret)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Drop for ZeroizeStringGuard<'_> {
+    fn drop(&mut self) {
+        zeroize_string(self.0);
+    }
 }
 
 /// Audio quality-of-service snapshot reported by the active transport.
@@ -3448,6 +3633,29 @@ pub trait VoiceTransport: Send + Sync {
     /// Performs a fast channel switch using newly issued join parameters.
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError>;
 
+    /// Connects an independent secondary Live-Stream room on a split media node.
+    ///
+    /// Implementations must never start microphone capture (`start_recording`)
+    /// for the secondary stream room, must preserve the active primary voice
+    /// session if connecting fails, and must scrub `params.token` on every exit.
+    fn connect_stream_room(&mut self, mut params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        zeroize_string(&mut params.token);
+        Err(VoiceError::Unsupported(
+            "secondary stream room is not supported by this transport".to_string(),
+        ))
+    }
+
+    /// Disconnects the secondary Live-Stream room without disturbing the active
+    /// primary voice session. Idempotent when already disconnected.
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns a strictly redacted status snapshot of the secondary Live-Stream room.
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        StreamRoomStatusSnapshot::default()
+    }
+
     /// Enumerates available audio input and output devices along with the
     /// currently selected device IDs.
     fn list_audio_devices(&self) -> AudioDeviceList {
@@ -3599,6 +3807,16 @@ pub struct MockVoiceTransport {
     noise_suppression_enabled: bool,
     room_generation: u64,
     switch_coordinator: std::sync::Arc<std::sync::Mutex<channel_switch::ChannelSwitchCoordinator>>,
+    stream_room_state: VoiceConnectionState,
+    stream_room_url: Option<String>,
+    stream_room_name: Option<String>,
+    stream_room_node_id: Option<String>,
+    stream_room_node_region: Option<String>,
+    stream_room_last_error: Option<String>,
+    stream_room_generation: u64,
+    stream_room_fail_next_error: Option<String>,
+    cold_teardown_count: u64,
+    recording_start_count: u64,
 }
 
 impl Default for MockVoiceTransport {
@@ -3641,7 +3859,54 @@ impl MockVoiceTransport {
             switch_coordinator: std::sync::Arc::new(std::sync::Mutex::new(
                 channel_switch::ChannelSwitchCoordinator::new(),
             )),
+            stream_room_state: VoiceConnectionState::Disconnected,
+            stream_room_url: None,
+            stream_room_name: None,
+            stream_room_node_id: None,
+            stream_room_node_region: None,
+            stream_room_last_error: None,
+            stream_room_generation: 0,
+            stream_room_fail_next_error: None,
+            cold_teardown_count: 0,
+            recording_start_count: 0,
         }
+    }
+
+    /// Returns whether the active primary voice join configured split-node streaming.
+    pub fn is_stream_split(&self) -> bool {
+        self.active_join.as_ref().is_some_and(|j| j.stream_split)
+    }
+
+    /// Returns the monotonic generation counter for the secondary Live-Stream room.
+    pub fn stream_room_generation(&self) -> u64 {
+        self.stream_room_generation
+    }
+
+    /// Returns how many cross-node cold teardowns were executed on this mock transport.
+    pub fn cold_teardown_count(&self) -> u64 {
+        self.cold_teardown_count
+    }
+
+    /// Returns how many microphone recording sessions were started (always `0` for `stream_room`).
+    pub fn recording_start_count(&self) -> u64 {
+        self.recording_start_count
+    }
+
+    /// Injects a failure for the next [`VoiceTransport::connect_stream_room`] call
+    /// to test Node B failure isolation and error redaction offline.
+    #[cfg(test)]
+    pub fn set_next_stream_room_error(&mut self, error: Option<String>) {
+        self.stream_room_fail_next_error = error;
+    }
+
+    fn teardown_stream_room_state(&mut self) {
+        self.stream_room_generation = self.stream_room_generation.wrapping_add(1);
+        self.stream_room_state = VoiceConnectionState::Disconnected;
+        self.stream_room_url = None;
+        self.stream_room_name = None;
+        self.stream_room_node_id = None;
+        self.stream_room_node_region = None;
+        self.stream_room_last_error = None;
     }
 
     /// Returns the shared [`channel_switch::ChannelSwitchCoordinator`] handle.
@@ -3757,7 +4022,19 @@ impl MockVoiceTransport {
             options.deafened |= self.options.deafened;
             options.muted |= self.options.muted || options.deafened;
         } else {
+            if matches!(self.state, VoiceConnectionState::Connected) {
+                self.cold_teardown_count = self.cold_teardown_count.wrapping_add(1);
+            }
             options.muted |= options.deafened;
+        }
+
+        if should_teardown_stream_room_on_switch(
+            same_server,
+            &params,
+            self.stream_room_node_id.as_deref(),
+            self.stream_room_name.as_deref(),
+        ) {
+            self.teardown_stream_room_state();
         }
 
         if let Some(mut old) = self.active_join.take() {
@@ -3910,6 +4187,7 @@ impl VoiceTransport for MockVoiceTransport {
         // Safely tear down any local-only mic preview lease before joining an active call.
         self.mic_preview.force_stop();
         self.local_input_monitor.reset();
+        self.teardown_stream_room_state();
 
         options.deafened |= self.options.deafened;
         options.muted |= self.options.muted || options.deafened;
@@ -3943,6 +4221,7 @@ impl VoiceTransport for MockVoiceTransport {
             return Err(VoiceError::NotConnected);
         }
         self.room_generation = self.room_generation.wrapping_add(1);
+        self.teardown_stream_room_state();
         if let Ok(mut coord) = self.switch_coordinator.lock() {
             coord.invalidate_for_disconnect();
         }
@@ -4052,6 +4331,22 @@ impl VoiceTransport for MockVoiceTransport {
         // Safely tear down any local-only mic preview lease before joining an active call.
         self.mic_preview.force_stop();
 
+        let same_server = self
+            .active_join
+            .as_ref()
+            .is_some_and(|cur| channel_switch::is_same_server_origin(&cur.url, &params.url));
+        if !same_server {
+            self.cold_teardown_count = self.cold_teardown_count.wrapping_add(1);
+        }
+        if should_teardown_stream_room_on_switch(
+            same_server,
+            &params,
+            self.stream_room_node_id.as_deref(),
+            self.stream_room_name.as_deref(),
+        ) {
+            self.teardown_stream_room_state();
+        }
+
         let local = ParticipantState {
             identity: params.identity.clone(),
             display_name: params.display_name.clone(),
@@ -4063,6 +4358,72 @@ impl VoiceTransport for MockVoiceTransport {
         self.active_join = Some(params);
         self.participants = vec![local];
         Ok(())
+    }
+
+    fn connect_stream_room(&mut self, mut params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        let mut token = std::mem::take(&mut params.token);
+        let token_guard = ZeroizeStringGuard::new(&mut token);
+        if let Err(err) =
+            validate_stream_room_join_fields(&params.url, &params.room_name, token_guard.as_str())
+        {
+            let sanitized = sanitize_stream_room_error(&err.to_string());
+            if !matches!(self.stream_room_state, VoiceConnectionState::Connected) {
+                self.stream_room_state = VoiceConnectionState::Failed {
+                    reason: sanitized.clone(),
+                };
+                self.stream_room_url = None;
+                self.stream_room_name = None;
+                self.stream_room_node_id = None;
+                self.stream_room_node_region = None;
+                self.stream_room_last_error = Some(sanitized.clone());
+            }
+            return Err(VoiceError::InvalidEndpoint(sanitized));
+        }
+
+        if let Some(raw_err) = self.stream_room_fail_next_error.take() {
+            let sanitized = sanitize_stream_room_error(&raw_err);
+            self.stream_room_generation = self.stream_room_generation.wrapping_add(1);
+            self.stream_room_state = VoiceConnectionState::Failed {
+                reason: sanitized.clone(),
+            };
+            self.stream_room_url = None;
+            self.stream_room_name = None;
+            self.stream_room_node_id = None;
+            self.stream_room_node_region = None;
+            self.stream_room_last_error = Some(sanitized.clone());
+            return Err(VoiceError::Transport(sanitized));
+        }
+
+        // Bump generation before replacing any prior stream room while keeping
+        // primary Voice state and zero-capture invariant untouched.
+        self.stream_room_generation = self.stream_room_generation.wrapping_add(1);
+        self.stream_room_url = Some(params.url);
+        self.stream_room_name = Some(params.room_name);
+        self.stream_room_node_id = params.stream_node_id;
+        self.stream_room_node_region = params.stream_node_region;
+        self.stream_room_last_error = None;
+        self.stream_room_state = VoiceConnectionState::Connected;
+        drop(token_guard);
+        Ok(())
+    }
+
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        self.teardown_stream_room_state();
+        Ok(())
+    }
+
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        let primary_split = self.active_join.as_ref().is_some_and(|j| j.stream_split);
+        let stream_split =
+            primary_split || matches!(self.stream_room_state, VoiceConnectionState::Connected);
+        StreamRoomStatusSnapshot {
+            state: self.stream_room_state.clone(),
+            stream_split,
+            stream_node_id: self.stream_room_node_id.clone(),
+            stream_node_region: self.stream_room_node_region.clone(),
+            room_name: self.stream_room_name.clone(),
+            last_error: self.stream_room_last_error.clone(),
+        }
     }
 
     fn list_audio_devices(&self) -> AudioDeviceList {
@@ -4208,6 +4569,12 @@ mod tests {
             room_name: room_name.to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            voice_node_id: None,
+            voice_node_region: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
+            live_room_name: None,
         }
     }
 
@@ -5648,6 +6015,12 @@ mod tests {
                     room_name: "mumbo-general".to_string(),
                     identity: "alice".to_string(),
                     display_name: "Alice".to_string(),
+                    voice_node_id: None,
+                    voice_node_region: None,
+                    stream_node_id: None,
+                    stream_node_region: None,
+                    stream_split: false,
+                    live_room_name: None,
                 },
                 VoiceMediaOptions::default(),
             )
@@ -5959,5 +6332,221 @@ mod tests {
         let wasapi_id = r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
         assert!(is_wasapi_endpoint_pinned(None, Some(wasapi_id)));
         assert!(!is_wasapi_endpoint_pinned(Some("mock-input-default"), None));
+    }
+
+    #[test]
+    fn voice_and_stream_join_params_backward_compat_and_redacted_debug() {
+        let legacy_json = r#"{
+            "url": "wss://node-a.example.com:7880",
+            "token": "eyJhbGciOiJIUzI1NiJ9.legacy.sig",
+            "channel_id": "ch-1",
+            "room_name": "mumbo-ch-1",
+            "identity": "alice",
+            "display_name": "Alice"
+        }"#;
+        let legacy: VoiceJoinParams = serde_json::from_str(legacy_json).expect("legacy json");
+        assert!(!legacy.stream_split);
+        assert_eq!(legacy.voice_node_id, None);
+        assert_eq!(legacy.stream_node_id, None);
+        assert_eq!(legacy.live_room_name, None);
+
+        let split_json = r#"{
+            "url": "wss://node-a.example.com:7880",
+            "token": "eyJhbGciOiJIUzI1NiJ9.split.sig",
+            "channel_id": "ch-2",
+            "room_name": "mumbo-ch-2",
+            "identity": "alice",
+            "display_name": "Alice",
+            "voice_node_id": "node-a",
+            "voice_node_region": "us-east",
+            "stream_node_id": "node-b",
+            "stream_node_region": "eu-west",
+            "stream_split": true,
+            "live_room_name": "mumbo-live-ch-2"
+        }"#;
+        let split: VoiceJoinParams = serde_json::from_str(split_json).expect("split json");
+        assert!(split.stream_split);
+        assert_eq!(split.voice_node_id.as_deref(), Some("node-a"));
+        assert_eq!(split.voice_node_region.as_deref(), Some("us-east"));
+        assert_eq!(split.stream_node_id.as_deref(), Some("node-b"));
+        assert_eq!(split.stream_node_region.as_deref(), Some("eu-west"));
+        assert_eq!(split.live_room_name.as_deref(), Some("mumbo-live-ch-2"));
+
+        let stream_params: StreamRoomJoinParams = serde_json::from_str(
+            r#"{
+                "url": "wss://node-b.example.com:7880/rtc?access_token=secret-query-jwt",
+                "token": "eyJhbGciOiJIUzI1NiJ9.supersecret.sig",
+                "channel_id": "ch-2",
+                "room_name": "mumbo-live-ch-2",
+                "stream_node_id": "node-b",
+                "stream_node_region": "eu-west",
+                "role": "viewer"
+            }"#,
+        )
+        .expect("stream room json");
+        let debug = format!("{stream_params:?}");
+        assert!(!debug.contains("eyJhbGci"));
+        assert!(!debug.contains("supersecret"));
+        assert!(!debug.contains("secret-query-jwt"));
+        assert!(debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn mock_transport_split_node_lifecycle_cold_switch_and_failure_isolation() {
+        let mut transport = MockVoiceTransport::new();
+        let mut primary = sample_join("ch-1", "mumbo-ch-1");
+        primary.url = "wss://node-a.example.com:7880".to_string();
+        primary.voice_node_id = Some("node-a".to_string());
+        primary.stream_node_id = Some("node-b".to_string());
+        primary.stream_split = true;
+        primary.live_room_name = Some("mumbo-live-ch-1".to_string());
+        transport
+            .connect(primary.clone(), VoiceMediaOptions::default())
+            .expect("connect primary node A");
+
+        let stream_join = StreamRoomJoinParams {
+            url: "wss://node-b.example.com:7880".to_string(),
+            token: "eyJhbGciOiJIUzI1NiJ9.nodeb.sig".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-live-ch-1".to_string(),
+            stream_node_id: Some("node-b".to_string()),
+            stream_node_region: Some("eu-west".to_string()),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            role: Some("publisher".to_string()),
+        };
+        let gen_before = transport.stream_room_generation();
+        transport
+            .connect_stream_room(stream_join.clone())
+            .expect("connect stream room node B");
+        let gen_connected = transport.stream_room_generation();
+        assert!(gen_connected > gen_before);
+        assert_eq!(transport.recording_start_count(), 0);
+        assert_eq!(transport.state(), VoiceConnectionState::Connected);
+        let status = transport.stream_room_status();
+        assert_eq!(status.state, VoiceConnectionState::Connected);
+        assert!(status.stream_split);
+        assert_eq!(status.stream_node_id.as_deref(), Some("node-b"));
+        assert_eq!(status.stream_node_region.as_deref(), Some("eu-west"));
+        assert_eq!(status.room_name.as_deref(), Some("mumbo-live-ch-1"));
+        assert_eq!(status.last_error, None);
+
+        // Invalid parameters while stream_room is already Connected must NOT
+        // overwrite status to Failed or disturb the active Node B stream room.
+        let bad_rejoin = StreamRoomJoinParams {
+            url: "https://node-z.example.com:7880?access_token=eyJhbGciOiJIUzI1NiJ9.bad.sig"
+                .to_string(),
+            token: "eyJhbGciOiJIUzI1NiJ9.badtok.sig".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-live-ch-1".to_string(),
+            stream_node_id: Some("node-z".to_string()),
+            stream_node_region: None,
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            role: Some("publisher".to_string()),
+        };
+        let invalid_err = transport
+            .connect_stream_room(bad_rejoin)
+            .expect_err("invalid rejoin URL rejected");
+        assert!(!invalid_err.to_string().contains("eyJhbGci"));
+        assert!(!invalid_err.to_string().contains("badtok"));
+        let intact_status = transport.stream_room_status();
+        assert_eq!(intact_status.state, VoiceConnectionState::Connected);
+        assert_eq!(intact_status.stream_node_id.as_deref(), Some("node-b"));
+        assert_eq!(intact_status.room_name.as_deref(), Some("mumbo-live-ch-1"));
+        assert_eq!(intact_status.last_error, None);
+        assert_eq!(transport.stream_room_generation(), gen_connected);
+
+        // Same-origin primary switch keeping identical stream target retains stream_room.
+        let g1 =
+            transport.begin_warm_switch("ch-1", "mumbo-ch-1", "wss://node-a.example.com:7880/rtc");
+        assert!(transport
+            .switch_channel_warm(g1, primary.clone(), VoiceMediaOptions::default())
+            .expect("same target switch"));
+        assert_eq!(transport.cold_teardown_count(), 0);
+        assert_eq!(transport.stream_room_generation(), gen_connected);
+        assert_eq!(
+            transport.stream_room_status().state,
+            VoiceConnectionState::Connected
+        );
+
+        // Same-origin primary switch changing stream_node_id deterministically tears down stream_room.
+        let mut changed_stream = primary.clone();
+        changed_stream.channel_id = "ch-2".to_string();
+        changed_stream.room_name = "mumbo-ch-2".to_string();
+        changed_stream.stream_node_id = Some("node-c".to_string());
+        changed_stream.live_room_name = Some("mumbo-live-ch-2".to_string());
+        let g2 = transport.begin_warm_switch("ch-2", "mumbo-ch-2", "wss://node-a.example.com:7880");
+        assert!(transport
+            .switch_channel_warm(g2, changed_stream, VoiceMediaOptions::default())
+            .expect("stream node change switch"));
+        assert_eq!(transport.cold_teardown_count(), 0);
+        assert!(transport.stream_room_generation() > gen_connected);
+        assert_eq!(
+            transport.stream_room_status().state,
+            VoiceConnectionState::Disconnected
+        );
+        assert_eq!(transport.stream_room_status().stream_node_id, None);
+
+        // Reconnect stream_room on node-c, then cross-node primary switch Node A -> Node B forces cold teardown.
+        let mut node_c = stream_join.clone();
+        node_c.stream_node_id = Some("node-c".to_string());
+        node_c.room_name = "mumbo-live-ch-2".to_string();
+        transport.connect_stream_room(node_c).expect("reconnect c");
+        let gen_c = transport.stream_room_generation();
+
+        let mut cross_node = primary;
+        cross_node.url = "wss://node-d.example.com:7880".to_string();
+        cross_node.voice_node_id = Some("node-d".to_string());
+        cross_node.stream_node_id = Some("node-c".to_string());
+        cross_node.live_room_name = Some("mumbo-live-ch-2".to_string());
+        let g3 = transport.begin_warm_switch("ch-3", "mumbo-ch-3", "wss://node-d.example.com:7880");
+        assert!(transport
+            .switch_channel_warm(g3, cross_node, VoiceMediaOptions::default())
+            .expect("cross node switch"));
+        assert_eq!(transport.cold_teardown_count(), 1);
+        assert!(transport.stream_room_generation() > gen_c);
+        assert_eq!(
+            transport.stream_room_status().state,
+            VoiceConnectionState::Disconnected
+        );
+
+        // Node B connect failure preserves active primary Voice session and redacts secrets.
+        transport.set_next_stream_room_error(Some(
+            "connect failed wss://node-b.example.com:7880?access_token=eyJhbGciOiJIUzI1NiJ9.leak.sig&stream_key=sk_live_999"
+                .to_string(),
+        ));
+        let err = transport
+            .connect_stream_room(stream_join)
+            .expect_err("injected node B failure");
+        let err_msg = err.to_string();
+        assert!(!err_msg.contains("eyJhbGci"));
+        assert!(!err_msg.contains("leak"));
+        assert!(!err_msg.contains("sk_live_999"));
+        assert!(!err_msg.contains("access_token="));
+        assert!(!err_msg.contains("wss://node-b.example.com"));
+        assert_eq!(transport.state(), VoiceConnectionState::Connected);
+        assert_eq!(
+            transport.active_join().map(|j| j.room_name.as_str()),
+            Some("mumbo-ch-1")
+        );
+        let failed_status = transport.stream_room_status();
+        assert!(matches!(
+            failed_status.state,
+            VoiceConnectionState::Failed { .. }
+        ));
+        let last_err = failed_status.last_error.expect("sanitized last_error");
+        assert!(!last_err.contains("eyJhbGci"));
+        assert!(!last_err.contains("sk_live_999"));
+        assert_eq!(transport.recording_start_count(), 0);
+
+        // Primary disconnect deterministically clears secondary stream room state.
+        transport.disconnect().expect("disconnect primary");
+        let post_dc = transport.stream_room_status();
+        assert_eq!(post_dc.state, VoiceConnectionState::Disconnected);
+        assert!(!post_dc.stream_split);
+        assert_eq!(post_dc.stream_node_id, None);
+        assert_eq!(post_dc.room_name, None);
+        assert_eq!(post_dc.last_error, None);
     }
 }
