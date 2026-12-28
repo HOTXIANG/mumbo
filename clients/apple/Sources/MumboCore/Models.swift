@@ -37,6 +37,28 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
         return activeUsers >= maxUsers
     }
 
+    /// Compact badge text for online user counts (`"N"` or `"N/Max"`).
+    /// Returns `nil` when `activeUsers` is omitted (`nil`) so privacy-disabled
+    /// servers never fabricate `"0"`.
+    public var formattedOnlineUsersBadge: String? {
+        guard let activeUsers else { return nil }
+        if let maxUsers, maxUsers > 0 {
+            return "\(activeUsers)/\(maxUsers)"
+        }
+        return "\(activeUsers)"
+    }
+
+    /// VoiceOver accessibility description for online user counts (`"0 online"`,
+    /// `"1 online"`, `"N online"`, or `"N of Max online"`). Returns `nil` when
+    /// `activeUsers` is omitted (`nil`).
+    public var formattedOnlineUsersAccessibilityLabel: String? {
+        guard let activeUsers else { return nil }
+        if let maxUsers, maxUsers > 0 {
+            return "\(activeUsers) of \(maxUsers) online"
+        }
+        return "\(activeUsers) online"
+    }
+
     public var isServerLoopbackEnabled: Bool {
         serverLoopbackEnabled ?? false
     }

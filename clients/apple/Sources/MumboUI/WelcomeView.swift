@@ -31,12 +31,25 @@ enum WelcomeSection: String, Hashable, CaseIterable, Identifiable {
 
 @MainActor
 final class WelcomeHubState: ObservableObject {
+    typealias QuickStatusProbeHandler = @Sendable (URL) async throws -> MumboStatusProbeResult
+    typealias QuickHealthFallbackHandler = @Sendable (URL) async -> Int?
+
+    nonisolated static let defaultAutoRefreshInterval: Duration = .seconds(30)
+
     @Published var selectedSection: WelcomeSection = .quickConnect
-    @Published var quickURLString: String = MumboServerBookmark.localDevDefault.baseURLString
+    @Published var quickURLString: String = MumboServerBookmark.localDevDefault.baseURLString {
+        didSet {
+            guard Self.normalizedQuickURLKey(oldValue) != Self.normalizedQuickURLKey(quickURLString) else {
+                return
+            }
+            clearQuickProbeState()
+        }
+    }
     @Published var quickIdentity: String = MumboServerBookmark.localDevDefault.identity
     @Published var quickDisplayName: String = MumboServerBookmark.localDevDefault.displayName
     @Published var isPinging: Bool = false
     @Published var quickLatencyMs: Int?
+    @Published var quickPublicStatus: MumboPublicStatus?
     @Published var pingFailed: Bool = false
     @Published var showingFavouriteServers = false
     @Published var showingAddBookmark = false
@@ -46,7 +59,31 @@ final class WelcomeHubState: ObservableObject {
     @Published var showingLogoutConfirmation = false
     @Published private var didSeedInitialSection = false
 
-    let probeModel: FavouriteServerProbeViewModel = {
+    let probeModel: FavouriteServerProbeViewModel
+
+    private let quickStatusProbeHandler: QuickStatusProbeHandler
+    private let quickHealthFallbackHandler: QuickHealthFallbackHandler?
+    private let autoRefreshInterval: Duration
+
+    private var quickProbeTask: Task<Void, Never>?
+    private var quickProbeGeneration: UInt64 = 0
+    private var quickProbeNormalizedURL: String?
+
+    private var visibleSurfaces: Set<String> = []
+    private var isSceneActive = true
+    private var isConnecting = false
+    private var autoRefreshTask: Task<Void, Never>?
+    private var probeModelCancellable: AnyCancellable?
+
+    var isAutoRefreshActive: Bool {
+        autoRefreshTask != nil
+    }
+
+    private var shouldRunAutoRefresh: Bool {
+        !visibleSurfaces.isEmpty && isSceneActive && !isConnecting
+    }
+
+    private static func makeDefaultProbeModel() -> FavouriteServerProbeViewModel {
         #if os(macOS) && DEBUG
         if ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" {
             return FavouriteServerProbeViewModel { url in
@@ -67,14 +104,34 @@ final class WelcomeHubState: ObservableObject {
         }
         #endif
         return FavouriteServerProbeViewModel()
-    }()
+    }
 
-    private var probeModelCancellable: AnyCancellable?
-
-    init() {
-        probeModelCancellable = probeModel.objectWillChange.sink { [weak self] _ in
+    init(
+        probeModel: FavouriteServerProbeViewModel? = nil,
+        quickStatusProbeHandler: @escaping QuickStatusProbeHandler = { url in
+            try await MumboAPIClient(baseURL: url).probeStatus()
+        },
+        quickHealthFallbackHandler: QuickHealthFallbackHandler? = nil,
+        autoRefreshInterval: Duration = WelcomeHubState.defaultAutoRefreshInterval
+    ) {
+        self.probeModel = probeModel ?? Self.makeDefaultProbeModel()
+        self.quickStatusProbeHandler = quickStatusProbeHandler
+        self.quickHealthFallbackHandler = quickHealthFallbackHandler
+        self.autoRefreshInterval = autoRefreshInterval
+        probeModelCancellable = self.probeModel.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+    }
+
+    static func isValidProbeURLString(_ raw: String) -> Bool {
+        (try? MumboServerURLNormalizer.normalize(raw)) != nil
+    }
+
+    private static func normalizedQuickURLKey(_ raw: String) -> String {
+        if let key = try? MumboServerURLNormalizer.canonicalKey(raw) {
+            return key
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func seedInitialSectionIfNeeded(hasBookmarks: Bool) {
@@ -96,20 +153,197 @@ final class WelcomeHubState: ObservableObject {
         )
     }
 
-    func checkLatency(using store: MumboSessionStore) {
-        let trimmed = quickURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed) else {
-            pingFailed = true
-            quickLatencyMs = nil
+    func refreshAllServers(using store: MumboSessionStore) {
+        guard !store.isLoading else { return }
+        probeModel.probeAll(bookmarks: store.bookmarks, recentServers: store.recentServers)
+    }
+
+    func surfaceDidAppear(_ surfaceID: String, store: MumboSessionStore, isSceneActive: Bool) {
+        let wasVisible = !visibleSurfaces.isEmpty
+        visibleSurfaces.insert(surfaceID)
+        self.isSceneActive = isSceneActive
+        self.isConnecting = store.isLoading
+        if !wasVisible && shouldRunAutoRefresh {
+            refreshAllServers(using: store)
+        }
+        reconcileAutoRefresh(using: store)
+    }
+
+    func surfaceDidDisappear(_ surfaceID: String) {
+        visibleSurfaces.remove(surfaceID)
+        if visibleSurfaces.isEmpty {
+            stopAutoRefresh()
+            cancelQuickProbe()
+            probeModel.cancelAll()
+        }
+    }
+
+    func scenePhaseDidChange(to isActive: Bool, store: MumboSessionStore) {
+        let becameActive = !isSceneActive && isActive
+        isSceneActive = isActive
+        if !isActive {
+            stopAutoRefresh()
             return
         }
-        isPinging = true
+        if becameActive && shouldRunAutoRefresh {
+            refreshAllServers(using: store)
+        }
+        reconcileAutoRefresh(using: store)
+    }
+
+    func connectionLoadingDidChange(_ isLoading: Bool, store: MumboSessionStore) {
+        isConnecting = isLoading
+        if isLoading {
+            stopAutoRefresh()
+            cancelQuickProbe()
+            probeModel.cancelAll()
+        } else {
+            reconcileAutoRefresh(using: store)
+        }
+    }
+
+    func stopAutoRefresh() {
+        autoRefreshTask?.cancel()
+        autoRefreshTask = nil
+    }
+
+    func cancelQuickProbe() {
+        quickProbeTask?.cancel()
+        quickProbeTask = nil
+        quickProbeGeneration &+= 1
+        quickProbeNormalizedURL = nil
+        isPinging = false
+    }
+
+    private func clearQuickProbeState() {
+        cancelQuickProbe()
+        quickLatencyMs = nil
+        quickPublicStatus = nil
         pingFailed = false
-        Task {
-            let latency = await store.pingServer(baseURL: url)
+    }
+
+    private func reconcileAutoRefresh(using store: MumboSessionStore) {
+        guard shouldRunAutoRefresh else {
+            stopAutoRefresh()
+            return
+        }
+        guard autoRefreshTask == nil else { return }
+        let interval = autoRefreshInterval
+        autoRefreshTask = Task { [weak self, weak store] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                let shouldContinue = await MainActor.run { () -> Bool in
+                    guard let self, let store else { return false }
+                    guard self.shouldRunAutoRefresh, !store.isLoading else {
+                        self.autoRefreshTask = nil
+                        return false
+                    }
+                    self.refreshAllServers(using: store)
+                    return true
+                }
+                if !shouldContinue { return }
+            }
+        }
+    }
+
+    func checkLatency(using store: MumboSessionStore) {
+        quickProbeTask?.cancel()
+        quickProbeTask = nil
+        let generation = quickProbeGeneration &+ 1
+        quickProbeGeneration = generation
+
+        guard let url = try? MumboServerURLNormalizer.normalize(quickURLString) else {
+            quickProbeNormalizedURL = nil
             isPinging = false
-            quickLatencyMs = latency
-            pingFailed = (latency == nil)
+            quickLatencyMs = nil
+            quickPublicStatus = nil
+            pingFailed = true
+            return
+        }
+
+        let normalizedKey = url.absoluteString
+        quickProbeNormalizedURL = normalizedKey
+        isPinging = true
+        quickLatencyMs = nil
+        quickPublicStatus = nil
+        pingFailed = false
+
+        let statusHandler = quickStatusProbeHandler
+        let fallbackHandler = quickHealthFallbackHandler
+
+        quickProbeTask = Task { [weak self, weak store] in
+            do {
+                let result = try await statusHandler(url)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.quickProbeGeneration == generation,
+                          self.quickProbeNormalizedURL == normalizedKey else { return }
+                    self.quickProbeTask = nil
+                    self.isPinging = false
+                    self.quickLatencyMs = result.rttMs
+                    self.quickPublicStatus = result.status
+                    self.pingFailed = false
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self, self.quickProbeGeneration == generation else { return }
+                    self.quickProbeTask = nil
+                    self.isPinging = false
+                }
+            } catch let apiError as MumboAPIError {
+                if case .httpError(statusCode: 404, _, _) = apiError {
+                    guard !Task.isCancelled else { return }
+                    let fallbackRTT: Int?
+                    if let fallbackHandler {
+                        fallbackRTT = await fallbackHandler(url)
+                    } else if let store {
+                        fallbackRTT = await store.pingServer(baseURL: url)
+                    } else {
+                        fallbackRTT = nil
+                    }
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self,
+                              self.quickProbeGeneration == generation,
+                              self.quickProbeNormalizedURL == normalizedKey else { return }
+                        self.quickProbeTask = nil
+                        self.isPinging = false
+                        self.quickPublicStatus = nil
+                        self.quickLatencyMs = fallbackRTT
+                        self.pingFailed = (fallbackRTT == nil)
+                    }
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.quickProbeGeneration == generation,
+                          self.quickProbeNormalizedURL == normalizedKey else { return }
+                    self.quickProbeTask = nil
+                    self.isPinging = false
+                    self.quickPublicStatus = nil
+                    self.quickLatencyMs = nil
+                    self.pingFailed = true
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.quickProbeGeneration == generation,
+                          self.quickProbeNormalizedURL == normalizedKey else { return }
+                    self.quickProbeTask = nil
+                    self.isPinging = false
+                    self.quickPublicStatus = nil
+                    self.quickLatencyMs = nil
+                    self.pingFailed = true
+                }
+            }
         }
     }
 }
@@ -247,6 +481,7 @@ struct WelcomeSidebarContent: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var state: WelcomeHubState
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -291,10 +526,22 @@ struct WelcomeSidebarContent: View {
         }
         .onAppear {
             state.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
-            state.probeModel.probeAll(bookmarks: store.bookmarks)
+            state.surfaceDidAppear("sidebar", store: store, isSceneActive: scenePhase == .active)
         }
-        .onChange(of: store.bookmarks.count) { _, _ in
-            state.probeModel.syncBookmarks(store.bookmarks)
+        .onDisappear {
+            state.surfaceDidDisappear("sidebar")
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            state.scenePhaseDidChange(to: newPhase == .active, store: store)
+        }
+        .onChange(of: store.isLoading) { _, isLoading in
+            state.connectionLoadingDidChange(isLoading, store: store)
+        }
+        .onChange(of: store.bookmarks) { _, updated in
+            state.probeModel.syncBookmarks(updated)
+        }
+        .onChange(of: store.recentServers) { _, updated in
+            state.probeModel.syncRecentServers(updated)
         }
     }
 
@@ -348,15 +595,24 @@ struct WelcomeSidebarContent: View {
         } label: {
             HStack(spacing: 8) {
                 WelcomeStatusDot(probeModel: state.probeModel, bookmarkID: bookmark.id)
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(bookmark.name)
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if let ms = state.probeModel.resultsByID[bookmark.id]?.rttMs {
-                        Text("\(ms) ms")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    if let probe = state.probeModel.resultsByID[bookmark.id] {
+                        HStack(spacing: 6) {
+                            Text("\(probe.rttMs) ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
+                            ServerOnlineUsersPill(
+                                status: probe.status,
+                                iconFontSize: 8.5,
+                                textFontSize: 10,
+                                showCapsuleBackground: true
+                            )
+                        }
                     }
                 }
                 Spacer(minLength: 4)
@@ -472,11 +728,12 @@ struct WelcomeDetailToolbarContent: ToolbarContent {
         if state.selectedSection == .favourites {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    state.probeModel.probeAll(bookmarks: store.bookmarks)
+                    state.refreshAllServers(using: store)
                 } label: {
                     Label("Refresh Ping", systemImage: "arrow.clockwise")
                 }
-                .help("Refresh server ping")
+                .disabled(store.isLoading)
+                .help(ServerStatusLocalization.localized("Refresh server ping"))
 
                 Button {
                     state.showingAddBookmark = true
@@ -484,6 +741,16 @@ struct WelcomeDetailToolbarContent: ToolbarContent {
                     Label("Add Server", systemImage: "plus")
                 }
                 .help("Add a favourite server")
+            }
+        } else if state.selectedSection == .recent {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    state.refreshAllServers(using: store)
+                } label: {
+                    Label("Refresh Ping", systemImage: "arrow.clockwise")
+                }
+                .disabled(store.isLoading)
+                .help(ServerStatusLocalization.localized("Refresh server ping"))
             }
         }
     }
@@ -493,6 +760,7 @@ struct WelcomeDetailContent: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var state: WelcomeHubState
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -517,11 +785,11 @@ struct WelcomeDetailContent: View {
                     VStack(alignment: .leading, spacing: 18) {
                         WelcomeQuickConnectCard(store: store, state: state)
                         if !store.recentServers.isEmpty {
-                            WelcomeRecentSection(store: store, limit: 3)
+                            WelcomeRecentSection(store: store, state: state, limit: 3)
                         }
                     }
                 case .recent:
-                    WelcomeRecentSection(store: store, limit: nil)
+                    WelcomeRecentSection(store: store, state: state, limit: nil)
                 case .audioSetup:
                     VStack(alignment: .leading, spacing: 16) {
                         WelcomeVADCardButton(preferences: preferences, state: state)
@@ -539,8 +807,17 @@ struct WelcomeDetailContent: View {
         }
         .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
         .background(Color.secondarySystemBackground)
+        .onAppear {
+            state.surfaceDidAppear("detail", store: store, isSceneActive: scenePhase == .active)
+        }
         .onDisappear {
-            state.probeModel.cancelAll()
+            state.surfaceDidDisappear("detail")
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            state.scenePhaseDidChange(to: newPhase == .active, store: store)
+        }
+        .onChange(of: store.isLoading) { _, isLoading in
+            state.connectionLoadingDidChange(isLoading, store: store)
         }
     }
 
@@ -633,15 +910,24 @@ struct WelcomeDetailContent: View {
 
                 Spacer(minLength: 8)
 
-                if isProbing {
+                if isProbing && probe == nil {
                     ProgressView()
                         .controlSize(.small)
-                } else if let ms = probe?.rttMs {
-                    Text("\(ms) ms")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.green)
+                } else if let probe {
+                    HStack(spacing: 8) {
+                        ServerOnlineUsersPill(
+                            status: probe.status,
+                            iconFontSize: 9.5,
+                            textFontSize: 11,
+                            showCapsuleBackground: true
+                        )
+                        Text("\(probe.rttMs) ms")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.green)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 } else if failed {
-                    Text("Offline")
+                    Text(ServerStatusLocalization.localized("Offline"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.red)
                 }
@@ -736,6 +1022,7 @@ private struct WelcomeCompactScrollView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var state: WelcomeHubState
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ScrollView {
@@ -789,7 +1076,7 @@ private struct WelcomeCompactScrollView: View {
                 if store.resolvedIdentity != nil || store.isCredentialStoreLocked {
                     WelcomeIdentitySummaryCard(store: store, state: state)
                 }
-                WelcomeRecentSection(store: store, limit: nil)
+                WelcomeRecentSection(store: store, state: state, limit: nil)
                 WelcomeQuickConnectCard(store: store, state: state)
             }
             .padding(.horizontal, 24)
@@ -799,6 +1086,24 @@ private struct WelcomeCompactScrollView: View {
         }
         .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
         .background(Color.secondarySystemBackground)
+        .onAppear {
+            state.surfaceDidAppear("compact", store: store, isSceneActive: scenePhase == .active)
+        }
+        .onDisappear {
+            state.surfaceDidDisappear("compact")
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            state.scenePhaseDidChange(to: newPhase == .active, store: store)
+        }
+        .onChange(of: store.isLoading) { _, isLoading in
+            state.connectionLoadingDidChange(isLoading, store: store)
+        }
+        .onChange(of: store.bookmarks) { _, updated in
+            state.probeModel.syncBookmarks(updated)
+        }
+        .onChange(of: store.recentServers) { _, updated in
+            state.probeModel.syncRecentServers(updated)
+        }
     }
 }
 
@@ -920,14 +1225,31 @@ private struct WelcomeVADCardButton: View {
 
 private struct WelcomeRecentSection: View {
     @ObservedObject var store: MumboSessionStore
+    @ObservedObject var state: WelcomeHubState
     let limit: Int?
 
     var body: some View {
         let items = limit.map { Array(store.recentServers.prefix($0)) } ?? store.recentServers
         VStack(alignment: .leading, spacing: 10) {
-            Label("Recent Connections", systemImage: "clock.fill")
-                .font(.headline)
-                .foregroundStyle(.primary)
+            HStack {
+                Label("Recent Connections", systemImage: "clock.fill")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if !items.isEmpty {
+                    Button {
+                        state.refreshAllServers(using: store)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(store.isLoading)
+                    .help(ServerStatusLocalization.localized("Refresh server ping"))
+                    .accessibilityLabel(ServerStatusLocalization.localized("Refresh server ping"))
+                }
+            }
 
             if items.isEmpty {
                 Text("No recent connections yet.")
@@ -948,7 +1270,11 @@ private struct WelcomeRecentSection: View {
     }
 
     private func recentRow(_ recent: MumboRecentServer) -> some View {
-        Button {
+        let probe = state.probeModel.probeResult(for: recent)
+        let isProbing = state.probeModel.isProbing(for: recent)
+        let failed = state.probeModel.isFailed(for: recent)
+
+        return Button {
             InteractionFeedback.action()
             Task { await store.connect(to: recent.asBookmark()) }
         } label: {
@@ -968,7 +1294,30 @@ private struct WelcomeRecentSection: View {
                         .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
+
+                if isProbing && probe == nil {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let probe {
+                    HStack(spacing: 6) {
+                        ServerOnlineUsersPill(
+                            status: probe.status,
+                            iconFontSize: 9,
+                            textFontSize: 11,
+                            showCapsuleBackground: true
+                        )
+                        Text("\(probe.rttMs) ms")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                } else if failed {
+                    Text(ServerStatusLocalization.localized("Offline"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
 
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -987,10 +1336,16 @@ private struct WelcomeRecentSection: View {
             } label: {
                 Label("Connect", systemImage: "arrow.right.circle")
             }
+            Button {
+                state.probeModel.probeRecent(recent)
+            } label: {
+                Label("Ping", systemImage: "network")
+            }
             Divider()
             Button(role: .destructive) {
                 InteractionFeedback.cancel()
                 store.deleteRecentServer(id: recent.id)
+                state.probeModel.syncRecentServers(store.recentServers)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -1004,14 +1359,23 @@ private struct WelcomeQuickConnectCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Quick Connect", systemImage: "bolt.horizontal.fill")
                     .font(.headline)
-                Spacer()
+                Spacer(minLength: 8)
                 if let ms = state.quickLatencyMs {
-                    Label("\(ms) ms", systemImage: "checkmark.circle.fill")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.green)
+                    HStack(spacing: 8) {
+                        ServerOnlineUsersPill(
+                            status: state.quickPublicStatus,
+                            iconFontSize: 9.5,
+                            textFontSize: 11,
+                            showCapsuleBackground: true
+                        )
+                        Label("\(ms) ms", systemImage: "checkmark.circle.fill")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.green)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 } else if state.pingFailed {
                     Label("Unreachable", systemImage: "xmark.circle.fill")
                         .font(.caption)
@@ -1039,7 +1403,7 @@ private struct WelcomeQuickConnectCard: View {
                             Label("Ping", systemImage: "network")
                         }
                     }
-                    .disabled(state.isPinging || URL(string: state.quickURLString.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                    .disabled(state.isPinging || !WelcomeHubState.isValidProbeURLString(state.quickURLString))
                 }
 
                 HStack(spacing: 10) {
