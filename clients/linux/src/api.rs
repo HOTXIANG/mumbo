@@ -121,6 +121,323 @@ impl Default for ChannelCapabilities {
     }
 }
 
+fn normalize_node_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Optional per-channel media node routing metadata parsed alongside
+/// [`Channel`] without modifying `mumbo_core::Channel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelNodeRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+}
+
+impl ChannelNodeRouting {
+    /// Trims whitespace and converts empty strings to `None`.
+    pub fn normalized(self) -> Self {
+        Self {
+            voice_node_id: normalize_node_id(self.voice_node_id),
+            stream_node_id: normalize_node_id(self.stream_node_id),
+        }
+    }
+
+    /// Returns `true` when an explicit stream node differs from the voice node.
+    pub fn is_explicitly_split(&self) -> bool {
+        let Some(stream_id) = self
+            .stream_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let voice_id = self
+            .voice_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(stream_id) != voice_id
+    }
+}
+
+/// Optional split-node routing metadata parsed alongside
+/// `mumbo_core::JoinTokenResponse` without modifying `mumbo-core`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTokenNodeRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub stream_split: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_room_name: Option<String>,
+}
+
+impl JoinTokenNodeRouting {
+    /// Normalizes optional string fields (empty strings become `None`).
+    pub fn normalized(self) -> Self {
+        Self {
+            voice_node_id: normalize_node_id(self.voice_node_id),
+            voice_node_region: normalize_node_id(self.voice_node_region),
+            stream_node_id: normalize_node_id(self.stream_node_id),
+            stream_node_region: normalize_node_id(self.stream_node_region),
+            stream_split: self.stream_split,
+            live_room_name: normalize_node_id(self.live_room_name),
+        }
+    }
+}
+
+/// Role requested when minting a secondary Live-Stream room token via
+/// `POST /api/v1/channels/{id}/live/token`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamTokenRole {
+    #[default]
+    Viewer,
+    Broadcaster,
+}
+
+impl LiveStreamTokenRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Broadcaster => "broadcaster",
+        }
+    }
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/live/token`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStreamTokenRequest {
+    pub role: LiveStreamTokenRole,
+}
+
+/// Response payload for `POST /api/v1/channels/{id}/live/token`
+/// (`LiveTokenResponse` in `protocol/openapi.yaml`).
+///
+/// Custom `Debug` redacts `token` and strips URL userinfo/query/fragment.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct LiveStreamTokenResponse {
+    pub url: String,
+    pub token: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub stream_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    pub role: LiveStreamTokenRole,
+    pub identity: String,
+    pub display_name: String,
+    pub expires_at: String,
+    pub token_ttl_seconds: u64,
+    pub server_time: String,
+}
+
+impl fmt::Debug for LiveStreamTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveStreamTokenResponse")
+            .field("url", &redact_url_for_debug(&self.url))
+            .field("token", &"[REDACTED]")
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name)
+            .field("stream_node_id", &self.stream_node_id)
+            .field("stream_node_region", &self.stream_node_region)
+            .field("role", &self.role)
+            .field("identity", &self.identity)
+            .field("display_name", &self.display_name)
+            .field("expires_at", &self.expires_at)
+            .field("token_ttl_seconds", &self.token_ttl_seconds)
+            .field("server_time", &self.server_time)
+            .finish()
+    }
+}
+
+/// Media node capability advertised by `GET /api/v1/admin/nodes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaNodeCapability {
+    Voice,
+    Stream,
+}
+
+/// Health probe status for a distributed media node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaNodeHealthStatus {
+    #[default]
+    Unknown,
+    Healthy,
+    Degraded,
+    Unhealthy,
+}
+
+impl MediaNodeHealthStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// Redacted media node entry returned by `GET /api/v1/admin/nodes`
+/// (`MediaNode` in `protocol/openapi.yaml`). Never contains `api_secret` or raw `api_key`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaNode {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_whip_url: Option<String>,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_hint: Option<String>,
+    #[serde(default)]
+    pub has_api_secret: bool,
+    #[serde(default)]
+    pub capabilities: Vec<MediaNodeCapability>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub max_rooms: i32,
+    #[serde(default)]
+    pub health_status: MediaNodeHealthStatus,
+    #[serde(default)]
+    pub health_latency_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_at: Option<String>,
+    #[serde(default)]
+    pub voice_channel_count: i64,
+    #[serde(default)]
+    pub stream_channel_count: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl fmt::Debug for MediaNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaNode")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("region", &self.region)
+            .field("ws_url", &redact_url_for_debug(&self.ws_url))
+            .field(
+                "api_url",
+                &self.api_url.as_deref().map(redact_url_for_debug),
+            )
+            .field(
+                "public_whip_url",
+                &self.public_whip_url.as_deref().map(redact_url_for_debug),
+            )
+            .field("has_api_key", &self.has_api_key)
+            .field("api_key_hint", &self.api_key_hint)
+            .field("has_api_secret", &self.has_api_secret)
+            .field("capabilities", &self.capabilities)
+            .field("enabled", &self.enabled)
+            .field("is_default", &self.is_default)
+            .field("priority", &self.priority)
+            .field("max_rooms", &self.max_rooms)
+            .field("health_status", &self.health_status)
+            .field("health_latency_ms", &self.health_latency_ms)
+            .field("last_probe_at", &self.last_probe_at)
+            .field("voice_channel_count", &self.voice_channel_count)
+            .field("stream_channel_count", &self.stream_channel_count)
+            .finish()
+    }
+}
+
+impl MediaNode {
+    pub fn supports_voice(&self) -> bool {
+        self.capabilities.contains(&MediaNodeCapability::Voice)
+    }
+
+    pub fn supports_stream(&self) -> bool {
+        self.capabilities.contains(&MediaNodeCapability::Stream)
+    }
+
+    /// Formats the Apple-aligned picker label (`name · region` with status suffix when degraded/unhealthy).
+    pub fn picker_label(&self) -> String {
+        let base = if self.region.trim().is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} · {}", self.name, self.region.trim())
+        };
+        match (self.enabled, self.health_status) {
+            (false, _) => format!("{base} (disabled)"),
+            (true, MediaNodeHealthStatus::Healthy) => base,
+            (true, status) if status != MediaNodeHealthStatus::Unknown => {
+                format!("{base} ({})", status.label())
+            }
+            (true, _) => base,
+        }
+    }
+}
+
+/// Response wrapper for `GET /api/v1/admin/nodes` (`MediaNodeListResponse`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaNodeListResponse {
+    #[serde(default)]
+    pub items: Vec<MediaNode>,
+}
+
+/// Extended `CreateChannelRequest` wrapper supporting optional media node
+/// bindings without modifying `mumbo_core::CreateChannelRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChannelWithNodesRequest {
+    #[serde(flatten)]
+    pub base: CreateChannelRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+}
+
+impl CreateChannelWithNodesRequest {
+    pub fn normalized(mut self) -> Self {
+        self.voice_node_id = normalize_node_id(self.voice_node_id);
+        self.stream_node_id = normalize_node_id(self.stream_node_id);
+        self
+    }
+}
+
+/// Partial update payload matching `UpdateChannelRequest` in
+/// `protocol/openapi.yaml`. `Some("")` explicitly clears a node binding back
+/// to the default node; `None` leaves it unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateChannelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+}
+
 /// Caller effective permissions summary matching `protocol/openapi.yaml`,
 /// including the `#531` `move` ACL flag (defaults to `false` when omitted by
 /// older servers) without modifying `mumbo_core::EffectivePermissions`.
@@ -221,6 +538,30 @@ pub fn is_move_permission_denied(err: &ApiError) -> bool {
             code,
             ..
         } if code == "move_permission_denied"
+    )
+}
+
+/// Returns `true` when `err` is `409 stream_not_split`.
+pub fn is_stream_not_split_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 409,
+            code,
+            ..
+        } if code == "stream_not_split"
+    )
+}
+
+/// Returns `true` when `err` is `409 e2ee_live_split_forbidden`.
+pub fn is_e2ee_live_split_forbidden_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 409,
+            code,
+            ..
+        } if code == "e2ee_live_split_forbidden"
     )
 }
 
@@ -568,6 +909,14 @@ pub struct LiveStream {
 pub struct ChannelLiveResponse {
     pub channel_id: String,
     pub room_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub stream_split: bool,
     pub e2ee_enabled: bool,
     pub whip_available: bool,
     pub max_concurrent_streams: usize,
@@ -686,10 +1035,12 @@ pub enum DecodedSseEvent {
     ChannelCreated {
         channel: Channel,
         capabilities: ChannelCapabilities,
+        node_routing: ChannelNodeRouting,
     },
     ChannelUpdated {
         channel: Channel,
         capabilities: ChannelCapabilities,
+        node_routing: ChannelNodeRouting,
     },
     ChannelDeleted {
         channel_id: String,
@@ -902,15 +1253,21 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             let channel: Channel = serde_json::from_value(channel_val.clone()).ok()?;
             let capabilities: ChannelCapabilities =
                 serde_json::from_value(channel_val.clone()).unwrap_or_default();
+            let node_routing: ChannelNodeRouting =
+                serde_json::from_value::<ChannelNodeRouting>(channel_val.clone())
+                    .unwrap_or_default()
+                    .normalized();
             if event_type == SSE_EVENT_CHANNEL_CREATED {
                 Some(DecodedSseEvent::ChannelCreated {
                     channel,
                     capabilities,
+                    node_routing,
                 })
             } else {
                 Some(DecodedSseEvent::ChannelUpdated {
                     channel,
                     capabilities,
+                    node_routing,
                 })
             }
         }
@@ -1813,6 +2170,7 @@ pub struct MumboApiClient {
 pub struct ChannelsWithMetadata {
     pub channels: Vec<Channel>,
     pub capabilities: HashMap<String, ChannelCapabilities>,
+    pub node_routing: HashMap<String, ChannelNodeRouting>,
     pub read_summaries: HashMap<String, ChannelReadSummary>,
     pub move_permissions: HashMap<String, bool>,
 }
@@ -2182,6 +2540,7 @@ impl MumboApiClient {
 
         let mut channels = Vec::with_capacity(items.len());
         let mut capabilities = HashMap::with_capacity(items.len());
+        let mut node_routing = HashMap::with_capacity(items.len());
         let mut read_summaries = HashMap::with_capacity(items.len());
         let mut move_permissions = HashMap::with_capacity(items.len());
         for item in items {
@@ -2189,6 +2548,10 @@ impl MumboApiClient {
                 .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
             let caps: ChannelCapabilities =
                 serde_json::from_value(item.clone()).unwrap_or_default();
+            let routing: ChannelNodeRouting =
+                serde_json::from_value::<ChannelNodeRouting>(item.clone())
+                    .unwrap_or_default()
+                    .normalized();
             let summary: ChannelReadSummary =
                 serde_json::from_value(item.clone()).unwrap_or_default();
             let can_move = item
@@ -2197,6 +2560,7 @@ impl MumboApiClient {
                 .is_some_and(|p| p.can_move());
             move_permissions.insert(channel.id.clone(), can_move);
             capabilities.insert(channel.id.clone(), caps);
+            node_routing.insert(channel.id.clone(), routing);
             if summary.unread_count.is_some() || summary.last_read_message_id.is_some() {
                 read_summaries.insert(channel.id.clone(), summary);
             }
@@ -2205,6 +2569,7 @@ impl MumboApiClient {
         Ok(ChannelsWithMetadata {
             channels,
             capabilities,
+            node_routing,
             read_summaries,
             move_permissions,
         })
@@ -2227,6 +2592,117 @@ impl MumboApiClient {
             ));
         }
         self.post_json("/api/v1/channels", request)
+    }
+
+    /// `POST /api/v1/channels` with optional `voice_node_id` / `stream_node_id`
+    /// bindings (omitted when `None` or empty).
+    pub fn create_channel_with_nodes(
+        &self,
+        request: &CreateChannelWithNodesRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        if request.base.name.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel name must not be empty".to_string(),
+            ));
+        }
+        let normalized = request.clone().normalized();
+        let body = serde_json::to_vec(&normalized)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "POST",
+            format!("{}/api/v1/channels", self.base_url),
+            Some(body),
+        ))?;
+        let raw: serde_json::Value = decode_json_response(&resp)?;
+        let channel: Channel = serde_json::from_value(raw.clone())
+            .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
+        let routing: ChannelNodeRouting = serde_json::from_value::<ChannelNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((channel, routing))
+    }
+
+    /// `PATCH /api/v1/channels/{id}` (session Bearer auth, `updateChannel`).
+    pub fn update_channel(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        self.patch_channel_at("/api/v1/channels", channel_id, bearer_token, request)
+    }
+
+    /// `PATCH /api/v1/admin/channels/{id}` (admin/moderator Bearer auth, `adminUpdateChannel`).
+    pub fn admin_update_channel(
+        &self,
+        channel_id: &str,
+        admin_bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        self.patch_channel_at(
+            "/api/v1/admin/channels",
+            channel_id,
+            admin_bearer_token,
+            request,
+        )
+    }
+
+    fn patch_channel_at(
+        &self,
+        prefix: &str,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode update channel request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PATCH".to_string(),
+            url: format!("{}{prefix}/{encoded}", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let raw: serde_json::Value = decode_json_response_with_secret(&resp, Some(bearer_token))?;
+        let channel: Channel = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Json(redact_error_message(
+                &format!("decode channel: {err}"),
+                Some(bearer_token),
+            ))
+        })?;
+        let routing: ChannelNodeRouting = serde_json::from_value::<ChannelNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((channel, routing))
+    }
+
+    /// `GET /api/v1/admin/nodes` (viewer+ admin Bearer auth, `adminListMediaNodes`).
+    pub fn admin_list_media_nodes(
+        &self,
+        admin_bearer_token: &str,
+    ) -> Result<Vec<MediaNode>, ApiError> {
+        let auth_header = build_bearer_header(admin_bearer_token)?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/admin/nodes", self.base_url),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let list: MediaNodeListResponse =
+            decode_json_response_with_secret(&resp, Some(admin_bearer_token))?;
+        Ok(list.items)
     }
 
     /// `DELETE /api/v1/channels/{id}`
@@ -2264,6 +2740,17 @@ impl MumboApiClient {
         channel_id: &str,
         request: &JoinTokenRequest,
     ) -> Result<(JoinTokenResponse, TokenServerTiming), ApiError> {
+        self.request_join_token_with_timing_and_routing(channel_id, request)
+            .map(|(tok, _, timing)| (tok, timing))
+    }
+
+    /// `POST /api/v1/channels/{id}/token`, parsing optional split-node routing
+    /// metadata (with legacy single-node fallback) and numeric `Server-Timing`.
+    pub fn request_join_token_with_timing_and_routing(
+        &self,
+        channel_id: &str,
+        request: &JoinTokenRequest,
+    ) -> Result<(JoinTokenResponse, JoinTokenNodeRouting, TokenServerTiming), ApiError> {
         let trimmed = channel_id.trim();
         if trimmed.is_empty() {
             return Err(ApiError::InvalidArgument(
@@ -2287,8 +2774,51 @@ impl MumboApiClient {
             .header("server-timing")
             .map(parse_server_timing)
             .unwrap_or_default();
-        let token: JoinTokenResponse = decode_json_response(&resp)?;
-        Ok((token, timing))
+        let raw: serde_json::Value = decode_json_response(&resp)?;
+        let token: JoinTokenResponse = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Json(redact_error_message(
+                &format!("decode response: {err}"),
+                None,
+            ))
+        })?;
+        let routing: JoinTokenNodeRouting = serde_json::from_value::<JoinTokenNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((token, routing, timing))
+    }
+
+    /// `POST /api/v1/channels/{id}/live/token` (requires active voice join JWT).
+    /// Mints a scoped LiveKit token for a split channel's secondary Live-Stream room.
+    pub fn request_live_stream_token(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        role: LiveStreamTokenRole,
+    ) -> Result<LiveStreamTokenResponse, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(&LiveStreamTokenRequest { role })
+            .map_err(|err| ApiError::Json(format!("encode live token request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/live/token", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token)).map_err(|err| match err {
+            ApiError::Json(msg) => ApiError::Json(redact_error_message(&msg, Some(bearer_token))),
+            other => other,
+        })
     }
 
     /// `POST /api/v1/channels/{id}/participants/{identity}/move`
@@ -3526,6 +4056,36 @@ fn build_http_error_redacted(resp: &HttpResponse, secret: Option<&str>) -> ApiEr
     }
 }
 
+/// Strips URL userinfo, query strings, fragments, and JWT-shaped tokens for
+/// safe `fmt::Debug` output.
+pub(crate) fn redact_url_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_qf = trimmed
+        .split_once(['?', '#'])
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let cleaned = if let Some(scheme_idx) = without_qf.find("://") {
+        let after_scheme = scheme_idx + 3;
+        let auth_end = without_qf[after_scheme..]
+            .find('/')
+            .map(|off| after_scheme + off)
+            .unwrap_or(without_qf.len());
+        let authority = &without_qf[after_scheme..auth_end];
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let safe_path = redact_error_message(&without_qf[auth_end..], None);
+        format!("{}{}{}", &without_qf[..after_scheme], host, safe_path)
+    } else {
+        redact_error_message(without_qf, None)
+    };
+    cleaned
+}
+
 /// Redacts any echoed bearer token, `Bearer <token>` header fragment, or
 /// JWT-shaped three-segment base64url token from HTTP error strings.
 fn redact_error_message(input: &str, secret: Option<&str>) -> String {
@@ -4359,7 +4919,7 @@ mod tests {
 
         assert!(matches!(
             events.next_event().unwrap(),
-            Some(DecodedSseEvent::ChannelCreated { channel, capabilities })
+            Some(DecodedSseEvent::ChannelCreated { channel, capabilities, .. })
             if channel.id == "gen" && capabilities.e2ee_enabled && !capabilities.allow_screen_share
         ));
         assert_eq!(events.last_event_id(), Some("10"));
@@ -6005,5 +6565,207 @@ mod tests {
             Some(DecodedSseEvent::TypingUpdated { .. })
         ));
         assert_eq!(reader.last_event_id(), Some("10"));
+    }
+
+    #[test]
+    fn split_node_routing_and_live_token_redaction() {
+        let secret_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2VjcmV0c2ln";
+        let voice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb29tIjoibXVtYm8tYzEifQ.dm9pY2VzaWc";
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"channels":[
+                    {"id":"c1","parent_id":null,"name":"Stage","description":"","position":0,"max_users":0,"room_name":"mumbo-c1","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"},
+                    {"id":"c2","parent_id":null,"name":"Legacy","description":"","position":1,"max_users":0,"room_name":"mumbo-c2","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z"}
+                ]}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"wss://node-a.example.invalid","token":"vt-1","channel_id":"c1","room_name":"mumbo-c1","identity":"alice","display_name":"Alice","e2ee_enabled":false,"e2ee_mode":"none","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"node-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-c1","expires_at":"2026-12-28T01:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"wss://node-a.example.invalid","token":"vt-2","channel_id":"c2","room_name":"mumbo-c2","identity":"alice","display_name":"Alice","e2ee_enabled":false,"e2ee_mode":"none","expires_at":"2026-12-28T01:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                &format!(
+                    r#"{{"url":"wss://user:pass@node-b.example.invalid/rtc?access_token={secret_jwt}#frag","token":"{secret_jwt}","channel_id":"c1","room_name":"mumbo-live-c1","stream_node_id":"node-b","stream_node_region":"eu-central","role":"viewer","identity":"alice","display_name":"Alice","expires_at":"2026-12-28T01:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-28T00:00:00Z"}}"#
+                ),
+            ),
+            json_response(
+                409,
+                &format!(
+                    r#"{{"error":{{"code":"stream_not_split","message":"unsplit for Bearer {voice_jwt}"}}}}"#
+                ),
+            ),
+            json_response(
+                409,
+                r#"{"error":{"code":"e2ee_live_split_forbidden","message":"forbidden in E2EE"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        let meta = client.list_channels_with_metadata(None).expect("channels");
+        let c1_route = meta.node_routing.get("c1").expect("c1 routing");
+        assert_eq!(c1_route.voice_node_id.as_deref(), Some("node-a"));
+        assert_eq!(c1_route.stream_node_id.as_deref(), Some("node-b"));
+        assert!(c1_route.is_explicitly_split());
+        let c2_route = meta.node_routing.get("c2").expect("c2 routing");
+        assert_eq!(c2_route.voice_node_id, None);
+        assert_eq!(c2_route.stream_node_id, None);
+        assert!(!c2_route.is_explicitly_split());
+
+        let (_, split_routing, _) = client
+            .request_join_token_with_timing_and_routing(
+                "c1",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            )
+            .expect("split join token");
+        assert!(split_routing.stream_split);
+        assert_eq!(split_routing.voice_node_region.as_deref(), Some("us-west"));
+        assert_eq!(
+            split_routing.stream_node_region.as_deref(),
+            Some("eu-central")
+        );
+        assert_eq!(
+            split_routing.live_room_name.as_deref(),
+            Some("mumbo-live-c1")
+        );
+
+        let (_, legacy_routing, _) = client
+            .request_join_token_with_timing_and_routing(
+                "c2",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            )
+            .expect("legacy join token");
+        assert!(!legacy_routing.stream_split);
+        assert_eq!(legacy_routing.live_room_name, None);
+
+        let live_tok = client
+            .request_live_stream_token("c1", voice_jwt, LiveStreamTokenRole::Viewer)
+            .expect("live token");
+        let dbg = format!("{live_tok:?}");
+        assert!(!dbg.contains(secret_jwt), "Debug leaked JWT: {dbg}");
+        assert!(!dbg.contains("user:pass"), "Debug leaked userinfo: {dbg}");
+        assert!(!dbg.contains("access_token"), "Debug leaked query: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("wss://node-b.example.invalid/rtc"));
+
+        let err_not_split = client
+            .request_live_stream_token("c2", voice_jwt, LiveStreamTokenRole::Viewer)
+            .expect_err("expected 409 stream_not_split");
+        assert!(is_stream_not_split_error(&err_not_split));
+        assert!(!err_not_split.to_string().contains(voice_jwt));
+
+        let err_e2ee = client
+            .request_live_stream_token("c1", voice_jwt, LiveStreamTokenRole::Broadcaster)
+            .expect_err("expected 409 e2ee_live_split_forbidden");
+        assert!(is_e2ee_live_split_forbidden_error(&err_e2ee));
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded[3].method, "POST");
+        assert!(recorded[3].url.ends_with("/api/v1/channels/c1/live/token"));
+        assert!(recorded[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {voice_jwt}")));
+    }
+
+    #[test]
+    fn admin_media_nodes_patch_and_create_with_nodes() {
+        let admin_tok = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.YWRtaW5zaWc";
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"items":[
+                    {"id":"node-a","name":"US West Voice","region":"us-west","ws_url":"wss://node-a.example.invalid?secret=abc","has_api_key":true,"api_key_hint":"dev...ey","has_api_secret":true,"capabilities":["voice"],"enabled":true,"is_default":true,"priority":10,"max_rooms":0,"health_status":"healthy","health_latency_ms":18,"created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z"},
+                    {"id":"node-b","name":"EU Central Egress","region":"eu-central","ws_url":"wss://node-b.example.invalid","has_api_key":true,"has_api_secret":true,"capabilities":["stream"],"enabled":true,"is_default":false,"priority":20,"max_rooms":16,"health_status":"degraded","health_latency_ms":95,"created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z"}
+                ]}"#,
+            ),
+            json_response(
+                200,
+                r#"{"id":"c1","parent_id":"root","name":"Stage","description":"","position":0,"max_users":0,"room_name":"mumbo-c1","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":""}"#,
+            ),
+            json_response(
+                201,
+                r#"{"id":"c3","parent_id":"root","name":"Watch","description":"","position":0,"max_users":0,"room_name":"mumbo-c3","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        let nodes = client
+            .admin_list_media_nodes(admin_tok)
+            .expect("list media nodes");
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].supports_voice());
+        assert!(!nodes[0].supports_stream());
+        assert_eq!(nodes[0].picker_label(), "US West Voice · us-west");
+        assert_eq!(
+            nodes[1].picker_label(),
+            "EU Central Egress · eu-central (degraded)"
+        );
+        let node_dbg = format!("{:?}", nodes[0]);
+        assert!(!node_dbg.contains("secret=abc"));
+
+        let (_, patched_routing) = client
+            .admin_update_channel(
+                "c1",
+                admin_tok,
+                &UpdateChannelRequest {
+                    name: None,
+                    description: None,
+                    voice_node_id: Some("node-a".to_string()),
+                    stream_node_id: Some(String::new()),
+                },
+            )
+            .expect("patch channel");
+        assert_eq!(patched_routing.voice_node_id.as_deref(), Some("node-a"));
+        assert_eq!(patched_routing.stream_node_id, None);
+
+        let (created, created_routing) = client
+            .create_channel_with_nodes(&CreateChannelWithNodesRequest {
+                base: CreateChannelRequest {
+                    parent_id: "root".to_string(),
+                    name: "Watch".to_string(),
+                    description: String::new(),
+                    position: 0,
+                    max_users: 0,
+                    temporary: false,
+                    password: None,
+                    allow_screen_share: true,
+                    allow_video: false,
+                    e2ee_enabled: false,
+                    e2ee_mode: "none".to_string(),
+                },
+                voice_node_id: Some("node-a".to_string()),
+                stream_node_id: Some("node-b".to_string()),
+            })
+            .expect("create with nodes");
+        assert_eq!(created.id, "c3");
+        assert!(created_routing.is_explicitly_split());
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded[0].method, "GET");
+        assert!(recorded[0].url.ends_with("/api/v1/admin/nodes"));
+        assert_eq!(recorded[1].method, "PATCH");
+        assert!(recorded[1].url.ends_with("/api/v1/admin/channels/c1"));
+        let patch_body = String::from_utf8(recorded[1].body.clone().unwrap()).unwrap();
+        assert!(patch_body.contains(r#""stream_node_id":"""#));
+        assert!(!patch_body.contains(r#""name""#));
     }
 }

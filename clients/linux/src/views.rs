@@ -127,17 +127,18 @@ use crate::read_receipts::{
 use crate::state::{
     channel_is_enterable, derive_tray_menu_state, describe_move_error, device_picker_selection,
     execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
-    format_dbfs_percent_label, format_user_count, format_volume_percent,
-    move_error_needs_password_prompt, now_epoch_ms, participant_move_scope_matches,
-    ping_quality_class, resolve_channel_row_tap, resolve_participant_move_action,
-    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
-    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
-    DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
+    format_dbfs_percent_label, format_user_count, format_volume_percent, is_stream_not_split_error,
+    map_live_api_error, move_error_needs_password_prompt, now_epoch_ms,
+    participant_move_scope_matches, ping_quality_class, resolve_channel_row_tap,
+    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
+    system_default_display_label, toggle_channel_collapsed, visible_channel_entries,
+    AppearanceMode, AudioMeterSnapshot, ChannelMessage, ChannelPresentationKind,
+    ChannelRowPresentation, ChannelRowTapAction, CreateChannelWithNodesRequest, DraggedParticipant,
+    LiveStreamTokenRole, MediaNode, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
     ParticipantSpeakingState, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
     SidebarSearchState, SwitchStage, SwitchStageSignal, ToastMessage, ToastSeverity,
-    TrayVoiceStatus, VadDetectionMode, VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS,
-    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
+    MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
@@ -3368,14 +3369,7 @@ pub fn build_main_window(app: &adw::Application) {
         let ctx_ls = Rc::clone(&ctx);
         let stage = LiveStageWidgets::new(&window, move |action| match action {
             LiveStageAction::WatchStream(track_sid) => {
-                if let Ok(mut guard) = ctx_ls.session.lock() {
-                    if let Err(err) = guard.watch_live_stream(&track_sid) {
-                        guard.set_live_error(Some(err.to_string()));
-                    }
-                    let snap = guard.snapshot();
-                    drop(guard);
-                    apply_snapshot(&ctx_ls, snap);
-                }
+                request_watch_live_stream(&ctx_ls, track_sid);
             }
             LiveStageAction::UnwatchStream(track_sid) => {
                 if let Ok(mut guard) = ctx_ls.session.lock() {
@@ -3400,6 +3394,21 @@ pub fn build_main_window(app: &adw::Application) {
                     let snap = guard.snapshot();
                     drop(guard);
                     apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::RetrySplitStream => {
+                let retry_target = ctx_ls.session.lock().ok().and_then(|guard| {
+                    guard.active_channel_id().map(|ch| {
+                        (
+                            ch.to_string(),
+                            guard
+                                .active_stream_role()
+                                .unwrap_or(LiveStreamTokenRole::Viewer),
+                        )
+                    })
+                });
+                if let Some((ch_id, role)) = retry_target {
+                    spawn_split_stream_connect(&ctx_ls, ch_id, role, None, None);
                 }
             }
             LiveStageAction::OpenGoLive => open_go_live_dialog(&ctx_ls),
@@ -4066,7 +4075,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                 None
             });
             let tok_start = Instant::now();
-            let tok = client.request_join_token_with_timing(
+            let tok = client.request_join_token_with_timing_and_routing(
                 &channel_id,
                 &JoinTokenRequest {
                     identity: bookmark.identity,
@@ -4089,11 +4098,16 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                     return;
                 }
                 match token_res {
-                    Ok((token, server_timing)) => {
+                    Ok((token, routing, server_timing)) => {
                         stage_signal.advance(gen, SwitchStage::TransportReady);
                         guard.record_server_timing(server_timing, token_mint_ms);
                         stage_signal.advance(gen, SwitchStage::ConnectingMedia);
-                        match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
+                        match guard.apply_join_token_with_routing_for_generation(
+                            gen,
+                            &channel_id,
+                            &token,
+                            &routing,
+                        ) {
                             Ok(true) => (
                                 UiUpdate {
                                     snapshot: guard.snapshot(),
@@ -4482,6 +4496,7 @@ fn wire_signals(
                 }
                 guard.apply_refreshed_channels(meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 if let Some(p) = presence {
@@ -4607,19 +4622,24 @@ fn wire_signals(
                 Err(_) => return,
             };
             let result = (|| -> Result<(), SessionError> {
-                let created = client.create_channel(&CreateChannelRequest {
-                    parent_id,
-                    name,
-                    description: String::new(),
-                    position: 0,
-                    max_users: 0,
-                    temporary: false,
-                    password: None,
-                    allow_screen_share: false,
-                    allow_video: false,
-                    e2ee_enabled: false,
-                    e2ee_mode: "none".to_string(),
-                })?;
+                let (created, _routing) =
+                    client.create_channel_with_nodes(&CreateChannelWithNodesRequest {
+                        base: CreateChannelRequest {
+                            parent_id,
+                            name,
+                            description: String::new(),
+                            position: 0,
+                            max_users: 0,
+                            temporary: false,
+                            password: None,
+                            allow_screen_share: false,
+                            allow_video: false,
+                            e2ee_enabled: false,
+                            e2ee_mode: "none".to_string(),
+                        },
+                        voice_node_id: None,
+                        stream_node_id: None,
+                    })?;
                 let meta = client.list_channels_with_metadata(token.as_deref())?;
                 let mut guard = match session.lock() {
                     Ok(g) => g,
@@ -4635,6 +4655,7 @@ fn wire_signals(
                 }
                 guard.apply_created_channel(created, meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 Ok(())
@@ -5396,6 +5417,7 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             guard.record_connect_timing_ms(bundle.total_connect_ms);
             guard.set_server_capabilities(bundle.server_caps);
             guard.set_channel_capabilities(bundle.channels_meta.capabilities);
+            guard.set_channel_node_routing(bundle.channels_meta.node_routing);
             guard.set_channel_move_permissions(bundle.channels_meta.move_permissions);
             guard.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
             connected_sse = Some((
@@ -8546,19 +8568,24 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 let ch_w = ch_id_menu.clone();
                 watch_item.connect_clicked(move |_| {
                     pop_w.popdown();
-                    let (snap, need_join_notice) = if let Ok(mut guard) = ctx_w.session.lock() {
+                    let need_join_notice = if let Ok(mut guard) = ctx_w.session.lock() {
                         guard.set_selected_channel_id(Some(ch_w.clone()));
                         let in_channel = guard.active_channel_id() == Some(ch_w.as_str());
                         if in_channel {
-                            if let Err(err) = guard.watch_live_stream(&sid) {
-                                guard.set_live_error(Some(err.to_string()));
-                            }
+                            let snap = guard.snapshot();
+                            drop(guard);
+                            apply_snapshot(&ctx_w, snap);
+                            request_watch_live_stream(&ctx_w, sid.clone());
+                            false
+                        } else {
+                            let snap = guard.snapshot();
+                            drop(guard);
+                            apply_snapshot(&ctx_w, snap);
+                            true
                         }
-                        (guard.snapshot(), !in_channel)
                     } else {
                         return;
                     };
-                    apply_snapshot(&ctx_w, snap);
                     if need_join_notice {
                         ctx_w.widgets.toast_banner.show(
                             "Join voice in this channel to watch the live stream.",
@@ -8590,11 +8617,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             let edit_item = make_overflow_menu_button("Edit Channel…", false);
             let pop_ed = popover.clone();
             let ctx_ed = Rc::clone(&ctx_menu);
+            let ch_ed = ch_id_menu.clone();
             let name_ed = ch_name_menu.clone();
             let desc_ed = ch_desc_menu.clone();
             edit_item.connect_clicked(move |_| {
                 pop_ed.popdown();
-                open_edit_channel_info_dialog(&ctx_ed, &name_ed, &desc_ed);
+                open_edit_channel_info_dialog(&ctx_ed, ch_ed.clone(), &name_ed, &desc_ed);
             });
             menu_box.append(&edit_item);
 
@@ -9006,6 +9034,7 @@ fn execute_participant_move_async(
                         if let Some(m) = meta {
                             guard.apply_refreshed_channels(m.channels);
                             guard.set_channel_capabilities(m.capabilities);
+                            guard.set_channel_node_routing(m.node_routing);
                             guard.set_channel_move_permissions(m.move_permissions);
                             guard.apply_channel_read_summaries(&m.read_summaries);
                         }
@@ -11598,12 +11627,92 @@ fn open_generic_file_dialog(ctx: &Rc<UiContext>) {
     );
 }
 
-fn open_edit_channel_info_dialog(ctx: &Rc<UiContext>, name: &str, description: &str) {
+fn build_node_picker_items(
+    nodes: &[MediaNode],
+    for_stream: bool,
+    current_id: Option<&str>,
+) -> (Vec<String>, Vec<String>, u32) {
+    let normalized_cur = current_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut ids = vec![String::new()];
+    let mut labels = vec!["Default Node".to_string()];
+    for node in nodes {
+        let cap_ok = if for_stream {
+            node.supports_stream()
+        } else {
+            node.supports_voice()
+        };
+        let is_current = normalized_cur == Some(node.id.as_str());
+        if (node.enabled && cap_ok) || is_current {
+            ids.push(node.id.clone());
+            labels.push(node.picker_label());
+        }
+    }
+    if let Some(cur) = normalized_cur {
+        if !ids.iter().any(|id| id == cur) {
+            ids.push(cur.to_string());
+            labels.push(format!("{cur} (current)"));
+        }
+    }
+    let selected_idx = normalized_cur
+        .and_then(|cur| ids.iter().position(|id| id == cur))
+        .unwrap_or(0) as u32;
+    (ids, labels, selected_idx)
+}
+
+fn sync_node_dropdown(
+    dropdown: &gtk::DropDown,
+    ids_slot: &Rc<RefCell<Vec<String>>>,
+    nodes: &[MediaNode],
+    for_stream: bool,
+    current_id: Option<&str>,
+) {
+    let (ids, labels, selected_idx) = build_node_picker_items(nodes, for_stream, current_id);
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    dropdown.set_model(Some(&gtk::StringList::new(&label_refs)));
+    dropdown.set_selected(selected_idx);
+    *ids_slot.borrow_mut() = ids;
+}
+
+fn update_split_routing_callout(
+    voice_ids: &[String],
+    voice_idx: u32,
+    stream_ids: &[String],
+    stream_idx: u32,
+    callout: &gtk::Label,
+) {
+    let voice_id = voice_ids
+        .get(voice_idx as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    let stream_id = stream_ids
+        .get(stream_idx as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    callout.set_visible(!stream_id.is_empty() && stream_id != voice_id);
+}
+
+fn open_edit_channel_info_dialog(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    name: &str,
+    description: &str,
+) {
+    let (can_edit, cached_nodes, current_routing) = match ctx.session.lock() {
+        Ok(guard) => (
+            guard.can_edit_media_nodes(),
+            guard.admin_media_nodes().to_vec(),
+            guard.channel_node_routing(&channel_id),
+        ),
+        Err(_) => return,
+    };
+    let initial_voice = current_routing.voice_node_id.clone().unwrap_or_default();
+    let initial_stream = current_routing.stream_node_id.clone().unwrap_or_default();
+
     let win = gtk::Window::new();
     win.set_title(Some("Edit Channel"));
     win.set_modal(true);
     win.set_transient_for(Some(&ctx.widgets.window));
-    win.set_default_size(380, 220);
+    win.set_default_size(430, 360);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_start(18);
@@ -11626,22 +11735,391 @@ fn open_edit_channel_info_dialog(ctx: &Rc<UiContext>, name: &str, description: &
     desc.set_wrap(true);
     body.append(&desc);
 
-    let note = gtk::Label::new(Some(
-        "Channel metadata & ACL changes require server admin authorization.",
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    // Apple-aligned Media Nodes section (docs/ui-reference/distributed-media-nodes/README.md).
+    let section_hdr = gtk::Label::new(Some("Media Nodes"));
+    section_hdr.add_css_class("heading");
+    section_hdr.set_xalign(0.0);
+    body.append(&section_hdr);
+
+    let voice_lbl = gtk::Label::new(Some("Voice Node"));
+    voice_lbl.add_css_class("caption");
+    voice_lbl.set_xalign(0.0);
+    let voice_dd = gtk::DropDown::from_strings(&["Default Node"]);
+    voice_dd.set_hexpand(true);
+    voice_dd.update_property(&[gtk::accessible::Property::Label("Voice Node")]);
+
+    let stream_lbl = gtk::Label::new(Some("Live-Stream Node"));
+    stream_lbl.add_css_class("caption");
+    stream_lbl.set_xalign(0.0);
+    let stream_dd = gtk::DropDown::from_strings(&["Default Node"]);
+    stream_dd.set_hexpand(true);
+    stream_dd.update_property(&[gtk::accessible::Property::Label("Live-Stream Node")]);
+
+    let voice_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![String::new()]));
+    let stream_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![String::new()]));
+    let syncing = Rc::new(Cell::new(true));
+
+    sync_node_dropdown(
+        &voice_dd,
+        &voice_ids,
+        &cached_nodes,
+        false,
+        current_routing.voice_node_id.as_deref(),
+    );
+    sync_node_dropdown(
+        &stream_dd,
+        &stream_ids,
+        &cached_nodes,
+        true,
+        current_routing.stream_node_id.as_deref(),
+    );
+
+    let has_nodes = !cached_nodes.is_empty();
+    voice_dd.set_sensitive(can_edit && has_nodes);
+    stream_dd.set_sensitive(can_edit && has_nodes);
+
+    body.append(&voice_lbl);
+    body.append(&voice_dd);
+    body.append(&stream_lbl);
+    body.append(&stream_dd);
+
+    let split_callout = gtk::Label::new(Some(
+        "Split routing active: live streams use a separate media node.",
     ));
+    split_callout.add_css_class("mumbo-split-badge");
+    split_callout.set_halign(gtk::Align::Start);
+    split_callout.set_wrap(true);
+    update_split_routing_callout(
+        &voice_ids.borrow(),
+        voice_dd.selected(),
+        &stream_ids.borrow(),
+        stream_dd.selected(),
+        &split_callout,
+    );
+    body.append(&split_callout);
+
+    let note_text = if !can_edit {
+        "Changing media node routing requires server admin authorization."
+    } else if has_nodes {
+        "Default uses the primary server node; assigning a distinct Live-Stream node isolates high-bitrate streams."
+    } else {
+        "Loading media nodes or single-node server (default routing active)."
+    };
+    let note = gtk::Label::new(Some(note_text));
     note.add_css_class("caption");
     note.add_css_class("dim-label");
     note.set_xalign(0.0);
     note.set_wrap(true);
     body.append(&note);
 
-    let close_btn = gtk::Button::with_label("Close");
-    close_btn.set_halign(gtk::Align::End);
-    let win_c = win.clone();
+    let status_label = gtk::Label::new(None);
+    status_label.add_css_class("caption");
+    status_label.add_css_class("mumbo-golive-error");
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.set_visible(false);
+    body.append(&status_label);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let close_btn = gtk::Button::with_label(if can_edit { "Cancel" } else { "Close" });
+    let win_close_w = win.downgrade();
     close_btn.connect_clicked(move |_| {
-        win_c.close();
+        if let Some(w) = win_close_w.upgrade() {
+            w.close();
+        }
     });
-    body.append(&close_btn);
+    actions.append(&close_btn);
+
+    let save_btn = gtk::Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    save_btn.set_visible(can_edit);
+    save_btn.set_sensitive(false);
+    actions.append(&save_btn);
+    body.append(&actions);
+
+    syncing.set(false);
+
+    // Wire selection change handlers strictly using WeakRefs (zero GObject cycles).
+    {
+        let sync_v = Rc::clone(&syncing);
+        let v_ids = Rc::clone(&voice_ids);
+        let s_ids = Rc::clone(&stream_ids);
+        let s_dd_w = stream_dd.downgrade();
+        let callout_w = split_callout.downgrade();
+        let save_w = save_btn.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        voice_dd.connect_selected_notify(move |dd| {
+            if sync_v.get() {
+                return;
+            }
+            let Some(s_dd) = s_dd_w.upgrade() else {
+                return;
+            };
+            let v_list = v_ids.borrow();
+            let s_list = s_ids.borrow();
+            if let Some(callout) = callout_w.upgrade() {
+                update_split_routing_callout(
+                    &v_list,
+                    dd.selected(),
+                    &s_list,
+                    s_dd.selected(),
+                    &callout,
+                );
+            }
+            let cur_v = v_list
+                .get(dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let cur_s = s_list
+                .get(s_dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if let Some(btn) = save_w.upgrade() {
+                btn.set_sensitive(cur_v != init_v || cur_s != init_s);
+            }
+        });
+    }
+    {
+        let sync_s = Rc::clone(&syncing);
+        let v_ids = Rc::clone(&voice_ids);
+        let s_ids = Rc::clone(&stream_ids);
+        let v_dd_w = voice_dd.downgrade();
+        let callout_w = split_callout.downgrade();
+        let save_w = save_btn.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        stream_dd.connect_selected_notify(move |dd| {
+            if sync_s.get() {
+                return;
+            }
+            let Some(v_dd) = v_dd_w.upgrade() else {
+                return;
+            };
+            let v_list = v_ids.borrow();
+            let s_list = s_ids.borrow();
+            if let Some(callout) = callout_w.upgrade() {
+                update_split_routing_callout(
+                    &v_list,
+                    v_dd.selected(),
+                    &s_list,
+                    dd.selected(),
+                    &callout,
+                );
+            }
+            let cur_v = v_list
+                .get(v_dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let cur_s = s_list
+                .get(dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if let Some(btn) = save_w.upgrade() {
+                btn.set_sensitive(cur_v != init_v || cur_s != init_s);
+            }
+        });
+    }
+
+    if can_edit {
+        let session_save = Arc::clone(&ctx.session);
+        let tx_save = ctx.tx.clone();
+        let ch_save = channel_id.clone();
+        let v_ids_save = Rc::clone(&voice_ids);
+        let s_ids_save = Rc::clone(&stream_ids);
+        let v_dd_save_w = voice_dd.downgrade();
+        let s_dd_save_w = stream_dd.downgrade();
+        let win_save_w = win.downgrade();
+        let save_btn_w = save_btn.downgrade();
+        let status_save_w = status_label.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        save_btn.connect_clicked(move |btn| {
+            let (Some(v_dd), Some(s_dd)) = (v_dd_save_w.upgrade(), s_dd_save_w.upgrade()) else {
+                return;
+            };
+            let next_v = v_ids_save
+                .borrow()
+                .get(v_dd.selected() as usize)
+                .cloned()
+                .unwrap_or_default();
+            let next_s = s_ids_save
+                .borrow()
+                .get(s_dd.selected() as usize)
+                .cloned()
+                .unwrap_or_default();
+            let req = UpdateChannelRequest {
+                name: None,
+                description: None,
+                voice_node_id: (next_v != init_v).then_some(next_v),
+                stream_node_id: (next_s != init_s).then_some(next_s),
+            };
+            if req.voice_node_id.is_none() && req.stream_node_id.is_none() {
+                if let Some(w) = win_save_w.upgrade() {
+                    w.close();
+                }
+                return;
+            }
+            btn.set_sensitive(false);
+            if let Some(lbl) = status_save_w.upgrade() {
+                lbl.set_visible(false);
+            }
+            let session_bg = Arc::clone(&session_save);
+            let tx_bg = tx_save.clone();
+            let ch_bg = ch_save.clone();
+            let win_done_w = win_save_w.clone();
+            let save_done_w = save_btn_w.clone();
+            let status_done_w = status_save_w.clone();
+            spawn_to_main(
+                move || -> Result<(), String> {
+                    let (client, mut admin_tok, join_tok, epoch, scope_gen) =
+                        match session_bg.lock() {
+                            Ok(g) => match (g.api_client(), g.admin_move_bearer_token()) {
+                                (Some(c), Some(tok)) => (
+                                    c,
+                                    tok.to_string(),
+                                    g.active_join_token().map(str::to_string),
+                                    g.connection_epoch(),
+                                    g.session_scope_generation(),
+                                ),
+                                _ => return Err("Admin authorization required.".to_string()),
+                            },
+                            Err(_) => return Err("Session lock unavailable.".to_string()),
+                        };
+                    let patch_res = client.admin_update_channel(&ch_bg, &admin_tok, &req);
+                    mumbo_voice::zeroize_string(&mut admin_tok);
+                    let (updated, updated_routing) =
+                        patch_res.map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                    let meta = client
+                        .list_channels_with_metadata(join_tok.as_deref())
+                        .map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                    let (snap, toast) = match session_bg.lock() {
+                        Ok(mut guard) => {
+                            if guard.connection_epoch() != epoch
+                                || guard.session_scope_generation() != scope_gen
+                            {
+                                return Ok(());
+                            }
+                            guard.apply_updated_channel(updated, updated_routing, meta.channels);
+                            guard.set_channel_capabilities(meta.capabilities);
+                            guard.set_channel_node_routing(meta.node_routing);
+                            guard.set_channel_move_permissions(meta.move_permissions);
+                            guard.apply_channel_read_summaries(&meta.read_summaries);
+                            (guard.snapshot(), guard.take_latest_toast())
+                        }
+                        Err(_) => return Ok(()),
+                    };
+                    let _ = tx_bg.send(UiUpdate {
+                        snapshot: snap,
+                        toast,
+                    });
+                    Ok(())
+                },
+                move |res| match res {
+                    Ok(()) => {
+                        if let Some(w) = win_done_w.upgrade() {
+                            w.close();
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(b) = save_done_w.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        if let Some(lbl) = status_done_w.upgrade() {
+                            lbl.set_text(&msg);
+                            lbl.set_visible(true);
+                        }
+                    }
+                },
+            );
+        });
+
+        // Refresh media node list in background (handles single-node / offline cleanly).
+        let session_nodes = Arc::clone(&ctx.session);
+        let sync_nodes = Rc::clone(&syncing);
+        let v_ids_nodes = Rc::clone(&voice_ids);
+        let s_ids_nodes = Rc::clone(&stream_ids);
+        let v_dd_nodes_w = voice_dd.downgrade();
+        let s_dd_nodes_w = stream_dd.downgrade();
+        let callout_nodes_w = split_callout.downgrade();
+        let note_nodes_w = note.downgrade();
+        let status_nodes_w = status_label.downgrade();
+        let cur_v_ref = current_routing.voice_node_id.clone();
+        let cur_s_ref = current_routing.stream_node_id.clone();
+        spawn_to_main(
+            move || -> Result<Vec<MediaNode>, String> {
+                let (client, mut admin_tok, epoch) = match session_nodes.lock() {
+                    Ok(g) => match (g.api_client(), g.admin_move_bearer_token()) {
+                        (Some(c), Some(tok)) => (c, tok.to_string(), g.connection_epoch()),
+                        _ => return Ok(Vec::new()),
+                    },
+                    Err(_) => return Ok(Vec::new()),
+                };
+                let res = client.admin_list_media_nodes(&admin_tok);
+                mumbo_voice::zeroize_string(&mut admin_tok);
+                let nodes = res.map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                if let Ok(mut guard) = session_nodes.lock() {
+                    if guard.connection_epoch() == epoch {
+                        guard.set_admin_media_nodes(nodes.clone());
+                    }
+                }
+                Ok(nodes)
+            },
+            move |res| {
+                let (Some(v_dd), Some(s_dd)) = (v_dd_nodes_w.upgrade(), s_dd_nodes_w.upgrade())
+                else {
+                    return;
+                };
+                match res {
+                    Ok(nodes) if !nodes.is_empty() => {
+                        sync_nodes.set(true);
+                        sync_node_dropdown(
+                            &v_dd,
+                            &v_ids_nodes,
+                            &nodes,
+                            false,
+                            cur_v_ref.as_deref(),
+                        );
+                        sync_node_dropdown(&s_dd, &s_ids_nodes, &nodes, true, cur_s_ref.as_deref());
+                        v_dd.set_sensitive(true);
+                        s_dd.set_sensitive(true);
+                        if let Some(callout) = callout_nodes_w.upgrade() {
+                            update_split_routing_callout(
+                                &v_ids_nodes.borrow(),
+                                v_dd.selected(),
+                                &s_ids_nodes.borrow(),
+                                s_dd.selected(),
+                                &callout,
+                            );
+                        }
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Default uses the primary server node; assigning a distinct Live-Stream node isolates high-bitrate streams.");
+                        }
+                        sync_nodes.set(false);
+                    }
+                    Ok(_) => {
+                        v_dd.set_sensitive(false);
+                        s_dd.set_sensitive(false);
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Single-node server (default routing active).");
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(lbl) = status_nodes_w.upgrade() {
+                            lbl.set_text(&msg);
+                            lbl.set_visible(true);
+                        }
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Media node registry unavailable; showing current binding read-only.");
+                        }
+                    }
+                }
+            },
+        );
+    }
 
     win.set_child(Some(&body));
     win.present();
@@ -11719,6 +12197,7 @@ fn open_delete_channel_confirm_dialog(ctx: &Rc<UiContext>, channel_id: String, n
                     return Ok(());
                 }
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 guard.apply_deleted_channel(&ch_id, meta.channels)
@@ -13639,6 +14118,7 @@ fn fallback_poll_sync(
             }
             guard.apply_refreshed_channels(meta.channels);
             guard.set_channel_capabilities(meta.capabilities);
+            guard.set_channel_node_routing(meta.node_routing);
             guard.set_channel_move_permissions(meta.move_permissions);
             guard.apply_channel_read_summaries(&meta.read_summaries);
             if let Some(p) = presence {
@@ -13698,6 +14178,147 @@ fn spawn_whip_delete(client: MumboApiClient, ch_id: String, ing_id: String, mut 
     std::thread::spawn(move || {
         let _ = client.delete_whip_ingress(&ch_id, &token, &ing_id);
         mumbo_voice::zeroize_string(&mut token);
+    });
+}
+
+fn request_watch_live_stream(ctx: &Rc<UiContext>, track_sid: String) {
+    let split_target = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.needs_split_stream_token(LiveStreamTokenRole::Viewer) {
+                guard.active_channel_id().map(str::to_string)
+            } else {
+                if let Err(err) = guard.watch_live_stream(&track_sid) {
+                    guard.set_live_error(Some(err.to_string()));
+                }
+                let snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(ctx, snap);
+                return;
+            }
+        }
+        Err(_) => return,
+    };
+    if let Some(ch_id) = split_target {
+        spawn_split_stream_connect(
+            ctx,
+            ch_id,
+            LiveStreamTokenRole::Viewer,
+            Some(track_sid),
+            None,
+        );
+    }
+}
+
+fn request_toggle_screen_share(ctx: &Rc<UiContext>, enable: bool, preset_json: String) {
+    if !enable {
+        if let Ok(mut guard) = ctx.session.lock() {
+            let _ = guard.set_screen_share_enabled(false, Some(&preset_json));
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(ctx, snap);
+        }
+        return;
+    }
+    let split_target = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.needs_split_stream_token(LiveStreamTokenRole::Broadcaster) {
+                guard.active_channel_id().map(str::to_string)
+            } else {
+                let _ = guard.set_screen_share_enabled(true, Some(&preset_json));
+                let snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(ctx, snap);
+                return;
+            }
+        }
+        Err(_) => return,
+    };
+    if let Some(ch_id) = split_target {
+        spawn_split_stream_connect(
+            ctx,
+            ch_id,
+            LiveStreamTokenRole::Broadcaster,
+            None,
+            Some(preset_json),
+        );
+    }
+}
+
+fn spawn_split_stream_connect(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    role: LiveStreamTokenRole,
+    pending_watch_sid: Option<String>,
+    pending_share_preset: Option<String>,
+) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, epoch, mut join_token) = match session.lock() {
+            Ok(mut guard) => {
+                if guard.active_channel_id() != Some(channel_id.as_str()) {
+                    return;
+                }
+                let (Some(client), Some(tok)) = (
+                    guard.api_client(),
+                    guard.active_join_token().map(str::to_string),
+                ) else {
+                    guard.set_split_stream_error(Some(
+                        "Join voice before connecting to the live-stream node.".to_string(),
+                    ));
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                    return;
+                };
+                (client, guard.connection_epoch(), tok)
+            }
+            Err(_) => return,
+        };
+        let res = client.request_live_stream_token(&channel_id, &join_token, role);
+        mumbo_voice::zeroize_string(&mut join_token);
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if guard.connection_epoch() != epoch
+                    || guard.active_channel_id() != Some(channel_id.as_str())
+                {
+                    return;
+                }
+                match res {
+                    Ok(live_tok) => {
+                        if guard.apply_live_stream_token(live_tok).is_ok() {
+                            if let Some(sid) = pending_watch_sid.as_deref() {
+                                if let Err(err) = guard.watch_live_stream(sid) {
+                                    guard.set_live_error(Some(err.to_string()));
+                                }
+                            } else if let Some(preset) = pending_share_preset.as_deref() {
+                                let _ = guard.set_screen_share_enabled(true, Some(preset));
+                            }
+                        }
+                    }
+                    Err(err) if is_stream_not_split_error(&err) => {
+                        guard.handle_live_token_fallback_not_split();
+                        if let Some(sid) = pending_watch_sid.as_deref() {
+                            if let Err(e) = guard.watch_live_stream(sid) {
+                                guard.set_live_error(Some(e.to_string()));
+                            }
+                        } else if let Some(preset) = pending_share_preset.as_deref() {
+                            let _ = guard.set_screen_share_enabled(true, Some(preset));
+                        }
+                    }
+                    Err(err) => {
+                        guard.set_split_stream_error(Some(map_live_api_error(&err)));
+                    }
+                }
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
     });
 }
 
@@ -13787,12 +14408,7 @@ fn open_go_live_dialog(ctx: &Rc<UiContext>) {
         &ctx.widgets.window,
         GoLiveCallbacks {
             on_toggle_screen_share: Rc::new(move |enable, preset_json| {
-                if let Ok(mut guard) = ctx_share.session.lock() {
-                    let _ = guard.set_screen_share_enabled(enable, Some(&preset_json));
-                    let snap = guard.snapshot();
-                    drop(guard);
-                    apply_snapshot(&ctx_share, snap);
-                }
+                request_toggle_screen_share(&ctx_share, enable, preset_json);
             }),
             on_create_whip: Rc::new(move |req, preset| {
                 spawn_whip_create(&ctx_create, req, preset);
