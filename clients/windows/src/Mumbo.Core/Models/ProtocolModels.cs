@@ -11,6 +11,26 @@ namespace Mumbo.Core.Models;
 public sealed record HealthResponse(
     [property: JsonPropertyName("status")] string Status);
 
+/// <summary>Response payload from GET /api/v1/status.</summary>
+public sealed record PublicStatusResponse(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("channel_count")] int ChannelCount,
+    [property: JsonPropertyName("allow_anonymous")] bool AllowAnonymous,
+    [property: JsonPropertyName("server_time")] string ServerTime,
+    [property: JsonPropertyName("active_users")] int? ActiveUsers = null,
+    [property: JsonPropertyName("max_users")] int? MaxUsers = null,
+    [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null)
+{
+    /// <summary>Whether the server reports a finite capacity and is currently full.</summary>
+    [JsonIgnore]
+    public bool IsFull => WorkspaceFormatting.IsServerFull(ActiveUsers, MaxUsers);
+
+    /// <summary>Formatted online user count label, or null when <see cref="ActiveUsers"/> is omitted.</summary>
+    [JsonIgnore]
+    public string? FormattedUserCountLabel => WorkspaceFormatting.FormatServerUserCountLabel(ActiveUsers, MaxUsers);
+}
+
 /// <summary>Server retention policy metadata from GET /api/v1/server.</summary>
 public sealed record RetentionPolicyInfo(
     [property: JsonPropertyName("message_retention_seconds")] long MessageRetentionSeconds,
@@ -1981,6 +2001,42 @@ public static class WorkspaceFormatting
     /// <summary>Welcome card label: measured ping, "Offline", or an ellipsis while the first probe runs.</summary>
     public static string FormatPingLabel(long? latencyMs, bool pingFailed) =>
         pingFailed ? "Offline" : latencyMs is null ? "…" : FormatLatencyLabel(latencyMs);
+
+    /// <summary>
+    /// Formats a pre-connect server online user count pill for the Welcome Hub.
+    /// Returns <see langword="null"/> when <paramref name="activeUsers"/> is omitted so clients never fabricate <c>"0"</c>,
+    /// <c>"0"</c> when <paramref name="activeUsers"/> is <c>0</c> and unlimited, and <c>"{safe}/{max}"</c> when capped.
+    /// </summary>
+    public static string? FormatServerUserCountLabel(int? activeUsers, int? maxUsers)
+    {
+        if (activeUsers is null)
+        {
+            return null;
+        }
+
+        int safeCount = Math.Max(0, activeUsers.Value);
+        return maxUsers is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{safeCount}/{maxUsers.Value}")
+            : safeCount.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Formats an accessible label for the Welcome Hub online user count pill.</summary>
+    public static string? FormatServerUserCountAccessibilityLabel(int? activeUsers, int? maxUsers)
+    {
+        if (activeUsers is null)
+        {
+            return null;
+        }
+
+        int safeCount = Math.Max(0, activeUsers.Value);
+        return maxUsers is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{safeCount} of {maxUsers.Value} online")
+            : string.Create(CultureInfo.InvariantCulture, $"{safeCount} online");
+    }
+
+    /// <summary>Returns <see langword="true"/> only when capacity is finite and reached or exceeded.</summary>
+    public static bool IsServerFull(int? activeUsers, int? maxUsers) =>
+        maxUsers is > 0 && activeUsers is >= 0 && activeUsers.Value >= maxUsers.Value;
 
     public static string FormatUserCountPill(int count, int maxUsers)
     {
