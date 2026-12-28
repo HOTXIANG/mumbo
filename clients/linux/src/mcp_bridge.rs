@@ -311,6 +311,7 @@ mod tests {
             bookmarks: Vec::new(),
             recent_bookmarks: Vec::new(),
             last_ping_ms: HashMap::new(),
+            server_probes: HashMap::new(),
             flat_channels: Vec::new(),
             channel_capabilities: HashMap::new(),
             channel_node_routing: HashMap::new(),

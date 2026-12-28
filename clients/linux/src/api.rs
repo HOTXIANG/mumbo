@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use mumbo_core::{
     ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
-    JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse, ServerInfo,
+    JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse,
+    PublicStatusResponse, ServerInfo,
 };
 pub use mumbo_core::{
     SetTypingRequest, TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload,
@@ -1990,6 +1991,33 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Error returned by [`MumboApiClient::get_public_status_with_retry_info`],
+/// carrying an optional parsed HTTP `Retry-After` delay (seconds) on `429`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProbeError {
+    pub error: ApiError,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl fmt::Display for ServerProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ServerProbeError {}
+
+/// Parses a numeric `Retry-After` header value in seconds, clamped to `1..=3600`.
+/// Returns `None` for empty, zero, or non-numeric values so callers apply a safe
+/// default backoff instead of tight retries.
+pub(crate) fn parse_retry_after_secs(header: &str) -> Option<u64> {
+    let secs = header.trim().parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(secs.min(3600))
+}
+
 /// Outgoing HTTP request descriptor passed to [`HttpTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -2434,6 +2462,60 @@ impl MumboApiClient {
     /// `GET /healthz`
     pub fn health(&self) -> Result<HealthResponse, ApiError> {
         self.get_json("/healthz")
+    }
+
+    /// Unauthenticated `GET /api/v1/status` with `Cache-Control: no-store`,
+    /// falling back to `GET /healthz` only on HTTP `404` (preserving
+    /// `active_users = None` and `max_users = None`).
+    pub fn get_public_status(&self) -> Result<PublicStatusResponse, ApiError> {
+        self.get_public_status_with_retry_info()
+            .map_err(|probe_err| probe_err.error)
+    }
+
+    /// Same as [`Self::get_public_status`], also preserving a parsed numeric
+    /// `Retry-After` delay (seconds) when the server returns HTTP `429`.
+    pub fn get_public_status_with_retry_info(
+        &self,
+    ) -> Result<PublicStatusResponse, ServerProbeError> {
+        let resp = self
+            .get_response_with_headers(
+                "/api/v1/status",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("Accept", "application/json"),
+                ],
+            )
+            .map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            })?;
+        if resp.status == 404 {
+            let health = self.health().map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            })?;
+            return Ok(PublicStatusResponse {
+                status: health.status,
+                version: String::new(),
+                channel_count: 0,
+                active_users: None,
+                max_users: None,
+                allow_anonymous: false,
+                server_loopback_enabled: None,
+                server_time: String::new(),
+            });
+        }
+        if resp.status == 429 {
+            let retry_after_secs = resp.header("Retry-After").and_then(parse_retry_after_secs);
+            return Err(ServerProbeError {
+                error: build_http_error_redacted(&resp, None),
+                retry_after_secs,
+            });
+        }
+        decode_json_response(&resp).map_err(|error| ServerProbeError {
+            error,
+            retry_after_secs: None,
+        })
     }
 
     /// `GET /api/v1/server`
@@ -3959,12 +4041,21 @@ impl MumboApiClient {
         Ok(SseEventReader::from_reader(resp.reader, last_event_id))
     }
 
+    fn get_response_with_headers(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, ApiError> {
+        let mut req = HttpRequest::new("GET", format!("{}{path}", self.base_url), None);
+        for (name, value) in headers {
+            req.headers
+                .push(((*name).to_string(), (*value).to_string()));
+        }
+        self.transport.send(&req)
+    }
+
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let resp = self.transport.send(&HttpRequest::new(
-            "GET",
-            format!("{}{path}", self.base_url),
-            None,
-        ))?;
+        let resp = self.get_response_with_headers(path, &[])?;
         decode_json_response(&resp)
     }
 
@@ -6767,5 +6858,105 @@ mod tests {
         let patch_body = String::from_utf8(recorded[1].body.clone().unwrap()).unwrap();
         assert!(patch_body.contains(r#""stream_node_id":"""#));
         assert!(!patch_body.contains(r#""name""#));
+    }
+
+    #[test]
+    fn get_public_status_headers_counts_fallback_and_rate_limit() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":8,"max_users":64,"allow_anonymous":true,"server_loopback_enabled":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":1,"active_users":0,"max_users":0,"allow_anonymous":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":2,"allow_anonymous":false,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(404, r#"{"error":{"code":"not_found","message":"missing"}}"#),
+            json_response(200, r#"{"status":"ok"}"#),
+            HttpResponse {
+                status: 429,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Retry-After".to_string(), "45".to_string()),
+                ],
+                body: br#"{"error":{"code":"rate_limited","message":"slow down"}}"#.to_vec(),
+            },
+            json_response(503, r#"{"error":{"code":"unavailable","message":"down"}}"#),
+        ]));
+
+        let client =
+            MumboApiClient::with_transport("http://demo.example.org/", mock.clone()).unwrap();
+
+        let full = client.get_public_status().expect("populated status");
+        assert_eq!(full.active_users, Some(8));
+        assert_eq!(full.max_users, Some(64));
+        assert_eq!(full.format_user_count().as_deref(), Some("8/64"));
+        assert!(!full.is_full());
+
+        let zero = client.get_public_status().expect("zero status");
+        assert_eq!(zero.active_users, Some(0));
+        assert_eq!(zero.max_users, Some(0));
+        assert_eq!(zero.format_user_count().as_deref(), Some("0"));
+
+        let hidden = client.get_public_status().expect("privacy status");
+        assert_eq!(hidden.active_users, None);
+        assert_eq!(hidden.max_users, None);
+        assert_eq!(hidden.format_user_count(), None);
+
+        let fallback = client.get_public_status().expect("404 healthz fallback");
+        assert_eq!(fallback.status, "ok");
+        assert_eq!(fallback.active_users, None);
+        assert_eq!(fallback.max_users, None);
+        assert_eq!(fallback.format_user_count(), None);
+
+        let err_429 = client
+            .get_public_status_with_retry_info()
+            .expect_err("429 error");
+        assert!(matches!(err_429.error, ApiError::Http { status: 429, .. }));
+        assert_eq!(err_429.retry_after_secs, Some(45));
+
+        let err_503 = client
+            .get_public_status()
+            .expect_err("503 does not fallback");
+        assert!(matches!(err_503, ApiError::Http { status: 503, .. }));
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 7);
+        for idx in [0usize, 1, 2, 3, 5, 6] {
+            assert_eq!(recorded[idx].method, "GET");
+            assert_eq!(recorded[idx].url, "http://demo.example.org/api/v1/status");
+            assert!(
+                recorded[idx]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+                "missing Cache-Control: no-store on request {idx}"
+            );
+            assert!(
+                recorded[idx]
+                    .headers
+                    .iter()
+                    .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")),
+                "must not send Authorization header on request {idx}"
+            );
+        }
+        assert_eq!(recorded[4].url, "http://demo.example.org/healthz");
+        assert!(recorded[4]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")));
+    }
+
+    #[test]
+    fn parse_retry_after_secs_clamps_and_rejects_invalid() {
+        assert_eq!(parse_retry_after_secs("30"), Some(30));
+        assert_eq!(parse_retry_after_secs(" 9999 "), Some(3600));
+        assert_eq!(parse_retry_after_secs("0"), None);
+        assert_eq!(parse_retry_after_secs("abc"), None);
+        assert_eq!(parse_retry_after_secs(""), None);
     }
 }
