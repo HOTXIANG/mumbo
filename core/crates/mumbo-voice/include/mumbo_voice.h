@@ -210,6 +210,35 @@ int32_t mumbo_voice_set_noise_suppression(
 char *mumbo_voice_noise_suppression_status_json(MumboVoiceHandle *handle);
 
 /**
+ * Sets the desktop audio session role ("non_ducking_media" or
+ * "system_call_mode") on handle.
+ * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1) if handle
+ * or role_name is NULL, MUMBO_VOICE_ERR_UTF8 (-2) on invalid UTF-8,
+ * MUMBO_VOICE_ERR_INVALID_ARG (-6) on unsupported role names, or
+ * MUMBO_VOICE_ERR_TRANSPORT / MUMBO_VOICE_ERR_INTERNAL on failure.
+ */
+int32_t mumbo_voice_set_audio_role(
+    MumboVoiceHandle *handle,
+    const char *role_name
+);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot of
+ * AudioRoleStatus:
+ *   { "audio_role": "non_ducking_media"|"system_call_mode",
+ *     "applied_mechanism": string,
+ *     "linux_pre_adm_env_applied": bool,
+ *     "windows_endpoint_pinned": bool,
+ *     "active_aec_mode": "none"|"software_aec3"|"hardware",
+ *     "effective_echo_cancellation": bool }
+ * Privacy guarantee: contains only enum, boolean, and static mechanism fields;
+ * NEVER emits full environment variables, OS user paths, device IDs, or tokens.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_audio_role_status_json(MumboVoiceHandle *handle);
+
+/**
  * Validates an inbound mumbo.channel.switch RPC payload and enqueues accepted
  * commands for mumbo_voice_poll_channel_switch_json.
  * If out_ack_json is non-NULL, receives a heap-allocated redacted ChannelSwitchAck
@@ -466,6 +495,7 @@ int32_t mumbo_voice_set_screen_share_enabled(
 /**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_noise_suppression_status_json,
+ * mumbo_voice_audio_role_status_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
  * mumbo_voice_live_tracks_json, mumbo_voice_bvc_voiceprint_status_json, or

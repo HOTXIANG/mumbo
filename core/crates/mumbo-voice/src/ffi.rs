@@ -14,10 +14,10 @@ use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator,
 };
 use crate::{
-    zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
-    LoopbackMode, LoopbackTelemetry, ParticipantState, ScreenSharePublishConfig,
-    ServerLoopbackParams, VadConfig, VideoStageError, VoiceConnectionState, VoiceJoinParams,
-    VoiceMediaOptions,
+    zeroize_string, ActiveAecMode, AudioProfile, AudioQoSStats, AudioRole, E2eeConfig,
+    E2eeKeyInputMode, E2eeKeyStatus, LoopbackMode, LoopbackTelemetry, ParticipantState,
+    ScreenSharePublishConfig, ServerLoopbackParams, VadConfig, VideoStageError,
+    VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
@@ -97,6 +97,7 @@ impl FfiConnectRequest {
                 target_bitrate_bps: current.target_bitrate_bps,
                 hi_res_audio: current.hi_res_audio,
                 auto_gain_control: current.auto_gain_control,
+                audio_role: current.audio_role,
                 ..VoiceMediaOptions::default()
             }
         })
@@ -129,6 +130,8 @@ struct FfiStateSnapshot {
     target_bitrate_bps: u64,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
+    active_aec_mode: ActiveAecMode,
     e2ee: E2eeKeyStatus,
     room_name: Option<String>,
     channel_id: Option<String>,
@@ -249,6 +252,7 @@ impl VoiceSession {
         let loopback = self.loopback.snapshot(options.deafened);
         let local_input_monitor_level = self.transport.local_input_monitor_level();
         let local_input_monitor_dbfs = crate::local_meter_dbfs(local_input_monitor_level);
+        let role_status = self.transport.audio_role_status();
 
         FfiStateSnapshot {
             backend: self.backend,
@@ -276,6 +280,8 @@ impl VoiceSession {
                 .max_bitrate_bps,
             hi_res_audio: options.hi_res_audio,
             auto_gain_control: options.auto_gain_control,
+            audio_role: role_status.audio_role,
+            active_aec_mode: role_status.active_aec_mode,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
@@ -1442,6 +1448,8 @@ pub unsafe extern "C" fn mumbo_voice_set_screen_share_enabled(
 }
 
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
+/// [`mumbo_voice_noise_suppression_status_json`],
+/// [`mumbo_voice_audio_role_status_json`],
 /// [`mumbo_voice_list_audio_devices_json`], [`mumbo_voice_poll_channel_switch_json`],
 /// [`mumbo_voice_switch_status_json`], [`mumbo_voice_live_tracks_json`], or
 /// `out_ack_json` from [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
@@ -1880,6 +1888,89 @@ pub unsafe extern "C" fn mumbo_voice_noise_suppression_status_json(
             Err(_) => return ptr::null_mut(),
         };
         let Ok(json) = serde_json::to_string(&session.transport.noise_suppression_status()) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Sets the desktop audio session role (`"non_ducking_media"` or
+/// `"system_call_mode"`) on `handle`. Returns `MUMBO_VOICE_OK` (0) on success,
+/// `MUMBO_VOICE_ERR_NULL` (-1) on NULL handle or `role_name`,
+/// `MUMBO_VOICE_ERR_UTF8` (-2) on invalid UTF-8,
+/// `MUMBO_VOICE_ERR_INVALID_ARG` (-6) on unsupported role names, or
+/// `MUMBO_VOICE_ERR_TRANSPORT` / `MUMBO_VOICE_ERR_INTERNAL` on failure.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `role_name` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_audio_role(
+    handle: *mut MumboVoiceHandle,
+    role_name: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || role_name.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `role_name` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(role_name) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let role = match AudioRole::parse(raw) {
+            Ok(r) => r,
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                return MUMBO_VOICE_ERR_INVALID_ARG;
+            }
+        };
+        match session.transport.set_audio_role(role) {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot of
+/// `AudioRoleStatus` containing only enum, boolean, and static mechanism fields
+/// (never full environment variables, OS user paths, device IDs, or tokens).
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_role_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Ok(json) = serde_json::to_string(&session.transport.audio_role_status()) else {
             return ptr::null_mut();
         };
         CString::new(json)
@@ -4330,6 +4421,94 @@ mod tests {
                 assert_eq!(status["frames_processed"], 0);
                 assert_eq!(status["sample_rate_hz"], 0);
             }
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_audio_role_roundtrip_validation_redaction_and_carryover() {
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_audio_role(ptr::null_mut(), c"non_ducking_media".as_ptr()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_audio_role_status_json(ptr::null_mut()).is_null());
+
+            // Default state JSON includes additive `audio_role` and `active_aec_mode`.
+            let initial_state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial_state["audio_role"], "non_ducking_media");
+            assert_eq!(initial_state["active_aec_mode"], "none");
+
+            // Invalid role names are rejected cleanly.
+            for bad in ["", "phone", "unknown_role"] {
+                let c_bad = CString::new(bad).unwrap();
+                assert_eq!(
+                    mumbo_voice_set_audio_role(handle, c_bad.as_ptr()),
+                    MUMBO_VOICE_ERR_INVALID_ARG
+                );
+            }
+
+            // Valid round-trip updates both state JSON and audio_role_status_json.
+            let sys_role = CString::new("system_call_mode").unwrap();
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, sys_role.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let status_ptr = mumbo_voice_audio_role_status_json(handle);
+            assert!(!status_ptr.is_null());
+            let raw_status = CStr::from_ptr(status_ptr).to_str().unwrap().to_string();
+            mumbo_voice_free_string(status_ptr);
+            let status: serde_json::Value = serde_json::from_str(&raw_status).unwrap();
+            let obj = status.as_object().expect("status must be JSON object");
+            assert_eq!(obj.len(), 6, "status schema must contain strictly 6 fields");
+            assert_eq!(status["audio_role"], "system_call_mode");
+            assert_eq!(status["applied_mechanism"], "system_call_mode");
+            assert!(status["linux_pre_adm_env_applied"].is_boolean());
+            assert!(status["windows_endpoint_pinned"].is_boolean());
+            assert_eq!(status["active_aec_mode"], "none");
+            assert!(status["effective_echo_cancellation"].is_boolean());
+
+            // Redaction: status JSON must never leak env vars, paths, or tokens.
+            for forbidden in ["HOME", "PATH", "/Users/", "/home/", "token", "secret"] {
+                assert!(
+                    !raw_status.contains(forbidden),
+                    "status JSON leaked unexpected substring {forbidden}: {raw_status}"
+                );
+            }
+
+            // FfiConnectRequest preserves `audio_role` when `options` is omitted.
+            let join_json = serde_json::json!({
+                "url": "ws://127.0.0.1:7880",
+                "token": "join-tok-redacted",
+                "channel_id": "general",
+                "room_name": "mumbo-general",
+                "identity": "alice",
+                "display_name": "Alice"
+            })
+            .to_string();
+            let mut request: FfiConnectRequest = serde_json::from_str(&join_json).unwrap();
+            let carried = request.take_media_options(&(*handle).session.lock().unwrap().transport);
+            assert_eq!(carried.audio_role, AudioRole::SystemCallMode);
+
+            let state_after = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state_after["audio_role"], "system_call_mode");
+
+            let non_ducking = CString::new("non_ducking_media").unwrap();
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, non_ducking.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["audio_role"],
+                "non_ducking_media"
+            );
+
             mumbo_voice_destroy(handle);
         }
     }
