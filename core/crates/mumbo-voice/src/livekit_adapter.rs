@@ -75,16 +75,18 @@ use crate::{
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
     is_wasapi_endpoint_pinned, local_meter_dbfs, match_audio_device_index,
     normalize_audio_device_id, resolve_active_aec_mode, resolve_local_speaking,
-    sanitize_audio_level, validate_server_loopback_params, zeroize_bytes, zeroize_string,
-    ActiveAecMode, AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList,
-    AudioProfile, AudioPublishParams, AudioQoSStats, AudioRole, AudioRoleStatus,
-    AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
+    sanitize_audio_level, sanitize_stream_room_error, should_teardown_stream_room_on_switch,
+    stream_room_state_label, validate_server_loopback_params, validate_stream_room_join_params,
+    zeroize_bytes, zeroize_string, ActiveAecMode, AtomicAudioMeter, AudioDeviceInfo,
+    AudioDeviceKind, AudioDeviceList, AudioProfile, AudioPublishParams, AudioQoSStats, AudioRole,
+    AudioRoleStatus, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
     ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
     E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs, LockFreeSpscRingBuffer,
     LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState, ReconnectPolicy,
-    RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState, VoiceError,
-    VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
-    E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
+    RtcStatsSample, ServerLoopbackParams, StreamRoomJoinParams, StreamRoomStatusSnapshot,
+    VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions,
+    VoiceTransport, ZeroizeStringGuard, CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE,
+    LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
 fn meter_now_ms(origin: Instant) -> u64 {
@@ -540,6 +542,7 @@ struct SharedRoomState {
     input_gate: AudioTransmitGate,
     input_gate_processed: bool,
     loopback_active: bool,
+    stream_split: bool,
     e2ee: E2eeSessionController,
     channel_switch_validator: ChannelSwitchValidator,
     channel_switch_inbox: ChannelSwitchInbox,
@@ -574,6 +577,7 @@ impl SharedRoomState {
             input_gate: AudioTransmitGate::new(VadConfig::default()),
             input_gate_processed: false,
             loopback_active: false,
+            stream_split: false,
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
             channel_switch_inbox: ChannelSwitchInbox::default(),
@@ -736,6 +740,7 @@ impl SharedRoomState {
         self.input_gate.reset_session();
         self.input_gate_processed = false;
         self.loopback_active = false;
+        self.stream_split = false;
         self.e2ee.clear_and_zeroize();
         self.channel_switch_validator.reset();
         self.channel_switch_inbox.clear();
@@ -984,6 +989,14 @@ impl RemoteAudioRegistry {
     }
 
     fn remove_participant_tracks(&self, participant_identity: &str) -> usize {
+        self.remove_participant_tracks_except(participant_identity, None)
+    }
+
+    fn remove_participant_tracks_except(
+        &self,
+        participant_identity: &str,
+        excluded_sids: Option<&HashSet<String>>,
+    ) -> usize {
         let removed = {
             let Ok(mut inner) = self.inner.lock() else {
                 return 0;
@@ -991,7 +1004,10 @@ impl RemoteAudioRegistry {
             let sids: Vec<String> = inner
                 .entries
                 .iter()
-                .filter(|(_, entry)| entry.participant_identity == participant_identity)
+                .filter(|(sid, entry)| {
+                    entry.participant_identity == participant_identity
+                        && !excluded_sids.is_some_and(|ex| ex.contains(*sid))
+                })
                 .map(|(sid, _)| sid.clone())
                 .collect();
             let mut entries = Vec::with_capacity(sids.len());
@@ -1147,6 +1163,118 @@ pub struct LiveKitVoiceAdapter {
     video_stage: Arc<LiveKitVideoStageRuntime>,
     noise_suppression_enabled: Arc<AtomicBool>,
     noise_suppression_task: Option<JoinHandle<()>>,
+    stream_split: Arc<AtomicBool>,
+    stream_room: StreamRoomRuntime,
+}
+
+struct StreamRoomStateInner {
+    state: VoiceConnectionState,
+    active_url: Option<String>,
+    active_room_name: Option<String>,
+    active_node_id: Option<String>,
+    active_node_region: Option<String>,
+    last_error: Option<String>,
+}
+
+impl Default for StreamRoomStateInner {
+    fn default() -> Self {
+        Self {
+            state: VoiceConnectionState::Disconnected,
+            active_url: None,
+            active_room_name: None,
+            active_node_id: None,
+            active_node_region: None,
+            last_error: None,
+        }
+    }
+}
+
+impl StreamRoomStateInner {
+    fn clear(&mut self) {
+        self.state = VoiceConnectionState::Disconnected;
+        self.active_url = None;
+        self.active_room_name = None;
+        self.active_node_id = None;
+        self.active_node_region = None;
+        self.last_error = None;
+    }
+
+    fn set_failed(&mut self, sanitized_reason: String) {
+        self.state = VoiceConnectionState::Failed {
+            reason: sanitized_reason.clone(),
+        };
+        self.active_url = None;
+        self.active_room_name = None;
+        self.active_node_id = None;
+        self.active_node_region = None;
+        self.last_error = Some(sanitized_reason);
+    }
+}
+
+/// Independent secondary Live-Stream `Room` runtime. Never calls
+/// `PlatformAudio::start_recording()` and never retains raw tokens.
+struct StreamRoomRuntime {
+    room: Option<Arc<Room>>,
+    event_task: Option<JoinHandle<()>>,
+    stream_generation: Arc<AtomicU64>,
+    audio_sids: Arc<Mutex<HashSet<String>>>,
+    inner: Arc<Mutex<StreamRoomStateInner>>,
+}
+
+impl StreamRoomRuntime {
+    fn new() -> Self {
+        Self {
+            room: None,
+            event_task: None,
+            stream_generation: Arc::new(AtomicU64::new(0)),
+            audio_sids: Arc::new(Mutex::new(HashSet::new())),
+            inner: Arc::new(Mutex::new(StreamRoomStateInner::default())),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.room.is_some()
+            && self
+                .inner
+                .lock()
+                .ok()
+                .is_some_and(|s| matches!(s.state, VoiceConnectionState::Connected))
+    }
+
+    fn active_target(&self) -> (Option<String>, Option<String>) {
+        self.inner
+            .lock()
+            .ok()
+            .map(|s| (s.active_node_id.clone(), s.active_room_name.clone()))
+            .unwrap_or((None, None))
+    }
+
+    fn set_failed(&self, sanitized_reason: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.set_failed(sanitized_reason.to_string());
+        }
+    }
+
+    fn clear_inner(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.clear();
+        }
+    }
+
+    fn status_snapshot(&self, primary_split: bool) -> StreamRoomStatusSnapshot {
+        let Ok(inner) = self.inner.lock() else {
+            return StreamRoomStatusSnapshot::default();
+        };
+        let stream_split = primary_split || matches!(inner.state, VoiceConnectionState::Connected);
+        StreamRoomStatusSnapshot {
+            state: inner.state.clone(),
+            stream_split,
+            stream_node_id: inner.active_node_id.clone(),
+            stream_node_region: inner.active_node_region.clone(),
+            room_name: inner.active_room_name.clone(),
+            last_error: inner.last_error.clone(),
+        }
+    }
 }
 
 /// Active local or dual-peer LiveKit SFU loopback state inside [`LiveKitVoiceAdapter`].
@@ -1262,7 +1390,14 @@ impl LiveKitVoiceAdapter {
             video_stage,
             noise_suppression_enabled: Arc::new(AtomicBool::new(true)),
             noise_suppression_task: None,
+            stream_split: Arc::new(AtomicBool::new(false)),
+            stream_room: StreamRoomRuntime::new(),
         }
+    }
+
+    /// Returns the monotonic generation counter for the secondary `stream_room`.
+    pub fn stream_room_generation(&self) -> u64 {
+        self.stream_room.stream_generation.load(Ordering::Acquire)
     }
 
     /// Selects the noise suppressor for the microphone and keeps the choice
@@ -1305,11 +1440,17 @@ impl LiveKitVoiceAdapter {
             .lock()
             .map(|s| s.options.deafened)
             .unwrap_or(false);
-        self.video_stage
+        let mut snapshot = self
+            .video_stage
             .controller()
             .lock()
             .map(|ctrl| ctrl.snapshot(deafened))
-            .unwrap_or_else(|_| VideoStageController::new().snapshot(deafened))
+            .unwrap_or_else(|_| VideoStageController::new().snapshot(deafened));
+        let status = self.stream_room_status();
+        snapshot.stream_split = status.stream_split;
+        snapshot.stream_node_id = status.stream_node_id;
+        snapshot.stream_room_state = stream_room_state_label(&status.state).to_string();
+        snapshot
     }
 
     /// Explicitly subscribes or unsubscribes a remote video track by `track_sid`.
@@ -1357,31 +1498,220 @@ impl LiveKitVoiceAdapter {
     }
 
     /// Enables or disables local screen-share video publishing (track 1).
+    ///
+    /// When `stream_split == true`, screen-share publishing routes strictly to
+    /// the secondary `stream_room` (failing closed if it is not connected);
+    /// otherwise it uses the primary voice room.
     pub fn set_screen_share_enabled(
         &mut self,
         enabled: bool,
         config: ScreenSharePublishConfig,
     ) -> Result<(), VideoStageError> {
-        let (allow_screen_share, connected) = self
+        let (allow_screen_share, voice_connected, stream_split) = self
             .shared
             .lock()
             .map(|s| {
                 (
                     s.options.allow_screen_share,
                     matches!(s.state, VoiceConnectionState::Connected),
+                    s.stream_split,
                 )
             })
-            .unwrap_or((false, false));
-        let room = if connected { self.room.clone() } else { None };
+            .unwrap_or((false, false, false));
+        let stream_connected = self.stream_room.is_connected();
+        let room = if stream_split {
+            if enabled && !stream_connected {
+                let msg = "cannot start screen share in split mode without connected stream room";
+                if let Ok(mut ctrl) = self.video_stage.controller().lock() {
+                    ctrl.set_local_screen_share_state(
+                        false,
+                        config.preset,
+                        None,
+                        Some(msg.to_string()),
+                    );
+                }
+                return Err(VideoStageError::Transport(msg.to_string()));
+            }
+            if stream_connected {
+                self.stream_room.room.clone()
+            } else {
+                None
+            }
+        } else if voice_connected {
+            self.room.clone()
+        } else {
+            None
+        };
         let rt_handle = self
             .ensure_runtime_handle()
             .map_err(|err| VideoStageError::Transport(err.to_string()))?;
-        rt_handle.block_on(self.video_stage.set_screen_share_enabled(
+        let res = rt_handle.block_on(self.video_stage.set_screen_share_enabled(
             room.as_ref(),
             allow_screen_share,
             enabled,
             config,
-        ))
+        ));
+        if res.is_ok() {
+            self.video_stage
+                .set_local_screen_on_stream_room(enabled && stream_split);
+        }
+        res
+    }
+
+    /// Connects an independent secondary Live-Stream `Room` on a split media node
+    /// without invoking `PlatformAudio::start_recording()` or allocating a second
+    /// microphone recording session.
+    ///
+    /// On failure, the active primary voice session remains intact and a sanitized,
+    /// token-free error is recorded and returned. `params.token` is scrubbed on
+    /// every exit path.
+    pub async fn connect_stream_room_async(
+        &mut self,
+        mut params: StreamRoomJoinParams,
+    ) -> Result<(), VoiceError> {
+        if let Err(err) = validate_stream_room_join_params(&params) {
+            zeroize_string(&mut params.token);
+            let sanitized = sanitize_stream_room_error(&err.to_string());
+            self.stream_room.set_failed(&sanitized);
+            return Err(VoiceError::InvalidEndpoint(sanitized));
+        }
+
+        let mut token = std::mem::take(&mut params.token);
+        let token_guard = ZeroizeStringGuard::new(&mut token);
+
+        self.disconnect_stream_room_async().await;
+        let expected_stream_gen = self
+            .stream_room
+            .stream_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if let Ok(mut inner) = self.stream_room.inner.lock() {
+            inner.clear();
+            inner.state = VoiceConnectionState::Connecting;
+        }
+
+        let primary_options = self
+            .shared
+            .lock()
+            .map(|s| s.options.clone())
+            .unwrap_or_default();
+        let mut room_options = RoomOptions::default();
+        room_options.auto_subscribe = false;
+        room_options.dynacast = true;
+        room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+        apply_media_options_to_room_options(&mut room_options, &primary_options);
+
+        let connect_res = Room::connect(&params.url, token_guard.as_str(), room_options).await;
+        drop(token_guard);
+
+        let (room, events) = match connect_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let sanitized = sanitize_stream_room_error(&err.to_string());
+                self.stream_room.set_failed(&sanitized);
+                return Err(VoiceError::Transport(sanitized));
+            }
+        };
+
+        let room = Arc::new(room);
+        if let Ok(mut inner) = self.stream_room.inner.lock() {
+            inner.state = VoiceConnectionState::Connected;
+            inner.active_url = Some(params.url);
+            inner.active_room_name = Some(params.room_name);
+            inner.active_node_id = params.stream_node_id;
+            inner.active_node_region = params.stream_node_region;
+            inner.last_error = None;
+        }
+
+        let mut initial_stream_audio = Vec::new();
+        for (_, remote) in room.remote_participants() {
+            let remote_id = remote.identity().0;
+            for (sid, publication) in remote.track_publications() {
+                self.video_stage
+                    .handle_stream_room_publication_discovered_fenced(
+                        &publication,
+                        &remote,
+                        expected_stream_gen,
+                        &self.stream_room.stream_generation,
+                    );
+                let source = publication.source();
+                if matches!(source, TrackSource::ScreenshareAudio | TrackSource::Unknown) {
+                    if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
+                        initial_stream_audio.push((
+                            sid.to_string(),
+                            remote_id.clone(),
+                            audio_track,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.session_active.load(Ordering::Acquire) {
+            for (track_sid, participant_id, audio_track) in initial_stream_audio {
+                if let Ok(mut sids) = self.stream_room.audio_sids.lock() {
+                    sids.insert(track_sid.clone());
+                }
+                subscribe_livekit_audio_track(
+                    track_sid,
+                    participant_id,
+                    audio_track,
+                    &self.shared,
+                    &self.session_active,
+                    &self.platform_audio,
+                    &self.remote_audio,
+                );
+            }
+        }
+
+        let event_task = tokio::spawn(run_stream_room_event_loop(
+            events,
+            StreamRoomEventLoopContext {
+                shared: Arc::clone(&self.shared),
+                session_active: Arc::clone(&self.session_active),
+                platform_audio: Arc::clone(&self.platform_audio),
+                remote_audio: Arc::clone(&self.remote_audio),
+                video_stage: Arc::clone(&self.video_stage),
+                expected_stream_gen,
+                stream_generation: Arc::clone(&self.stream_room.stream_generation),
+                audio_sids: Arc::clone(&self.stream_room.audio_sids),
+                inner: Arc::clone(&self.stream_room.inner),
+            },
+        ));
+
+        self.stream_room.room = Some(room);
+        self.stream_room.event_task = Some(event_task);
+        Ok(())
+    }
+
+    /// Deterministically tears down the secondary Live-Stream room without
+    /// disturbing the active primary voice session.
+    pub async fn disconnect_stream_room_async(&mut self) {
+        self.stream_room
+            .stream_generation
+            .fetch_add(1, Ordering::AcqRel);
+        if let Some(task) = self.stream_room.event_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let sids_to_unsub: Vec<String> = self
+            .stream_room
+            .audio_sids
+            .lock()
+            .ok()
+            .map(|mut set| set.drain().collect())
+            .unwrap_or_default();
+        for sid in sids_to_unsub {
+            let _ = self.remote_audio.unsubscribe_track(&sid);
+        }
+        let old_room = self.stream_room.room.take();
+        self.video_stage
+            .reset_stream_room_tracks_async(old_room.as_ref())
+            .await;
+        if let Some(room) = old_room {
+            let _ = room.close().await;
+        }
+        self.stream_room.clear_inner();
     }
 
     /// Returns the shared [`ChannelSwitchCoordinator`] handle.
@@ -2454,6 +2784,8 @@ impl LiveKitVoiceAdapter {
         self.e2ee_key_provider = e2ee_provider;
 
         let room = Arc::new(room);
+        let stream_split = params.stream_split;
+        self.disconnect_stream_room_async().await;
 
         let mut initial_remote_audio = Vec::new();
 
@@ -2495,6 +2827,9 @@ impl LiveKitVoiceAdapter {
                     audio_level: remote.audio_level(),
                 });
                 for (sid, publication) in remote.track_publications() {
+                    if stream_split && publication.source() == TrackSource::ScreenshareAudio {
+                        continue;
+                    }
                     if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
                         initial_remote_audio.push((
                             sid.to_string(),
@@ -2510,6 +2845,7 @@ impl LiveKitVoiceAdapter {
             shared
                 .input_gate
                 .set_post_vad_agc_enabled(options.effective_post_vad_agc());
+            shared.stream_split = stream_split;
             shared.active_join = Some(params);
             shared.qos = None;
             shared.reconnect_attempt = 0;
@@ -2518,6 +2854,8 @@ impl LiveKitVoiceAdapter {
             shared.channel_switch_inbox.clear();
             shared.state = VoiceConnectionState::Connected;
         }
+
+        self.stream_split.store(stream_split, Ordering::Release);
 
         // Register inbound `mumbo.channel.switch` PerformRpc handler backed by #219 validator.
         let rpc_shared = Arc::clone(&self.shared);
@@ -2539,7 +2877,8 @@ impl LiveKitVoiceAdapter {
 
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
-        self.video_stage.scan_room_publications(&room);
+        self.video_stage
+            .scan_room_publications_filtered(&room, !stream_split);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -2580,6 +2919,8 @@ impl LiveKitVoiceAdapter {
                 room_generation: Arc::clone(&self.room_generation),
                 switch_coordinator: Arc::clone(&self.switch_coordinator),
                 video_stage: Arc::clone(&self.video_stage),
+                stream_split: Arc::clone(&self.stream_split),
+                stream_audio_sids: Arc::clone(&self.stream_room.audio_sids),
             },
         ));
 
@@ -2767,6 +3108,17 @@ impl LiveKitVoiceAdapter {
 
         // Track whether we tore down/detached an active room so late cancel cleans up safely.
         let mut detached_old_room = false;
+        let (active_stream_node_id, active_stream_room_name) = self.stream_room.active_target();
+        let teardown_stream_room = should_teardown_stream_room_on_switch(
+            same_server,
+            &params,
+            active_stream_node_id.as_deref(),
+            active_stream_room_name.as_deref(),
+        );
+        if teardown_stream_room {
+            self.disconnect_stream_room_async().await;
+        }
+        let target_stream_split = params.stream_split;
 
         if same_server {
             // Warm same-server path: retain PlatformAudio without calling
@@ -2895,6 +3247,8 @@ impl LiveKitVoiceAdapter {
                 zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
             }
             if detached_old_room {
+                self.disconnect_stream_room_async().await;
+                self.stream_split.store(false, Ordering::Release);
                 take_and_stop_platform_audio(&self.platform_audio);
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.clear_session();
@@ -2915,6 +3269,8 @@ impl LiveKitVoiceAdapter {
                         .unwrap_or_default();
                     zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
                 }
+                self.disconnect_stream_room_async().await;
+                self.stream_split.store(false, Ordering::Release);
                 take_and_stop_platform_audio(&self.platform_audio);
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.clear_platform_audio_state();
@@ -2943,6 +3299,8 @@ impl LiveKitVoiceAdapter {
         ) {
             self.clear_e2ee_keys();
             self.spawn_detached_room_close(room);
+            self.disconnect_stream_room_async().await;
+            self.stream_split.store(false, Ordering::Release);
             take_and_stop_platform_audio(&self.platform_audio);
             if let Ok(mut shared) = self.shared.lock() {
                 shared.clear_session();
@@ -2987,6 +3345,10 @@ impl LiveKitVoiceAdapter {
                     audio_level: remote.audio_level(),
                 });
                 for (sid, publication) in remote.track_publications() {
+                    if target_stream_split && publication.source() == TrackSource::ScreenshareAudio
+                    {
+                        continue;
+                    }
                     if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
                         initial_remote_audio.push((
                             sid.to_string(),
@@ -3002,6 +3364,7 @@ impl LiveKitVoiceAdapter {
             shared
                 .input_gate
                 .set_post_vad_agc_enabled(options.effective_post_vad_agc());
+            shared.stream_split = target_stream_split;
             shared.active_join = Some(params);
             shared.qos = None;
             shared.reconnect_attempt = 0;
@@ -3011,6 +3374,8 @@ impl LiveKitVoiceAdapter {
             shared.channel_switch_inbox.clear();
             shared.state = VoiceConnectionState::Connected;
         }
+        self.stream_split
+            .store(target_stream_split, Ordering::Release);
 
         let rpc_shared = Arc::clone(&self.shared);
         room.local_participant().register_rpc_method(
@@ -3032,7 +3397,8 @@ impl LiveKitVoiceAdapter {
         let new_room_gen = self.room_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
-        self.video_stage.scan_room_publications(&room);
+        self.video_stage
+            .scan_room_publications_filtered(&room, !target_stream_split);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -3072,6 +3438,8 @@ impl LiveKitVoiceAdapter {
                 room_generation: Arc::clone(&self.room_generation),
                 switch_coordinator: Arc::clone(&self.switch_coordinator),
                 video_stage: Arc::clone(&self.video_stage),
+                stream_split: Arc::clone(&self.stream_split),
+                stream_audio_sids: Arc::clone(&self.stream_room.audio_sids),
             },
         ));
 
@@ -3131,11 +3499,13 @@ impl LiveKitVoiceAdapter {
             .lock()
             .map(|s| matches!(s.state, VoiceConnectionState::Disconnected))
             .unwrap_or(true);
-        if is_disconnected && self.room.is_none() {
+        if is_disconnected && self.room.is_none() && self.stream_room.room.is_none() {
             return Err(VoiceError::NotConnected);
         }
 
         self.room_generation.fetch_add(1, Ordering::AcqRel);
+        self.disconnect_stream_room_async().await;
+        self.stream_split.store(false, Ordering::Release);
         if let Ok(mut coord) = self.switch_coordinator.lock() {
             coord.invalidate_for_disconnect();
         }
@@ -3467,12 +3837,31 @@ impl Drop for LiveKitVoiceAdapter {
         }
         self.stop_local_audio_meter();
         self.stop_noise_suppression();
-        self.video_stage.reset_session_sync(
-            self.room.clone(),
-            self.runtime_handle
-                .as_ref()
-                .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle)),
-        );
+        let rt_handle_opt = self
+            .runtime_handle
+            .as_ref()
+            .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle));
+        self.stream_room
+            .stream_generation
+            .fetch_add(1, Ordering::AcqRel);
+        if let Some(task) = self.stream_room.event_task.take() {
+            task.abort();
+        }
+        if let Ok(mut sids) = self.stream_room.audio_sids.lock() {
+            sids.clear();
+        }
+        let dropped_stream_room = self.stream_room.room.take();
+        self.video_stage
+            .reset_stream_room_tracks_sync(dropped_stream_room.clone(), rt_handle_opt);
+        self.stream_room.clear_inner();
+        if let (Some(room), Some(handle)) = (dropped_stream_room, rt_handle_opt) {
+            drop(handle.spawn(async move {
+                let _ = room.close().await;
+            }));
+        }
+        self.stream_split.store(false, Ordering::Release);
+        self.video_stage
+            .reset_session_sync(self.room.clone(), rt_handle_opt);
         let _ = self.remote_audio.clear_all(true);
         if let Ok(mut slot) = self.local_audio_track.lock() {
             *slot = None;
@@ -4389,6 +4778,8 @@ struct RoomEventLoopContext {
     room_generation: Arc<AtomicU64>,
     switch_coordinator: Arc<Mutex<ChannelSwitchCoordinator>>,
     video_stage: Arc<LiveKitVideoStageRuntime>,
+    stream_split: Arc<AtomicBool>,
+    stream_audio_sids: Arc<Mutex<HashSet<String>>>,
 }
 
 async fn run_room_event_loop(
@@ -4407,6 +4798,8 @@ async fn run_room_event_loop(
         room_generation,
         switch_coordinator,
         video_stage,
+        stream_split,
+        stream_audio_sids,
     } = ctx;
     while let Some(event) = events.recv().await {
         if room_generation.load(Ordering::Acquire) != expected_room_gen {
@@ -4443,8 +4836,14 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
-                video_stage.handle_participant_disconnected(&identity);
-                let _ = remote_audio.remove_participant_tracks(&identity);
+                if stream_split.load(Ordering::Acquire) {
+                    let excluded = stream_audio_sids.lock().ok().map(|s| s.clone());
+                    let _ =
+                        remote_audio.remove_participant_tracks_except(&identity, excluded.as_ref());
+                } else {
+                    video_stage.handle_participant_disconnected(&identity);
+                    let _ = remote_audio.remove_participant_tracks(&identity);
+                }
             }
             RoomEvent::TrackPublished {
                 publication,
@@ -4453,11 +4852,23 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
+                if stream_split.load(Ordering::Acquire)
+                    && (publication.kind() == TrackKind::Video
+                        || publication.source() == TrackSource::ScreenshareAudio)
+                {
+                    continue;
+                }
                 video_stage.handle_remote_publication_discovered(&publication, &participant);
             }
             RoomEvent::TrackUnpublished { publication, .. } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
+                }
+                if stream_split.load(Ordering::Acquire)
+                    && (publication.kind() == TrackKind::Video
+                        || publication.source() == TrackSource::ScreenshareAudio)
+                {
+                    continue;
                 }
                 video_stage.handle_track_unpublished(&publication);
             }
@@ -4468,6 +4879,11 @@ async fn run_room_event_loop(
             } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
+                }
+                if stream_split.load(Ordering::Acquire)
+                    && publication.source() == TrackSource::ScreenshareAudio
+                {
+                    continue;
                 }
                 subscribe_livekit_audio_track(
                     publication.sid().to_string(),
@@ -4487,6 +4903,9 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
+                if stream_split.load(Ordering::Acquire) {
+                    continue;
+                }
                 video_stage.handle_video_track_subscribed(
                     video_track,
                     &publication,
@@ -4503,6 +4922,11 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
+                if stream_split.load(Ordering::Acquire)
+                    && publication.source() == TrackSource::ScreenshareAudio
+                {
+                    continue;
+                }
                 let _ = remote_audio.unsubscribe_track(&publication.sid().to_string());
             }
             RoomEvent::TrackUnsubscribed {
@@ -4512,6 +4936,9 @@ async fn run_room_event_loop(
             } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
+                }
+                if stream_split.load(Ordering::Acquire) {
+                    continue;
                 }
                 video_stage.handle_video_track_unsubscribed(&publication.sid().to_string());
             }
@@ -4576,7 +5003,12 @@ async fn run_room_event_loop(
                     break;
                 }
                 if let livekit::prelude::TrackPublication::Remote(remote_pub) = &publication {
-                    video_stage.handle_track_muted(remote_pub, true);
+                    if !(stream_split.load(Ordering::Acquire)
+                        && (remote_pub.kind() == TrackKind::Video
+                            || remote_pub.source() == TrackSource::ScreenshareAudio))
+                    {
+                        video_stage.handle_track_muted(remote_pub, true);
+                    }
                 }
                 if publication.kind() == TrackKind::Audio {
                     let Ok(mut state) = shared.lock() else {
@@ -4602,7 +5034,12 @@ async fn run_room_event_loop(
                     break;
                 }
                 if let livekit::prelude::TrackPublication::Remote(remote_pub) = &publication {
-                    video_stage.handle_track_muted(remote_pub, false);
+                    if !(stream_split.load(Ordering::Acquire)
+                        && (remote_pub.kind() == TrackKind::Video
+                            || remote_pub.source() == TrackSource::ScreenshareAudio))
+                    {
+                        video_stage.handle_track_muted(remote_pub, false);
+                    }
                 }
                 if publication.kind() == TrackKind::Audio {
                     let Ok(mut state) = shared.lock() else {
@@ -4671,6 +5108,229 @@ async fn run_room_event_loop(
 
 fn participant_identity(participant: &Participant) -> String {
     participant.identity().0
+}
+
+struct StreamRoomEventLoopContext {
+    shared: Arc<Mutex<SharedRoomState>>,
+    session_active: Arc<AtomicBool>,
+    platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
+    remote_audio: Arc<RemoteAudioRegistry>,
+    video_stage: Arc<LiveKitVideoStageRuntime>,
+    expected_stream_gen: u64,
+    stream_generation: Arc<AtomicU64>,
+    audio_sids: Arc<Mutex<HashSet<String>>>,
+    inner: Arc<Mutex<StreamRoomStateInner>>,
+}
+
+/// Generation-fenced event loop for the secondary Live-Stream room.
+/// Routes video and `ScreenshareAudio` / `Unknown` (WHIP) audio events without
+/// ever starting microphone capture or mutating primary voice room state.
+async fn run_stream_room_event_loop(
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    ctx: StreamRoomEventLoopContext,
+) {
+    let StreamRoomEventLoopContext {
+        shared,
+        session_active,
+        platform_audio,
+        remote_audio,
+        video_stage,
+        expected_stream_gen,
+        stream_generation,
+        audio_sids,
+        inner,
+    } = ctx;
+    while let Some(event) = events.recv().await {
+        if stream_generation.load(Ordering::Acquire) != expected_stream_gen {
+            break;
+        }
+        match event {
+            RoomEvent::ParticipantDisconnected(participant) => {
+                let identity = participant.identity().0;
+                video_stage.handle_stream_room_participant_disconnected_fenced(
+                    &identity,
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+                let sids_to_unsub: Vec<String> = remote_audio
+                    .inner
+                    .lock()
+                    .ok()
+                    .zip(audio_sids.lock().ok())
+                    .map(|(reg, owned)| {
+                        reg.entries
+                            .iter()
+                            .filter(|(sid, entry)| {
+                                entry.participant_identity == identity && owned.contains(*sid)
+                            })
+                            .map(|(sid, _)| sid.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sid in sids_to_unsub {
+                    if let Ok(mut owned) = audio_sids.lock() {
+                        owned.remove(&sid);
+                    }
+                    let _ = remote_audio.unsubscribe_track(&sid);
+                }
+            }
+            RoomEvent::TrackPublished {
+                publication,
+                participant,
+            } => {
+                video_stage.handle_stream_room_publication_discovered_fenced(
+                    &publication,
+                    &participant,
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+            }
+            RoomEvent::TrackUnpublished { publication, .. } => {
+                let sid = publication.sid().to_string();
+                video_stage.handle_stream_room_track_unpublished_fenced(
+                    &publication,
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+                let removed = audio_sids
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut owned| owned.remove(&sid));
+                if removed && stream_generation.load(Ordering::Acquire) == expected_stream_gen {
+                    let _ = remote_audio.unsubscribe_track(&sid);
+                }
+            }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(audio_track),
+                publication,
+                participant,
+            } => {
+                let source = publication.source();
+                if !matches!(source, TrackSource::ScreenshareAudio | TrackSource::Unknown) {
+                    continue;
+                }
+                if !session_active.load(Ordering::Acquire)
+                    || stream_generation.load(Ordering::Acquire) != expected_stream_gen
+                {
+                    continue;
+                }
+                let sid = publication.sid().to_string();
+                if let Ok(mut owned) = audio_sids.lock() {
+                    owned.insert(sid.clone());
+                }
+                subscribe_livekit_audio_track(
+                    sid,
+                    participant.identity().0,
+                    audio_track,
+                    &shared,
+                    &session_active,
+                    &platform_audio,
+                    &remote_audio,
+                );
+            }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Video(video_track),
+                publication,
+                participant,
+            } => {
+                video_stage.handle_stream_room_video_track_subscribed_fenced(
+                    video_track,
+                    &publication,
+                    &participant,
+                    expected_stream_gen,
+                    Arc::clone(&stream_generation),
+                );
+            }
+            RoomEvent::TrackUnsubscribed {
+                track: RemoteTrack::Audio(_),
+                publication,
+                ..
+            } => {
+                let sid = publication.sid().to_string();
+                let removed = audio_sids
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut owned| owned.remove(&sid));
+                if removed && stream_generation.load(Ordering::Acquire) == expected_stream_gen {
+                    let _ = remote_audio.unsubscribe_track(&sid);
+                }
+            }
+            RoomEvent::TrackUnsubscribed {
+                track: RemoteTrack::Video(_),
+                publication,
+                ..
+            } => {
+                video_stage.handle_stream_room_video_track_unsubscribed_fenced(
+                    &publication.sid().to_string(),
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+            }
+            RoomEvent::TrackMuted {
+                publication: livekit::prelude::TrackPublication::Remote(remote_pub),
+                ..
+            } => {
+                video_stage.handle_stream_room_track_muted_fenced(
+                    &remote_pub,
+                    true,
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+            }
+            RoomEvent::TrackUnmuted {
+                publication: livekit::prelude::TrackPublication::Remote(remote_pub),
+                ..
+            } => {
+                video_stage.handle_stream_room_track_muted_fenced(
+                    &remote_pub,
+                    false,
+                    expected_stream_gen,
+                    &stream_generation,
+                );
+            }
+            RoomEvent::Reconnecting => {
+                if let Ok(mut state) = inner.lock() {
+                    if stream_generation.load(Ordering::Acquire) != expected_stream_gen {
+                        break;
+                    }
+                    state.state = VoiceConnectionState::Reconnecting {
+                        attempt: 0,
+                        delay_ms: 0,
+                    };
+                }
+            }
+            RoomEvent::Reconnected => {
+                if let Ok(mut state) = inner.lock() {
+                    if stream_generation.load(Ordering::Acquire) != expected_stream_gen {
+                        break;
+                    }
+                    state.state = VoiceConnectionState::Connected;
+                    state.last_error = None;
+                }
+            }
+            RoomEvent::Disconnected { .. } => {
+                if stream_generation.load(Ordering::Acquire) != expected_stream_gen {
+                    break;
+                }
+                video_stage.reset_stream_room_tracks_sync(None, None);
+                let sids_to_unsub: Vec<String> = audio_sids
+                    .lock()
+                    .ok()
+                    .map(|mut set| set.drain().collect())
+                    .unwrap_or_default();
+                for sid in sids_to_unsub {
+                    let _ = remote_audio.unsubscribe_track(&sid);
+                }
+                if let Ok(mut state) = inner.lock() {
+                    if stream_generation.load(Ordering::Acquire) == expected_stream_gen {
+                        state.clear();
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl VoiceTransport for LiveKitVoiceAdapter {
@@ -4977,6 +5637,41 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError> {
         let handle = self.ensure_runtime_handle()?;
         handle.block_on(self.fast_switch_channel_async(params))
+    }
+
+    fn connect_stream_room(&mut self, mut params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        let handle = match self.ensure_runtime_handle() {
+            Ok(h) => h,
+            Err(err) => {
+                zeroize_string(&mut params.token);
+                let sanitized = sanitize_stream_room_error(&err.to_string());
+                self.stream_room.set_failed(&sanitized);
+                return Err(VoiceError::Transport(sanitized));
+            }
+        };
+        handle.block_on(self.connect_stream_room_async(params))
+    }
+
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        if self.stream_room.room.is_none() && self.stream_room.event_task.is_none() {
+            self.stream_room
+                .stream_generation
+                .fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut sids) = self.stream_room.audio_sids.lock() {
+                sids.clear();
+            }
+            self.video_stage.reset_stream_room_tracks_sync(None, None);
+            self.stream_room.clear_inner();
+            return Ok(());
+        }
+        let handle = self.ensure_runtime_handle()?;
+        handle.block_on(self.disconnect_stream_room_async());
+        Ok(())
+    }
+
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        let primary_split = self.stream_split.load(Ordering::Acquire);
+        self.stream_room.status_snapshot(primary_split)
     }
 
     fn list_audio_devices(&self) -> AudioDeviceList {
@@ -5469,6 +6164,12 @@ mod tests {
             room_name: room.to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            voice_node_id: None,
+            voice_node_region: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
+            live_room_name: None,
         }
     }
 
@@ -6118,6 +6819,8 @@ mod tests {
                 room_generation: Arc::clone(&room_generation),
                 switch_coordinator: Arc::clone(&switch_coordinator),
                 video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
+                stream_split: Arc::new(AtomicBool::new(false)),
+                stream_audio_sids: Arc::new(Mutex::new(HashSet::new())),
             },
         ));
 
@@ -6256,6 +6959,8 @@ mod tests {
                 room_generation,
                 switch_coordinator,
                 video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
+                stream_split: Arc::new(AtomicBool::new(false)),
+                stream_audio_sids: Arc::new(Mutex::new(HashSet::new())),
             },
         ));
         events_tx
@@ -6581,5 +7286,155 @@ mod tests {
             erle_db >= 10.0,
             "expected software AEC3 ERLE >= 10.0 dB after convergence, got {erle_db:.2} dB"
         );
+    }
+
+    #[test]
+    fn livekit_stream_room_validation_redaction_and_split_screen_share_fail_closed() {
+        let mut adapter = LiveKitVoiceAdapter::new(LiveKitAdapterConfig::default());
+        assert_eq!(adapter.stream_room_generation(), 0);
+        assert_eq!(
+            adapter.stream_room_status().state,
+            VoiceConnectionState::Disconnected
+        );
+        assert!(!adapter.stream_room_status().stream_split);
+
+        // Disconnecting an idle stream room bumps generation without opening PlatformAudio.
+        adapter
+            .disconnect_stream_room()
+            .expect("idle disconnect_stream_room is idempotent");
+        assert!(adapter.stream_room_generation() >= 1);
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+
+        // Invalid URL fails closed without exposing token/query string or touching primary room.
+        let bad = StreamRoomJoinParams {
+            url: "https://node-b.example.com:7880?access_token=eyJhbGciOiJIUzI1NiJ9.bad.sig"
+                .to_string(),
+            token: "eyJhbGciOiJIUzI1NiJ9.secret.sig".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-live-ch-1".to_string(),
+            stream_node_id: Some("node-b".to_string()),
+            stream_node_region: Some("eu-west".to_string()),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            role: Some("publisher".to_string()),
+        };
+        let err = adapter
+            .connect_stream_room(bad)
+            .expect_err("non-ws stream room URL rejected");
+        assert!(!err.to_string().contains("eyJhbGci"));
+        assert!(!err.to_string().contains("secret"));
+        assert_eq!(adapter.state(), VoiceConnectionState::Disconnected);
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+        let status = adapter.stream_room_status();
+        assert!(matches!(status.state, VoiceConnectionState::Failed { .. }));
+        assert_eq!(status.stream_node_id, None);
+        assert!(status.last_error.is_some());
+
+        // Split mode screen-share publish fails closed when stream_room is not connected.
+        {
+            let mut shared = adapter.shared.lock().unwrap();
+            shared.options.allow_screen_share = true;
+            shared.stream_split = true;
+            shared.state = VoiceConnectionState::Connected;
+        }
+        adapter.stream_split.store(true, Ordering::Release);
+        let ss_err = adapter
+            .set_screen_share_enabled(true, ScreenSharePublishConfig::default())
+            .expect_err("split screen share must fail closed without stream room");
+        assert!(ss_err.to_string().contains("without connected stream room"));
+        let snap = adapter.live_tracks_snapshot();
+        assert!(snap.stream_split);
+        assert_eq!(snap.stream_room_state, "failed");
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+
+        // Preserve #739 audio_role_status and #690 noise_suppression_status behavior.
+        assert_eq!(adapter.audio_role(), AudioRole::NonDuckingMedia);
+        assert_eq!(
+            adapter.noise_suppression_status().active_backend,
+            live_capture::NoiseSuppressionBackend::None
+        );
+    }
+
+    #[tokio::test]
+    async fn livekit_stream_room_event_loop_fences_stale_generation_disconnect() {
+        let shared = Arc::new(Mutex::new(SharedRoomState::new(ReconnectPolicy::default())));
+        let session_active = Arc::new(AtomicBool::new(true));
+        let platform_audio = Arc::new(Mutex::new(None));
+        let remote_audio = Arc::new(RemoteAudioRegistry::new());
+        remote_audio.reset_for_session(false);
+        let video_stage = Arc::new(LiveKitVideoStageRuntime::new());
+        let stream_generation = Arc::new(AtomicU64::new(2)); // Node C active
+        let audio_sids = Arc::new(Mutex::new(HashSet::from(["sa-node-c".to_string()])));
+        let inner = Arc::new(Mutex::new(StreamRoomStateInner {
+            state: VoiceConnectionState::Connected,
+            active_url: Some("wss://node-c.example.com:7880".to_string()),
+            active_room_name: Some("mumbo-live-ch-2".to_string()),
+            active_node_id: Some("node-c".to_string()),
+            active_node_region: Some("ap-east".to_string()),
+            last_error: None,
+        }));
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_stream_room_event_loop(
+            events_rx,
+            StreamRoomEventLoopContext {
+                shared: Arc::clone(&shared),
+                session_active: Arc::clone(&session_active),
+                platform_audio: Arc::clone(&platform_audio),
+                remote_audio: Arc::clone(&remote_audio),
+                video_stage: Arc::clone(&video_stage),
+                expected_stream_gen: 1, // stale Node B loop
+                stream_generation: Arc::clone(&stream_generation),
+                audio_sids: Arc::clone(&audio_sids),
+                inner: Arc::clone(&inner),
+            },
+        ));
+        events_tx
+            .send(RoomEvent::Disconnected {
+                reason: livekit::DisconnectReason::ClientInitiated,
+            })
+            .expect("send stale stream disconnected");
+        task.await.expect("stale stream loop exits cleanly");
+
+        // Fresh Node C metadata and primary session remain untouched.
+        let state = inner.lock().unwrap();
+        assert_eq!(state.state, VoiceConnectionState::Connected);
+        assert_eq!(state.active_node_id.as_deref(), Some("node-c"));
+        assert_eq!(state.active_room_name.as_deref(), Some("mumbo-live-ch-2"));
+        assert!(session_active.load(Ordering::Acquire));
+        assert!(audio_sids.lock().unwrap().contains("sa-node-c"));
+    }
+
+    #[tokio::test]
+    async fn livekit_split_primary_disconnect_preserves_stream_room_audio_tracks() {
+        let remote_audio = Arc::new(RemoteAudioRegistry::new());
+        remote_audio.reset_for_session(false);
+        let mic_ctrl = FakeRemoteTrack::new();
+        let stream_ctrl = FakeRemoteTrack::new();
+        let (tx_mic, rx_mic) = mpsc::unbounded_channel();
+        let (tx_stream, rx_stream) = mpsc::unbounded_channel();
+        let dropped_mic = Arc::new(AtomicBool::new(false));
+        let dropped_stream = Arc::new(AtomicBool::new(false));
+
+        assert!(remote_audio.subscribe_track(
+            "mic-alice".to_string(),
+            "alice".to_string(),
+            mic_ctrl,
+            spawn_fake_pump(rx_mic, Arc::clone(&dropped_mic)),
+        ));
+        assert!(remote_audio.subscribe_track(
+            "screen-alice".to_string(),
+            "alice".to_string(),
+            stream_ctrl,
+            spawn_fake_pump(rx_stream, Arc::clone(&dropped_stream)),
+        ));
+
+        let excluded = HashSet::from(["screen-alice".to_string()]);
+        let removed = remote_audio.remove_participant_tracks_except("alice", Some(&excluded));
+        assert_eq!(removed, 1);
+        assert_eq!(remote_audio.active_track_count(), 1);
+        drop(tx_mic);
+        drop(tx_stream);
+        let _ = remote_audio.clear_all(true);
     }
 }

@@ -493,13 +493,46 @@ int32_t mumbo_voice_set_screen_share_enabled(
 );
 
 /**
+ * Connects an independent secondary Live-Stream room on a split media node
+ * using a UTF-8 JSON payload describing StreamRoomJoinParams
+ * (url, token, room_name, plus optional channel_id, stream_node_id,
+ * stream_node_region, identity, display_name, role).
+ * Never starts microphone capture; preserves the active primary voice session
+ * on failure and scrubs token on every exit path.
+ * Returns MUMBO_VOICE_OK (0) on success, negative error code on failure.
+ */
+int32_t mumbo_voice_connect_stream_room(
+    MumboVoiceHandle *handle,
+    const char *token_json
+);
+
+/**
+ * Disconnects the secondary Live-Stream room without disturbing the active
+ * primary voice session. Idempotent when already disconnected.
+ * Returns MUMBO_VOICE_OK (0) on success, negative error code on failure.
+ */
+int32_t mumbo_voice_disconnect_stream_room(MumboVoiceHandle *handle);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot
+ * matching StreamRoomStatusSnapshot:
+ *   { "state": ..., "stream_split": bool, "stream_node_id": string|null,
+ *     "stream_node_region": string|null, "room_name": string|null,
+ *     "last_error": string|null }
+ * Never contains JWTs, stream keys, or URL query strings.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_stream_room_status_json(MumboVoiceHandle *handle);
+
+/**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_noise_suppression_status_json,
  * mumbo_voice_audio_role_status_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
- * mumbo_voice_live_tracks_json, mumbo_voice_bvc_voiceprint_status_json, or
- * mumbo_voice_bvc_runtime_status_json.
+ * mumbo_voice_live_tracks_json, mumbo_voice_stream_room_status_json,
+ * mumbo_voice_bvc_voiceprint_status_json, or mumbo_voice_bvc_runtime_status_json.
  * Safe to call with NULL.
  */
 void mumbo_voice_free_string(char *ptr);
