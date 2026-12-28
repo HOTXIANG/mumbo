@@ -109,6 +109,8 @@ class ChannelSessionViewModel(
     currentVersionCode: Long = 1L,
     private val preferredAbi: String = "arm64-v8a",
     private val updatesCacheDir: File? = null,
+    private val statusNanoClock: () -> Long = { System.nanoTime() },
+    private val statusWallClockMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -196,6 +198,15 @@ class ChannelSessionViewModel(
     private var muteBeforePtt: Boolean = false
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    // Pre-connect server status probe coordinator state (isolated from voice/auth state).
+    private val serverStatusGenerationByUrl = mutableMapOf<String, Long>()
+    private val serverStatusInFlightJobs = mutableMapOf<String, Job>()
+    private val serverStatusBackoffUntilMs = mutableMapOf<String, Long>()
+    private var serverStatusPeriodicJob: Job? = null
+    private var quickConnectDebounceJob: Job? = null
+    private var lastQuickConnectNormalizedUrl: String? = null
+    private var isServerHubForeground: Boolean = false
+    private var serverHubSessionGeneration: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -385,13 +396,300 @@ class ChannelSessionViewModel(
         )
         _uiState.update { it.copy(bookmarks = it.bookmarks + bookmark) }
         showFeedback(FeedbackType.Success, "Saved server ${bookmark.name}.")
+        if (isServerHubForeground && _uiState.value.activeBookmark == null) {
+            normalizeServerStatusUrl(bookmark.baseUrl)?.let { normalized ->
+                launchServerStatusProbe(normalized, force = false)
+            }
+        }
     }
 
     fun removeBookmark(bookmarkId: String) {
+        var removedUrl: String? = null
         _uiState.update { current ->
+            val removed = current.bookmarks.firstOrNull { it.id == bookmarkId }
+            removedUrl = removed?.baseUrl?.let(::normalizeServerStatusUrl)
             val remaining = current.bookmarks.filterNot { it.id == bookmarkId }
-            current.copy(bookmarks = remaining)
+            val targetUrl = removedUrl
+            val stillReferenced = targetUrl != null && (
+                remaining.any { normalizeServerStatusUrl(it.baseUrl) == targetUrl } ||
+                    current.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == targetUrl } ||
+                    lastQuickConnectNormalizedUrl == targetUrl
+                )
+            val nextStatuses = if (targetUrl != null && !stillReferenced) {
+                current.serverStatusByUrl - targetUrl
+            } else {
+                current.serverStatusByUrl
+            }
+            current.copy(
+                bookmarks = remaining,
+                serverStatusByUrl = nextStatuses,
+            )
         }
+        val targetUrl = removedUrl
+        if (targetUrl != null) {
+            val state = _uiState.value
+            val stillReferenced = state.bookmarks.any { normalizeServerStatusUrl(it.baseUrl) == targetUrl } ||
+                state.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == targetUrl } ||
+                lastQuickConnectNormalizedUrl == targetUrl
+            if (!stillReferenced) {
+                serverStatusInFlightJobs.remove(targetUrl)?.cancel()
+                serverStatusGenerationByUrl[targetUrl] = (serverStatusGenerationByUrl[targetUrl] ?: 0L) + 1L
+            }
+        }
+    }
+
+    /**
+     * Triggers deduplicated anonymous `GET /api/v1/status` probes across saved bookmarks,
+     * in-memory recent connections, [extraUrls], and the active Quick Connect URL.
+     * Never touches `voiceTransport`, microphone hardware, or auth tokens.
+     */
+    fun refreshServerStatuses(
+        extraUrls: List<String> = emptyList(),
+        force: Boolean = true,
+    ) {
+        val state = _uiState.value
+        if (state.activeBookmark != null) return
+        val uniqueUrls = LinkedHashSet<String>()
+        for (bookmark in state.bookmarks) {
+            normalizeServerStatusUrl(bookmark.baseUrl)?.let(uniqueUrls::add)
+        }
+        for (recent in state.recentBookmarks) {
+            normalizeServerStatusUrl(recent.baseUrl)?.let(uniqueUrls::add)
+        }
+        for (extra in extraUrls) {
+            normalizeServerStatusUrl(extra)?.let(uniqueUrls::add)
+        }
+        lastQuickConnectNormalizedUrl?.let(uniqueUrls::add)
+        for (url in uniqueUrls) {
+            launchServerStatusProbe(url, force = force)
+        }
+    }
+
+    /**
+     * Debounces Quick Connect URL edits (`350 ms`) and probes valid `http://`/`https://`
+     * endpoints without embedded userinfo. Cancels superseded Quick Connect probes and
+     * clears unreferenced stale URL snapshots immediately when the URL changes.
+     */
+    fun probeQuickConnectUrl(rawUrl: String) {
+        if (_uiState.value.activeBookmark != null) return
+        quickConnectDebounceJob?.cancel()
+        quickConnectDebounceJob = null
+
+        val normalized = normalizeServerStatusUrl(rawUrl)
+        val previous = lastQuickConnectNormalizedUrl
+        if (previous != null && previous != normalized) {
+            val state = _uiState.value
+            val stillReferenced = state.bookmarks.any { normalizeServerStatusUrl(it.baseUrl) == previous } ||
+                state.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == previous }
+            if (!stillReferenced) {
+                serverStatusInFlightJobs.remove(previous)?.cancel()
+                serverStatusGenerationByUrl[previous] = (serverStatusGenerationByUrl[previous] ?: 0L) + 1L
+                _uiState.update { current ->
+                    if (previous in current.serverStatusByUrl) {
+                        current.copy(serverStatusByUrl = current.serverStatusByUrl - previous)
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
+        lastQuickConnectNormalizedUrl = normalized
+        if (normalized == null) return
+
+        val hubGen = serverHubSessionGeneration
+        quickConnectDebounceJob = viewModelScope.launch {
+            delay(QUICK_CONNECT_DEBOUNCE_MS)
+            if (_uiState.value.activeBookmark != null ||
+                lastQuickConnectNormalizedUrl != normalized ||
+                serverHubSessionGeneration != hubGen
+            ) {
+                return@launch
+            }
+            launchServerStatusProbe(normalized, force = false)
+        }
+    }
+
+    /**
+     * Manages the `30 s` foreground auto-refresh loop for the disconnected Server List hub.
+     * Cancels immediately when backgrounded (`active == false`), connecting, or cleared.
+     */
+    fun setServerHubForeground(active: Boolean) {
+        isServerHubForeground = active
+        if (!active || _uiState.value.activeBookmark != null) {
+            cancelServerStatusProbing()
+            return
+        }
+        restartServerStatusPeriodicRefresh()
+    }
+
+    private fun restartServerStatusPeriodicRefresh() {
+        serverStatusPeriodicJob?.cancel()
+        serverStatusPeriodicJob = null
+        if (!isServerHubForeground || _uiState.value.activeBookmark != null) return
+        val hubGen = serverHubSessionGeneration
+        serverStatusPeriodicJob = viewModelScope.launch {
+            refreshServerStatuses(force = false)
+            while (isActive &&
+                isServerHubForeground &&
+                _uiState.value.activeBookmark == null &&
+                serverHubSessionGeneration == hubGen
+            ) {
+                delay(SERVER_STATUS_REFRESH_INTERVAL_MS)
+                if (!isServerHubForeground ||
+                    _uiState.value.activeBookmark != null ||
+                    serverHubSessionGeneration != hubGen
+                ) {
+                    break
+                }
+                refreshServerStatuses(force = false)
+            }
+        }
+    }
+
+    private fun cancelServerStatusProbing() {
+        serverHubSessionGeneration += 1L
+        serverStatusPeriodicJob?.cancel()
+        serverStatusPeriodicJob = null
+        quickConnectDebounceJob?.cancel()
+        quickConnectDebounceJob = null
+        val jobs = serverStatusInFlightJobs.values.toList()
+        serverStatusInFlightJobs.clear()
+        for (url in serverStatusGenerationByUrl.keys.toList()) {
+            serverStatusGenerationByUrl[url] = (serverStatusGenerationByUrl[url] ?: 0L) + 1L
+        }
+        for (job in jobs) {
+            job.cancel()
+        }
+        _uiState.update { current ->
+            if (current.serverStatusByUrl.values.none { it.isProbing }) {
+                current
+            } else {
+                current.copy(
+                    serverStatusByUrl = current.serverStatusByUrl.mapValues { (_, snap) ->
+                        if (snap.isProbing) snap.copy(isProbing = false) else snap
+                    },
+                )
+            }
+        }
+    }
+
+    private fun launchServerStatusProbe(normalized: String, force: Boolean) {
+        val nowMs = statusWallClockMs()
+        val backoffUntil = serverStatusBackoffUntilMs[normalized]
+        if (backoffUntil != null) {
+            if (nowMs < backoffUntil) return
+            serverStatusBackoffUntilMs.remove(normalized)
+        }
+        if (!force && serverStatusInFlightJobs[normalized]?.isActive == true) {
+            return
+        }
+        val previousJob = serverStatusInFlightJobs.remove(normalized)
+        val nextGen = (serverStatusGenerationByUrl[normalized] ?: 0L) + 1L
+        serverStatusGenerationByUrl[normalized] = nextGen
+        previousJob?.cancel()
+
+        val hubGen = serverHubSessionGeneration
+        _uiState.update { current ->
+            val existing = current.serverStatusByUrl[normalized]
+            val nextSnapshot = existing?.copy(isProbing = true, failed = false)
+                ?: ServerStatusProbeSnapshot(isProbing = true)
+            current.copy(serverStatusByUrl = current.serverStatusByUrl + (normalized to nextSnapshot))
+        }
+
+        val probeBookmark = ServerBookmark(
+            id = "status-probe:$normalized",
+            name = normalized,
+            baseUrl = normalized,
+            identity = "",
+            displayName = "",
+        )
+        val job = viewModelScope.launch {
+            try {
+                val startNs = statusNanoClock()
+                val result = try {
+                    val response = withContext(ioDispatcher) {
+                        apiClientFactory(probeBookmark).getPublicStatus()
+                    }
+                    Result.success(response)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (err: Throwable) {
+                    Result.failure(err)
+                }
+                val elapsedMs = ((statusNanoClock() - startNs).coerceAtLeast(0L)) / 1_000_000L
+                if (serverStatusGenerationByUrl[normalized] != nextGen ||
+                    serverHubSessionGeneration != hubGen ||
+                    _uiState.value.activeBookmark != null
+                ) {
+                    return@launch
+                }
+                result.onSuccess { status ->
+                    serverStatusBackoffUntilMs.remove(normalized)
+                    _uiState.update { current ->
+                        current.copy(
+                            serverStatusByUrl = current.serverStatusByUrl + (
+                                normalized to ServerStatusProbeSnapshot(
+                                    rttMs = elapsedMs,
+                                    activeUsers = status.activeUsers,
+                                    maxUsers = status.maxUsers,
+                                    isProbing = false,
+                                    failed = false,
+                                )
+                                ),
+                        )
+                    }
+                }.onFailure { err ->
+                    if (err is MumboApiException.HttpError && err.statusCode == 429) {
+                        serverStatusBackoffUntilMs[normalized] =
+                            statusWallClockMs() + STATUS_RATE_LIMIT_BACKOFF_MS
+                        _uiState.update { current ->
+                            val existing = current.serverStatusByUrl[normalized]
+                            val nextSnapshot = if (existing?.rttMs != null) {
+                                existing.copy(isProbing = false)
+                            } else {
+                                ServerStatusProbeSnapshot(isProbing = false, failed = true)
+                            }
+                            current.copy(
+                                serverStatusByUrl = current.serverStatusByUrl + (normalized to nextSnapshot),
+                            )
+                        }
+                    } else {
+                        _uiState.update { current ->
+                            current.copy(
+                                serverStatusByUrl = current.serverStatusByUrl + (
+                                    normalized to ServerStatusProbeSnapshot(
+                                        isProbing = false,
+                                        failed = true,
+                                    )
+                                    ),
+                            )
+                        }
+                    }
+                }
+            } finally {
+                if (serverStatusGenerationByUrl[normalized] == nextGen) {
+                    serverStatusInFlightJobs.remove(normalized)
+                }
+            }
+        }
+        if (job.isActive) {
+            serverStatusInFlightJobs[normalized] = job
+        }
+    }
+
+    private fun appendRecentBookmark(
+        existing: List<ServerBookmark>,
+        bookmark: ServerBookmark,
+    ): List<ServerBookmark> {
+        val targetKey = normalizeServerStatusUrl(bookmark.baseUrl)
+            ?: bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
+        if (targetKey.isEmpty()) return existing
+        val filtered = existing.filterNot { item ->
+            val key = normalizeServerStatusUrl(item.baseUrl)
+                ?: item.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
+            key == targetKey
+        }
+        return (listOf(bookmark) + filtered).take(MAX_RECENT_BOOKMARKS)
     }
 
     fun connectToServer(
@@ -401,6 +699,7 @@ class ChannelSessionViewModel(
         val hadActiveVoice = _uiState.value.activeChannelId != null ||
             _uiState.value.connectionState is VoiceConnectionState.Connected ||
             _uiState.value.switchStatus.isActive
+        cancelServerStatusProbing()
         advanceSessionScope()
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
@@ -424,6 +723,7 @@ class ChannelSessionViewModel(
                 it.copy(
                     isLoading = true,
                     activeBookmark = bookmark,
+                    recentBookmarks = appendRecentBookmark(it.recentBookmarks, bookmark),
                     activeChannelId = null,
                     canModerateParticipants = false,
                     isMovingParticipant = false,
@@ -697,6 +997,9 @@ class ChannelSessionViewModel(
                     liveVideoTracks = emptyList(),
                     videoQoSByTrackSid = emptyMap(),
                 )
+            }
+            if (isServerHubForeground && _uiState.value.activeBookmark == null) {
+                restartServerStatusPeriodicRefresh()
             }
         }
     }
@@ -3465,6 +3768,8 @@ class ChannelSessionViewModel(
     fun rotateE2EEKey(): Int? = voiceTransport.rotateE2EEKey()
 
     override fun onCleared() {
+        isServerHubForeground = false
+        cancelServerStatusProbing()
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
@@ -5078,6 +5383,10 @@ class ChannelSessionViewModel(
         }
 
         private const val SPECULATIVE_TOKEN_MAX_AGE_NS = 30_000_000_000L
+        internal const val SERVER_STATUS_REFRESH_INTERVAL_MS = 30_000L
+        internal const val QUICK_CONNECT_DEBOUNCE_MS = 350L
+        internal const val STATUS_RATE_LIMIT_BACKOFF_MS = 60_000L
+        private const val MAX_RECENT_BOOKMARKS = 10
 
         private fun elapsedMsSince(startNs: Long): Double =
             ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0

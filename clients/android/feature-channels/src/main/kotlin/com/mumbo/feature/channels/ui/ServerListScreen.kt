@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -33,8 +34,10 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
@@ -52,9 +55,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,6 +68,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -69,14 +77,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ServerListContentType
+import com.mumbo.feature.channels.ServerStatusProbeSnapshot
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.VadDetectionMode
+import com.mumbo.feature.channels.normalizeServerStatusUrl
 import kotlinx.coroutines.flow.StateFlow
 import java.util.UUID
 
@@ -116,11 +129,47 @@ fun ServerListScreen(
     onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
     onResetCustomUpdateManifestUrl: () -> Unit = {},
     onOpenUnknownSourcesSettings: () -> Unit = {},
+    onRefreshServerStatuses: () -> Unit = {},
+    onQuickConnectUrlChanged: (String) -> Unit = {},
+    onServerHubForegroundChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
     var showAddDialog by remember { mutableStateOf(false) }
     var showAudioSettings by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestForegroundChanged by rememberUpdatedState(onServerHubForegroundChanged)
+
+    DisposableEffect(lifecycleOwner) {
+        val lifecycle = lifecycleOwner.lifecycle
+        var lastActive: Boolean? = null
+        fun notify(active: Boolean) {
+            if (lastActive == active) return
+            lastActive = active
+            latestForegroundChanged(active)
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_RESUME,
+                -> notify(true)
+
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                -> notify(false)
+
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            notify(true)
+        }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            notify(false)
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -140,6 +189,8 @@ fun ServerListScreen(
             Row(modifier = Modifier.fillMaxSize()) {
                 WelcomeSidebar(
                     bookmarks = state.bookmarks,
+                    recentBookmarks = state.recentBookmarks,
+                    serverStatusByUrl = state.serverStatusByUrl,
                     selectedSection = section,
                     onSelectSection = { section = it },
                     onConnectServer = onConnectServer,
@@ -156,15 +207,28 @@ fun ServerListScreen(
                             title = "Favourite Servers",
                             subtitle = "Choose a saved server to connect.",
                             trailing = {
-                                TextButton(onClick = { showAddDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Add,
-                                        contentDescription = null,
-                                        tint = palette.accentBlue,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Add Server", color = palette.accentBlue)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    IconButton(onClick = onRefreshServerStatuses) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Refresh server status",
+                                            tint = palette.accentBlue,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    TextButton(onClick = { showAddDialog = true }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = null,
+                                            tint = palette.accentBlue,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Add Server", color = palette.accentBlue)
+                                    }
                                 }
                             },
                         ) {
@@ -174,6 +238,8 @@ fun ServerListScreen(
                                 emptyText = "No saved servers yet. Add one, or use Quick Connect.",
                                 onConnectServer = onConnectServer,
                                 onRemoveServer = onRemoveServer,
+                                includeQuickConnect = false,
+                                onQuickConnectUrlChanged = onQuickConnectUrlChanged,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -181,8 +247,24 @@ fun ServerListScreen(
                         WelcomeSection.QUICK_CONNECT -> WelcomeDetail(
                             title = "Quick Connect",
                             subtitle = "Connect to a server without saving it.",
+                            trailing = {
+                                IconButton(onClick = onRefreshServerStatuses) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Refresh server status",
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            },
                         ) {
-                            QuickConnectCard(isLoading = state.isLoading, onConnectServer = onConnectServer)
+                            QuickConnectCard(
+                                isLoading = state.isLoading,
+                                statusForUrl = state::serverStatusForUrl,
+                                onUrlChanged = onQuickConnectUrlChanged,
+                                onConnectServer = onConnectServer,
+                                scrollable = true,
+                            )
                         }
                     }
                 }
@@ -194,7 +276,7 @@ fun ServerListScreen(
                         .fillMaxWidth()
                         .padding(horizontal = metrics.paneHorizontalPadding, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularGlassButton(
                         icon = Icons.Default.Settings,
@@ -205,6 +287,15 @@ fun ServerListScreen(
                         text = "Favourite Servers",
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CircularGlassButton(
+                        icon = Icons.Default.Refresh,
+                        contentDescription = "Refresh server status",
+                        onClick = onRefreshServerStatuses,
                     )
                     CircularGlassButton(
                         icon = Icons.Default.Add,
@@ -219,11 +310,15 @@ fun ServerListScreen(
                     emptyText = "No saved servers yet. Tap + to add a Mumbo control plane server.",
                     onConnectServer = onConnectServer,
                     onRemoveServer = onRemoveServer,
+                    includeQuickConnect = true,
+                    onQuickConnectUrlChanged = onQuickConnectUrlChanged,
                     contentPadding = PaddingValues(
                         horizontal = metrics.paneHorizontalPadding,
                         vertical = 12.dp,
                     ),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .imePadding(),
                 )
             }
         }
@@ -321,6 +416,8 @@ internal fun welcomeSidebarWidthDp(containerWidthDp: Float): Float =
 @Composable
 private fun WelcomeSidebar(
     bookmarks: List<ServerBookmark>,
+    recentBookmarks: List<ServerBookmark>,
+    serverStatusByUrl: Map<String, ServerStatusProbeSnapshot>,
     selectedSection: WelcomeSection,
     onSelectSection: (WelcomeSection) -> Unit,
     onConnectServer: (ServerBookmark) -> Unit,
@@ -365,7 +462,25 @@ private fun WelcomeSidebar(
                     WelcomeSidebarRow(
                         icon = Icons.Default.Dns,
                         title = bookmark.name,
+                        statusSnapshot = normalizeServerStatusUrl(bookmark.baseUrl)?.let { serverStatusByUrl[it] },
                         onClick = { onConnectServer(bookmark) },
+                    )
+                }
+            }
+            if (recentBookmarks.isNotEmpty()) {
+                item(key = "header-recent", contentType = ServerListContentType.SECTION_HEADER) {
+                    WelcomeSidebarHeader("Recent")
+                }
+                items(
+                    items = recentBookmarks,
+                    key = { "sidebar-recent:${it.id}" },
+                    contentType = { ServerListContentType.SIDEBAR_ROW },
+                ) { recent ->
+                    WelcomeSidebarRow(
+                        icon = Icons.Default.Dns,
+                        title = recent.name,
+                        statusSnapshot = normalizeServerStatusUrl(recent.baseUrl)?.let { serverStatusByUrl[it] },
+                        onClick = { onConnectServer(recent) },
                     )
                 }
             }
@@ -422,6 +537,7 @@ private fun WelcomeSidebarRow(
     onClick: () -> Unit,
     count: Int = 0,
     isSelected: Boolean = false,
+    statusSnapshot: ServerStatusProbeSnapshot? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     Row(
@@ -434,7 +550,7 @@ private fun WelcomeSidebarRow(
             .clickable(onClick = onClick)
             .semantics { selected = isSelected }
             .heightIn(min = NeoMumbleTokens.MinTouchTarget)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Icon(
             imageVector = icon,
@@ -442,15 +558,26 @@ private fun WelcomeSidebarRow(
             tint = palette.accentBlue,
             modifier = Modifier.size(18.dp),
         )
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-            color = palette.labelPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Column(
             modifier = Modifier.weight(1f),
-        )
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (statusSnapshot != null) {
+                ServerStatusPills(
+                    snapshot = statusSnapshot,
+                    compact = true,
+                    showInitialSpinner = false,
+                )
+            }
+        }
         if (count > 0) {
             Surface(shape = CircleShape, color = palette.countBadgeBackground) {
                 Text(
@@ -537,6 +664,8 @@ private fun ServerCards(
     emptyText: String,
     onConnectServer: (ServerBookmark) -> Unit,
     onRemoveServer: (String) -> Unit,
+    includeQuickConnect: Boolean,
+    onQuickConnectUrlChanged: (String) -> Unit,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
@@ -573,15 +702,62 @@ private fun ServerCards(
         }
         items(
             items = state.bookmarks,
-            key = { it.id },
+            key = { "bookmark:${it.id}" },
             contentType = { ServerListContentType.BOOKMARK },
         ) { bookmark ->
             FavouriteServerCard(
                 bookmark = bookmark,
                 metrics = metrics,
+                statusSnapshot = state.serverStatusForUrl(bookmark.baseUrl),
                 onClick = { onConnectServer(bookmark) },
                 onDelete = { onRemoveServer(bookmark.id) },
             )
+        }
+        if (state.recentBookmarks.isNotEmpty()) {
+            item(key = "header-recent-connections", contentType = ServerListContentType.SECTION_HEADER) {
+                Text(
+                    text = "Recent Connections",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.labelSecondary,
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .semantics { heading() },
+                )
+            }
+            items(
+                items = state.recentBookmarks,
+                key = { "recent:${it.id}" },
+                contentType = { ServerListContentType.BOOKMARK },
+            ) { recent ->
+                FavouriteServerCard(
+                    bookmark = recent,
+                    metrics = metrics,
+                    statusSnapshot = state.serverStatusForUrl(recent.baseUrl),
+                    onClick = { onConnectServer(recent) },
+                    onDelete = null,
+                )
+            }
+        }
+        if (includeQuickConnect) {
+            item(key = "header-quick-connect", contentType = ServerListContentType.SECTION_HEADER) {
+                Text(
+                    text = "Quick Connect",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.labelSecondary,
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .semantics { heading() },
+                )
+            }
+            item(key = "quick-connect-card", contentType = ServerListContentType.BOOKMARK) {
+                QuickConnectCard(
+                    isLoading = state.isLoading,
+                    statusForUrl = state::serverStatusForUrl,
+                    onUrlChanged = onQuickConnectUrlChanged,
+                    onConnectServer = onConnectServer,
+                    scrollable = false,
+                )
+            }
         }
     }
 }
@@ -589,21 +765,44 @@ private fun ServerCards(
 @Composable
 private fun QuickConnectCard(
     isLoading: Boolean,
+    statusForUrl: (String) -> ServerStatusProbeSnapshot?,
+    onUrlChanged: (String) -> Unit,
     onConnectServer: (ServerBookmark) -> Unit,
+    scrollable: Boolean,
 ) {
     val palette = rememberNeoMumblePalette()
     val form = remember { ServerFormState() }
     val shape = glassRoundedShape(18.dp)
+    LaunchedEffect(form.baseUrl) {
+        onUrlChanged(form.baseUrl)
+    }
     Surface(
         shape = shape,
         color = palette.clearGlassSurface,
         border = palette.glassBorderStroke(palette.clearGlassBorder),
         modifier = Modifier.fillMaxWidth(),
     ) {
+        val columnModifier = if (scrollable) {
+            Modifier.verticalScroll(rememberScrollState()).padding(18.dp)
+        } else {
+            Modifier.padding(18.dp)
+        }
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.verticalScroll(rememberScrollState()).padding(18.dp),
+            modifier = columnModifier,
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Server Status",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.labelSecondary,
+                )
+                ServerStatusPills(snapshot = statusForUrl(form.baseUrl))
+            }
             ServerFormFields(form = form, showLabel = false)
             Button(
                 onClick = { onConnectServer(form.toUnsavedBookmark()) },
@@ -615,6 +814,105 @@ private fun QuickConnectCard(
                 modifier = Modifier.align(Alignment.End),
             ) {
                 Text("Connect")
+            }
+        }
+    }
+}
+
+/**
+ * Scroll-safe flat tinted status pills replicating `ServerOnlineUsersPill` from
+ * `docs/ui-reference/welcome-server-status/README.md` (zero blur/RenderEffect shaders).
+ */
+@Composable
+private fun ServerStatusPills(
+    snapshot: ServerStatusProbeSnapshot?,
+    compact: Boolean = false,
+    showInitialSpinner: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    if (snapshot == null) return
+    val palette = rememberNeoMumblePalette()
+    val userCountLabel = snapshot.formatUserCountLabel()
+    val hasRtt = snapshot.rttMs != null
+    val showSpinner = showInitialSpinner && snapshot.isProbing && !hasRtt && !snapshot.failed
+    val showOffline = snapshot.failed && !hasRtt
+    if (!showSpinner && !showOffline && userCountLabel == null && !hasRtt) return
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        modifier = modifier,
+    ) {
+        if (userCountLabel != null) {
+            val isFull = snapshot.isFull
+            val fgColor = if (isFull) palette.dangerRed else palette.labelSecondary
+            val bgColor = if (isFull) {
+                palette.dangerRed.copy(alpha = 0.14f)
+            } else {
+                palette.labelSecondary.copy(alpha = 0.10f)
+            }
+            val a11yLabel = snapshot.formatUserCountAccessibilityLabel().orEmpty()
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = bgColor,
+                modifier = Modifier.clearAndSetSemantics {
+                    contentDescription = a11yLabel
+                },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Group,
+                        contentDescription = null,
+                        tint = fgColor,
+                        modifier = Modifier.size(if (compact) 10.dp else 11.dp),
+                    )
+                    Text(
+                        text = userCountLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                            fontWeight = if (isFull) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = fgColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+        when {
+            showSpinner -> CircularProgressIndicator(
+                color = palette.labelSecondary,
+                strokeWidth = 1.5.dp,
+                modifier = Modifier.size(if (compact) 12.dp else 14.dp),
+            )
+            showOffline -> Text(
+                text = "Offline",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = palette.dangerRed,
+                maxLines = 1,
+                softWrap = false,
+            )
+            hasRtt -> {
+                val rtt = snapshot.rttMs ?: 0L
+                val rttColor = when {
+                    rtt <= NeoMumbleTokens.PING_GOOD_MAX_MS -> palette.activeGreen
+                    rtt <= NeoMumbleTokens.PING_FAIR_MAX_MS -> palette.warningOrange
+                    else -> palette.dangerRed
+                }
+                Text(
+                    text = "$rtt ms",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = rttColor,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
@@ -652,8 +950,9 @@ private fun CircularGlassButton(
 private fun FavouriteServerCard(
     bookmark: ServerBookmark,
     metrics: NeoMumbleMetrics,
+    statusSnapshot: ServerStatusProbeSnapshot?,
     onClick: () -> Unit,
-    onDelete: () -> Unit,
+    onDelete: (() -> Unit)?,
 ) {
     val palette = rememberNeoMumblePalette()
     val shape = glassRoundedShape(metrics.favouriteRowCornerRadius)
@@ -723,17 +1022,29 @@ private fun FavouriteServerCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (!metrics.isWideLayout && statusSnapshot != null) {
+                    ServerStatusPills(
+                        snapshot = statusSnapshot,
+                        compact = true,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
             }
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "Remove ${bookmark.name}",
-                    tint = palette.labelSecondary,
-                    modifier = Modifier.size(18.dp),
-                )
+            if (metrics.isWideLayout && statusSnapshot != null) {
+                ServerStatusPills(snapshot = statusSnapshot)
+            }
+            if (onDelete != null) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Remove ${bookmark.name}",
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
             Icon(
                 imageVector = Icons.Default.ChevronRight,

@@ -42,6 +42,147 @@ class MumboApiClientTest {
     }
 
     @Test
+    fun `getPublicStatus sends unauthenticated no-store request and parses counts`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 3,
+                  "active_users": 4,
+                  "max_users": 16,
+                  "allow_anonymous": true,
+                  "server_loopback_enabled": true,
+                  "server_time": "2026-12-28T09:00:00Z",
+                  "future_field": "ignored"
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val status = client.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertEquals("0.1.0", status.version)
+        assertEquals(3, status.channelCount)
+        assertEquals(4, status.activeUsers)
+        assertEquals(16, status.maxUsers)
+        assertTrue(status.allowAnonymous)
+        assertEquals(true, status.serverLoopbackEnabled)
+        assertEquals("2026-12-28T09:00:00Z", status.serverTime)
+
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/api/v1/status", req.path)
+        assertEquals("no-store", req.getHeader("Cache-Control"))
+        assertNull(req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `getPublicStatus distinguishes zero active_users from omitted active_users`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 1,
+                  "active_users": 0,
+                  "max_users": 0,
+                  "allow_anonymous": true,
+                  "server_time": "2026-12-28T09:00:00Z"
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 1,
+                  "allow_anonymous": true,
+                  "server_time": "2026-12-28T09:00:01Z"
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val zeroStatus = client.getPublicStatus()
+        assertEquals(0, zeroStatus.activeUsers)
+        assertEquals(0, zeroStatus.maxUsers)
+
+        val omittedStatus = client.getPublicStatus()
+        assertNull(omittedStatus.activeUsers)
+        assertNull(omittedStatus.maxUsers)
+    }
+
+    @Test
+    fun `getPublicStatus falls back to healthz on HTTP 404 without fabricating zero`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(404).setBody(
+                """{"error":{"code":"not_found","message":"Not found"}}""",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+
+        val status = client.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertNull(status.activeUsers)
+        assertNull(status.maxUsers)
+
+        val statusReq = server.takeRequest()
+        assertEquals("GET", statusReq.method)
+        assertEquals("/api/v1/status", statusReq.path)
+        assertEquals("no-store", statusReq.getHeader("Cache-Control"))
+        assertNull(statusReq.getHeader("Authorization"))
+
+        val healthReq = server.takeRequest()
+        assertEquals("GET", healthReq.method)
+        assertEquals("/healthz", healthReq.path)
+        assertNull(healthReq.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `getPublicStatus propagates HTTP 429 without fallback or retry`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("Retry-After", "30")
+                .setBody("""{"error":{"code":"rate_limited","message":"Too many requests"}}"""),
+        )
+
+        try {
+            client.getPublicStatus()
+            fail("Expected MumboApiException.HttpError for HTTP 429")
+        } catch (err: MumboApiException.HttpError) {
+            assertEquals(429, err.statusCode)
+            assertEquals("rate_limited", err.code)
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `MumboControlPlaneClient default getPublicStatus delegates to healthz with null counts`() = runTest {
+        val fake = object : MumboControlPlaneClient {
+            override suspend fun healthz(): HealthResponse = HealthResponse("ok")
+            override suspend fun getServerInfo(): ServerInfo = throw UnsupportedOperationException()
+            override suspend fun listChannels(): List<Channel> = emptyList()
+            override suspend fun createChannel(request: CreateChannelRequest): Channel = throw UnsupportedOperationException()
+            override suspend fun deleteChannel(id: String) = Unit
+            override suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse =
+                throw UnsupportedOperationException()
+            override suspend fun listPresence(): List<PresenceParticipant> = emptyList()
+        }
+
+        val status = fake.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertNull(status.activeUsers)
+        assertNull(status.maxUsers)
+    }
+
+    @Test
     fun `getServerInfo parses openapi schema and ignores unknown fields`() = runTest {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
