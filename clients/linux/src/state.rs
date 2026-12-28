@@ -14,8 +14,8 @@ use mumbo_core::vad::VadConfig;
 use mumbo_core::{
     build_channel_tree, flatten_channel_tree, watermark_readers_by_message, Channel, ChannelNode,
     ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, JoinTokenResponse,
-    MessageFormat, MessageScope, PresenceParticipant, ServerInfo, TypingTracker,
-    TypingUpdatedEvent, TypingUpdatedPayload,
+    MessageFormat, MessageScope, PresenceParticipant, PublicStatusResponse, ServerInfo,
+    TypingTracker, TypingUpdatedEvent, TypingUpdatedPayload,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
@@ -30,6 +30,7 @@ use crate::api::{
     DirectConversation, DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse,
     HttpTransport, LiveStream, LiveStreamPreset, MoveChannelParticipantRequest,
     MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
+    ServerProbeError,
 };
 pub use crate::api::{
     is_e2ee_live_split_forbidden_error, is_stream_not_split_error, ChannelCapabilities,
@@ -1174,6 +1175,199 @@ pub fn format_channel_badges_summary(caps: &ChannelCapabilities) -> String {
         .join(" · ")
 }
 
+/// Pre-connect auto-refresh cadence matching the Apple Welcome Hub benchmark.
+pub const SERVER_PROBE_REFRESH_INTERVAL_SECS: u64 = 30;
+
+/// Default client-side cooldown (seconds) when `GET /api/v1/status` returns
+/// HTTP `429` without a valid numeric `Retry-After` header.
+pub const DEFAULT_SERVER_PROBE_BACKOFF_SECS: u64 = 60;
+
+/// Pre-connect status probe snapshot for a normalized server base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerProbeSnapshot {
+    pub rtt_ms: Option<u64>,
+    pub active_users: Option<u32>,
+    pub max_users: Option<u32>,
+    pub failed: bool,
+    pub rate_limited_until_ms: Option<u64>,
+}
+
+impl ServerProbeSnapshot {
+    /// Returns `true` only when `active_users` and `max_users` are both known,
+    /// `max_users > 0`, and `active_users >= max_users`.
+    pub fn is_full(&self) -> bool {
+        matches!(
+            (self.active_users, self.max_users),
+            (Some(active), Some(max)) if max > 0 && active >= max
+        )
+    }
+
+    /// Formats the online user count badge and full-capacity flag.
+    ///
+    /// Returns `None` when `active_users` is omitted (`None`), never
+    /// fabricating `"0"`. When `active_users` is `Some(0)` and `max_users` is
+    /// absent or `0`, returns `Some(("0".to_string(), false))`.
+    pub fn user_count_label(&self) -> Option<(String, bool)> {
+        let active = self.active_users?;
+        let text = match self.max_users {
+            Some(max) if max > 0 => {
+                if let Ok(max_i32) = i32::try_from(max) {
+                    format_user_count(active as usize, max_i32).0
+                } else {
+                    format!("{active}/{max}")
+                }
+            }
+            _ => format_user_count(active as usize, 0).0,
+        };
+        Some((text, self.is_full()))
+    }
+
+    /// Returns an accessible summary label matching the Apple benchmark
+    /// (`"0 online"`, `"8 of 64 online"`), or `None` when `active_users` is absent.
+    pub fn user_count_accessibility_label(&self) -> Option<String> {
+        let active = self.active_users?;
+        match self.max_users {
+            Some(max) if max > 0 => Some(format!("{active} of {max} online")),
+            _ => Some(format!("{active} online")),
+        }
+    }
+
+    /// Returns `true` when an HTTP `429` backoff window is still active at `now_ms`.
+    pub fn is_rate_limited_at(&self, now_ms: u64) -> bool {
+        self.rate_limited_until_ms
+            .is_some_and(|until| until > now_ms)
+    }
+}
+
+/// Normalizes a server URL for pre-connect status probing and deduplication.
+///
+/// Lowercases scheme and host, strips default ports (`80`/`443`), trims trailing
+/// slashes, strips query strings and fragments, preserves non-default ports and
+/// reverse-proxy path prefixes, and rejects non-`http(s)` schemes, missing hosts,
+/// whitespace/control chars, and embedded userinfo credentials.
+pub fn normalize_probe_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::InvalidBaseUrl(
+            "URL must not be empty".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(ApiError::InvalidBaseUrl(
+            "URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let without_qf = trimmed
+        .split_once(['?', '#'])
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let (scheme_raw, rest) = without_qf.split_once("://").ok_or_else(|| {
+        ApiError::InvalidBaseUrl("missing http:// or https:// scheme".to_string())
+    })?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => {
+            return Err(ApiError::InvalidBaseUrl(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
+    };
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains(['\\', '@']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "invalid server authority".to_string(),
+        ));
+    }
+    let (host_lower, explicit_port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[')
+    {
+        let (addr, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| ApiError::InvalidBaseUrl("unclosed IPv6 host".to_string()))?;
+        if addr.is_empty() || addr.contains(['[', ']']) {
+            return Err(ApiError::InvalidBaseUrl("invalid IPv6 host".to_string()));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let parsed = port_str
+                .parse::<u16>()
+                .map_err(|_| ApiError::InvalidBaseUrl("invalid port".to_string()))?;
+            if parsed == 0 {
+                return Err(ApiError::InvalidBaseUrl(
+                    "port must be non-zero".to_string(),
+                ));
+            }
+            Some(parsed)
+        } else {
+            return Err(ApiError::InvalidBaseUrl(
+                "unexpected authority suffix".to_string(),
+            ));
+        };
+        (addr.to_ascii_lowercase(), port, true)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let parsed = port_str
+            .parse::<u16>()
+            .map_err(|_| ApiError::InvalidBaseUrl("invalid port".to_string()))?;
+        if parsed == 0 {
+            return Err(ApiError::InvalidBaseUrl(
+                "port must be non-zero".to_string(),
+            ));
+        }
+        (h.to_ascii_lowercase(), Some(parsed), false)
+    } else {
+        (authority.to_ascii_lowercase(), None, false)
+    };
+    if host_lower.is_empty() || host_lower.contains(['[', ']']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "empty or invalid host".to_string(),
+        ));
+    }
+    let host_part = if is_ipv6 {
+        format!("[{host_lower}]")
+    } else {
+        host_lower
+    };
+    let port_part = match explicit_port {
+        Some(port) if port != default_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    let trimmed_path = path_raw.trim_end_matches('/');
+    Ok(format!("{scheme}://{host_part}{port_part}{trimmed_path}"))
+}
+
+/// Probes an unauthenticated server URL via `GET /api/v1/status` (with HTTP
+/// `404` fallback to `GET /healthz`) using the supplied [`HttpTransport`].
+///
+/// Validates and normalizes `base_url` first, measures round-trip time in
+/// milliseconds, and never sends auth headers, tokens, or touches audio state.
+pub fn probe_server_url_with_transport(
+    base_url: &str,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<(PublicStatusResponse, u64), ServerProbeError> {
+    let normalized = normalize_probe_url(base_url).map_err(|error| ServerProbeError {
+        error,
+        retry_after_secs: None,
+    })?;
+    let client = MumboApiClient::with_transport(&normalized, transport).map_err(|error| {
+        ServerProbeError {
+            error,
+            retry_after_secs: None,
+        }
+    })?;
+    let started = Instant::now();
+    let status = client.get_public_status_with_retry_info()?;
+    let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok((status, rtt_ms))
+}
+
 /// Saved Mumbo server connection profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerBookmark {
@@ -1771,6 +1965,7 @@ pub struct SessionSnapshot {
     pub bookmarks: Vec<ServerBookmark>,
     pub recent_bookmarks: Vec<ServerBookmark>,
     pub last_ping_ms: HashMap<String, u64>,
+    pub server_probes: HashMap<String, ServerProbeSnapshot>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
     pub channel_node_routing: HashMap<String, ChannelNodeRouting>,
@@ -2473,6 +2668,8 @@ pub struct MumboSessionState {
     bookmarks: Vec<ServerBookmark>,
     recent_bookmarks: Vec<ServerBookmark>,
     last_ping_ms: HashMap<String, u64>,
+    server_probes: HashMap<String, ServerProbeSnapshot>,
+    server_probe_generations: HashMap<String, u64>,
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
     server_capabilities: ServerCapabilities,
@@ -2584,6 +2781,8 @@ impl MumboSessionState {
             bookmarks: vec![ServerBookmark::default_local()],
             recent_bookmarks: Vec::new(),
             last_ping_ms: HashMap::new(),
+            server_probes: HashMap::new(),
+            server_probe_generations: HashMap::new(),
             active_bookmark: None,
             server_info: None,
             server_capabilities: ServerCapabilities::default(),
@@ -5421,6 +5620,150 @@ impl MumboSessionState {
         (cleanup, stop_res)
     }
 
+    /// Returns pre-connect server probe snapshots keyed by normalized base URL.
+    pub fn server_probes(&self) -> &HashMap<String, ServerProbeSnapshot> {
+        &self.server_probes
+    }
+
+    /// Returns the pre-connect probe snapshot for `base_url` after normalization.
+    pub fn server_probe(&self, base_url: &str) -> Option<&ServerProbeSnapshot> {
+        let key = normalize_probe_url(base_url).ok()?;
+        self.server_probes.get(&key)
+    }
+
+    /// Advances and returns the monotonic probe generation for `base_url`.
+    pub fn next_probe_generation(&mut self, base_url: &str) -> u64 {
+        let key = normalize_probe_url(base_url)
+            .unwrap_or_else(|_| base_url.trim().trim_end_matches('/').to_string());
+        let entry = self.server_probe_generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    /// Invalidates all in-flight pre-connect server probes so late completions
+    /// arriving after connect, unmap, or leave are cleanly discarded.
+    pub fn invalidate_all_server_probes(&mut self) {
+        for gen in self.server_probe_generations.values_mut() {
+            *gen = gen.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Normalizes, deduplicates, filters active HTTP `429` backoffs, and allocates
+    /// fresh probe generations for a batch of candidate server URLs.
+    pub fn prepare_server_probe_targets(
+        &mut self,
+        urls: impl IntoIterator<Item = String>,
+        now_ms: u64,
+    ) -> Vec<(String, u64)> {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for raw in urls {
+            let Ok(canonical) = normalize_probe_url(&raw) else {
+                continue;
+            };
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if self
+                .server_probes
+                .get(&canonical)
+                .is_some_and(|probe| probe.is_rate_limited_at(now_ms))
+            {
+                continue;
+            }
+            let gen = self.next_probe_generation(&canonical);
+            targets.push((canonical, gen));
+        }
+        targets
+    }
+
+    /// Returns a cloned [`HttpTransport`] for background pre-connect probes.
+    #[cfg(feature = "gui")]
+    pub(crate) fn probe_transport(&self) -> Arc<dyn HttpTransport> {
+        self.http_transport
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::api::StdHttpTransport::default()))
+    }
+
+    /// Applies a pre-connect server probe result if `generation` still matches
+    /// the latest generation for `base_url`. Never touches voice, auth, tokens,
+    /// or bookmarks.
+    pub fn apply_server_probe_result(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<(PublicStatusResponse, u64), ApiError>,
+    ) -> bool {
+        let now_ms = now_epoch_ms().max(0) as u64;
+        self.apply_server_probe_result_with_retry_info(
+            base_url,
+            generation,
+            result.map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            }),
+            now_ms,
+        )
+    }
+
+    /// Same as [`Self::apply_server_probe_result`], honoring optional HTTP `429`
+    /// `Retry-After` backoff relative to `now_ms`.
+    pub fn apply_server_probe_result_with_retry_info(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<(PublicStatusResponse, u64), ServerProbeError>,
+        now_ms: u64,
+    ) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let Ok(key) = normalize_probe_url(base_url) else {
+            return false;
+        };
+        if self.server_probe_generations.get(&key).copied() != Some(generation) {
+            return false;
+        }
+        match result {
+            Ok((status, rtt_ms)) => {
+                self.server_probes.insert(
+                    key.clone(),
+                    ServerProbeSnapshot {
+                        rtt_ms: Some(rtt_ms),
+                        active_users: status.active_users,
+                        max_users: status.max_users,
+                        failed: false,
+                        rate_limited_until_ms: None,
+                    },
+                );
+                self.last_ping_ms.insert(key, rtt_ms);
+            }
+            Err(probe_err) => {
+                let rate_limited_until_ms = match probe_err.error {
+                    ApiError::Http { status: 429, .. } => {
+                        let secs = probe_err
+                            .retry_after_secs
+                            .unwrap_or(DEFAULT_SERVER_PROBE_BACKOFF_SECS)
+                            .max(1);
+                        Some(now_ms.saturating_add(secs.saturating_mul(1000)))
+                    }
+                    _ => None,
+                };
+                self.server_probes.insert(
+                    key,
+                    ServerProbeSnapshot {
+                        rtt_ms: None,
+                        active_users: None,
+                        max_users: None,
+                        failed: true,
+                        rate_limited_until_ms,
+                    },
+                );
+            }
+        }
+        true
+    }
+
     /// Commits a completed control-plane connection fetched outside the session lock.
     pub fn apply_connected(
         &mut self,
@@ -6935,6 +7278,7 @@ impl MumboSessionState {
             bookmarks: self.bookmarks.clone(),
             recent_bookmarks: self.recent_bookmarks.clone(),
             last_ping_ms: self.last_ping_ms.clone(),
+            server_probes: self.server_probes.clone(),
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
             channel_node_routing: self.channel_node_routing.clone(),
@@ -12494,5 +12838,267 @@ mod message_edit_tests {
         assert!(watch_state.voice.is_stream_room_split());
         watch_state.unwatch_live_stream("TR_1").expect("unwatch");
         assert!(!watch_state.voice.is_stream_room_split());
+    }
+}
+
+#[cfg(test)]
+mod server_status_probe_tests {
+    use super::*;
+    use crate::api::{HttpRequest, HttpResponse};
+    use crate::voice::MockVoiceTransport;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct ProbeQueueTransport {
+        responses: Mutex<VecDeque<HttpResponse>>,
+    }
+
+    impl ProbeQueueTransport {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+            })
+        }
+    }
+
+    impl HttpTransport for ProbeQueueTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ApiError::Transport("no queued probe response".to_string()))
+        }
+    }
+
+    fn json_resp(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn normalize_probe_url_canonicalizes_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            normalize_probe_url("HTTP://Demo.Example.ORG:80/").unwrap(),
+            "http://demo.example.org"
+        );
+        assert_eq!(
+            normalize_probe_url("https://LAB.example.org:443/mumbo/?a=1#frag").unwrap(),
+            "https://lab.example.org/mumbo"
+        );
+        assert_eq!(
+            normalize_probe_url("http://[::1]:8080/api/").unwrap(),
+            "http://[::1]:8080/api"
+        );
+        assert_eq!(
+            normalize_probe_url("https://[::1]:443/").unwrap(),
+            "https://[::1]"
+        );
+        assert!(normalize_probe_url("").is_err());
+        assert!(normalize_probe_url("ftp://demo.example.org").is_err());
+        assert!(normalize_probe_url("http://user:pass@demo.example.org").is_err());
+        assert!(normalize_probe_url("http://demo.example.org:0").is_err());
+        assert!(normalize_probe_url("demo.example.org").is_err());
+    }
+
+    #[test]
+    fn server_probe_snapshot_formatting_and_full_detection() {
+        let populated = ServerProbeSnapshot {
+            rtt_ms: Some(12),
+            active_users: Some(8),
+            max_users: Some(64),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!populated.is_full());
+        assert_eq!(
+            populated.user_count_label(),
+            Some(("8/64".to_string(), false))
+        );
+        assert_eq!(
+            populated.user_count_accessibility_label().as_deref(),
+            Some("8 of 64 online")
+        );
+
+        let zero_unlimited = ServerProbeSnapshot {
+            rtt_ms: Some(18),
+            active_users: Some(0),
+            max_users: Some(0),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!zero_unlimited.is_full());
+        assert_eq!(
+            zero_unlimited.user_count_label(),
+            Some(("0".to_string(), false))
+        );
+        assert_eq!(
+            zero_unlimited.user_count_accessibility_label().as_deref(),
+            Some("0 online")
+        );
+
+        let hidden = ServerProbeSnapshot {
+            rtt_ms: Some(15),
+            active_users: None,
+            max_users: Some(16),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!hidden.is_full());
+        assert_eq!(hidden.user_count_label(), None);
+        assert_eq!(hidden.user_count_accessibility_label(), None);
+
+        let full = ServerProbeSnapshot {
+            rtt_ms: Some(22),
+            active_users: Some(16),
+            max_users: Some(16),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(full.is_full());
+        assert_eq!(full.user_count_label(), Some(("16/16".to_string(), true)));
+        assert_eq!(
+            full.user_count_accessibility_label().as_deref(),
+            Some("16 of 16 online")
+        );
+    }
+
+    #[test]
+    fn server_probe_state_generation_dedup_fallback_429_and_zero_voice_touch() {
+        let http = ProbeQueueTransport::new(vec![
+            json_resp(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":4,"max_users":10,"allow_anonymous":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_resp(404, r#"{"error":{"code":"not_found","message":"missing"}}"#),
+            json_resp(200, r#"{"status":"ok"}"#),
+            HttpResponse {
+                status: 429,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Retry-After".to_string(), "30".to_string()),
+                ],
+                body: br#"{"error":{"code":"rate_limited","message":"wait"}}"#.to_vec(),
+            },
+        ]);
+        let transport: Arc<dyn HttpTransport> = http.clone();
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        let bookmarks_before = session.bookmarks().to_vec();
+
+        // Deduplicates canonical URLs and rejects invalid URLs.
+        let targets = session.prepare_server_probe_targets(
+            vec![
+                "HTTP://Demo.Example.ORG:80/".to_string(),
+                "http://demo.example.org".to_string(),
+                "http://user:pw@secret.example.invalid".to_string(),
+                "http://legacy.example.invalid/".to_string(),
+            ],
+            1_000,
+        );
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, "http://demo.example.org");
+        assert_eq!(targets[1].0, "http://legacy.example.invalid");
+
+        // Stale generation is ignored.
+        let stale_gen = targets[0].1;
+        let newer_gen = session.next_probe_generation(&targets[0].0);
+        let first_res = probe_server_url_with_transport(&targets[0].0, Arc::clone(&transport));
+        assert!(!session.apply_server_probe_result_with_retry_info(
+            &targets[0].0,
+            stale_gen,
+            first_res.clone(),
+            1_000,
+        ));
+        assert!(session.server_probe(&targets[0].0).is_none());
+
+        // Matching generation updates snapshot and last_ping_ms.
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &targets[0].0,
+            newer_gen,
+            first_res,
+            1_000,
+        ));
+        let snap = session.snapshot();
+        let demo_probe = snap
+            .server_probes
+            .get("http://demo.example.org")
+            .expect("demo probe");
+        assert_eq!(demo_probe.active_users, Some(4));
+        assert_eq!(demo_probe.max_users, Some(10));
+        assert!(!demo_probe.failed);
+        assert!(snap.last_ping_ms.contains_key("http://demo.example.org"));
+
+        // 404 fallback preserves active_users = None and max_users = None.
+        let legacy_res = probe_server_url_with_transport(&targets[1].0, Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &targets[1].0,
+            targets[1].1,
+            legacy_res,
+            1_000,
+        ));
+        let legacy_probe = session
+            .server_probe("http://legacy.example.invalid")
+            .expect("legacy probe");
+        assert!(!legacy_probe.failed);
+        assert_eq!(legacy_probe.active_users, None);
+        assert_eq!(legacy_probe.max_users, None);
+        assert_eq!(legacy_probe.user_count_label(), None);
+
+        // 429 records backoff and suppresses tight retries until expiry.
+        let limited_gen = session.next_probe_generation("http://demo.example.org");
+        let limited_res =
+            probe_server_url_with_transport("http://demo.example.org", Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            "http://demo.example.org",
+            limited_gen,
+            limited_res,
+            1_000,
+        ));
+        let limited_probe = session
+            .server_probe("http://demo.example.org")
+            .expect("limited probe");
+        assert!(limited_probe.failed);
+        assert_eq!(limited_probe.rate_limited_until_ms, Some(31_000));
+        assert!(limited_probe.is_rate_limited_at(10_000));
+        assert!(!limited_probe.is_rate_limited_at(31_000));
+
+        assert!(session
+            .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 10_000)
+            .is_empty());
+        assert_eq!(
+            session
+                .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 31_000)
+                .len(),
+            1
+        );
+
+        // Invalidate drops any in-flight completions.
+        let inflight_gen = session.next_probe_generation("http://legacy.example.invalid");
+        session.invalidate_all_server_probes();
+        assert!(!session.apply_server_probe_result(
+            "http://legacy.example.invalid",
+            inflight_gen,
+            Err(ApiError::Transport("late".to_string())),
+        ));
+        assert!(
+            !session
+                .server_probe("http://legacy.example.invalid")
+                .unwrap()
+                .failed
+        );
+
+        // Zero voice/auth/bookmark side effects.
+        assert!(!session.is_connected());
+        assert!(session.api_client().is_none());
+        assert!(session.active_join_token().is_none());
+        assert_eq!(session.bookmarks(), bookmarks_before.as_slice());
+        assert!(matches!(
+            session.snapshot().voice_state,
+            VoiceConnectionState::Disconnected
+        ));
     }
 }
