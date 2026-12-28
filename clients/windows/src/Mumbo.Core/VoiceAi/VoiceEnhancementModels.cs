@@ -514,6 +514,65 @@ public sealed record VoiceAiDegradationBanner(
 }
 
 /// <summary>
+/// Snapshot reported by <c>mumbo_voice_noise_suppression_status_json</c> (Issue #690).
+/// Reports RNNoise as active strictly when RNNoise is actually processing microphone frames.
+/// </summary>
+public sealed record NoiseSuppressionStatusSnapshot(
+    [property: JsonPropertyName("active_backend")] string ActiveBackend,
+    [property: JsonPropertyName("bypass_reason")] string BypassReason,
+    [property: JsonPropertyName("rtf_ema")] float RtfEma = 0f,
+    [property: JsonPropertyName("frames_processed")] ulong FramesProcessed = 0,
+    [property: JsonPropertyName("sample_rate_hz")] uint SampleRateHz = 0)
+{
+    public static NoiseSuppressionStatusSnapshot Unavailable { get; } =
+        new("unavailable", "unavailable");
+
+    /// <summary>True strictly when RNNoise is currently processing live microphone frames.</summary>
+    [JsonIgnore]
+    public bool IsRnnoiseActive =>
+        string.Equals(ActiveBackend, "rnnoise", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Human-readable label describing the active suppressor or fallback/bypass reason.</summary>
+    public string DescribeForUi()
+    {
+        if (IsRnnoiseActive)
+        {
+            return "RNNoise Active";
+        }
+
+        string backend = ActiveBackend?.Trim().ToLowerInvariant() ?? "none";
+        string reason = BypassReason?.Trim().ToLowerInvariant() ?? "unavailable";
+
+        if (backend == "webrtc")
+        {
+            return reason switch
+            {
+                "cpu_budget_exceeded" => "WebRTC Fallback (CPU Budget)",
+                "unsupported_format" => "WebRTC Fallback (Non-48 kHz)",
+                "not_included" => "WebRTC Fallback (Not Bundled)",
+                "runtime_error" => "WebRTC Fallback (Error)",
+                _ => "WebRTC Fallback",
+            };
+        }
+
+        return reason switch
+        {
+            "music_mode" => "Bypassed (Hi-Res)",
+            "disabled" => "Disabled",
+            "not_capturing" => "Standby",
+            "not_included" => "Not Bundled",
+            "unsupported_format" => "Unsupported Format",
+            "cpu_budget_exceeded" => "CPU Budget Exceeded",
+            "runtime_error" => "Runtime Error",
+            _ => "Unavailable",
+        };
+    }
+
+    public override string ToString() =>
+        $"NoiseSuppressionStatusSnapshot(ActiveBackend={ActiveBackend}, BypassReason={BypassReason}, RtfEma={RtfEma:F3}, Frames={FramesProcessed}, RateHz={SampleRateHz})";
+}
+
+/// <summary>
 /// Telemetry snapshot from the voice AI worker backend (redacted metadata only).
 /// </summary>
 public sealed record VoiceAiTelemetrySnapshot(

@@ -197,6 +197,16 @@ L2b TSE / Neural AES
 - **Anti-flapping:** After an automatic downgrade, re-promotion requires explicit user retry or a cooldown window confirming headroom below recovery threshold (e.g., $\text{RTF} < 0.35$).
 - **User visibility:** Clients display a non-blocking degradation banner naming the active fallback tier and reason (e.g., thermal/CPU load, missing/corrupt model, Hi-Res bypass), plus allow one-click retry or permanent tier change.
 
+### Desktop RNNoise Integration (Issue `#690`)
+
+On Windows and Linux, `mumbo-voice` runs RNNoise as a WebRTC capture post-processor: after WebRTC's echo canceller (AEC3) and before the Opus encoder, on 48 kHz mono audio in 10 ms hops.
+
+- **How it attaches:** The LiveKit Rust SDK has no public hook at that point, so Mumbo carries a small patch to `webrtc-sys` in [`core/vendor/webrtc-sys`](../../core/vendor/webrtc-sys/MUMBO_PATCH.md). Feeding processed audio in through `NativeAudioSource` was rejected: it skips WebRTC's echo canceller and would need a second capture stack with its own device switching.
+- **No worker thread:** RNNoise is the one engine that runs directly on WebRTC's capture thread, next to AEC3, instead of on the worker described above. It is small enough to fit there, and a worker would add delay. The other callback rules still apply: no locks, no allocation, no I/O. DeepFilterNet3 and larger models still need the worker.
+- **One suppressor at a time:** WebRTC NS is off while RNNoise runs. It turns on when RNNoise is missing from the build, returns an error, stays above `RTF > 0.5`, or gets audio that is not 48 kHz mono.
+- **Windows echo canceller:** WebRTC's Windows audio device module offers the system voice-capture DSP (a DirectX Media Object), which captures 16 kHz mono. Mumbo reports it as unavailable so that capture stays at 48 kHz and AEC3 cancels the echo.
+- **Hi-Res and music mode:** Neither suppressor runs.
+
 ---
 
 ## 7. Voiceprint Zero-Upload Privacy Contract (Normative `MUST` Invariants)
@@ -265,6 +275,7 @@ Per [`../UI_DESIGN_RULES.md`](../UI_DESIGN_RULES.md), **Apple (`clients/apple/`)
 - **Trade-offs:** Users opting into Studio AI / BVC / TSE experience a one-time on-demand model download; clients must maintain platform-native secure voiceprint storage and OS-specific AEC/resampling adapters; optional ONNX Runtime features add packaging complexity when enabled.
 
 ### Alternatives Rejected
+- **`NativeAudioSource` as the desktop RNNoise entry point:** Rejected; see "Desktop RNNoise Integration" in §6.
 - **LiveKit Cloud Krisp NC/BVC:** Rejected — requires proprietary Cloud license, incompatible with OSS self-hosted deployments.
 - **Bundling all neural weights in base installers / Git:** Rejected — inflates installer size by ~100+ MB and slows clones/CI unnecessarily.
 - **16 kHz-only primary denoiser (e.g., GTCRN):** Rejected as primary NS — forces lossy downsampling/upsampling across the 48 kHz Opus voice pipeline; `DeepFilterNet3` operates natively at 48 kHz.

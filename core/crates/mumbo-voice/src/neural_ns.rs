@@ -602,18 +602,18 @@ impl NeuralNsBackend for PassthroughFallbackBackend {
     }
 }
 
-/// Feature-gated lightweight `RNNoise` fallback backend (`neural-ns-rnnoise`).
+/// `RNNoise` backend (`neural-ns-rnnoise`) running the pure-Rust `nnnoiseless`
+/// port (`BSD-3-Clause`) with its built-in model.
 ///
-/// Isolates the planned pure-Rust `nnnoiseless` (`BSD-3-Clause`) integration
-/// behind `--features neural-ns-rnnoise` so clients wanting only the lightweight
-/// fallback do not pull `DeepFilterNet3` (`libDF` / `tract`) crates, and default
-/// CI stays zero-extra-dependency.
+/// Output lags the input by one hop (10 ms at 48 kHz), the overlap-add window
+/// `RNNoise` uses. All buffers and the model are allocated in [`Self::new`].
 #[cfg(feature = "neural-ns-rnnoise")]
-#[derive(Debug, Clone, Copy)]
 pub struct RnnoiseFallbackBackend {
-    attenuation_limit_db: f32,
-    sample_rate_hz: u32,
-    hop_samples: usize,
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    /// Previous input hop, aligned with the output `state` is about to produce.
+    dry: [f32; CAPTURE_FRAME_SAMPLES],
+    /// Share of the dry signal kept in the output to honor `attenuation_limit_db`.
+    dry_mix: f32,
 }
 
 #[cfg(feature = "neural-ns-rnnoise")]
@@ -625,12 +625,15 @@ impl Default for RnnoiseFallbackBackend {
 
 #[cfg(feature = "neural-ns-rnnoise")]
 impl RnnoiseFallbackBackend {
-    /// Creates a new 48 kHz / 480-sample `RNNoise` fallback backend adapter.
+    /// `nnnoiseless` works on samples in the 16-bit PCM range.
+    const PCM_SCALE: f32 = 32_768.0;
+
+    /// Creates a new 48 kHz / 480-sample `RNNoise` backend.
     pub fn new() -> Self {
         Self {
-            attenuation_limit_db: DEFAULT_ATTENUATION_LIMIT_DB,
-            sample_rate_hz: CAPTURE_SAMPLE_RATE_HZ,
-            hop_samples: CAPTURE_FRAME_SAMPLES,
+            state: nnnoiseless::DenoiseState::new(),
+            dry: [0.0; CAPTURE_FRAME_SAMPLES],
+            dry_mix: attenuation_floor(DEFAULT_ATTENUATION_LIMIT_DB),
         }
     }
 
@@ -641,40 +644,56 @@ impl RnnoiseFallbackBackend {
 }
 
 #[cfg(feature = "neural-ns-rnnoise")]
+fn attenuation_floor(limit_db: f32) -> f32 {
+    10.0_f32.powf(-limit_db / 20.0)
+}
+
+#[cfg(feature = "neural-ns-rnnoise")]
 impl NeuralNsBackend for RnnoiseFallbackBackend {
     fn kind(&self) -> NeuralNsActiveBackend {
         NeuralNsActiveBackend::Rnnoise
     }
 
     fn name(&self) -> &'static str {
-        "rnnoise-fallback"
-    }
-
-    fn sample_rate_hz(&self) -> u32 {
-        self.sample_rate_hz
-    }
-
-    fn hop_samples(&self) -> usize {
-        self.hop_samples
-    }
-
-    fn lookahead_samples(&self) -> usize {
-        0
+        "rnnoise"
     }
 
     fn apply_config(&mut self, config: &NeuralNsConfig) {
-        let cfg = config.sanitized();
-        self.attenuation_limit_db = cfg.attenuation_limit_db;
-        self.sample_rate_hz = cfg.sample_rate_hz;
-        self.hop_samples = cfg.hop_samples;
+        self.dry_mix = attenuation_floor(config.sanitized().attenuation_limit_db);
     }
 
     fn process_hop(&mut self, frame: &mut [f32]) -> Result<f32, CaptureStageError> {
-        // Feature-isolated zero-allocation adapter slot for `nnnoiseless` (BSD-3-Clause).
-        // Until the `nnnoiseless` crate is pinned in `core/Cargo.lock`, sanitize safely
-        // and pass audio through without stalling capture.
-        let _ = sanitize_audio_frame(frame);
-        Ok(1.0)
+        // Errors carry no message because this runs on the audio thread and
+        // must not allocate.
+        const FAILED: CaptureStageError = CaptureStageError {
+            message: String::new(),
+        };
+        if frame.len() != CAPTURE_FRAME_SAMPLES {
+            return Err(FAILED);
+        }
+        sanitize_audio_frame(frame);
+
+        let mut input = [0.0_f32; CAPTURE_FRAME_SAMPLES];
+        for (scaled, sample) in input.iter_mut().zip(frame.iter()) {
+            *scaled = sample * Self::PCM_SCALE;
+        }
+        let mut wet = [0.0_f32; CAPTURE_FRAME_SAMPLES];
+        let speech_probability = self.state.process_frame(&mut wet, &input);
+        if !speech_probability.is_finite() || wet.iter().any(|s| !s.is_finite()) {
+            return Err(FAILED);
+        }
+
+        for ((sample, dry), wet) in frame.iter_mut().zip(&mut self.dry).zip(&wet) {
+            let delayed = std::mem::replace(dry, *sample);
+            let wet = wet / Self::PCM_SCALE;
+            *sample = wet + self.dry_mix * (delayed - wet);
+        }
+        Ok(speech_probability.clamp(0.0, 1.0))
+    }
+
+    fn reset(&mut self) {
+        self.state = nnnoiseless::DenoiseState::new();
+        self.dry = [0.0; CAPTURE_FRAME_SAMPLES];
     }
 }
 
@@ -766,6 +785,12 @@ impl NeuralNsEngine {
         let mut engine = Self::new(config);
         let _ = engine.load_primary_from_registry(registry, loader);
         engine
+    }
+
+    /// Returns the backend that processed the most recent frame, without the
+    /// allocations of [`Self::status`].
+    pub fn active_backend(&self) -> NeuralNsActiveBackend {
+        self.active_backend
     }
 
     /// Returns the sanitized engine configuration.
@@ -2203,5 +2228,107 @@ mod tests {
             engine.status().model_id.as_deref(),
             Some(RNNOISE_BUILTIN_MODEL_ID)
         );
+    }
+
+    /// Speech-like signal: a glottal pulse train through three formant
+    /// resonators, in 400 ms syllables separated by 400 ms pauses.
+    #[cfg(feature = "neural-ns-rnnoise")]
+    fn synthetic_speech(samples: usize) -> Vec<f32> {
+        let rate = CAPTURE_SAMPLE_RATE_HZ as f32;
+        let mut phase = 0.0_f32;
+        let mut formants = [(700.0, 80.0), (1_220.0, 90.0), (2_600.0, 120.0)].map(|(f, bw)| {
+            let r = (-std::f32::consts::PI * bw / rate).exp();
+            let a1 = 2.0 * r * (std::f32::consts::TAU * f / rate).cos();
+            (a1, -r * r, 1.0 - r, 0.0_f32, 0.0_f32)
+        });
+        (0..samples)
+            .map(|n| {
+                let t = n as f32 / rate;
+                phase += (125.0 + 20.0 * (std::f32::consts::TAU * 2.1 * t).sin()) / rate;
+                let pulse = if phase >= 1.0 {
+                    phase -= 1.0;
+                    1.0
+                } else {
+                    0.0
+                };
+                let voiced: f32 = formants
+                    .iter_mut()
+                    .map(|(a1, a2, gain, y1, y2)| {
+                        let y = *gain * pulse + *a1 * *y1 + *a2 * *y2;
+                        (*y2, *y1) = (*y1, y);
+                        y
+                    })
+                    .sum();
+                let syllable = t % 0.8;
+                if syllable < 0.4 {
+                    3.0 * voiced * (std::f32::consts::PI * syllable / 0.4).sin().sqrt()
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "neural-ns-rnnoise")]
+    #[test]
+    fn rnnoise_reduces_stationary_noise_and_preserves_speech_level() {
+        let rate = CAPTURE_SAMPLE_RATE_HZ as usize;
+        let speech = synthetic_speech(rate * 8);
+        let mut seed = 0x1234_5678_u32;
+        let noisy: Vec<f32> = speech
+            .iter()
+            .map(|s| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                s + 0.01 * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0)
+            })
+            .collect();
+
+        let mut backend = RnnoiseFallbackBackend::new();
+        let mut output = noisy.clone();
+        for hop in output.chunks_mut(CAPTURE_FRAME_SAMPLES) {
+            backend.process_hop(hop).expect("rnnoise hop");
+        }
+
+        // Compare the output with the input one hop earlier, after a two-second
+        // warm-up. Pauses skip the 100 ms where RNNoise lets speech ring out.
+        let (mut pause, mut voiced) = ((Vec::new(), Vec::new()), (Vec::new(), Vec::new()));
+        for (n, &processed) in output.iter().enumerate().skip(rate * 2) {
+            let source = n - CAPTURE_FRAME_SAMPLES;
+            let syllable_ms = (source * 1_000 / rate) % 800;
+            let bucket = match syllable_ms {
+                50..=350 => &mut voiced,
+                500..=780 => &mut pause,
+                _ => continue,
+            };
+            bucket.0.push(noisy[source]);
+            bucket.1.push(processed);
+        }
+        let change_db = |(before, after): &(Vec<f32>, Vec<f32>)| {
+            20.0 * (compute_rms(after) / compute_rms(before)).log10()
+        };
+        let (noise_db, speech_db) = (change_db(&pause), change_db(&voiced));
+        println!("noise {noise_db:.1} dB, speech {speech_db:.1} dB");
+        assert!(noise_db <= -10.0, "noise changed by {noise_db:.1} dB");
+        assert!(speech_db.abs() < 3.0, "speech changed by {speech_db:.1} dB");
+    }
+
+    #[cfg(feature = "neural-ns-rnnoise")]
+    #[test]
+    fn rnnoise_attenuation_limit_of_zero_returns_the_input_one_hop_later() {
+        let mut backend = RnnoiseFallbackBackend::new();
+        backend.apply_config(&NeuralNsConfig {
+            attenuation_limit_db: 0.0,
+            ..NeuralNsConfig::default()
+        });
+        let input = synthetic_speech(CAPTURE_FRAME_SAMPLES * 20);
+        let mut output = input.clone();
+        for hop in output.chunks_mut(CAPTURE_FRAME_SAMPLES) {
+            backend.process_hop(hop).expect("rnnoise hop");
+        }
+        for (out, source) in output[CAPTURE_FRAME_SAMPLES..].iter().zip(&input) {
+            assert!((out - source).abs() < 1.0e-4);
+        }
     }
 }

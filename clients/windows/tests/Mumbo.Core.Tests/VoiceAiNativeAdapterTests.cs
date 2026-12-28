@@ -492,4 +492,142 @@ public sealed class VoiceAiNativeAdapterTests
     {
         public void Report(VoiceModelDownloadState value) => onReport(value);
     }
+
+    private sealed class FakeNoiseSuppressionInterop : INativeNoiseSuppressionInterop
+    {
+        public bool Available { get; set; } = true;
+        public bool ThrowEntryPointNotFound { get; set; }
+        public int SetResultCode { get; set; } = MumboVoiceNative.StatusOk;
+        public string? StatusJson { get; set; }
+        public bool? LastEnabled { get; private set; }
+        public nint LastHandle { get; private set; }
+
+        public bool TrySetNoiseSuppression(nint voiceHandle, bool enabled, out int statusCode)
+        {
+            if (ThrowEntryPointNotFound)
+            {
+                throw new EntryPointNotFoundException("mumbo_voice_set_noise_suppression");
+            }
+
+            if (!Available)
+            {
+                statusCode = MumboVoiceNative.ErrNull;
+                return false;
+            }
+
+            LastHandle = voiceHandle;
+            LastEnabled = enabled;
+            statusCode = SetResultCode;
+            return true;
+        }
+
+        public bool TryGetNoiseSuppressionStatusJson(nint voiceHandle, out string? statusJson)
+        {
+            if (ThrowEntryPointNotFound)
+            {
+                throw new EntryPointNotFoundException("mumbo_voice_noise_suppression_status_json");
+            }
+
+            if (!Available)
+            {
+                statusJson = null;
+                return false;
+            }
+
+            LastHandle = voiceHandle;
+            statusJson = StatusJson;
+            return true;
+        }
+    }
+
+    [Fact]
+    public void LiveNoiseSuppressionReportsRnnoiseActiveOnlyWhenProcessing()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var registry = new FakeNativeRegistryInterop();
+            var ns = new FakeNoiseSuppressionInterop();
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                registryInterop: registry,
+                noiseSuppressionInterop: ns);
+
+            Assert.False(backend.IsRnnoiseActuallyActive);
+            Assert.Equal("unavailable", backend.LastNoiseSuppressionStatus.ActiveBackend);
+
+            Assert.True(backend.SetLiveNoiseSuppressionEnabled(new nint(7), true));
+            Assert.Equal(new nint(7), ns.LastHandle);
+            Assert.True(ns.LastEnabled);
+
+            ns.StatusJson = """{"active_backend":"rnnoise","bypass_reason":"none","rtf_ema":0.005,"frames_processed":120,"sample_rate_hz":48000}""";
+            NoiseSuppressionStatusSnapshot active = backend.QueryLiveNoiseSuppressionStatus(new nint(7));
+            Assert.True(active.IsRnnoiseActive);
+            Assert.True(backend.IsRnnoiseActuallyActive);
+            Assert.Equal("RNNoise Active", active.DescribeForUi());
+            Assert.Equal(120UL, active.FramesProcessed);
+            Assert.Equal(48_000u, active.SampleRateHz);
+
+            ns.StatusJson = """{"active_backend":"webrtc","bypass_reason":"cpu_budget_exceeded","rtf_ema":0.62,"frames_processed":125,"sample_rate_hz":48000}""";
+            NoiseSuppressionStatusSnapshot cpuFallback = backend.QueryLiveNoiseSuppressionStatus(new nint(7));
+            Assert.False(cpuFallback.IsRnnoiseActive);
+            Assert.False(backend.IsRnnoiseActuallyActive);
+            Assert.Equal("WebRTC Fallback (CPU Budget)", cpuFallback.DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"none","bypass_reason":"music_mode","rtf_ema":0.0,"frames_processed":125,"sample_rate_hz":48000}""";
+            NoiseSuppressionStatusSnapshot musicBypass = backend.QueryLiveNoiseSuppressionStatus(new nint(7));
+            Assert.False(musicBypass.IsRnnoiseActive);
+            Assert.Equal("Bypassed (Hi-Res)", musicBypass.DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"none","bypass_reason":"disabled","rtf_ema":0.0,"frames_processed":125,"sample_rate_hz":48000}""";
+            Assert.Equal("Disabled", backend.QueryLiveNoiseSuppressionStatus(new nint(7)).DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"none","bypass_reason":"not_capturing","rtf_ema":0.0,"frames_processed":0,"sample_rate_hz":0}""";
+            Assert.Equal("Standby", backend.QueryLiveNoiseSuppressionStatus(new nint(7)).DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"webrtc","bypass_reason":"unsupported_format","rtf_ema":0.0,"frames_processed":0,"sample_rate_hz":16000}""";
+            Assert.Equal("WebRTC Fallback (Non-48 kHz)", backend.QueryLiveNoiseSuppressionStatus(new nint(7)).DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"webrtc","bypass_reason":"not_included","rtf_ema":0.0,"frames_processed":0,"sample_rate_hz":48000}""";
+            Assert.Equal("WebRTC Fallback (Not Bundled)", backend.QueryLiveNoiseSuppressionStatus(new nint(7)).DescribeForUi());
+
+            ns.StatusJson = """{"active_backend":"webrtc","bypass_reason":"runtime_error","rtf_ema":0.0,"frames_processed":0,"sample_rate_hz":48000}""";
+            Assert.Equal("WebRTC Fallback (Error)", backend.QueryLiveNoiseSuppressionStatus(new nint(7)).DescribeForUi());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LiveNoiseSuppressionHandlesMissingExportsAndBadJsonGracefully()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var registry = new FakeNativeRegistryInterop();
+            var ns = new FakeNoiseSuppressionInterop { Available = false };
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                registryInterop: registry,
+                noiseSuppressionInterop: ns);
+
+            Assert.False(backend.SetLiveNoiseSuppressionEnabled(nint.Zero, true));
+            Assert.False(backend.SetLiveNoiseSuppressionEnabled(new nint(7), true));
+            Assert.Equal(NoiseSuppressionStatusSnapshot.Unavailable, backend.QueryLiveNoiseSuppressionStatus(new nint(7)));
+
+            ns.ThrowEntryPointNotFound = true;
+            Assert.False(backend.SetLiveNoiseSuppressionEnabled(new nint(7), true));
+            Assert.Equal(NoiseSuppressionStatusSnapshot.Unavailable, backend.QueryLiveNoiseSuppressionStatus(new nint(7)));
+
+            Assert.Equal(NoiseSuppressionStatusSnapshot.Unavailable, NativeVoiceAiBackend.ParseNoiseSuppressionStatusJson(null));
+            Assert.Equal(NoiseSuppressionStatusSnapshot.Unavailable, NativeVoiceAiBackend.ParseNoiseSuppressionStatusJson("{not-json"));
+            Assert.Equal(NoiseSuppressionStatusSnapshot.Unavailable, NativeVoiceAiBackend.ParseNoiseSuppressionStatusJson("{}"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

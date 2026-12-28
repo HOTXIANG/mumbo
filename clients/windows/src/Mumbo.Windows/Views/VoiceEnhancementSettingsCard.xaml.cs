@@ -532,6 +532,31 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
             return ("Standard Fallback", _badgeOrangeFg, _badgeOrangeBg);
         }
 
+        if (tier == VoiceEnhancementTier.Standard
+            && _backend is NativeVoiceAiBackend nativeBackend)
+        {
+            NoiseSuppressionStatusSnapshot ns = nativeBackend.LastNoiseSuppressionStatus;
+            if (ns.IsRnnoiseActive)
+            {
+                return ("RNNoise Active", _badgeGreenFg, _badgeGreenBg);
+            }
+
+            if (string.Equals(ns.ActiveBackend, "webrtc", StringComparison.OrdinalIgnoreCase))
+            {
+                return (ns.DescribeForUi(), _badgeOrangeFg, _badgeOrangeBg);
+            }
+
+            if (string.Equals(ns.BypassReason, "music_mode", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("Bypassed (Hi-Res)", _badgeIndigoFg, _badgeIndigoBg);
+            }
+
+            if (string.Equals(ns.BypassReason, "disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("Disabled", _badgeNeutralFg, _badgeNeutralBg);
+            }
+        }
+
         if (tier is VoiceEnhancementTier.Off or VoiceEnhancementTier.Standard)
         {
             return ("Built-in", _badgeNeutralFg, _badgeNeutralBg);

@@ -1831,6 +1831,64 @@ pub unsafe extern "C" fn mumbo_voice_qos_json(handle: *mut MumboVoiceHandle) -> 
     result.unwrap_or(ptr::null_mut())
 }
 
+/// Turns microphone noise suppression on or off, now and for later sessions on
+/// this handle. Returns `0` on success.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_noise_suppression(
+    handle: *mut MumboVoiceHandle,
+    enabled: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session.transport.set_noise_suppression_enabled(enabled);
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated JSON object describing which noise suppressor is
+/// processing microphone audio right now:
+/// `{ active_backend, bypass_reason, rtf_ema, frames_processed, sample_rate_hz }`.
+/// `active_backend` is `rnnoise`, `webrtc` or `none`.
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_noise_suppression_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Ok(json) = serde_json::to_string(&session.transport.noise_suppression_status()) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 /// Validates an inbound `mumbo.channel.switch` RPC payload using `#219`'s
 /// `ChannelSwitchValidator`, enqueuing accepted commands for
 /// [`mumbo_voice_poll_channel_switch_json`].
@@ -4243,6 +4301,35 @@ mod tests {
                 assert_eq!(switched["hi_res_audio"], true);
             }
 
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_noise_suppression_null_safety_and_status() {
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_noise_suppression(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_noise_suppression_status_json(ptr::null_mut()).is_null());
+
+            let handle = mumbo_voice_create();
+            for (enabled, reason) in [(true, "not_capturing"), (false, "disabled")] {
+                assert_eq!(
+                    mumbo_voice_set_noise_suppression(handle, enabled),
+                    MUMBO_VOICE_OK
+                );
+                let json = mumbo_voice_noise_suppression_status_json(handle);
+                assert!(!json.is_null());
+                let status: serde_json::Value =
+                    serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+                mumbo_voice_free_string(json);
+                assert_eq!(status["active_backend"], "none");
+                assert_eq!(status["bypass_reason"], reason);
+                assert_eq!(status["frames_processed"], 0);
+                assert_eq!(status["sample_rate_hz"], 0);
+            }
             mumbo_voice_destroy(handle);
         }
     }

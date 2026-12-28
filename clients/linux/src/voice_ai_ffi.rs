@@ -746,6 +746,7 @@ impl VoiceAiBackend for FfiVoiceAiBackend {
             },
             voiceprint_enrolled: self.enrollment.status().enrolled,
             is_cloud_only: false,
+            noise_suppression: None,
         }
     }
 }

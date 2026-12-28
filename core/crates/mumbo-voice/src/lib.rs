@@ -3227,6 +3227,12 @@ pub trait VoiceTransport: Send + Sync {
         options: VoiceMediaOptions,
     ) -> Result<(), VoiceError>;
 
+    /// Turns microphone noise suppression on or off, now and for later sessions.
+    fn set_noise_suppression_enabled(&mut self, enabled: bool);
+
+    /// Returns which noise suppressor is processing microphone audio right now.
+    fn noise_suppression_status(&self) -> live_capture::NoiseSuppressionStatus;
+
     /// Disconnects from the active voice room.
     fn disconnect(&mut self) -> Result<(), VoiceError>;
 
@@ -3418,6 +3424,7 @@ pub struct MockVoiceTransport {
     reconnect_policy: ReconnectPolicy,
     mic_preview: LocalMicPreviewController,
     local_input_monitor: LocalInputMonitorMeter,
+    noise_suppression_enabled: bool,
     room_generation: u64,
     switch_coordinator: std::sync::Arc<std::sync::Mutex<channel_switch::ChannelSwitchCoordinator>>,
 }
@@ -3457,6 +3464,7 @@ impl MockVoiceTransport {
             reconnect_policy: ReconnectPolicy::default(),
             mic_preview: LocalMicPreviewController::new(),
             local_input_monitor: LocalInputMonitorMeter::new(),
+            noise_suppression_enabled: true,
             room_generation: 0,
             switch_coordinator: std::sync::Arc::new(std::sync::Mutex::new(
                 channel_switch::ChannelSwitchCoordinator::new(),
@@ -3696,6 +3704,14 @@ impl MockVoiceTransport {
 }
 
 impl VoiceTransport for MockVoiceTransport {
+    fn set_noise_suppression_enabled(&mut self, enabled: bool) {
+        self.noise_suppression_enabled = enabled;
+    }
+
+    fn noise_suppression_status(&self) -> live_capture::NoiseSuppressionStatus {
+        live_capture::NoiseSuppressionStatus::idle(self.noise_suppression_enabled)
+    }
+
     fn state(&self) -> VoiceConnectionState {
         self.state.clone()
     }
@@ -3955,6 +3971,7 @@ pub mod bvc_voiceprint_store;
 pub mod capture_pipeline;
 pub mod dsp;
 pub mod ffi;
+pub mod live_capture;
 pub mod lufs_agc;
 pub mod neural_aes;
 pub mod neural_ns;

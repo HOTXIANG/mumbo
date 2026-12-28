@@ -592,6 +592,7 @@ impl VoiceAiSettingsSection {
                     .degradation_alert
                     .as_ref()
                     .is_some_and(|a| a.requested_tier == card.tier),
+                telemetry.noise_suppression.as_ref(),
             );
             card.badge_label.set_text(badge_text);
             for cls in [
@@ -1176,12 +1177,38 @@ fn compute_tier_badge(
     voiceprint_enrolled: bool,
     hi_res_bypassed: bool,
     is_degraded_tier: bool,
+    noise_suppression: Option<&crate::voice_ai::NoiseSuppressionStatus>,
 ) -> (&'static str, &'static str) {
     if hi_res_bypassed && tier != VoiceEnhancementTier::Off {
         return ("Bypassed (Hi-Res)", "pill-hires");
     }
     if is_degraded_tier {
         return ("Standard Fallback", "pill-degraded");
+    }
+    if tier == VoiceEnhancementTier::Standard {
+        if let Some(ns) = noise_suppression {
+            if ns.is_rnnoise_active() {
+                return (ns.describe_for_ui(), "pill-ready");
+            }
+            if matches!(
+                ns.active_backend,
+                crate::voice_ai::NoiseSuppressionBackend::Webrtc
+            ) {
+                return (ns.describe_for_ui(), "pill-degraded");
+            }
+            if matches!(
+                ns.bypass_reason,
+                crate::voice_ai::NoiseSuppressionBypassReason::MusicMode
+            ) {
+                return (ns.describe_for_ui(), "pill-hires");
+            }
+            if matches!(
+                ns.bypass_reason,
+                crate::voice_ai::NoiseSuppressionBypassReason::Disabled
+            ) {
+                return (ns.describe_for_ui(), "pill-builtin");
+            }
+        }
     }
     match tier {
         VoiceEnhancementTier::Off | VoiceEnhancementTier::Standard => ("Built-in", "pill-builtin"),
