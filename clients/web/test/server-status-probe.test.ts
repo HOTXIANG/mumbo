@@ -67,10 +67,37 @@ class FakeRoom implements LiveKitRoomLike {
   }
 }
 
-async function flushMicrotasks(turns = 10): Promise<void> {
-  for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
+function nextImmediate(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function waitFor(predicate: () => boolean, label: string, maxTurns = 200): Promise<void> {
+  for (let i = 0; i < maxTurns; i += 1) {
+    if (predicate()) return;
+    await nextImmediate();
   }
+  throw new Error(`Timed out waiting for condition: ${label}`);
+}
+
+function makeTrackedJsonResponse(
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = {},
+): { response: Response; jsonConsumed: Promise<void> } {
+  const response = makeJsonResponse(body, status, headers);
+  const origJson = response.json.bind(response);
+  let markConsumed: () => void = () => undefined;
+  const jsonConsumed = new Promise<void>((resolve) => {
+    markConsumed = resolve;
+  });
+  response.json = async () => {
+    try {
+      return await origJson();
+    } finally {
+      markConsumed();
+    }
+  };
+  return { response, jsonConsumed };
 }
 
 function makeJsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -266,11 +293,13 @@ test("pure status formatting, capacity, and URL normalization helpers", () => {
   assert.equal(formatServerUserCountLabel(0, 64), "0/64");
   assert.equal(formatServerUserCountLabel(8, 0), "8");
   assert.equal(formatServerUserCountLabel(8, -1), "8");
+  assert.equal(formatServerUserCountLabel(1, 0.5), "1");
   assert.equal(formatServerUserCountLabel(4, 4), "4/4");
 
   assert.equal(formatServerUserCountAriaLabel(null, 64), null);
   assert.equal(formatServerUserCountAriaLabel(0, 0), "0 online");
   assert.equal(formatServerUserCountAriaLabel(1, null), "1 online");
+  assert.equal(formatServerUserCountAriaLabel(1, 0.5), "1 online");
   assert.equal(formatServerUserCountAriaLabel(0, 64), "0 of 64 online");
   assert.equal(formatServerUserCountAriaLabel(64, 64), "64 of 64 online");
 
@@ -331,14 +360,22 @@ test("controller debounces setServerUrl, guards stale out-of-order responses, an
 
     // Resolve newer probe first, then resolve stale first probe out of order.
     resolvers[1](makeJsonResponse(statusPayload({ active_users: 7, max_users: 16 })));
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        controller.getState().preconnectStatus?.url === "https://three.example.org" &&
+        controller.getState().preconnectStatus?.probing === false,
+      "newer probe settled",
+    );
     assert.equal(controller.getState().preconnectStatus?.url, "https://three.example.org");
     assert.equal(controller.getState().preconnectStatus?.activeUsers, 7);
     assert.equal(controller.getState().preconnectStatus?.maxUsers, 16);
     assert.equal(controller.getState().preconnectStatus?.probing, false);
 
-    resolvers[0](makeJsonResponse(statusPayload({ active_users: 99, max_users: 100 })));
-    await flushMicrotasks();
+    const stale = makeTrackedJsonResponse(statusPayload({ active_users: 99, max_users: 100 }));
+    resolvers[0](stale.response);
+    await stale.jsonConsumed;
+    await nextImmediate();
+    await nextImmediate();
     assert.equal(controller.getState().preconnectStatus?.url, "https://three.example.org");
     assert.equal(controller.getState().preconnectStatus?.activeUsers, 7);
 
@@ -375,7 +412,10 @@ test("controller respects 429 backoff without tight retry loops and resets backo
   try {
     controller.setServerUrl("https://busy.example.org");
     controller.startPreconnectStatusPolling();
-    await flushMicrotasks();
+    await waitFor(
+      () => controller.getState().preconnectStatus?.probing === false,
+      "initial 429 probe settled",
+    );
 
     assert.equal(requests.length, 1);
     assert.equal(controller.getState().preconnectStatus?.rateLimited, true);
@@ -383,13 +423,20 @@ test("controller respects 429 backoff without tight retry loops and resets backo
 
     // Next 30s tick stays inside the 60s default backoff window.
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS);
-    await flushMicrotasks();
+    await nextImmediate();
+    await nextImmediate();
     assert.equal(requests.length, 1);
 
     // After backoff expires at t = 60s, automatic polling resumes cleanly.
     mode = "ok";
     t.mock.timers.tick(PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS - PRECONNECT_STATUS_POLL_INTERVAL_MS);
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        requests.length === 2 &&
+        controller.getState().preconnectStatus?.probing === false &&
+        controller.getState().preconnectStatus?.rateLimited === false,
+      "post-backoff probe settled",
+    );
     assert.equal(requests.length, 2);
     assert.equal(controller.getState().preconnectStatus?.rateLimited, false);
     assert.equal(controller.getState().preconnectStatus?.failed, false);
@@ -403,7 +450,12 @@ test("controller respects 429 backoff without tight retry loops and resets backo
     mode = "ok";
     controller.setServerUrl("https://other.example.org");
     t.mock.timers.tick(PRECONNECT_STATUS_DEBOUNCE_MS);
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        controller.getState().preconnectStatus?.url === "https://other.example.org" &&
+        controller.getState().preconnectStatus?.probing === false,
+      "other host probe settled",
+    );
     assert.equal(controller.getState().preconnectStatus?.url, "https://other.example.org");
     assert.equal(controller.getState().preconnectStatus?.rateLimited, false);
   } finally {
@@ -459,7 +511,12 @@ test("controller polls every 30s while visible and disconnected, pauses on docum
     assert.equal(fakeDoc.listenerCount("visibilitychange"), 1);
     controller.setServerUrl("https://demo.example.org");
     controller.startPreconnectStatusPolling();
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        controller.getState().preconnectStatus?.probing === false &&
+        controller.getState().preconnectStatus?.activeUsers === 2,
+      "initial visible probe settled",
+    );
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
 
     // 30s foreground tick triggers periodic refresh while keeping cached data during probing.
@@ -474,13 +531,23 @@ test("controller polls every 30s while visible and disconnected, pauses on docum
     assert.equal(requests[1].signal?.aborted, true);
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS * 3);
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 2);
-    pending.resolve?.(makeJsonResponse(statusPayload({ active_users: 5, max_users: 8 })));
-    await flushMicrotasks();
+    const hiddenStale = makeTrackedJsonResponse(statusPayload({ active_users: 9, max_users: 8 }));
+    pending.resolve?.(hiddenStale.response);
+    await hiddenStale.jsonConsumed;
+    await nextImmediate();
+    await nextImmediate();
+    assert.equal(controller.getState().preconnectStatus?.activeUsers, 2);
 
     // Returning to visible after >30s triggers an immediate stale refresh and resumes polling.
     nextActiveUsers = 5;
     fakeDoc.setHidden(false);
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/api/v1/status")).length === 3 &&
+        controller.getState().preconnectStatus?.probing === false &&
+        controller.getState().preconnectStatus?.activeUsers === 5,
+      "resume-visible probe settled",
+    );
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 3);
     assert.equal(controller.getState().preconnectStatus?.activeUsers, 5);
 
@@ -499,7 +566,12 @@ test("controller polls every 30s while visible and disconnected, pauses on docum
     await controller.disconnectServer();
     assert.equal(controller.getState().preconnectStatus, null);
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS);
-    await flushMicrotasks();
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/api/v1/status")).length === 5 &&
+        controller.getState().preconnectStatus?.probing === false,
+      "post-disconnect probe settled",
+    );
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 5);
 
     // dispose() removes visibilitychange listener, stops interval, and aborts in-flight probe.

@@ -1005,8 +1005,11 @@ export function formatServerUserCountLabel(
     return null;
   }
   const safe = Math.max(0, Math.floor(activeUsers));
-  if (typeof maxUsers === "number" && Number.isFinite(maxUsers) && maxUsers > 0) {
-    return `${safe}/${Math.floor(maxUsers)}`;
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe}/${safeMax}`;
+    }
   }
   return `${safe}`;
 }
@@ -1022,8 +1025,11 @@ export function formatServerUserCountAriaLabel(
     return null;
   }
   const safe = Math.max(0, Math.floor(activeUsers));
-  if (typeof maxUsers === "number" && Number.isFinite(maxUsers) && maxUsers > 0) {
-    return `${safe} of ${Math.floor(maxUsers)} online`;
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe} of ${safeMax} online`;
+    }
   }
   return `${safe} online`;
 }
