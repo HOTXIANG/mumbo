@@ -19,21 +19,39 @@ private struct MumboBookmarkJSONDocument: FileDocument {
     }
 }
 
-/// Page-scoped probe coordinator for `FavouriteServerListView`.
+/// Page-scoped probe coordinator for `FavouriteServerListView` and `WelcomeView`.
 /// Holds all in-flight status probe tasks at the page level (never inside
-/// `LazyVStack` rows), cancels superseded requests on endpoint change or
-/// disappearance, and isolates late responses with monotonic `probeGeneration`.
+/// `LazyVStack` rows), deduplicates identical normalized server URLs across
+/// saved bookmarks and recent servers, cancels superseded requests on endpoint
+/// change or disappearance, and isolates late responses with monotonic
+/// per-target generations.
 @MainActor
 public final class FavouriteServerProbeViewModel: ObservableObject {
     public typealias ProbeHandler = @Sendable (URL) async throws -> MumboStatusProbeResult
+
+    public enum ProbeTargetKey: Hashable, Sendable {
+        case bookmark(UUID)
+        case recent(String)
+    }
+
+    private struct InFlightProbe {
+        let endpointKey: String
+        let task: Task<Void, Never>
+        var subscribers: Set<ProbeTargetKey>
+    }
 
     @Published public private(set) var resultsByID: [UUID: MumboStatusProbeResult] = [:]
     @Published public private(set) var failedIDs: Set<UUID> = []
     @Published public private(set) var probingIDs: Set<UUID> = []
 
-    private var tasksByID: [UUID: Task<Void, Never>] = [:]
-    private var endpointByID: [UUID: String] = [:]
-    private var generationByID: [UUID: UInt64] = [:]
+    @Published public private(set) var recentResultsByID: [String: MumboStatusProbeResult] = [:]
+    @Published public private(set) var recentFailedIDs: Set<String> = []
+    @Published public private(set) var recentProbingIDs: Set<String> = []
+
+    private var inFlightByToken: [UUID: InFlightProbe] = [:]
+    private var activeTokenByTarget: [ProbeTargetKey: UUID] = [:]
+    private var endpointByTarget: [ProbeTargetKey: String] = [:]
+    private var generationByTarget: [ProbeTargetKey: UInt64] = [:]
     private let probeHandler: ProbeHandler
 
     public init(
@@ -44,130 +62,413 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
         self.probeHandler = probeHandler
     }
 
+    /// Deterministic namespace-prefixed key for a saved bookmark.
+    public static func bookmarkProbeKey(for bookmarkID: UUID) -> String {
+        "bookmark:\(bookmarkID.uuidString)"
+    }
+
+    /// Deterministic namespace-prefixed key for a recent server entry.
+    /// Avoids calling `MumboRecentServer.asBookmark()` (which mints a random `UUID`)
+    /// and never collides with bookmark `UUID` strings.
+    public static func recentProbeKey(for recent: MumboRecentServer) -> String {
+        recentProbeKey(forRecentID: recent.id)
+    }
+
+    public static func recentProbeKey(forRecentID recentID: String) -> String {
+        "recent:\(recentID)"
+    }
+
     public func currentGeneration(for bookmarkID: UUID) -> UInt64 {
-        generationByID[bookmarkID] ?? 0
+        generationByTarget[.bookmark(bookmarkID)] ?? 0
+    }
+
+    public func currentGeneration(for recent: MumboRecentServer) -> UInt64 {
+        generationByTarget[.recent(Self.recentProbeKey(for: recent))] ?? 0
+    }
+
+    public func currentGeneration(forRecentID recentID: String) -> UInt64 {
+        generationByTarget[.recent(Self.recentProbeKey(forRecentID: recentID))] ?? 0
+    }
+
+    public func probeResult(for recent: MumboRecentServer) -> MumboStatusProbeResult? {
+        recentResultsByID[Self.recentProbeKey(for: recent)]
+    }
+
+    public func isFailed(for recent: MumboRecentServer) -> Bool {
+        recentFailedIDs.contains(Self.recentProbeKey(for: recent))
+    }
+
+    public func isProbing(for recent: MumboRecentServer) -> Bool {
+        recentProbingIDs.contains(Self.recentProbeKey(for: recent))
     }
 
     public func activeTaskCount() -> Int {
-        tasksByID.count
+        inFlightByToken.count
     }
 
     public func probeAll(bookmarks: [MumboServerBookmark]) {
         let validIDs = Set(bookmarks.map(\.id))
         pruneRemovedBookmarks(keeping: validIDs)
-        for bookmark in bookmarks {
-            probeBookmark(bookmark)
-        }
+        probeBatch(bookmarks.map { (.bookmark($0.id), $0.baseURLString) })
+    }
+
+    /// Probes both saved bookmarks and recent servers while deduplicating
+    /// identical normalized endpoints into a single HTTP request per refresh cycle.
+    public func probeAll(bookmarks: [MumboServerBookmark], recentServers: [MumboRecentServer]) {
+        pruneRemovedBookmarks(keeping: Set(bookmarks.map(\.id)))
+        pruneRemovedRecents(keeping: Set(recentServers.map(Self.recentProbeKey(for:))))
+        var targets: [(ProbeTargetKey, String)] = bookmarks.map { (.bookmark($0.id), $0.baseURLString) }
+        targets.append(contentsOf: recentServers.map { (.recent(Self.recentProbeKey(for: $0)), $0.baseURLString) })
+        probeBatch(targets)
+    }
+
+    public func probeRecentServers(_ recentServers: [MumboRecentServer]) {
+        pruneRemovedRecents(keeping: Set(recentServers.map(Self.recentProbeKey(for:))))
+        probeBatch(recentServers.map { (.recent(Self.recentProbeKey(for: $0)), $0.baseURLString) })
     }
 
     /// Cancels probes for deleted bookmarks and re-probes any bookmark whose endpoint changed.
     public func syncBookmarks(_ bookmarks: [MumboServerBookmark]) {
         let validIDs = Set(bookmarks.map(\.id))
         pruneRemovedBookmarks(keeping: validIDs)
-        for bookmark in bookmarks {
-            let normalized = Self.normalizeEndpoint(bookmark.baseURLString)
-            if let previous = endpointByID[bookmark.id], previous != normalized {
-                probeBookmark(bookmark)
-            }
+        let changed = bookmarks.filter { bookmark in
+            let normalized = Self.normalizeEndpointKey(bookmark.baseURLString)
+            guard let previous = endpointByTarget[.bookmark(bookmark.id)] else { return false }
+            return previous != normalized
+        }
+        if !changed.isEmpty {
+            probeBatch(changed.map { (.bookmark($0.id), $0.baseURLString) })
+        }
+    }
+
+    /// Cancels probes for deleted recent servers and re-probes any entry whose endpoint changed.
+    public func syncRecentServers(_ recentServers: [MumboRecentServer]) {
+        let validKeys = Set(recentServers.map(Self.recentProbeKey(for:)))
+        pruneRemovedRecents(keeping: validKeys)
+        let changed = recentServers.filter { recent in
+            let key = Self.recentProbeKey(for: recent)
+            let normalized = Self.normalizeEndpointKey(recent.baseURLString)
+            guard let previous = endpointByTarget[.recent(key)] else { return false }
+            return previous != normalized
+        }
+        if !changed.isEmpty {
+            probeBatch(changed.map { (.recent(Self.recentProbeKey(for: $0)), $0.baseURLString) })
         }
     }
 
     public func probeBookmark(_ bookmark: MumboServerBookmark) {
-        let id = bookmark.id
-        let normalized = Self.normalizeEndpoint(bookmark.baseURLString)
-        let endpointChanged = endpointByID[id] != normalized
+        probeBatch([(.bookmark(bookmark.id), bookmark.baseURLString)])
+    }
 
-        // Always cancel any prior task for this bookmark and advance its generation.
-        tasksByID[id]?.cancel()
-        tasksByID.removeValue(forKey: id)
-        let nextGeneration = (generationByID[id] ?? 0) &+ 1
-        generationByID[id] = nextGeneration
-        endpointByID[id] = normalized
-
-        if endpointChanged {
-            resultsByID.removeValue(forKey: id)
-            failedIDs.remove(id)
-        }
-
-        guard let url = URL(string: normalized),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else {
-            probingIDs.remove(id)
-            resultsByID.removeValue(forKey: id)
-            failedIDs.insert(id)
-            return
-        }
-
-        probingIDs.insert(id)
-        let handler = self.probeHandler
-        let task = Task { [weak self] in
-            do {
-                let result = try await handler(url)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self else { return }
-                    guard self.generationByID[id] == nextGeneration,
-                          self.endpointByID[id] == normalized else {
-                        return
-                    }
-                    self.tasksByID.removeValue(forKey: id)
-                    self.probingIDs.remove(id)
-                    self.resultsByID[id] = result
-                    self.failedIDs.remove(id)
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    guard let self, self.generationByID[id] == nextGeneration else { return }
-                    self.tasksByID.removeValue(forKey: id)
-                    self.probingIDs.remove(id)
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self else { return }
-                    guard self.generationByID[id] == nextGeneration,
-                          self.endpointByID[id] == normalized else {
-                        return
-                    }
-                    self.tasksByID.removeValue(forKey: id)
-                    self.probingIDs.remove(id)
-                    self.resultsByID.removeValue(forKey: id)
-                    self.failedIDs.insert(id)
-                }
-            }
-        }
-        tasksByID[id] = task
+    public func probeRecent(_ recent: MumboRecentServer) {
+        probeBatch([(.recent(Self.recentProbeKey(for: recent)), recent.baseURLString)])
     }
 
     public func cancelAll() {
-        for (id, task) in tasksByID {
+        let tasks = inFlightByToken.values.map(\.task)
+        inFlightByToken.removeAll()
+        activeTokenByTarget.removeAll()
+        for task in tasks {
             task.cancel()
-            generationByID[id] = (generationByID[id] ?? 0) &+ 1
         }
-        tasksByID.removeAll()
+        let knownTargets = Set(endpointByTarget.keys).union(generationByTarget.keys)
+        for target in knownTargets {
+            generationByTarget[target] = (generationByTarget[target] ?? 0) &+ 1
+        }
         probingIDs.removeAll()
+        recentProbingIDs.removeAll()
+    }
+
+    private func probeBatch(_ rawTargets: [(ProbeTargetKey, String)]) {
+        guard !rawTargets.isEmpty else { return }
+
+        // Deduplicate duplicate target keys within one batch (last entry wins).
+        var orderedTargets: [(ProbeTargetKey, String)] = []
+        var indexByTarget: [ProbeTargetKey: Int] = [:]
+        for entry in rawTargets {
+            if let existingIndex = indexByTarget[entry.0] {
+                orderedTargets[existingIndex] = entry
+            } else {
+                indexByTarget[entry.0] = orderedTargets.count
+                orderedTargets.append(entry)
+            }
+        }
+
+        var groupedByEndpoint: [String: (url: URL, members: [(ProbeTargetKey, UInt64)])] = [:]
+        var endpointOrder: [String] = []
+
+        for (target, rawURL) in orderedTargets {
+            detachTarget(target)
+            let nextGeneration = (generationByTarget[target] ?? 0) &+ 1
+            generationByTarget[target] = nextGeneration
+
+            guard let url = try? MumboServerURLNormalizer.normalize(rawURL) else {
+                endpointByTarget[target] = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                applyFailure(for: target)
+                continue
+            }
+
+            let canonical = url.absoluteString
+            if endpointByTarget[target] != canonical {
+                clearState(for: target)
+            }
+            endpointByTarget[target] = canonical
+            setProbing(true, for: target)
+
+            if var existing = groupedByEndpoint[canonical] {
+                existing.members.append((target, nextGeneration))
+                groupedByEndpoint[canonical] = existing
+            } else {
+                groupedByEndpoint[canonical] = (url: url, members: [(target, nextGeneration)])
+                endpointOrder.append(canonical)
+            }
+        }
+
+        let handler = self.probeHandler
+        for canonical in endpointOrder {
+            guard let group = groupedByEndpoint[canonical] else { continue }
+            let token = UUID()
+            let members = group.members
+            let url = group.url
+            let subscribers = Set(members.map(\.0))
+
+            let task = Task { [weak self] in
+                do {
+                    let result = try await handler(url)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.inFlightByToken.removeValue(forKey: token)
+                        for (target, generation) in members {
+                            guard self.generationByTarget[target] == generation,
+                                  self.endpointByTarget[target] == canonical else {
+                                continue
+                            }
+                            if self.activeTokenByTarget[target] == token {
+                                self.activeTokenByTarget.removeValue(forKey: target)
+                            }
+                            self.applyResult(result, for: target)
+                        }
+                    }
+                } catch is CancellationError {
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.inFlightByToken.removeValue(forKey: token)
+                        for (target, generation) in members {
+                            guard self.generationByTarget[target] == generation else { continue }
+                            if self.activeTokenByTarget[target] == token {
+                                self.activeTokenByTarget.removeValue(forKey: target)
+                            }
+                            self.setProbing(false, for: target)
+                        }
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.inFlightByToken.removeValue(forKey: token)
+                        for (target, generation) in members {
+                            guard self.generationByTarget[target] == generation,
+                                  self.endpointByTarget[target] == canonical else {
+                                continue
+                            }
+                            if self.activeTokenByTarget[target] == token {
+                                self.activeTokenByTarget.removeValue(forKey: target)
+                            }
+                            self.applyFailure(for: target)
+                        }
+                    }
+                }
+            }
+
+            inFlightByToken[token] = InFlightProbe(
+                endpointKey: canonical,
+                task: task,
+                subscribers: subscribers
+            )
+            for (target, _) in members {
+                activeTokenByTarget[target] = token
+            }
+        }
+    }
+
+    private func detachTarget(_ target: ProbeTargetKey) {
+        guard let token = activeTokenByTarget.removeValue(forKey: target) else { return }
+        guard var inFlight = inFlightByToken[token] else { return }
+        inFlight.subscribers.remove(target)
+        if inFlight.subscribers.isEmpty {
+            inFlightByToken.removeValue(forKey: token)
+            inFlight.task.cancel()
+        } else {
+            inFlightByToken[token] = inFlight
+        }
     }
 
     private func pruneRemovedBookmarks(keeping validIDs: Set<UUID>) {
-        let removedIDs = Set(endpointByID.keys)
-            .union(tasksByID.keys)
-            .union(resultsByID.keys)
-            .union(failedIDs)
-            .subtracting(validIDs)
-        for id in removedIDs {
-            tasksByID[id]?.cancel()
-            tasksByID.removeValue(forKey: id)
-            generationByID[id] = (generationByID[id] ?? 0) &+ 1
-            endpointByID.removeValue(forKey: id)
-            resultsByID.removeValue(forKey: id)
-            failedIDs.remove(id)
-            probingIDs.remove(id)
+        var removed: Set<ProbeTargetKey> = []
+        for target in allKnownTargets() {
+            if case let .bookmark(id) = target, !validIDs.contains(id) {
+                removed.insert(target)
+            }
+        }
+        removeTargets(removed)
+    }
+
+    private func pruneRemovedRecents(keeping validKeys: Set<String>) {
+        var removed: Set<ProbeTargetKey> = []
+        for target in allKnownTargets() {
+            if case let .recent(key) = target, !validKeys.contains(key) {
+                removed.insert(target)
+            }
+        }
+        removeTargets(removed)
+    }
+
+    private func allKnownTargets() -> Set<ProbeTargetKey> {
+        var targets = Set(endpointByTarget.keys).union(activeTokenByTarget.keys)
+        for id in resultsByID.keys { targets.insert(.bookmark(id)) }
+        for id in failedIDs { targets.insert(.bookmark(id)) }
+        for id in probingIDs { targets.insert(.bookmark(id)) }
+        for key in recentResultsByID.keys { targets.insert(.recent(key)) }
+        for key in recentFailedIDs { targets.insert(.recent(key)) }
+        for key in recentProbingIDs { targets.insert(.recent(key)) }
+        return targets
+    }
+
+    private func removeTargets(_ removed: Set<ProbeTargetKey>) {
+        for target in removed {
+            detachTarget(target)
+            generationByTarget[target] = (generationByTarget[target] ?? 0) &+ 1
+            endpointByTarget.removeValue(forKey: target)
+            clearState(for: target)
         }
     }
 
-    private static func normalizeEndpoint(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func setProbing(_ isProbing: Bool, for target: ProbeTargetKey) {
+        switch target {
+        case let .bookmark(id):
+            if isProbing {
+                probingIDs.insert(id)
+            } else {
+                probingIDs.remove(id)
+            }
+        case let .recent(key):
+            if isProbing {
+                recentProbingIDs.insert(key)
+            } else {
+                recentProbingIDs.remove(key)
+            }
+        }
+    }
+
+    private func applyResult(_ result: MumboStatusProbeResult, for target: ProbeTargetKey) {
+        switch target {
+        case let .bookmark(id):
+            probingIDs.remove(id)
+            resultsByID[id] = result
+            failedIDs.remove(id)
+        case let .recent(key):
+            recentProbingIDs.remove(key)
+            recentResultsByID[key] = result
+            recentFailedIDs.remove(key)
+        }
+    }
+
+    private func applyFailure(for target: ProbeTargetKey) {
+        switch target {
+        case let .bookmark(id):
+            probingIDs.remove(id)
+            resultsByID.removeValue(forKey: id)
+            failedIDs.insert(id)
+        case let .recent(key):
+            recentProbingIDs.remove(key)
+            recentResultsByID.removeValue(forKey: key)
+            recentFailedIDs.insert(key)
+        }
+    }
+
+    private func clearState(for target: ProbeTargetKey) {
+        switch target {
+        case let .bookmark(id):
+            probingIDs.remove(id)
+            resultsByID.removeValue(forKey: id)
+            failedIDs.remove(id)
+        case let .recent(key):
+            recentProbingIDs.remove(key)
+            recentResultsByID.removeValue(forKey: key)
+            recentFailedIDs.remove(key)
+        }
+    }
+
+    private static func normalizeEndpointKey(_ raw: String) -> String {
+        if let normalized = try? MumboServerURLNormalizer.canonicalKey(raw) {
+            return normalized
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum ServerStatusLocalization {
+    static func localized(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
+    }
+
+    static func localizedOnlineUsersAccessibilityLabel(for status: MumboPublicStatus) -> String? {
+        guard let activeUsers = status.activeUsers else { return nil }
+        if let maxUsers = status.maxUsers, maxUsers > 0 {
+            return String(
+                format: localized("%lld of %lld online"),
+                Int64(activeUsers),
+                Int64(maxUsers)
+            )
+        }
+        return String(
+            format: localized("%lld online"),
+            Int64(activeUsers)
+        )
+    }
+}
+
+/// Compact pre-connect online user count pill shared across Favourite Servers
+/// and all Welcome Hub surfaces. Omits itself completely when `activeUsers == nil`.
+struct ServerOnlineUsersPill: View {
+    let status: MumboPublicStatus?
+    var iconFontSize: CGFloat = 9
+    var textFontSize: CGFloat = 11
+    var spacing: CGFloat = 3
+    var showCapsuleBackground: Bool = false
+
+    var body: some View {
+        if let status,
+           let badge = status.formattedOnlineUsersBadge,
+           let accessibilityLabel = ServerStatusLocalization.localizedOnlineUsersAccessibilityLabel(for: status) {
+            let tint: Color = status.isFull ? .red : .secondary
+            let content = HStack(spacing: spacing) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: iconFontSize))
+                Text(badge)
+                    .font(.system(size: textFontSize, weight: status.isFull ? .semibold : .regular).monospacedDigit())
+            }
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityLabel)
+
+            if showCapsuleBackground {
+                content
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(status.isFull ? 0.14 : 0.10), in: Capsule())
+            } else {
+                content
+            }
+        }
     }
 }
 
@@ -454,16 +755,7 @@ public struct FavouriteServerRowView: View {
     }
 
     private var usersLabel: String? {
-        guard let activeUsers = publicStatus?.activeUsers else { return nil }
-        let maxUsers = publicStatus?.maxUsers ?? 0
-        if maxUsers > 0 {
-            return "\(activeUsers)/\(maxUsers)"
-        }
-        return "\(activeUsers)"
-    }
-
-    private var usersColor: Color {
-        publicStatus?.isFull == true ? .red : .secondary
+        publicStatus?.formattedOnlineUsersBadge
     }
 
     public var body: some View {
@@ -510,14 +802,14 @@ public struct FavouriteServerRowView: View {
                                         ? "Measured on a reused HTTP keep-alive connection"
                                         : "First probe includes TCP/TLS handshake overhead")
                             }
-                            if let usersLabel {
-                                HStack(spacing: 2) {
-                                    Image(systemName: "person.2.fill")
-                                        .font(.system(size: 9))
-                                    Text(usersLabel)
-                                        .font(.system(size: usersFontSize, weight: publicStatus?.isFull == true ? .semibold : .regular).monospacedDigit())
-                                }
-                                .foregroundStyle(usersColor)
+                            if usersLabel != nil {
+                                ServerOnlineUsersPill(
+                                    status: publicStatus,
+                                    iconFontSize: 9,
+                                    textFontSize: usersFontSize,
+                                    spacing: 2,
+                                    showCapsuleBackground: false
+                                )
                             }
                         }
                     }
