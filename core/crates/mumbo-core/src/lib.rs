@@ -56,6 +56,46 @@ pub struct ServerInfo {
     pub mcp_endpoint: Option<String>,
 }
 
+/// Response payload from `GET /api/v1/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicStatusResponse {
+    pub status: String,
+    pub version: String,
+    pub channel_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_users: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_users: Option<u32>,
+    pub allow_anonymous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_loopback_enabled: Option<bool>,
+    pub server_time: String,
+}
+
+impl PublicStatusResponse {
+    /// Returns `true` only when both `active_users` and `max_users` are present,
+    /// `max_users > 0`, and `active_users >= max_users`.
+    pub fn is_full(&self) -> bool {
+        matches!(
+            (self.active_users, self.max_users),
+            (Some(active), Some(max)) if max > 0 && active >= max
+        )
+    }
+
+    /// Formats the online user count for display.
+    ///
+    /// Returns `None` when `active_users` is omitted for privacy,
+    /// `Some("{active}/{max}")` when `max_users` is `Some(max)` with `max > 0`,
+    /// and `Some("{active}")` (including `Some("0")`) otherwise.
+    pub fn format_user_count(&self) -> Option<String> {
+        let active = self.active_users?;
+        match self.max_users {
+            Some(max) if max > 0 => Some(format!("{active}/{max}")),
+            _ => Some(active.to_string()),
+        }
+    }
+}
+
 fn default_e2ee_mode() -> String {
     "none".to_string()
 }
@@ -6190,5 +6230,194 @@ mod tests {
             format_typing_summary(&[dave_blank], 2).as_deref(),
             Some("dave-id is typing…")
         );
+    }
+
+    #[test]
+    fn public_status_response_serde_and_capacity_helpers() {
+        // 1. Full payload with active_users < max_users (8/64)
+        let full_json = r#"{
+            "status": "ok",
+            "version": "0.1.0",
+            "channel_count": 3,
+            "active_users": 8,
+            "max_users": 64,
+            "allow_anonymous": true,
+            "server_loopback_enabled": true,
+            "server_time": "2026-12-24T19:30:00Z"
+        }"#;
+        let full: PublicStatusResponse =
+            serde_json::from_str(full_json).expect("valid full PublicStatusResponse");
+        assert_eq!(full.status, "ok");
+        assert_eq!(full.version, "0.1.0");
+        assert_eq!(full.channel_count, 3);
+        assert_eq!(full.active_users, Some(8));
+        assert_eq!(full.max_users, Some(64));
+        assert!(full.allow_anonymous);
+        assert_eq!(full.server_loopback_enabled, Some(true));
+        assert_eq!(full.server_time, "2026-12-24T19:30:00Z");
+        assert!(!full.is_full());
+        assert_eq!(full.format_user_count().as_deref(), Some("8/64"));
+        let full_value = serde_json::to_value(&full).expect("serialize full");
+        assert_eq!(
+            serde_json::from_value::<PublicStatusResponse>(full_value.clone())
+                .expect("round-trip full"),
+            full
+        );
+        let full_obj = full_value.as_object().expect("object");
+        assert_eq!(
+            full_obj.get("active_users").and_then(|v| v.as_u64()),
+            Some(8)
+        );
+        assert_eq!(full_obj.get("max_users").and_then(|v| v.as_u64()), Some(64));
+        assert_eq!(
+            full_obj
+                .get("server_loopback_enabled")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // 2. Unlimited capacity (max_users = 0)
+        let unlimited_json = r#"{
+            "status": "ok",
+            "version": "0.1.0",
+            "channel_count": 4,
+            "active_users": 5,
+            "max_users": 0,
+            "allow_anonymous": false,
+            "server_loopback_enabled": false,
+            "server_time": "2026-12-24T19:31:00Z"
+        }"#;
+        let unlimited: PublicStatusResponse =
+            serde_json::from_str(unlimited_json).expect("valid unlimited PublicStatusResponse");
+        assert_eq!(unlimited.active_users, Some(5));
+        assert_eq!(unlimited.max_users, Some(0));
+        assert!(!unlimited.allow_anonymous);
+        assert_eq!(unlimited.server_loopback_enabled, Some(false));
+        assert!(!unlimited.is_full());
+        assert_eq!(unlimited.format_user_count().as_deref(), Some("5"));
+        let unlimited_value = serde_json::to_value(&unlimited).expect("serialize unlimited");
+        assert_eq!(
+            unlimited_value
+                .get("max_users")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            unlimited_value
+                .get("server_loopback_enabled")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            serde_json::from_value::<PublicStatusResponse>(unlimited_value)
+                .expect("round-trip unlimited"),
+            unlimited
+        );
+
+        // 3. Zero active users with unlimited (0) and capped (10) capacity
+        let zero_unlimited = PublicStatusResponse {
+            active_users: Some(0),
+            max_users: Some(0),
+            ..full.clone()
+        };
+        assert!(!zero_unlimited.is_full());
+        assert_eq!(zero_unlimited.format_user_count().as_deref(), Some("0"));
+        let zero_capped = PublicStatusResponse {
+            active_users: Some(0),
+            max_users: Some(10),
+            ..full.clone()
+        };
+        assert!(!zero_capped.is_full());
+        assert_eq!(zero_capped.format_user_count().as_deref(), Some("0/10"));
+        let zero_no_max = PublicStatusResponse {
+            active_users: Some(0),
+            max_users: None,
+            ..full.clone()
+        };
+        assert!(!zero_no_max.is_full());
+        assert_eq!(zero_no_max.format_user_count().as_deref(), Some("0"));
+
+        // 4a. Privacy-omitted active_users (max_users = 0 present) and omitted server_loopback_enabled
+        let partial_privacy_json = r#"{
+            "status": "degraded",
+            "version": "0.1.0",
+            "channel_count": 2,
+            "max_users": 0,
+            "allow_anonymous": true,
+            "server_time": "2026-12-24T19:32:00Z"
+        }"#;
+        let partial_privacy: PublicStatusResponse = serde_json::from_str(partial_privacy_json)
+            .expect("valid partial privacy PublicStatusResponse");
+        assert_eq!(partial_privacy.status, "degraded");
+        assert_eq!(partial_privacy.active_users, None);
+        assert_eq!(partial_privacy.max_users, Some(0));
+        assert_eq!(partial_privacy.server_loopback_enabled, None);
+        assert!(!partial_privacy.is_full());
+        assert_eq!(partial_privacy.format_user_count(), None);
+        let partial_value =
+            serde_json::to_value(&partial_privacy).expect("serialize partial privacy");
+        let partial_obj = partial_value.as_object().expect("object");
+        assert!(!partial_obj.contains_key("active_users"));
+        assert_eq!(
+            partial_obj.get("max_users").and_then(|v| v.as_u64()),
+            Some(0)
+        );
+        assert!(!partial_obj.contains_key("server_loopback_enabled"));
+        assert_eq!(
+            serde_json::from_value::<PublicStatusResponse>(partial_value)
+                .expect("round-trip partial privacy"),
+            partial_privacy
+        );
+
+        // 4b. Privacy-omitted active_users, max_users, and server_loopback_enabled
+        let full_privacy_json = r#"{
+            "status": "ok",
+            "version": "0.1.0",
+            "channel_count": 0,
+            "allow_anonymous": false,
+            "server_time": "2026-12-24T19:33:00Z"
+        }"#;
+        let full_privacy: PublicStatusResponse = serde_json::from_str(full_privacy_json)
+            .expect("valid full privacy PublicStatusResponse");
+        assert_eq!(full_privacy.active_users, None);
+        assert_eq!(full_privacy.max_users, None);
+        assert_eq!(full_privacy.server_loopback_enabled, None);
+        assert!(!full_privacy.is_full());
+        assert_eq!(full_privacy.format_user_count(), None);
+        let full_privacy_value =
+            serde_json::to_value(&full_privacy).expect("serialize full privacy");
+        let full_privacy_obj = full_privacy_value.as_object().expect("object");
+        assert!(!full_privacy_obj.contains_key("active_users"));
+        assert!(!full_privacy_obj.contains_key("max_users"));
+        assert!(!full_privacy_obj.contains_key("server_loopback_enabled"));
+        assert_eq!(
+            serde_json::from_value::<PublicStatusResponse>(full_privacy_value)
+                .expect("round-trip full privacy"),
+            full_privacy
+        );
+        let privacy_with_cap = PublicStatusResponse {
+            active_users: None,
+            max_users: Some(10),
+            ..full_privacy
+        };
+        assert!(!privacy_with_cap.is_full());
+        assert_eq!(privacy_with_cap.format_user_count(), None);
+
+        // 5. Full capacity (active == max) and over capacity (active > max)
+        let at_capacity = PublicStatusResponse {
+            active_users: Some(16),
+            max_users: Some(16),
+            ..full.clone()
+        };
+        assert!(at_capacity.is_full());
+        assert_eq!(at_capacity.format_user_count().as_deref(), Some("16/16"));
+
+        let over_capacity = PublicStatusResponse {
+            active_users: Some(18),
+            max_users: Some(16),
+            ..full
+        };
+        assert!(over_capacity.is_full());
+        assert_eq!(over_capacity.format_user_count().as_deref(), Some("18/16"));
     }
 }
