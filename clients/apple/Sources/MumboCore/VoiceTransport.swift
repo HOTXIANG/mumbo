@@ -468,6 +468,7 @@ public protocol VoiceTransport: AnyObject {
     var outputDevices: [MumboAudioDevice] { get }
     var selectedInputDeviceID: String? { get }
     var selectedOutputDeviceID: String? { get }
+    var inputChannelMapping: MumboInputChannelMapping { get }
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
     var audioProcessingConfig: AudioProcessingConfig { get }
     var audioProcessingBackendStatus: AudioProcessingBackendStatus? { get }
@@ -993,6 +994,7 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var lastVADConfiguration: MumboVADConfiguration = .default
     public private(set) var lastInputMicGain: Float = 1.0
     public private(set) var lastPostVADAGCEnabled: Bool?
+    public private(set) var inputChannelMapping: MumboInputChannelMapping = .default
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -1929,6 +1931,10 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func setPostVADAGCEnabled(_ enabled: Bool) {
         lastPostVADAGCEnabled = enabled
+    }
+
+    public func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {
+        inputChannelMapping = mapping
     }
 
     public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {

@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 @testable import MumboCore
@@ -697,4 +698,402 @@ final class PerRemoteAudioDSPAndChannelMappingTests: XCTestCase {
         _ = pool.reclaimRetired()
         XCTAssertEqual(pool.retiredCount(), 0)
     }
+
+    // MARK: - Issue #902: inputChannelMapping Sync Loop Regression Tests
+
+    @MainActor
+    func testSessionStoreSyncWithOneChannelMicAndSynchronousOnStateChangeDoesNotRecurse() {
+        let suiteName = "mumbo.tests.issue902.reentry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let preferences = MumboPreferencesStore(userDefaults: defaults)
+        preferences.inputChannelMapping = .default
+        XCTAssertEqual(preferences.inputChannelMapping.stereoRightChannel, 2)
+
+        let oneChannelMic = MumboAudioDevice(
+            id: "builtin-mic-1ch",
+            name: "Built-in Microphone",
+            isDefault: true,
+            channelCount: 1
+        )
+        let spy = ReentrantInputChannelMappingSpyTransport(
+            inputDevices: [oneChannelMic],
+            selectedInputDeviceID: oneChannelMic.id,
+            initialMapping: .default,
+            emitStateChangeSynchronously: true
+        )
+
+        let store = MumboSessionStore(
+            voiceTransport: spy,
+            userDefaults: defaults,
+            preferences: preferences
+        )
+
+        let expectedClamped = MumboInputChannelMapping.default.clamped(forDeviceChannelCount: 1)
+        XCTAssertEqual(expectedClamped.stereoRightChannel, 1)
+        XCTAssertEqual(store.selectedInputDeviceChannelCount, 1)
+        XCTAssertEqual(preferences.inputChannelMapping, expectedClamped)
+        XCTAssertEqual(spy.inputChannelMapping, expectedClamped)
+        XCTAssertEqual(spy.setInputChannelMappingCalls, [expectedClamped])
+        XCTAssertLessThanOrEqual(spy.onStateChangeInvocationCount, 1)
+
+        // Subsequent transport refreshes must stay silent and never trigger redundant mapping updates.
+        store.refreshAudioDevices()
+        XCTAssertEqual(spy.setInputChannelMappingCalls, [expectedClamped])
+        XCTAssertEqual(spy.onStateChangeInvocationCount, 1)
+
+        // Clamped value is persisted cleanly across reloads.
+        let reloaded = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.inputChannelMapping, expectedClamped)
+    }
+
+    @MainActor
+    func testSessionStoreSkipsSetInputChannelMappingWhenTransportAlreadyMatchesClamped() {
+        let suiteName = "mumbo.tests.issue902.skip.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let preferences = MumboPreferencesStore(userDefaults: defaults)
+        preferences.inputChannelMapping = .default
+
+        let oneChannelMic = MumboAudioDevice(
+            id: "usb-mono-mic",
+            name: "Mono USB Mic",
+            isDefault: true,
+            channelCount: 1
+        )
+        let alreadyClamped = MumboInputChannelMapping.default.clamped(forDeviceChannelCount: 1)
+        let spy = ReentrantInputChannelMappingSpyTransport(
+            inputDevices: [oneChannelMic],
+            selectedInputDeviceID: oneChannelMic.id,
+            initialMapping: alreadyClamped,
+            emitStateChangeSynchronously: true
+        )
+
+        let store = MumboSessionStore(
+            voiceTransport: spy,
+            userDefaults: defaults,
+            preferences: preferences
+        )
+
+        XCTAssertEqual(store.selectedInputDeviceChannelCount, 1)
+        XCTAssertEqual(preferences.inputChannelMapping, alreadyClamped)
+        XCTAssertEqual(spy.inputChannelMapping, alreadyClamped)
+        XCTAssertTrue(spy.setInputChannelMappingCalls.isEmpty)
+        XCTAssertEqual(spy.onStateChangeInvocationCount, 0)
+    }
+
+    @MainActor
+    func testClampInputChannelMappingCoalescesReentrantCallsAndDropsDuplicateEmissions() {
+        let suiteName = "mumbo.tests.issue902.coalesce.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let preferences = MumboPreferencesStore(userDefaults: defaults)
+        preferences.inputChannelMapping = .default
+
+        var emissions: [MumboInputChannelMapping] = []
+        var cancellables = Set<AnyCancellable>()
+        preferences.$inputChannelMapping
+            .dropFirst()
+            .sink { mapping in
+                emissions.append(mapping)
+                // Re-enter clamp while @Published willSet has not yet committed backing storage.
+                preferences.clampInputChannelMapping(forDeviceChannelCount: 1)
+            }
+            .store(in: &cancellables)
+
+        preferences.clampInputChannelMapping(forDeviceChannelCount: 1)
+        XCTAssertEqual(emissions, [MumboInputChannelMapping.default.clamped(forDeviceChannelCount: 1)])
+        XCTAssertEqual(preferences.inputChannelMapping.stereoRightChannel, 1)
+
+        // Cascading device channel drop (4 -> 1) triggered re-entrantly during clamp converges cleanly.
+        cancellables.removeAll()
+        emissions.removeAll()
+        preferences.inputChannelMapping = MumboInputChannelMapping(
+            mode: .stereoPair,
+            monoChannel: 8,
+            stereoLeftChannel: 7,
+            stereoRightChannel: 8
+        )
+        var didTriggerNestedDrop = false
+        preferences.$inputChannelMapping
+            .dropFirst()
+            .sink { mapping in
+                emissions.append(mapping)
+                if !didTriggerNestedDrop {
+                    didTriggerNestedDrop = true
+                    preferences.clampInputChannelMapping(forDeviceChannelCount: 1)
+                }
+            }
+            .store(in: &cancellables)
+
+        preferences.clampInputChannelMapping(forDeviceChannelCount: 4)
+        XCTAssertEqual(
+            emissions,
+            [
+                MumboInputChannelMapping(mode: .stereoPair, monoChannel: 4, stereoLeftChannel: 4, stereoRightChannel: 4),
+                MumboInputChannelMapping(mode: .stereoPair, monoChannel: 1, stereoLeftChannel: 1, stereoRightChannel: 1)
+            ]
+        )
+        XCTAssertEqual(
+            preferences.inputChannelMapping,
+            MumboInputChannelMapping(mode: .stereoPair, monoChannel: 1, stereoLeftChannel: 1, stereoRightChannel: 1)
+        )
+    }
+
+    @MainActor
+    func testObservePreferencesTransmitModeAndShowPTTButtonDoNotReenterWillSetWrite() {
+        let suiteName = "mumbo.tests.issue902.siblings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let preferences = MumboPreferencesStore(userDefaults: defaults)
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: preferences
+        )
+
+        var transmitModeEmissions: [MumboTransmitMode] = []
+        var showPTTButtonEmissions: [Bool] = []
+        var cancellables = Set<AnyCancellable>()
+        preferences.$transmitMode
+            .dropFirst()
+            .sink { transmitModeEmissions.append($0) }
+            .store(in: &cancellables)
+        preferences.$showPTTButton
+            .dropFirst()
+            .sink { showPTTButtonEmissions.append($0) }
+            .store(in: &cancellables)
+
+        preferences.transmitMode = .ptt
+        preferences.showPTTButton = true
+
+        XCTAssertEqual(transmitModeEmissions, [.ptt])
+        XCTAssertEqual(showPTTButtonEmissions, [true])
+        XCTAssertEqual(store.transmitMode, .ptt)
+        XCTAssertEqual(transport.lastTransmitMode, .ptt)
+        XCTAssertTrue(store.showPTTButton)
+    }
+}
+
+@MainActor
+private final class ReentrantInputChannelMappingSpyTransport: VoiceTransport {
+    private let base = MockVoiceTransport()
+    private(set) var inputDevices: [MumboAudioDevice]
+    private(set) var selectedInputDeviceID: String?
+    private(set) var inputChannelMapping: MumboInputChannelMapping
+    private(set) var setInputChannelMappingCalls: [MumboInputChannelMapping] = []
+    private(set) var onStateChangeInvocationCount: Int = 0
+    private let emitStateChangeSynchronously: Bool
+
+    var onStateChange: (() -> Void)? {
+        get { base.onStateChange }
+        set { base.onStateChange = newValue }
+    }
+
+    init(
+        inputDevices: [MumboAudioDevice],
+        selectedInputDeviceID: String?,
+        initialMapping: MumboInputChannelMapping,
+        emitStateChangeSynchronously: Bool
+    ) {
+        self.inputDevices = inputDevices
+        self.selectedInputDeviceID = selectedInputDeviceID
+        self.inputChannelMapping = initialMapping
+        self.emitStateChangeSynchronously = emitStateChangeSynchronously
+    }
+
+    func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {
+        setInputChannelMappingCalls.append(mapping)
+        let channelCount = selectedInputDeviceID
+            .flatMap { id in inputDevices.first(where: { $0.id == id })?.channelCount }
+            ?? inputDevices.first(where: \.isDefault)?.channelCount
+            ?? 2
+        inputChannelMapping = mapping.clamped(forDeviceChannelCount: channelCount)
+        if emitStateChangeSynchronously {
+            onStateChangeInvocationCount += 1
+            onStateChange?()
+        }
+    }
+
+    var connectionState: VoiceConnectionState { base.connectionState }
+    var mediaPlaneState: MediaPlaneState { base.mediaPlaneState }
+    var lastDisconnectReason: MumboDisconnectReason? { base.lastDisconnectReason }
+    var isMuted: Bool { base.isMuted }
+    var isDeafened: Bool { base.isDeafened }
+    var isServerMuted: Bool { base.isServerMuted }
+    var isServerDeafened: Bool { base.isServerDeafened }
+    var localAudioLevel: Float { base.localAudioLevel }
+    var localInputMonitorLevel: Float { base.localInputMonitorLevel }
+    var localInputMonitorDBFS: Float { base.localInputMonitorDBFS }
+    var isLocalInputCaptureActive: Bool { base.isLocalInputCaptureActive }
+    var participants: [MumboParticipant] { base.participants }
+    var outputDevices: [MumboAudioDevice] { base.outputDevices }
+    var selectedOutputDeviceID: String? { base.selectedOutputDeviceID }
+    var rackMeterSnapshot: MumboAudioRackMeterSnapshot { base.rackMeterSnapshot }
+    var audioProcessingConfig: AudioProcessingConfig { base.audioProcessingConfig }
+    var audioProcessingBackendStatus: AudioProcessingBackendStatus? { base.audioProcessingBackendStatus }
+    var connectionOptions: VoiceConnectionOptions {
+        get { base.connectionOptions }
+        set { base.connectionOptions = newValue }
+    }
+    var videoPublishDefaults: VideoPublishDefaults {
+        get { base.videoPublishDefaults }
+        set { base.videoPublishDefaults = newValue }
+    }
+    var channelMediaACL: ChannelMediaACL { base.channelMediaACL }
+    var isScreenShareEnabled: Bool { base.isScreenShareEnabled }
+    var isCameraEnabled: Bool { base.isCameraEnabled }
+    var isRecording: Bool { base.isRecording }
+    var screenShareCaptureBackend: ScreenShareCaptureBackend? { base.screenShareCaptureBackend }
+    var remoteVideoTracks: [RemoteVideoTrackInfo] { base.remoteVideoTracks }
+    var currentMediaQoS: MediaQoSSnapshot? { base.currentMediaQoS }
+    var e2eeState: MumboE2EEState { base.e2eeState }
+    var e2eeConfiguration: MumboE2EEConfiguration { base.e2eeConfiguration }
+    var e2eeKeyIndex: Int32 { base.e2eeKeyIndex }
+    var e2eeEpoch: UInt64 { base.e2eeEpoch }
+    var onMediaStateChange: (() -> Void)? {
+        get { base.onMediaStateChange }
+        set { base.onMediaStateChange = newValue }
+    }
+    var onSDKReconnecting: (() -> Void)? {
+        get { base.onSDKReconnecting }
+        set { base.onSDKReconnecting = newValue }
+    }
+    var onSDKReconnected: (() -> Void)? {
+        get { base.onSDKReconnected }
+        set { base.onSDKReconnected = newValue }
+    }
+    var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)? {
+        get { base.onDisconnectedWithReason }
+        set { base.onDisconnectedWithReason = newValue }
+    }
+    var onChatMessageReceived: ((MumboChatMessage) -> Void)? {
+        get { base.onChatMessageReceived }
+        set { base.onChatMessageReceived = newValue }
+    }
+    var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)? {
+        get { base.onChannelSwitchRequested }
+        set { base.onChannelSwitchRequested = newValue }
+    }
+    var onTextStreamReceived: ((MumboTextMessage) -> Void)? {
+        get { base.onTextStreamReceived }
+        set { base.onTextStreamReceived = newValue }
+    }
+    var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)? {
+        get { base.onByteStreamReceived }
+        set { base.onByteStreamReceived = newValue }
+    }
+    var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)? {
+        get { base.onTelemetryFrameReceived }
+        set { base.onTelemetryFrameReceived = newValue }
+    }
+    var onE2EEStateChange: ((MumboE2EEState) -> Void)? {
+        get { base.onE2EEStateChange }
+        set { base.onE2EEStateChange = newValue }
+    }
+    var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)? {
+        get { base.onE2EEKeyRotation }
+        set { base.onE2EEKeyRotation = newValue }
+    }
+    var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)? {
+        get { base.onE2EEDecryptionFailure }
+        set { base.onE2EEDecryptionFailure = newValue }
+    }
+    var chatTransportMode: MumboChatTransportMode {
+        get { base.chatTransportMode }
+        set { base.chatTransportMode = newValue }
+    }
+
+    func connect(using joinToken: JoinTokenResponse) async throws { try await base.connect(using: joinToken) }
+    func disconnect() async { await base.disconnect() }
+    func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws {
+        try await base.configureE2EE(configuration, initialKey: initialKey)
+    }
+    func rotateE2EEKey(keyData: Data, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent {
+        try await base.rotateE2EEKey(keyData: keyData, keyIndex: keyIndex)
+    }
+    func ratchetE2EEKey(participantIdentity: String?, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent {
+        try await base.ratchetE2EEKey(participantIdentity: participantIdentity, keyIndex: keyIndex)
+    }
+    func clearE2EEKeys() async { await base.clearE2EEKeys() }
+    func setMuted(_ muted: Bool) async throws { try await base.setMuted(muted) }
+    func setDeafened(_ deafened: Bool) async throws { try await base.setDeafened(deafened) }
+    func setChannelMediaACL(_ acl: ChannelMediaACL) { base.setChannelMediaACL(acl) }
+    func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws {
+        try await base.setScreenShareEnabled(enabled, includeAppAudio: includeAppAudio)
+    }
+    func setCameraEnabled(_ enabled: Bool) async throws { try await base.setCameraEnabled(enabled) }
+    func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws {
+        try await base.setRemoteVideoTrackSubscribed(trackID: trackID, subscribed: subscribed)
+    }
+    func selectInputDevice(id: String) async throws {
+        selectedInputDeviceID = id
+        try await base.selectInputDevice(id: id)
+    }
+    func selectOutputDevice(id: String) async throws { try await base.selectOutputDevice(id: id) }
+    func setParticipantVolume(id: String, volume: Double) async { await base.setParticipantVolume(id: id, volume: volume) }
+    func setParticipantLocalMuted(id: String, muted: Bool) async { await base.setParticipantLocalMuted(id: id, muted: muted) }
+    func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {
+        try await base.setAudioProcessingConfig(config)
+    }
+    func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async {
+        await base.setNoiseCancellationProvider(provider)
+    }
+    func sendChatMessage(_ text: String) async throws { try await base.sendChatMessage(text) }
+    func sendTextStream(
+        _ text: String,
+        topic: String,
+        operation: MumboTextMessage.Operation,
+        generated: Bool,
+        destinationIdentities: [String]
+    ) async throws {
+        try await base.sendTextStream(
+            text,
+            topic: topic,
+            operation: operation,
+            generated: generated,
+            destinationIdentities: destinationIdentities
+        )
+    }
+    func sendByteStream(
+        _ data: Data,
+        topic: String,
+        name: String?,
+        mimeType: String,
+        destinationIdentities: [String]
+    ) async throws {
+        try await base.sendByteStream(
+            data,
+            topic: topic,
+            name: name,
+            mimeType: mimeType,
+            destinationIdentities: destinationIdentities
+        )
+    }
+    func publishTelemetryFrame(_ payload: Data, trackName: String, timestampMs: UInt64?) async throws {
+        try await base.publishTelemetryFrame(payload, trackName: trackName, timestampMs: timestampMs)
+    }
+    func registerRPCHandler(method: String, handler: @escaping MumboRPCHandler) async throws {
+        try await base.registerRPCHandler(method: method, handler: handler)
+    }
+    func unregisterRPCHandler(method: String) async { await base.unregisterRPCHandler(method: method) }
+    func performRPC(
+        destinationIdentity: String,
+        method: String,
+        payload: String,
+        responseTimeout: TimeInterval
+    ) async throws -> String {
+        try await base.performRPC(
+            destinationIdentity: destinationIdentity,
+            method: method,
+            payload: payload,
+            responseTimeout: responseTimeout
+        )
+    }
+    func fetchConnectionStats() async -> MumboConnectionStats? { await base.fetchConnectionStats() }
 }

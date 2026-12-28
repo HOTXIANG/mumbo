@@ -402,7 +402,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
-            if preferences.transmitMode != transmitMode {
+            if !isSyncingTransmitModeFromPreferences && preferences.transmitMode != transmitMode {
                 preferences.transmitMode = transmitMode
             }
             if transmitMode == .ptt && oldValue != .ptt {
@@ -413,7 +413,7 @@ public final class MumboSessionStore: ObservableObject {
     }
     @Published public var showPTTButton: Bool = false {
         didSet {
-            if preferences.showPTTButton != showPTTButton {
+            if !isSyncingShowPTTButtonFromPreferences && preferences.showPTTButton != showPTTButton {
                 preferences.showPTTButton = showPTTButton
             }
         }
@@ -562,6 +562,10 @@ public final class MumboSessionStore: ObservableObject {
     private let supportsAuthenticatedEventStream: Bool
     @Published public private(set) var apiClient: MumboAPIClient?
     private var preferencesCancellables = Set<AnyCancellable>()
+    private var isSyncingFromTransport = false
+    private var needsResyncFromTransport = false
+    private var isSyncingTransmitModeFromPreferences = false
+    private var isSyncingShowPTTButtonFromPreferences = false
     private var eventStreamTask: Task<Void, Never>?
     private var controlStreamGeneration: UInt64 = 0
     private var lastEventID: String?
@@ -721,9 +725,9 @@ public final class MumboSessionStore: ObservableObject {
                 return self.currentTTSSessionState()
             }
         }
+        syncFromTransport()
         observePreferences()
         syncPreferencesToTransport()
-        syncFromTransport()
     }
 
     private func currentTTSSessionState() -> TTSAudioSessionState {
@@ -1077,25 +1081,33 @@ public final class MumboSessionStore: ObservableObject {
             .store(in: &preferencesCancellables)
 
         preferences.$inputChannelMapping
+            .removeDuplicates()
             .sink { [weak self] mapping in
                 guard let self else { return }
                 let clamped = self.selectedInputDeviceChannelCount > 0
                     ? mapping.clamped(forDeviceChannelCount: self.selectedInputDeviceChannelCount)
                     : mapping
+                guard self.voiceTransport.inputChannelMapping != clamped else { return }
                 self.voiceTransport.setInputChannelMapping(clamped)
             }
             .store(in: &preferencesCancellables)
 
         preferences.$transmitMode
+            .removeDuplicates()
             .sink { [weak self] mode in
                 guard let self, self.transmitMode != mode else { return }
+                self.isSyncingTransmitModeFromPreferences = true
+                defer { self.isSyncingTransmitModeFromPreferences = false }
                 self.transmitMode = mode
             }
             .store(in: &preferencesCancellables)
 
         preferences.$showPTTButton
+            .removeDuplicates()
             .sink { [weak self] show in
                 guard let self, self.showPTTButton != show else { return }
+                self.isSyncingShowPTTButtonFromPreferences = true
+                defer { self.isSyncingShowPTTButtonFromPreferences = false }
                 self.showPTTButton = show
             }
             .store(in: &preferencesCancellables)
@@ -1156,7 +1168,12 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
         voiceTransport.setPostVADAGCEnabled(preferences.autoGainControlEnabled)
-        voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
+        let clampedInputChannelMapping = selectedInputDeviceChannelCount > 0
+            ? preferences.inputChannelMapping.clamped(forDeviceChannelCount: selectedInputDeviceChannelCount)
+            : preferences.inputChannelMapping
+        if voiceTransport.inputChannelMapping != clampedInputChannelMapping {
+            voiceTransport.setInputChannelMapping(clampedInputChannelMapping)
+        }
         voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
         if transmitMode != preferences.transmitMode {
             transmitMode = preferences.transmitMode
@@ -7156,6 +7173,24 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func syncFromTransport() {
+        if isSyncingFromTransport {
+            needsResyncFromTransport = true
+            return
+        }
+        isSyncingFromTransport = true
+        defer {
+            isSyncingFromTransport = false
+            needsResyncFromTransport = false
+        }
+        var passCount = 0
+        repeat {
+            needsResyncFromTransport = false
+            passCount += 1
+            performSyncFromTransport()
+        } while needsResyncFromTransport && passCount < 4
+    }
+
+    private func performSyncFromTransport() {
         if connectionState != voiceTransport.connectionState {
             connectionState = voiceTransport.connectionState
         }

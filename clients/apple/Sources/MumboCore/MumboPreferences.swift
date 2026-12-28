@@ -515,6 +515,8 @@ public final class MumboPreferencesStore: ObservableObject {
     private let channelDisplayStorageKey: String
     private let ignoredParticipantsStorageKey: String
     private var isSyncingPTTBinding = false
+    private var isClampingInputChannelMapping = false
+    private var pendingClampDeviceChannelCount: Int?
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
@@ -638,9 +640,29 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Clamps persisted input channel mapping indices safely when an input device drops channel count.
     public func clampInputChannelMapping(forDeviceChannelCount channelCount: Int) {
         guard channelCount > 0 else { return }
-        let clamped = inputChannelMapping.clamped(forDeviceChannelCount: channelCount)
-        if clamped != inputChannelMapping {
-            inputChannelMapping = clamped
+        if isClampingInputChannelMapping {
+            if let pending = pendingClampDeviceChannelCount {
+                pendingClampDeviceChannelCount = min(pending, channelCount)
+            } else {
+                pendingClampDeviceChannelCount = channelCount
+            }
+            return
+        }
+        isClampingInputChannelMapping = true
+        defer {
+            isClampingInputChannelMapping = false
+            pendingClampDeviceChannelCount = nil
+        }
+        var targetChannelCount: Int? = channelCount
+        var passCount = 0
+        while let nextCount = targetChannelCount, passCount < 4 {
+            passCount += 1
+            pendingClampDeviceChannelCount = nil
+            let clamped = inputChannelMapping.clamped(forDeviceChannelCount: nextCount)
+            if clamped != inputChannelMapping {
+                inputChannelMapping = clamped
+            }
+            targetChannelCount = pendingClampDeviceChannelCount
         }
     }
 
