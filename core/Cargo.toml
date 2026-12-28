@@ -3,6 +3,7 @@ members = [
     "crates/mumbo-core",
     "crates/mumbo-voice",
 ]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -17,3 +18,8 @@ repository = "https://github.com/mumbo-org/mumbo"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# LiveKit has no public hook for processing microphone audio after echo
+# cancellation. See vendor/webrtc-sys/MUMBO_PATCH.md.
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }

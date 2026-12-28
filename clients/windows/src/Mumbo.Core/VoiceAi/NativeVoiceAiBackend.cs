@@ -33,6 +33,32 @@ public interface INativeModelRegistryInterop
     string? GetResolvedPath(nint handle, string modelId);
 }
 
+/// Optional interop seam over <c>mumbo_voice_set_noise_suppression</c> and
+/// <c>mumbo_voice_noise_suppression_status_json</c> (Issue #690) so live RNNoise
+/// active/fallback reporting can be tested deterministically offline without native DLLs.
+public interface INativeNoiseSuppressionInterop
+{
+    bool TrySetNoiseSuppression(nint voiceHandle, bool enabled, out int statusCode);
+
+    bool TryGetNoiseSuppressionStatusJson(nint voiceHandle, out string? statusJson);
+}
+
+/// Default optional P/Invoke implementation using <see cref="NativeLibrary.TryGetExport"/>.
+public sealed class MumboVoiceNoiseSuppressionInterop : INativeNoiseSuppressionInterop
+{
+    public static MumboVoiceNoiseSuppressionInterop Instance { get; } = new();
+
+    private MumboVoiceNoiseSuppressionInterop()
+    {
+    }
+
+    public bool TrySetNoiseSuppression(nint voiceHandle, bool enabled, out int statusCode) =>
+        MumboVoiceNative.TrySetNoiseSuppression(voiceHandle, enabled, out statusCode);
+
+    public bool TryGetNoiseSuppressionStatusJson(nint voiceHandle, out string? statusJson) =>
+        MumboVoiceNative.TryGetNoiseSuppressionStatusJson(voiceHandle, out statusJson);
+}
+
 /// <summary>Default P/Invoke implementation delegating directly to <see cref="MumboCoreNative"/>.</summary>
 public sealed class MumboCoreModelRegistryInterop : INativeModelRegistryInterop
 {
@@ -104,6 +130,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
 
     private readonly object _sync = new();
     private readonly INativeModelRegistryInterop _registry;
+    private readonly INativeNoiseSuppressionInterop _noiseSuppression;
     private readonly VoiceModelArtifactDownloader _downloader;
     private readonly Func<DateTimeOffset> _clock;
     private readonly string _cacheDirectory;
@@ -121,6 +148,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
     private VoiceEnhancementTier _appliedTier = VoiceEnhancementTier.Standard;
     private bool _appliedPostVadAgcEnabled = true;
     private VoiceAiFallbackReason _appliedFallbackReason = VoiceAiFallbackReason.None;
+    private NoiseSuppressionStatusSnapshot _lastNoiseSuppressionStatus = NoiseSuppressionStatusSnapshot.Unavailable;
 
     public NativeVoiceAiBackend(
         string? cacheDirectory = null,
@@ -129,9 +157,11 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
         string? manifestJson = null,
         INativeModelRegistryInterop? registryInterop = null,
         VoiceModelArtifactDownloader? artifactDownloader = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        INativeNoiseSuppressionInterop? noiseSuppressionInterop = null)
     {
         _registry = registryInterop ?? MumboCoreModelRegistryInterop.Instance;
+        _noiseSuppression = noiseSuppressionInterop ?? MumboVoiceNoiseSuppressionInterop.Instance;
         _downloader = artifactDownloader ?? DownloadFromHttpsMirrorsAsync;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _cacheDirectory = string.IsNullOrWhiteSpace(cacheDirectory)
@@ -177,6 +207,106 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
     public VoiceAiFallbackReason AppliedFallbackReason
     {
         get { lock (_sync) { return _appliedFallbackReason; } }
+    }
+
+    /// <summary>Latest snapshot reported by <c>mumbo_voice_noise_suppression_status_json</c>.</summary>
+    public NoiseSuppressionStatusSnapshot LastNoiseSuppressionStatus
+    {
+        get { lock (_sync) { return _lastNoiseSuppressionStatus; } }
+    }
+
+    /// <summary>True strictly when RNNoise is currently processing live microphone frames.</summary>
+    public bool IsRnnoiseActuallyActive => LastNoiseSuppressionStatus.IsRnnoiseActive;
+
+    /// <summary>
+    /// Forwards the noise-suppression toggle to the optional native export
+    /// <c>mumbo_voice_set_noise_suppression</c>. Returns <see langword="false"/>
+    /// gracefully when the symbol is unavailable or the handle is zero.
+    /// </summary>
+    public bool SetLiveNoiseSuppressionEnabled(nint voiceHandle, bool enabled)
+    {
+        if (voiceHandle == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return _noiseSuppression.TrySetNoiseSuppression(voiceHandle, enabled, out int rc)
+                && rc == MumboVoiceNative.StatusOk;
+        }
+        catch (Exception ex) when (IsNativeUnavailableException(ex))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Queries the optional native export <c>mumbo_voice_noise_suppression_status_json</c>,
+    /// sanitizes non-finite values, and caches the parsed snapshot. Returns
+    /// <see cref="NoiseSuppressionStatusSnapshot.Unavailable"/> when the library,
+    /// symbol, or handle is unavailable or the JSON payload is invalid.
+    /// </summary>
+    public NoiseSuppressionStatusSnapshot QueryLiveNoiseSuppressionStatus(nint voiceHandle)
+    {
+        NoiseSuppressionStatusSnapshot snapshot = NoiseSuppressionStatusSnapshot.Unavailable;
+        if (voiceHandle != nint.Zero)
+        {
+            try
+            {
+                if (_noiseSuppression.TryGetNoiseSuppressionStatusJson(voiceHandle, out string? json)
+                    && !string.IsNullOrWhiteSpace(json))
+                {
+                    snapshot = ParseNoiseSuppressionStatusJson(json);
+                }
+            }
+            catch (Exception ex) when (IsNativeUnavailableException(ex))
+            {
+                snapshot = NoiseSuppressionStatusSnapshot.Unavailable;
+            }
+        }
+
+        lock (_sync)
+        {
+            _lastNoiseSuppressionStatus = snapshot;
+        }
+
+        return snapshot;
+    }
+
+    /// <summary>Parses a JSON payload from <c>mumbo_voice_noise_suppression_status_json</c>.</summary>
+    public static NoiseSuppressionStatusSnapshot ParseNoiseSuppressionStatusJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return NoiseSuppressionStatusSnapshot.Unavailable;
+        }
+
+        try
+        {
+            NoiseSuppressionStatusSnapshot? parsed =
+                JsonSerializer.Deserialize<NoiseSuppressionStatusSnapshot>(json, JsonOptions);
+            if (parsed is null || string.IsNullOrWhiteSpace(parsed.ActiveBackend))
+            {
+                return NoiseSuppressionStatusSnapshot.Unavailable;
+            }
+
+            float safeRtf = float.IsFinite(parsed.RtfEma) && parsed.RtfEma >= 0f ? parsed.RtfEma : 0f;
+            string backend = parsed.ActiveBackend.Trim().ToLowerInvariant();
+            string reason = string.IsNullOrWhiteSpace(parsed.BypassReason)
+                ? "unavailable"
+                : parsed.BypassReason.Trim().ToLowerInvariant();
+            return new NoiseSuppressionStatusSnapshot(
+                ActiveBackend: backend,
+                BypassReason: reason,
+                RtfEma: safeRtf,
+                FramesProcessed: parsed.FramesProcessed,
+                SampleRateHz: parsed.SampleRateHz);
+        }
+        catch (JsonException)
+        {
+            return NoiseSuppressionStatusSnapshot.Unavailable;
+        }
     }
 
     /// <summary>Updates custom HTTPS mirror base URLs used ahead of manifest defaults.</summary>

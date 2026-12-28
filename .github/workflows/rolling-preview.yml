@@ -45,7 +45,7 @@ jobs:
         run: |
           cargo build --release -p mumbo-core
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
-          cargo build --release -p mumbo-voice --features livekit
+          cargo build --release -p mumbo-voice --features livekit,neural-ns-rnnoise
 
       - name: Build mumbo-server (windows/amd64)
         working-directory: server
@@ -318,7 +318,7 @@ jobs:
           CXX: clang++-21
         run: |
           cargo build --release --locked -p mumbo-core
-          cargo build --release --locked -p mumbo-voice --features livekit
+          cargo build --release --locked -p mumbo-voice --features livekit,neural-ns-rnnoise
 
       - name: Check GLIBC symbol version floor (<= 2.35 required & weak)
         env:

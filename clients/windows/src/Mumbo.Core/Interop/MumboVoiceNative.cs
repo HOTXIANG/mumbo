@@ -238,6 +238,113 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
 
+    private sealed unsafe class NoiseSuppressionExports
+    {
+        public readonly delegate* unmanaged[Cdecl]<nint, byte, int> SetNoiseSuppression;
+        public readonly delegate* unmanaged[Cdecl]<nint, nint> NoiseSuppressionStatusJson;
+        public readonly delegate* unmanaged[Cdecl]<nint, void> FreeString;
+
+        private NoiseSuppressionExports(
+            delegate* unmanaged[Cdecl]<nint, byte, int> setNoiseSuppression,
+            delegate* unmanaged[Cdecl]<nint, nint> noiseSuppressionStatusJson,
+            delegate* unmanaged[Cdecl]<nint, void> freeString)
+        {
+            SetNoiseSuppression = setNoiseSuppression;
+            NoiseSuppressionStatusJson = noiseSuppressionStatusJson;
+            FreeString = freeString;
+        }
+
+        public static NoiseSuppressionExports? TryResolve()
+        {
+            if (!NativeLibrary.TryLoad(LibraryName, typeof(MumboVoiceNative).Assembly, null, out nint libraryHandle))
+            {
+                return null;
+            }
+
+            if (!NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_set_noise_suppression", out nint setFn)
+                || !NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_noise_suppression_status_json", out nint statusFn)
+                || !NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_free_string", out nint freeFn))
+            {
+                return null;
+            }
+
+            return new NoiseSuppressionExports(
+                (delegate* unmanaged[Cdecl]<nint, byte, int>)setFn,
+                (delegate* unmanaged[Cdecl]<nint, nint>)statusFn,
+                (delegate* unmanaged[Cdecl]<nint, void>)freeFn);
+        }
+    }
+
+    private static readonly Lazy<NoiseSuppressionExports?> OptionalNoiseSuppressionExports =
+        new(NoiseSuppressionExports.TryResolve, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the loaded <c>mumbo_voice</c> library exports
+    /// <c>mumbo_voice_set_noise_suppression</c> and <c>mumbo_voice_noise_suppression_status_json</c>.
+    /// </summary>
+    public static bool SupportsNoiseSuppressionStatus =>
+        OptionalNoiseSuppressionExports.Value is not null;
+
+    /// <summary>
+    /// Optionally calls <c>mumbo_voice_set_noise_suppression</c> resolved via
+    /// <see cref="NativeLibrary.TryGetExport"/>. Returns <see langword="false"/> without
+    /// throwing when the library or export is unavailable or <paramref name="handle"/> is zero.
+    /// </summary>
+    public static unsafe bool TrySetNoiseSuppression(nint handle, bool enabled, out int statusCode)
+    {
+        statusCode = ErrNull;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
+        NoiseSuppressionExports? exports = OptionalNoiseSuppressionExports.Value;
+        if (exports is null)
+        {
+            return false;
+        }
+
+        statusCode = exports.SetNoiseSuppression(handle, enabled ? (byte)1 : (byte)0);
+        return true;
+    }
+
+    /// <summary>
+    /// Optionally calls <c>mumbo_voice_noise_suppression_status_json</c> resolved via
+    /// <see cref="NativeLibrary.TryGetExport"/> and releases the returned string with
+    /// <c>mumbo_voice_free_string</c>. Returns <see langword="false"/> without throwing when
+    /// the library or export is unavailable or <paramref name="handle"/> is zero.
+    /// </summary>
+    public static unsafe bool TryGetNoiseSuppressionStatusJson(nint handle, out string? statusJson)
+    {
+        statusJson = null;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
+        NoiseSuppressionExports? exports = OptionalNoiseSuppressionExports.Value;
+        if (exports is null)
+        {
+            return false;
+        }
+
+        nint ptr = exports.NoiseSuppressionStatusJson(handle);
+        if (ptr == nint.Zero)
+        {
+            return true;
+        }
+
+        try
+        {
+            statusJson = Marshal.PtrToStringUTF8(ptr);
+            return true;
+        }
+        finally
+        {
+            exports.FreeString(ptr);
+        }
+    }
+
     /// <summary>Returns the semantic version of the loaded native <c>mumbo_voice</c> library.</summary>
     public static string GetVersion()
     {

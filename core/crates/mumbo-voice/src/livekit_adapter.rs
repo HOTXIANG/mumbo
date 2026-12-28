@@ -57,11 +57,13 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
+use webrtc_sys::capture_post_processor::ffi::set_noise_suppression as set_webrtc_noise_suppression;
 
 use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator, ChannelSwitchPhase,
     ChannelSwitchTransitionSnapshot,
 };
+use crate::live_capture::{self, NoiseSuppressionControl, NoiseSuppressionStatus};
 use crate::uplink::{Report, SpeechUplink};
 use crate::video_stage::livekit_runtime::LiveKitVideoStageRuntime;
 use crate::video_stage::{
@@ -73,13 +75,13 @@ use crate::{
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
     local_meter_dbfs, match_audio_device_index, normalize_audio_device_id, resolve_local_speaking,
     sanitize_audio_level, validate_server_loopback_params, zeroize_bytes, zeroize_string,
-    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
-    AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
-    ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
-    E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs, LockFreeSpscRingBuffer,
-    LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState, ReconnectPolicy,
-    RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState, VoiceError,
-    VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
+    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioProfile,
+    AudioPublishParams, AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck,
+    ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode,
+    E2eeKeyStatus, E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs,
+    LockFreeSpscRingBuffer, LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState,
+    ReconnectPolicy, RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState,
+    VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
     E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
@@ -88,6 +90,8 @@ fn meter_now_ms(origin: Instant) -> u64 {
 }
 
 const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Longest time WebRTC suppression takes to cover for RNNoise after a fallback.
+const NOISE_SUPPRESSION_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
 // The per-track stats include RTCP feedback from the receiver of our audio.
 // Room-level QoS also includes subscriptions and must not drive this decision.
@@ -1111,6 +1115,8 @@ pub struct LiveKitVoiceAdapter {
     loopback: LoopbackRuntime,
     mic_preview: LocalMicPreviewController,
     video_stage: Arc<LiveKitVideoStageRuntime>,
+    noise_suppression_enabled: Arc<AtomicBool>,
+    noise_suppression_task: Option<JoinHandle<()>>,
 }
 
 /// Active local or dual-peer LiveKit SFU loopback state inside [`LiveKitVoiceAdapter`].
@@ -1197,6 +1203,7 @@ impl LiveKitVoiceAdapter {
     /// Does not start a Tokio runtime, connect to LiveKit, or open any
     /// audio device.
     pub fn new(config: LiveKitAdapterConfig) -> Self {
+        live_capture::install();
         let video_stage = Arc::new(LiveKitVideoStageRuntime::new());
         let remote_audio = Arc::new(RemoteAudioRegistry::new());
         remote_audio.attach_video_stage_controller(video_stage.controller());
@@ -1223,6 +1230,41 @@ impl LiveKitVoiceAdapter {
             loopback: LoopbackRuntime::new(),
             mic_preview: LocalMicPreviewController::new(),
             video_stage,
+            noise_suppression_enabled: Arc::new(AtomicBool::new(true)),
+            noise_suppression_task: None,
+        }
+    }
+
+    /// Selects the noise suppressor for the microphone and keeps the choice
+    /// current while the session captures audio. Requires a Tokio context.
+    fn start_noise_suppression(&mut self) {
+        sync_noise_suppression(&self.shared, &self.noise_suppression_enabled);
+        if self
+            .noise_suppression_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        NoiseSuppressionControl::global().retry();
+        let shared = Arc::downgrade(&self.shared);
+        let enabled = Arc::clone(&self.noise_suppression_enabled);
+        self.noise_suppression_task = Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(NOISE_SUPPRESSION_SYNC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(shared) = shared.upgrade() else {
+                    break;
+                };
+                sync_noise_suppression(&shared, &enabled);
+            }
+        }));
+    }
+
+    fn stop_noise_suppression(&mut self) {
+        if let Some(task) = self.noise_suppression_task.take() {
+            task.abort();
         }
     }
 
@@ -1800,6 +1842,7 @@ impl LiveKitVoiceAdapter {
             }
         };
 
+        self.start_noise_suppression();
         let loopback_track =
             LocalAudioTrack::create_audio_track("loopback-microphone", audio.rtc_source());
         let publish_params = AudioPublishParams::from_profile(audio_profile);
@@ -1923,6 +1966,7 @@ impl LiveKitVoiceAdapter {
             }
             // If no normal room is connected, drop PlatformAudio cleanly.
             if self.room.is_none() {
+                self.stop_noise_suppression();
                 take_and_stop_platform_audio(&self.platform_audio);
             }
         }
@@ -3072,6 +3116,7 @@ impl LiveKitVoiceAdapter {
             .await;
         let _ = self.remote_audio.clear_all(true);
 
+        self.stop_noise_suppression();
         // Stop recording and drop local audio resources before closing the room.
         if let Ok(mut track_slot) = self.local_audio_track.lock() {
             *track_slot = None;
@@ -3254,6 +3299,8 @@ impl LiveKitVoiceAdapter {
             Ok(())
         });
 
+        self.start_noise_suppression();
+
         let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
         let track_for_stats = track.clone();
         let publish_params = {
@@ -3375,6 +3422,7 @@ impl Drop for LiveKitVoiceAdapter {
             task.abort();
         }
         self.stop_local_audio_meter();
+        self.stop_noise_suppression();
         self.video_stage.reset_session_sync(
             self.room.clone(),
             self.runtime_handle
@@ -3768,6 +3816,21 @@ where
             "{op_name}: MTA audio worker thread panicked unexpectedly"
         ))
     })?
+}
+
+fn sync_noise_suppression(shared: &Mutex<SharedRoomState>, enabled: &AtomicBool) {
+    let Ok((requested, music_mode)) = shared.lock().map(|s| {
+        let music_mode =
+            s.options.hi_res_audio || s.options.audio_profile == AudioProfile::MusicHiFi;
+        (s.options.noise_suppression, music_mode)
+    }) else {
+        return;
+    };
+    NoiseSuppressionControl::global().sync(
+        requested && enabled.load(Ordering::Acquire),
+        music_mode,
+        set_webrtc_noise_suppression,
+    );
 }
 
 fn clone_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) -> Option<PlatformAudio> {
@@ -4379,6 +4442,23 @@ fn participant_identity(participant: &Participant) -> String {
 }
 
 impl VoiceTransport for LiveKitVoiceAdapter {
+    fn set_noise_suppression_enabled(&mut self, enabled: bool) {
+        self.noise_suppression_enabled
+            .store(enabled, Ordering::Release);
+        if self.noise_suppression_task.is_some() {
+            sync_noise_suppression(&self.shared, &self.noise_suppression_enabled);
+        }
+    }
+
+    fn noise_suppression_status(&self) -> NoiseSuppressionStatus {
+        if self.noise_suppression_task.is_none() {
+            return NoiseSuppressionStatus::idle(
+                self.noise_suppression_enabled.load(Ordering::Acquire),
+            );
+        }
+        NoiseSuppressionControl::global().status()
+    }
+
     fn state(&self) -> VoiceConnectionState {
         self.shared
             .lock()
@@ -4534,6 +4614,9 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             if !was_transmitting || new_options.muted || new_options.deafened {
                 self.set_local_pub_muted(true);
             }
+        }
+        if self.noise_suppression_task.is_some() {
+            sync_noise_suppression(&self.shared, &self.noise_suppression_enabled);
         }
         Ok(())
     }

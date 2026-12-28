@@ -187,6 +187,29 @@ int32_t mumbo_voice_set_output_device(MumboVoiceHandle *handle, const char *devi
 char *mumbo_voice_qos_json(MumboVoiceHandle *handle);
 
 /**
+ * Turns microphone noise suppression on or off, now and for later sessions on
+ * this handle. Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1)
+ * if handle is NULL, or MUMBO_VOICE_ERR_INTERNAL (-5) on internal error.
+ */
+int32_t mumbo_voice_set_noise_suppression(
+    MumboVoiceHandle *handle,
+    bool enabled
+);
+
+/**
+ * Returns a heap-allocated NUL-terminated JSON snapshot describing which noise
+ * suppressor is processing microphone audio right now:
+ *   { "active_backend": "rnnoise"|"webrtc"|"none",
+ *     "bypass_reason": "none"|"disabled"|"music_mode"|"not_capturing"|"not_included"|"unsupported_format"|"cpu_budget_exceeded"|"runtime_error",
+ *     "rtf_ema": float,
+ *     "frames_processed": uint64,
+ *     "sample_rate_hz": uint32 }
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_noise_suppression_status_json(MumboVoiceHandle *handle);
+
+/**
  * Validates an inbound mumbo.channel.switch RPC payload and enqueues accepted
  * commands for mumbo_voice_poll_channel_switch_json.
  * If out_ack_json is non-NULL, receives a heap-allocated redacted ChannelSwitchAck
@@ -442,6 +465,7 @@ int32_t mumbo_voice_set_screen_share_enabled(
 
 /**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
+ * mumbo_voice_noise_suppression_status_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
  * mumbo_voice_live_tracks_json, mumbo_voice_bvc_voiceprint_status_json, or
