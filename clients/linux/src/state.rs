@@ -32,7 +32,10 @@ use crate::api::{
     MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
 };
 pub use crate::api::{
-    ChannelCapabilities, EffectivePermissions, ServerCapabilities, TokenServerTiming,
+    is_e2ee_live_split_forbidden_error, is_stream_not_split_error, ChannelCapabilities,
+    ChannelNodeRouting, CreateChannelWithNodesRequest, EffectivePermissions, JoinTokenNodeRouting,
+    LiveStreamTokenResponse, LiveStreamTokenRole, MediaNode, MediaNodeCapability,
+    MediaNodeHealthStatus, ServerCapabilities, TokenServerTiming, UpdateChannelRequest,
 };
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
@@ -59,8 +62,8 @@ use crate::voice::{
 pub use crate::voice::{
     ActiveAecMode, AudioRole, AudioRoleStatus, LiveScreenAudioTrackSnapshot, LiveTracksSnapshot,
     LiveVideoTrackOrigin, LiveVideoTrackSnapshot, LiveVideoTrackSource, LocalScreenShareSnapshot,
-    ScreenAudioTrackSource, ScreenSharePreset, VideoFrameMeta,
-    MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
+    ScreenAudioTrackSource, ScreenSharePreset, StreamRoomJoinParams, StreamRoomStatusSnapshot,
+    VideoFrameMeta, MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 
 /// Top-level workspace page matching Apple's `MumboWorkspacePage`.
@@ -1254,6 +1257,23 @@ pub struct ChannelLiveConfig {
     pub whip_available: bool,
     pub max_concurrent_streams: usize,
     pub active_count: usize,
+    pub voice_node_id: Option<String>,
+    pub stream_node_id: Option<String>,
+    pub stream_node_region: Option<String>,
+    pub stream_split: bool,
+}
+
+impl ChannelLiveConfig {
+    /// Formats the Apple-aligned split-routing badge label, if split is active.
+    pub fn split_badge_label(&self) -> Option<String> {
+        if !self.stream_split {
+            return None;
+        }
+        Some(match self.stream_node_region.as_deref().map(str::trim) {
+            Some(region) if !region.is_empty() => format!("Stream · {region}"),
+            _ => "Stream · Split".to_string(),
+        })
+    }
 }
 
 impl Default for ChannelLiveConfig {
@@ -1263,7 +1283,47 @@ impl Default for ChannelLiveConfig {
             whip_available: false,
             max_concurrent_streams: MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS,
             active_count: 0,
+            voice_node_id: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
         }
+    }
+}
+
+/// Strictly redacted snapshot of the active voice/stream media node routing.
+/// Never contains JWTs, raw tokens, WHIP stream keys, or server URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveSplitRoutingSnapshot {
+    pub voice_node_id: Option<String>,
+    pub voice_node_region: Option<String>,
+    pub stream_node_id: Option<String>,
+    pub stream_node_region: Option<String>,
+    pub stream_split: bool,
+    pub live_room_name: Option<String>,
+    pub stream_room_connected: bool,
+    pub stream_room_error: Option<String>,
+}
+
+impl ActiveSplitRoutingSnapshot {
+    /// Formats the Apple-aligned Voice region pill label when region is known.
+    pub fn voice_badge_label(&self) -> Option<String> {
+        self.voice_node_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("Voice · {r}"))
+    }
+
+    /// Formats the Apple-aligned Stream split badge label when split routing is active.
+    pub fn split_badge_label(&self) -> Option<String> {
+        if !self.stream_split {
+            return None;
+        }
+        Some(match self.stream_node_region.as_deref().map(str::trim) {
+            Some(region) if !region.is_empty() => format!("Stream · {region}"),
+            _ => "Stream · Split".to_string(),
+        })
     }
 }
 
@@ -1342,6 +1402,13 @@ pub fn map_live_api_error(err: &ApiError) -> String {
         ApiError::Http { status, code, .. } => match (*status, code.as_str()) {
             (409, "e2ee_ingress_forbidden") => {
                 "WHIP streaming is disabled in end-to-end encrypted channels. Use Quick Share instead."
+                    .to_string()
+            }
+            (409, "stream_not_split") => {
+                "This channel uses a single media node for voice and live streams.".to_string()
+            }
+            (409, "e2ee_live_split_forbidden") => {
+                "Split live-stream routing is unavailable in end-to-end encrypted channels."
                     .to_string()
             }
             (409, "live_stream_limit_reached") => {
@@ -1432,7 +1499,15 @@ impl std::fmt::Display for JoinTimingDiagnostics {
 /// Speculative join token result returned alongside [`ConnectBundle`].
 pub struct SpeculativeTokenFetch {
     pub channel_id: String,
-    pub result: Result<(JoinTokenResponse, TokenServerTiming, u64), ApiError>,
+    pub result: Result<
+        (
+            JoinTokenResponse,
+            JoinTokenNodeRouting,
+            TokenServerTiming,
+            u64,
+        ),
+        ApiError,
+    >,
 }
 
 /// Result of concurrently fetching control-plane connect state and launching
@@ -1491,7 +1566,7 @@ pub fn fetch_connect_bundle(
                 scope.spawn(move || {
                     let start = Instant::now();
                     let res = client
-                        .request_join_token_with_timing(
+                        .request_join_token_with_timing_and_routing(
                             target_id,
                             &JoinTokenRequest {
                                 identity,
@@ -1501,7 +1576,9 @@ pub fn fetch_connect_bundle(
                                 passphrase: None,
                             },
                         )
-                        .map(|(tok, timing)| (tok, timing, start.elapsed().as_millis() as u64));
+                        .map(|(tok, routing, timing)| {
+                            (tok, routing, timing, start.elapsed().as_millis() as u64)
+                        });
                     SpeculativeTokenFetch {
                         channel_id: target_id.to_string(),
                         result: res,
@@ -1696,6 +1773,10 @@ pub struct SessionSnapshot {
     pub last_ping_ms: HashMap<String, u64>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
+    pub channel_node_routing: HashMap<String, ChannelNodeRouting>,
+    pub active_routing: ActiveSplitRoutingSnapshot,
+    pub admin_media_nodes: Vec<MediaNode>,
+    pub can_edit_media_nodes: bool,
     pub channel_move_permissions: HashMap<String, bool>,
     pub participant_avatar_urls: HashMap<String, Option<String>>,
     pub can_moderate_participants: bool,
@@ -2362,6 +2443,26 @@ impl SessionSnapshot {
             .map(|c| c.whip_available)
             .unwrap_or(true)
     }
+
+    /// Returns parsed per-channel media node bindings (defaulting to empty/default node).
+    pub fn channel_node_routing(&self, channel_id: &str) -> ChannelNodeRouting {
+        self.channel_node_routing
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the split-node badge label for `channel_id` when split routing applies.
+    pub fn split_node_badge_label(&self, channel_id: &str) -> Option<String> {
+        if self.active_channel_id.as_deref() == Some(channel_id) {
+            if let Some(label) = self.active_routing.split_badge_label() {
+                return Some(label);
+            }
+        }
+        self.live_config_by_channel
+            .get(channel_id)
+            .and_then(ChannelLiveConfig::split_badge_label)
+    }
 }
 
 /// Session state manager shared by headless tests and the GTK4 UI.
@@ -2377,6 +2478,11 @@ pub struct MumboSessionState {
     server_capabilities: ServerCapabilities,
     channels: Vec<Channel>,
     channel_capabilities: HashMap<String, ChannelCapabilities>,
+    channel_node_routing: HashMap<String, ChannelNodeRouting>,
+    active_node_routing: JoinTokenNodeRouting,
+    active_stream_role: Option<LiveStreamTokenRole>,
+    split_stream_error: Option<String>,
+    admin_media_nodes: Vec<MediaNode>,
     channel_move_permissions: HashMap<String, bool>,
     participant_avatar_urls: HashMap<String, Option<String>>,
     can_moderate_participants: bool,
@@ -2483,6 +2589,11 @@ impl MumboSessionState {
             server_capabilities: ServerCapabilities::default(),
             channels: Vec::new(),
             channel_capabilities: HashMap::new(),
+            channel_node_routing: HashMap::new(),
+            active_node_routing: JoinTokenNodeRouting::default(),
+            active_stream_role: None,
+            split_stream_error: None,
+            admin_media_nodes: Vec::new(),
             channel_move_permissions: HashMap::new(),
             participant_avatar_urls: HashMap::new(),
             can_moderate_participants: false,
@@ -2608,6 +2719,83 @@ impl MumboSessionState {
     /// Updates the optional per-channel E2EE/media-ACL capability map.
     pub fn set_channel_capabilities(&mut self, capabilities: HashMap<String, ChannelCapabilities>) {
         self.channel_capabilities = capabilities;
+    }
+
+    /// Returns parsed Voice/Stream media node bindings for `channel_id`.
+    pub fn channel_node_routing(&self, channel_id: &str) -> ChannelNodeRouting {
+        self.channel_node_routing
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates per-channel Voice/Stream media node bindings.
+    pub fn set_channel_node_routing(&mut self, routing: HashMap<String, ChannelNodeRouting>) {
+        self.channel_node_routing = routing;
+    }
+
+    /// Caches redacted admin media nodes fetched from `GET /api/v1/admin/nodes`.
+    pub fn set_admin_media_nodes(&mut self, nodes: Vec<MediaNode>) {
+        self.admin_media_nodes = nodes;
+    }
+
+    /// Returns cached redacted admin media nodes for channel node pickers.
+    pub fn admin_media_nodes(&self) -> &[MediaNode] {
+        &self.admin_media_nodes
+    }
+
+    /// Returns active join-token split-node routing metadata (strictly redacted; zero JWTs).
+    pub fn active_node_routing(&self) -> &JoinTokenNodeRouting {
+        &self.active_node_routing
+    }
+
+    /// Returns the last secondary stream-room role attempted or connected.
+    pub fn active_stream_role(&self) -> Option<LiveStreamTokenRole> {
+        self.active_stream_role
+    }
+
+    /// Returns the redacted non-destructive Node B stream-room error message, if any.
+    pub fn split_stream_error(&self) -> Option<&str> {
+        self.split_stream_error.as_deref()
+    }
+
+    /// Clears the transient Node B stream-room error banner.
+    pub fn clear_split_stream_error(&mut self) {
+        self.split_stream_error = None;
+    }
+
+    /// Returns whether an admin/moderator bearer token is available in memory for
+    /// listing media nodes and updating channel node bindings.
+    pub fn can_edit_media_nodes(&self) -> bool {
+        self.admin_bearer_token.is_some()
+    }
+
+    fn active_routing_snapshot(&self) -> ActiveSplitRoutingSnapshot {
+        let status = self.voice.stream_room_status();
+        let stream_connected = matches!(status.state, mumbo_voice::VoiceConnectionState::Connected);
+        let stream_split = self.active_node_routing.stream_split || status.stream_split;
+        ActiveSplitRoutingSnapshot {
+            voice_node_id: self.active_node_routing.voice_node_id.clone(),
+            voice_node_region: self.active_node_routing.voice_node_region.clone(),
+            stream_node_id: self
+                .active_node_routing
+                .stream_node_id
+                .clone()
+                .or(status.stream_node_id),
+            stream_node_region: self
+                .active_node_routing
+                .stream_node_region
+                .clone()
+                .or(status.stream_node_region),
+            stream_split,
+            live_room_name: self
+                .active_node_routing
+                .live_room_name
+                .clone()
+                .or(status.room_name),
+            stream_room_connected: stream_connected,
+            stream_room_error: self.split_stream_error.clone().or(status.last_error),
+        }
     }
 
     /// Updates per-channel `move` ACL flags decoded from `GET /api/v1/channels`.
@@ -4979,6 +5167,7 @@ impl MumboSessionState {
         self.record_connect_timing_ms(bundle.total_connect_ms);
         self.set_server_capabilities(bundle.server_caps);
         self.set_channel_capabilities(bundle.channels_meta.capabilities);
+        self.set_channel_node_routing(bundle.channels_meta.node_routing);
         self.set_channel_move_permissions(bundle.channels_meta.move_permissions);
         self.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
 
@@ -4992,7 +5181,7 @@ impl MumboSessionState {
         if !channel_exists {
             return Ok(false);
         }
-        let Ok((token, server_timing, token_mint_ms)) = token_res else {
+        let Ok((token, routing, server_timing, token_mint_ms)) = token_res else {
             // Graceful fallback to connected browsing state when the target is
             // deleted, password-gated, or unauthorized.
             return Ok(false);
@@ -5000,7 +5189,7 @@ impl MumboSessionState {
         let gen = self.begin_channel_switch(&target_id);
         let _ = self.prepare_audio_for_join();
         self.record_server_timing(server_timing, token_mint_ms);
-        match self.apply_join_token_for_generation(gen, &target_id, &token) {
+        match self.apply_join_token_with_routing_for_generation(gen, &target_id, &token, &routing) {
             Ok(true) => {
                 let ch_name = self.display_name_for_channel(&target_id);
                 self.append_system_message(&target_id, format!("Joined voice ({ch_name})"));
@@ -5466,10 +5655,12 @@ impl MumboSessionState {
             DecodedSseEvent::ChannelCreated {
                 channel,
                 capabilities,
+                node_routing,
             }
             | DecodedSseEvent::ChannelUpdated {
                 channel,
                 capabilities,
+                node_routing,
             } => {
                 if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
                     *existing = channel.clone();
@@ -5478,12 +5669,15 @@ impl MumboSessionState {
                 }
                 self.channel_capabilities
                     .insert(channel.id.clone(), capabilities.clone());
+                self.channel_node_routing
+                    .insert(channel.id.clone(), node_routing.clone());
                 self.rebuild_filtered_tree();
                 true
             }
             DecodedSseEvent::ChannelDeleted { channel_id } => {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
                     self.stop_live_media_and_wipe_whip();
+                    self.active_node_routing = JoinTokenNodeRouting::default();
                     let _ = self.stop_loopback();
                     self.force_stop_local_mic_preview();
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -5500,6 +5694,7 @@ impl MumboSessionState {
                 }
                 self.channels.retain(|c| c.id != *channel_id);
                 self.channel_capabilities.remove(channel_id);
+                self.channel_node_routing.remove(channel_id);
                 self.live_streams_by_channel.remove(channel_id);
                 self.live_config_by_channel.remove(channel_id);
                 self.typing_tracker.clear_channel(channel_id);
@@ -5933,6 +6128,10 @@ impl MumboSessionState {
             whip_available: resp.whip_available && !resp.e2ee_enabled,
             max_concurrent_streams: resp.max_concurrent_streams.max(1),
             active_count: resp.active_count,
+            voice_node_id: resp.voice_node_id,
+            stream_node_id: resp.stream_node_id,
+            stream_node_region: resp.stream_node_region,
+            stream_split: resp.stream_split,
         };
         self.live_config_by_channel
             .insert(resp.channel_id.clone(), cfg);
@@ -5989,8 +6188,9 @@ impl MumboSessionState {
         cleanup
     }
 
-    /// Stops local screen share, unsubscribes watched video tracks, and
-    /// immediately volatile-zeroizes any in-memory WHIP session.
+    /// Stops local screen share, unsubscribes watched video tracks, disconnects
+    /// any secondary split Live-Stream room, and immediately volatile-zeroizes
+    /// any in-memory WHIP session.
     pub fn stop_live_media_and_wipe_whip(&mut self) {
         let _ = self.wipe_ephemeral_whip_session();
         let _ = self.voice.set_screen_share_enabled(false, None);
@@ -5998,8 +6198,155 @@ impl MumboSessionState {
         for track_sid in subs {
             let _ = self.voice.set_video_track_subscribed(&track_sid, false);
         }
+        let _ = self.voice.disconnect_stream_room();
+        self.active_stream_role = None;
+        self.split_stream_error = None;
         self.watched_stream_id = None;
         self.live_error = None;
+    }
+
+    /// Returns `true` when the active split channel requires minting a
+    /// secondary stream-room token for `role` (initial connect or viewer →
+    /// broadcaster upgrade).
+    pub fn needs_split_stream_token(&self, role: LiveStreamTokenRole) -> bool {
+        if !self.active_node_routing.stream_split {
+            return false;
+        }
+        if !self.voice.is_stream_room_split() {
+            return true;
+        }
+        role == LiveStreamTokenRole::Broadcaster
+            && self.active_stream_role != Some(LiveStreamTokenRole::Broadcaster)
+    }
+
+    /// Handles `409 stream_not_split` cleanly by clearing split state without
+    /// surfacing an error banner so single-node playback/sharing proceeds.
+    pub fn handle_live_token_fallback_not_split(&mut self) {
+        let _ = self.voice.disconnect_stream_room();
+        self.active_node_routing.stream_split = false;
+        self.active_node_routing.live_room_name = None;
+        self.active_stream_role = None;
+        self.split_stream_error = None;
+    }
+
+    /// Records a redacted non-destructive Node B stream-room error while
+    /// keeping the primary Voice connection alive.
+    pub fn set_split_stream_error(&mut self, error: Option<String>) {
+        self.split_stream_error = error.map(|s| sanitize_switch_error(&s));
+    }
+
+    /// Connects the secondary Live-Stream room using a token minted from
+    /// `POST /api/v1/channels/{id}/live/token`. Preserves primary Voice on failure.
+    pub fn apply_live_stream_token(
+        &mut self,
+        mut token: LiveStreamTokenResponse,
+    ) -> Result<(), SessionError> {
+        let active_ch = self.voice.active_channel_id().map(str::to_string);
+        if active_ch.as_deref() != Some(token.channel_id.as_str()) {
+            mumbo_voice::zeroize_string(&mut token.token);
+            return Ok(());
+        }
+        let role = token.role;
+        let params = StreamRoomJoinParams {
+            url: token.url,
+            token: std::mem::take(&mut token.token),
+            channel_id: token.channel_id,
+            room_name: token.room_name.clone(),
+            stream_node_id: Some(token.stream_node_id.clone()),
+            stream_node_region: token.stream_node_region.clone(),
+            identity: token.identity,
+            display_name: token.display_name,
+            role: Some(role.as_str().to_string()),
+        };
+        match self.voice.connect_stream_room(params) {
+            Ok(()) => {
+                self.active_stream_role = Some(role);
+                self.split_stream_error = None;
+                self.active_node_routing.stream_split = true;
+                self.active_node_routing.stream_node_id = Some(token.stream_node_id);
+                self.active_node_routing.stream_node_region = token.stream_node_region;
+                self.active_node_routing.live_room_name = Some(token.room_name);
+                Ok(())
+            }
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                self.active_stream_role = Some(role);
+                self.split_stream_error = Some(redacted.clone());
+                Err(SessionError::Voice(match err {
+                    VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
+                    VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::LimitExceeded(_) => VoiceError::LimitExceeded(redacted),
+                    VoiceError::Transport(_) => VoiceError::Transport(redacted),
+                }))
+            }
+        }
+    }
+
+    /// Synchronously fetches and connects the secondary split Live-Stream room
+    /// when required. Intended for headless callers/tests; GTK4 UI spawns the
+    /// HTTP call off the main thread before invoking [`Self::apply_live_stream_token`].
+    pub fn connect_split_stream_if_needed(
+        &mut self,
+        channel_id: &str,
+        role: LiveStreamTokenRole,
+    ) -> Result<bool, SessionError> {
+        if !self.needs_split_stream_token(role) {
+            return Ok(false);
+        }
+        let client = self.require_client()?.clone();
+        let join_token = self
+            .active_join_token
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        match client.request_live_stream_token(channel_id, &join_token, role) {
+            Ok(live_tok) => {
+                self.apply_live_stream_token(live_tok)?;
+                Ok(true)
+            }
+            Err(err) if is_stream_not_split_error(&err) => {
+                self.handle_live_token_fallback_not_split();
+                Ok(false)
+            }
+            Err(err) => {
+                let redacted = map_live_api_error(&err);
+                self.active_stream_role = Some(role);
+                self.split_stream_error = Some(redacted);
+                Err(SessionError::Api(err))
+            }
+        }
+    }
+
+    /// Retries connecting the secondary split Live-Stream room for the active channel.
+    pub fn retry_split_stream_connection(&mut self) -> Result<bool, SessionError> {
+        let Some(ch_id) = self.voice.active_channel_id().map(str::to_string) else {
+            return Ok(false);
+        };
+        let role = self
+            .active_stream_role
+            .unwrap_or(LiveStreamTokenRole::Viewer);
+        if !self.active_node_routing.stream_split {
+            return Ok(false);
+        }
+        let client = self.require_client()?.clone();
+        let join_token = self
+            .active_join_token
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        match client.request_live_stream_token(&ch_id, &join_token, role) {
+            Ok(live_tok) => {
+                self.apply_live_stream_token(live_tok)?;
+                Ok(true)
+            }
+            Err(err) if is_stream_not_split_error(&err) => {
+                self.handle_live_token_fallback_not_split();
+                Ok(false)
+            }
+            Err(err) => {
+                let redacted = map_live_api_error(&err);
+                self.split_stream_error = Some(redacted);
+                Err(SessionError::Api(err))
+            }
+        }
     }
 
     /// Subscribes on-demand to a remote video track (`max = 2` concurrent).
@@ -6017,8 +6364,9 @@ impl MumboSessionState {
         Ok(())
     }
 
-    /// Unsubscribes from a remote video track and promotes the remaining
-    /// subscribed track (if any) as focused.
+    /// Unsubscribes from a remote video track, promotes any remaining watched
+    /// stream, and tears down the secondary split stream room once no streams
+    /// are watched and local screen sharing is inactive.
     pub fn unwatch_live_stream(&mut self, track_sid: &str) -> Result<(), SessionError> {
         let trimmed = track_sid.trim();
         if trimmed.is_empty() {
@@ -6028,6 +6376,13 @@ impl MumboSessionState {
         self.subscribed_stream_ids.retain(|s| s != trimmed);
         if self.watched_stream_id.as_deref() == Some(trimmed) {
             self.watched_stream_id = self.subscribed_stream_ids.first().cloned();
+        }
+        if self.subscribed_stream_ids.is_empty()
+            && !self.voice.live_tracks_snapshot().local_screen_share.enabled
+        {
+            let _ = self.voice.disconnect_stream_room();
+            self.active_stream_role = None;
+            self.split_stream_error = None;
         }
         Ok(())
     }
@@ -6109,6 +6464,23 @@ impl MumboSessionState {
         );
     }
 
+    /// Commits an updated channel and its media node routing fetched outside the session lock.
+    pub fn apply_updated_channel(
+        &mut self,
+        updated: Channel,
+        node_routing: ChannelNodeRouting,
+        channels: Vec<Channel>,
+    ) {
+        self.channel_node_routing
+            .insert(updated.id.clone(), node_routing);
+        self.apply_channels(channels);
+        self.push_toast(
+            "Channel updated",
+            format!("Updated \"{}\".", updated.name),
+            ToastSeverity::Success,
+        );
+    }
+
     /// Commits a deleted channel and refreshed tree fetched outside the session lock.
     pub fn apply_deleted_channel(
         &mut self,
@@ -6116,6 +6488,8 @@ impl MumboSessionState {
         channels: Vec<Channel>,
     ) -> Result<(), SessionError> {
         if self.voice.active_channel_id() == Some(channel_id) {
+            self.stop_live_media_and_wipe_whip();
+            self.active_node_routing = JoinTokenNodeRouting::default();
             let _ = self.stop_loopback();
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -6129,6 +6503,9 @@ impl MumboSessionState {
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
         }
+        self.channel_node_routing.remove(channel_id);
+        self.live_streams_by_channel.remove(channel_id);
+        self.live_config_by_channel.remove(channel_id);
         self.apply_channels(channels);
         self.push_toast(
             "Channel deleted",
@@ -6148,6 +6525,23 @@ impl MumboSessionState {
         channel_id: &str,
         token: &mumbo_core::JoinTokenResponse,
     ) -> Result<bool, SessionError> {
+        self.apply_join_token_with_routing_for_generation(
+            generation,
+            channel_id,
+            token,
+            &JoinTokenNodeRouting::default(),
+        )
+    }
+
+    /// Commits a minted LiveKit join token along with optional split-node routing
+    /// metadata for a specific switch `generation`.
+    pub fn apply_join_token_with_routing_for_generation(
+        &mut self,
+        generation: u64,
+        channel_id: &str,
+        token: &mumbo_core::JoinTokenResponse,
+        routing: &JoinTokenNodeRouting,
+    ) -> Result<bool, SessionError> {
         if !self.is_switch_generation_current(generation) {
             return Ok(false);
         }
@@ -6157,6 +6551,7 @@ impl MumboSessionState {
             let _ = self.prepare_audio_for_join()?;
         }
 
+        let normalized_routing = routing.clone().normalized();
         let same_server = self.voice.active_channel_id().is_some()
             && matches!(
                 self.voice.connection_state(),
@@ -6173,6 +6568,7 @@ impl MumboSessionState {
         self.switch_status.updated_at_ms = current_unix_ms();
 
         let prev_channel = self.voice.active_channel_id().map(str::to_string);
+        self.voice.set_join_node_routing(&normalized_routing);
         let media_start = Instant::now();
         let switch_res = self
             .voice
@@ -6182,6 +6578,7 @@ impl MumboSessionState {
             Ok(false) => Ok(false),
             Ok(true) => {
                 self.stop_live_media_and_wipe_whip();
+                self.active_node_routing = normalized_routing;
                 let token_changed = self.active_join_token.as_deref() != Some(token.token.as_str());
                 let had_token = self.active_join_token.is_some();
                 self.clear_active_join_token();
@@ -6232,6 +6629,7 @@ impl MumboSessionState {
                     == prev_channel;
                 if !still_connected {
                     self.stop_live_media_and_wipe_whip();
+                    self.active_node_routing = JoinTokenNodeRouting::default();
                     self.clear_active_join_token();
                     self.active_voice_url = None;
                 }
@@ -6287,6 +6685,11 @@ impl MumboSessionState {
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
+        self.channel_node_routing.clear();
+        self.active_node_routing = JoinTokenNodeRouting::default();
+        self.active_stream_role = None;
+        self.split_stream_error = None;
+        self.admin_media_nodes.clear();
         self.channel_move_permissions.clear();
         self.participant_avatar_urls.clear();
         self.can_moderate_participants = false;
@@ -6344,6 +6747,8 @@ impl MumboSessionState {
         let client = self.require_client()?.clone();
         client.delete_channel(channel_id)?;
         if self.voice.active_channel_id() == Some(channel_id) {
+            self.stop_live_media_and_wipe_whip();
+            self.active_node_routing = JoinTokenNodeRouting::default();
             let _ = self.stop_loopback();
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -6357,6 +6762,9 @@ impl MumboSessionState {
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
         }
+        self.channel_node_routing.remove(channel_id);
+        self.live_streams_by_channel.remove(channel_id);
+        self.live_config_by_channel.remove(channel_id);
         self.refresh_channels()?;
         self.push_toast(
             "Channel deleted",
@@ -6381,16 +6789,17 @@ impl MumboSessionState {
         let gen = self.begin_channel_switch(channel_id);
         let _ = self.prepare_audio_for_join();
         let token_start = Instant::now();
-        let (token, server_timing) = match client.request_join_token_with_timing(
-            channel_id,
-            &JoinTokenRequest {
-                identity: bookmark.identity,
-                display_name,
-                metadata: String::new(),
-                password: None,
-                passphrase: None,
-            },
-        ) {
+        let (token, routing, server_timing) = match client
+            .request_join_token_with_timing_and_routing(
+                channel_id,
+                &JoinTokenRequest {
+                    identity: bookmark.identity,
+                    display_name,
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            ) {
             Ok(res) => res,
             Err(err) => {
                 let redacted = sanitize_switch_error(&err.to_string());
@@ -6400,7 +6809,8 @@ impl MumboSessionState {
         };
         let token_mint_ms = token_start.elapsed().as_millis() as u64;
         self.record_server_timing(server_timing, token_mint_ms);
-        let committed = self.apply_join_token_for_generation(gen, channel_id, &token)?;
+        let committed =
+            self.apply_join_token_with_routing_for_generation(gen, channel_id, &token, &routing)?;
         if committed {
             let ch_name = self.display_name_for_channel(channel_id);
             self.append_system_message(channel_id, format!("Joined voice ({ch_name})"));
@@ -6410,6 +6820,7 @@ impl MumboSessionState {
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
         self.stop_live_media_and_wipe_whip();
+        self.active_node_routing = JoinTokenNodeRouting::default();
         let _ = self.stop_loopback();
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -6526,6 +6937,10 @@ impl MumboSessionState {
             last_ping_ms: self.last_ping_ms.clone(),
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
+            channel_node_routing: self.channel_node_routing.clone(),
+            active_routing: self.active_routing_snapshot(),
+            admin_media_nodes: self.admin_media_nodes.clone(),
+            can_edit_media_nodes: self.admin_bearer_token.is_some(),
             channel_move_permissions: self.channel_move_permissions.clone(),
             participant_avatar_urls: self.participant_avatar_urls.clone(),
             can_moderate_participants: self.can_moderate_participants,
@@ -6790,6 +7205,7 @@ pub struct VoicePollTelemetry {
     pub has_ephemeral_whip_session: bool,
     pub live_tracks: LiveTracksSnapshot,
     pub live_error: Option<String>,
+    pub active_routing: ActiveSplitRoutingSnapshot,
 }
 
 /// Classification of what changed between two 50 ms voice poll ticks.
@@ -6853,6 +7269,7 @@ impl VoicePollTelemetry {
             has_ephemeral_whip_session: s.has_ephemeral_whip_session,
             live_tracks: s.live_tracks.clone(),
             live_error: s.live_error.clone(),
+            active_routing: s.active_routing.clone(),
         }
     }
 
@@ -6875,6 +7292,7 @@ impl VoicePollTelemetry {
             || self.has_ephemeral_whip_session != next.has_ephemeral_whip_session
             || self.live_tracks != next.live_tracks
             || self.live_error != next.live_error
+            || self.active_routing != next.active_routing
             || self.meter.is_muted != next.meter.is_muted
             || self.meter.is_deafened != next.meter.is_deafened;
         if structural_changed {
@@ -6990,6 +7408,7 @@ impl MumboSessionState {
             has_ephemeral_whip_session: self.ephemeral_whip_session.is_some(),
             live_tracks: self.voice.live_tracks_snapshot(),
             live_error: self.live_error.clone(),
+            active_routing: self.active_routing_snapshot(),
         }
     }
 
@@ -7407,6 +7826,7 @@ mod tests {
         assert!(session.apply_sse_event(&DecodedSseEvent::ChannelCreated {
             channel: lounge.clone(),
             capabilities: caps.clone(),
+            node_routing: ChannelNodeRouting::default(),
         }));
         assert_eq!(session.flat_channels().len(), 2);
         assert!(session.channel_capabilities("lounge").e2ee_enabled);
@@ -7417,8 +7837,13 @@ mod tests {
         assert!(session.apply_sse_event(&DecodedSseEvent::ChannelUpdated {
             channel: updated,
             capabilities: caps,
+            node_routing: ChannelNodeRouting {
+                voice_node_id: Some("node-a".to_string()),
+                stream_node_id: Some("node-b".to_string()),
+            },
         }));
         assert_eq!(session.flat_channels()[1].channel.name, "Chill Lounge");
+        assert!(session.channel_node_routing("lounge").is_explicitly_split());
 
         // Presence update replaces snapshot.
         assert!(session.apply_sse_event(&DecodedSseEvent::PresenceUpdated {
@@ -11870,5 +12295,204 @@ mod message_edit_tests {
         );
         assert!(!state.direct_messages_by_peer.contains_key("eve"));
         assert!(!state.direct_messages_by_peer.contains_key("mallory"));
+    }
+
+    #[test]
+    fn split_node_live_stream_lifecycle_fallback_and_non_destructive_error() {
+        use std::sync::Mutex;
+
+        struct SplitNodeHttp {
+            live_tokens: Mutex<Vec<(u16, String)>>,
+            voice_jwt: String,
+        }
+
+        fn resp(status: u16, body: String) -> crate::api::HttpResponse {
+            crate::api::HttpResponse {
+                status,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: body.into_bytes(),
+            }
+        }
+
+        impl HttpTransport for SplitNodeHttp {
+            fn send(
+                &self,
+                request: &crate::api::HttpRequest,
+            ) -> Result<crate::api::HttpResponse, ApiError> {
+                if request.url.ends_with("/healthz") || request.url.ends_with("/api/v1/health") {
+                    Ok(resp(200, r#"{"status":"ok"}"#.to_string()))
+                } else if request.url.ends_with("/api/v1/server") {
+                    Ok(resp(
+                        200,
+                        r#"{"name":"Mumbo","version":"0.1.0","protocol_version":"1","root_channel_id":"root","channel_count":2,"livekit_url":"wss://node-a.example.invalid"}"#.to_string(),
+                    ))
+                } else if request.url.ends_with("/api/v1/channels") {
+                    Ok(resp(
+                        200,
+                        r#"{"channels":[
+                            {"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z"},
+                            {"id":"stage","parent_id":"root","name":"Stage","description":"","position":1,"max_users":0,"room_name":"mumbo-stage","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"}
+                        ]}"#.to_string(),
+                    ))
+                } else if request.url.ends_with("/api/v1/presence") {
+                    Ok(resp(200, r#"{"participants":[]}"#.to_string()))
+                } else if request.url.ends_with("/api/v1/channels/stage/token") {
+                    Ok(resp(
+                        200,
+                        format!(
+                            r#"{{"url":"wss://node-a.example.invalid","token":"{}","channel_id":"stage","room_name":"mumbo-stage","identity":"alice","display_name":"Alice","allow_screen_share":true,"e2ee_enabled":false,"e2ee_mode":"none","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"node-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-stage","expires_at":"2026-12-28T01:00:00Z"}}"#,
+                            self.voice_jwt
+                        ),
+                    ))
+                } else if request.url.ends_with("/api/v1/channels/stage/live/token") {
+                    let mut list = self.live_tokens.lock().unwrap();
+                    let (status, body) = list.remove(0);
+                    Ok(resp(status, body))
+                } else {
+                    Err(ApiError::Transport(format!(
+                        "unexpected URL: {}",
+                        request.url
+                    )))
+                }
+            }
+        }
+
+        let secret_live_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdHJlYW0iOiJub2RlLWIifQ.bGl2ZXNpZw";
+        let voice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ2b2ljZSI6Im5vZGUtYSJ9.dm9pY2VzaWc";
+        let http = Arc::new(SplitNodeHttp {
+            voice_jwt: voice_jwt.to_string(),
+            live_tokens: Mutex::new(vec![
+                (
+                    503,
+                    format!(
+                        r#"{{"error":{{"code":"node_unavailable","message":"node-b down for Bearer {secret_live_jwt}"}}}}"#
+                    ),
+                ),
+                (
+                    200,
+                    format!(
+                        r#"{{"url":"wss://node-b.example.invalid","token":"{secret_live_jwt}","channel_id":"stage","room_name":"mumbo-live-stage","stream_node_id":"node-b","stream_node_region":"eu-central","role":"viewer","identity":"alice","display_name":"Alice","expires_at":"2026-12-28T01:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-28T00:00:00Z"}}"#
+                    ),
+                ),
+                (
+                    409,
+                    r#"{"error":{"code":"stream_not_split","message":"single node"}}"#.to_string(),
+                ),
+            ]),
+        });
+
+        let voice = Box::new(crate::voice::MockVoiceTransport::new());
+        let mut state = MumboSessionState::with_http_transport(voice, Some(http));
+        state
+            .connect_with_auto_join(ServerBookmark::default_local(), None)
+            .expect("connect");
+        assert_eq!(
+            state
+                .channel_node_routing("stage")
+                .stream_node_id
+                .as_deref(),
+            Some("node-b")
+        );
+
+        state.join_channel("stage").expect("join stage");
+        assert!(state.active_node_routing().stream_split);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.active_routing.voice_badge_label().as_deref(),
+            Some("Voice · us-west")
+        );
+        assert_eq!(
+            snap.split_node_badge_label("stage").as_deref(),
+            Some("Stream · eu-central")
+        );
+        assert!(!format!("{snap:?}").contains(voice_jwt));
+
+        // 1. Node B error surfaces non-destructively while primary Voice stays connected.
+        let err = state
+            .connect_split_stream_if_needed("stage", LiveStreamTokenRole::Viewer)
+            .expect_err("expected Node B 503");
+        assert!(!err.to_string().contains(secret_live_jwt));
+        assert!(state.split_stream_error().is_some());
+        assert!(!state
+            .split_stream_error()
+            .unwrap()
+            .contains(secret_live_jwt));
+        assert!(matches!(
+            state.voice.connection_state(),
+            VoiceConnectionState::Connected { .. }
+        ));
+        assert_eq!(state.voice.active_channel_id(), Some("stage"));
+
+        // 2. Retry succeeds and clears error banner.
+        assert!(state.retry_split_stream_connection().expect("retry"));
+        assert!(state.split_stream_error().is_none());
+        assert!(state.voice.is_stream_room_split());
+        let snap_after = state.snapshot();
+        assert!(snap_after.active_routing.stream_room_connected);
+        assert!(!format!("{snap_after:?}").contains(secret_live_jwt));
+        assert!(!format!("{snap_after:?}").contains(voice_jwt));
+
+        // 3. Broadcaster upgrade hitting 409 stream_not_split degrades cleanly (zero banner).
+        assert!(!state
+            .connect_split_stream_if_needed("stage", LiveStreamTokenRole::Broadcaster)
+            .expect("409 stream_not_split fallback"));
+        assert!(!state.active_node_routing().stream_split);
+        assert!(!state.voice.is_stream_room_split());
+        assert!(state.split_stream_error().is_none());
+
+        // 4. disconnect clears routing metadata and error state.
+        state.disconnect().expect("disconnect");
+        assert!(!state.active_node_routing().stream_split);
+        assert!(state.channel_node_routing("stage").voice_node_id.is_none());
+
+        // 5. unwatch_live_stream tears down secondary room once empty.
+        let mut watch_transport = crate::voice::MockVoiceTransport::new();
+        watch_transport
+            .connect(&JoinTokenResponse {
+                url: "wss://node-a.example.invalid".to_string(),
+                token: "jwt-a-watch".to_string(),
+                channel_id: "stage".to_string(),
+                room_name: "mumbo-stage".to_string(),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                audio_profile: None,
+                audio_preset: None,
+                allow_screen_share: true,
+                allow_video: false,
+                e2ee_enabled: false,
+                e2ee_mode: "none".to_string(),
+                expires_at: "2026-12-28T01:00:00Z".to_string(),
+            })
+            .expect("connect watch voice");
+        watch_transport.seed_remote_video_track(
+            "TR_1",
+            "presenter",
+            "Presenter",
+            LiveVideoTrackSource::ScreenShare,
+            1280,
+            720,
+        );
+        let mut watch_state =
+            MumboSessionState::with_http_transport(Box::new(watch_transport), None);
+        watch_state.active_node_routing.stream_split = true;
+        watch_state
+            .voice
+            .connect_stream_room(StreamRoomJoinParams {
+                url: "wss://node-b.example.invalid".to_string(),
+                token: "jwt-b-teardown".to_string(),
+                channel_id: "stage".to_string(),
+                room_name: "mumbo-live-stage".to_string(),
+                stream_node_id: Some("node-b".to_string()),
+                stream_node_region: Some("eu-central".to_string()),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                role: Some("viewer".to_string()),
+            })
+            .expect("connect stream for unwatch");
+        assert!(watch_state.voice.is_stream_room_split());
+        watch_state.watch_live_stream("TR_1").expect("watch");
+        assert!(watch_state.voice.is_stream_room_split());
+        watch_state.unwatch_live_stream("TR_1").expect("unwatch");
+        assert!(!watch_state.voice.is_stream_room_split());
     }
 }
