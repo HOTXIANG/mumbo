@@ -94,6 +94,24 @@ public interface IAudioDeviceEnumerator
 
     /// <summary>Asynchronously enumerates available OS audio input and output devices.</summary>
     Task<AudioDeviceList> EnumerateDevicesAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Updates the preferred desktop audio role used when resolving default endpoints.</summary>
+    void SetPreferredAudioRole(AudioRole role) { }
+
+    /// <summary>Enumerates OS audio devices using the specified default-endpoint role preference.</summary>
+    Task<AudioDeviceList> EnumerateDevicesAsync(
+        AudioRole audioRole,
+        CancellationToken cancellationToken = default)
+    {
+        SetPreferredAudioRole(audioRole);
+        return EnumerateDevicesAsync(cancellationToken);
+    }
+
+    /// <summary>Resolves the normalized OS default capture endpoint ID for <paramref name="role"/>, if available.</summary>
+    string? ResolveDefaultInputDeviceId(AudioRole role) => null;
+
+    /// <summary>Resolves the normalized OS default render endpoint ID for <paramref name="role"/>, if available.</summary>
+    string? ResolveDefaultOutputDeviceId(AudioRole role) => null;
 }
 
 /// <summary>
@@ -206,6 +224,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
+    private AudioRole _audioRole = AudioRole.NonDuckingMedia;
+    private AudioRoleStatus _audioRoleStatus = AudioRoleStatus.CreateDefault(AudioRole.NonDuckingMedia);
+    private string? _pinnedDefaultInputId;
+    private string? _pinnedDefaultOutputId;
     private bool _audioPreferencesRestored;
     private bool _isRefreshingAudioDevices;
     private string? _audioDeviceStatusMessage;
@@ -987,6 +1009,29 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     /// <summary>Effective post-VAD AGC state (automatically bypassed while <see cref="HiResAudioEnabled"/> is true).</summary>
     public bool IsEffectivePostVadAgcEnabled => !_hiResAudioEnabled && _autoGainControlEnabled;
 
+    /// <summary>Desktop audio session role controlling OS ducking and Bluetooth profile behavior.</summary>
+    public AudioRole AudioRole
+    {
+        get => _audioRole;
+        private set => SetProperty(ref _audioRole, value);
+    }
+
+    /// <summary>Strictly redacted audio role and software AEC3 status snapshot from the transport.</summary>
+    public AudioRoleStatus AudioRoleStatus
+    {
+        get => _audioRoleStatus;
+        private set
+        {
+            if (SetProperty(ref _audioRoleStatus, value))
+            {
+                OnPropertyChanged(nameof(ActiveAecMode));
+            }
+        }
+    }
+
+    /// <summary>Truthful active acoustic echo cancellation mode reported by the voice transport.</summary>
+    public ActiveAecMode ActiveAecMode => _audioRoleStatus.ActiveAecMode;
+
     public bool IsRefreshingAudioDevices
     {
         get => _isRefreshingAudioDevices;
@@ -1213,6 +1258,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private async Task RestoreAudioDevicePreferencesCoreAsync(CancellationToken cancellationToken)
     {
+        AudioDevicePreferences? prefs = _audioDevicePreferenceStore?.Load();
+        AudioRole resolvedRole = AudioRoleDefaults.ParseAudioRole(prefs?.AudioRole);
+        _audioDeviceEnumerator?.SetPreferredAudioRole(resolvedRole);
+
         await RefreshAudioDevicesAsync(cancellationToken).ConfigureAwait(false);
         if (IsDisposed())
         {
@@ -1221,9 +1270,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         _audioPreferencesRestored = true;
 
-        AudioDevicePreferences? prefs = _audioDevicePreferenceStore?.Load();
         if (prefs is null)
         {
+            AudioRole = resolvedRole;
+            await ApplyAudioRoleToTransportSafeAsync(resolvedRole, cancellationToken).ConfigureAwait(false);
+            await SyncSystemDefaultEndpointPinningAsync(resolvedRole, cancellationToken).ConfigureAwait(false);
+            RefreshAudioRoleStatusFromTransport();
             return;
         }
 
@@ -1332,6 +1384,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             AudioQualityProfile = parsedProfile;
         }
 
+        AudioRole = resolvedRole;
+        await ApplyAudioRoleToTransportSafeAsync(resolvedRole, cancellationToken).ConfigureAwait(false);
+        await SyncSystemDefaultEndpointPinningAsync(resolvedRole, cancellationToken).ConfigureAwait(false);
+        RefreshAudioRoleStatusFromTransport();
+
         if (missingWarnings.Count > 0)
         {
             PushToast(
@@ -1364,8 +1421,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        (bool applied, string? error) = await TryApplyInputDeviceAsync(normalized, cancellationToken)
+        string? transportInputId = ResolveTransportDeviceId(normalized, isInput: true, _audioRole);
+        (bool applied, string? error) = await TryApplyInputDeviceAsync(transportInputId, cancellationToken)
             .ConfigureAwait(false);
+        if (!applied && normalized is null && transportInputId is not null)
+        {
+            // Pinned eConsole endpoint disappeared between lookup and apply; clear pin cleanly.
+            (applied, error) = await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+            transportInputId = null;
+        }
+
         if (!applied)
         {
             if (normalized is not null)
@@ -1373,6 +1438,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
             }
 
+            _pinnedDefaultInputId = null;
             SelectedInputDeviceId = null;
             string failureMessage = normalized is not null
                 ? $"Failed to switch input device to \"{normalized}\". Using system default."
@@ -1385,12 +1451,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 "Audio device unavailable",
                 failureMessage,
                 ToastSeverity.Warning);
+            RefreshAudioRoleStatusFromTransport();
             return;
         }
 
+        _pinnedDefaultInputId = normalized is null ? transportInputId : null;
         SelectedInputDeviceId = normalized;
         LastAudioDeviceError = null;
         SaveAudioDevicePreferences();
+        RefreshAudioRoleStatusFromTransport();
     }
 
     /// <summary>
@@ -1416,8 +1485,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        (bool applied, string? error) = await TryApplyOutputDeviceAsync(normalized, cancellationToken)
+        string? transportOutputId = ResolveTransportDeviceId(normalized, isInput: false, _audioRole);
+        (bool applied, string? error) = await TryApplyOutputDeviceAsync(transportOutputId, cancellationToken)
             .ConfigureAwait(false);
+        if (!applied && normalized is null && transportOutputId is not null)
+        {
+            // Pinned eConsole endpoint disappeared between lookup and apply; clear pin cleanly.
+            (applied, error) = await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+            transportOutputId = null;
+        }
+
         if (!applied)
         {
             if (normalized is not null)
@@ -1425,6 +1502,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
             }
 
+            _pinnedDefaultOutputId = null;
             SelectedOutputDeviceId = null;
             string failureMessage = normalized is not null
                 ? $"Failed to switch output device to \"{normalized}\". Using system default."
@@ -1437,12 +1515,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 "Audio device unavailable",
                 failureMessage,
                 ToastSeverity.Warning);
+            RefreshAudioRoleStatusFromTransport();
             return;
         }
 
+        _pinnedDefaultOutputId = normalized is null ? transportOutputId : null;
         SelectedOutputDeviceId = normalized;
         LastAudioDeviceError = null;
         SaveAudioDevicePreferences();
+        RefreshAudioRoleStatusFromTransport();
     }
 
     /// <summary>
@@ -1466,6 +1547,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         HiResAudioEnabled = hiRes;
         AudioQualityProfile = profile;
         SaveAudioDevicePreferences();
+        RefreshAudioRoleStatusFromTransport();
     }
 
     /// <summary>
@@ -1491,6 +1573,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         AutoGainControlEnabled = postVadAgcEnabled;
         AudioQualityProfile = AudioQualityDefaults.InferProfile(clamped, hiResAudio);
         SaveAudioDevicePreferences();
+        RefreshAudioRoleStatusFromTransport();
     }
 
     public Task SetAudioBitrateBpsAsync(uint bitrateBps, CancellationToken cancellationToken = default) =>
@@ -1502,6 +1585,114 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public Task SetAutoGainControlEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
         SetAudioQualityAsync(_audioBitrateBps, _hiResAudioEnabled, enabled, cancellationToken);
 
+    /// <summary>
+    /// Switches the desktop audio session role (<see cref="AudioRole.NonDuckingMedia"/> vs
+    /// <see cref="AudioRole.SystemCallMode"/>), persists it, re-evaluates device defaults, and
+    /// pins or clears the concrete <c>eConsole</c> endpoint GUID when System Default is active.
+    /// </summary>
+    public async Task SetAudioRoleAsync(AudioRole role, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        AudioRole previousRole = _audioRole;
+        _audioDeviceEnumerator?.SetPreferredAudioRole(role);
+        try
+        {
+            await _transport.SetAudioRoleAsync(role, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _audioDeviceEnumerator?.SetPreferredAudioRole(previousRole);
+            throw;
+        }
+
+        AudioRole = role;
+        SaveAudioDevicePreferences();
+        await RefreshAudioDevicesAsync(cancellationToken).ConfigureAwait(false);
+        await SyncSystemDefaultEndpointPinningAsync(role, cancellationToken).ConfigureAwait(false);
+        RefreshAudioRoleStatusFromTransport();
+    }
+
+    private async Task ApplyAudioRoleToTransportSafeAsync(AudioRole role, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _transport.SetAudioRoleAsync(role, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Non-fatal during startup restore; UI reflects persisted role preference.
+        }
+    }
+
+    private string? ResolveTransportDeviceId(string? normalizedSelection, bool isInput, AudioRole role)
+    {
+        if (normalizedSelection is not null || role != AudioRole.NonDuckingMedia)
+        {
+            return normalizedSelection;
+        }
+
+        string? fromEnumerator = isInput
+            ? _audioDeviceEnumerator?.ResolveDefaultInputDeviceId(role)
+            : _audioDeviceEnumerator?.ResolveDefaultOutputDeviceId(role);
+        if (!string.IsNullOrWhiteSpace(fromEnumerator))
+        {
+            return fromEnumerator.Trim();
+        }
+
+        IReadOnlyList<AudioDeviceInfo> devices = isInput ? _inputDevices : _outputDevices;
+        AudioDeviceInfo? defaultDevice = devices.FirstOrDefault(d => d.IsDefault);
+        if (defaultDevice is not null && AudioRoleDefaults.IsWasapiEndpointId(defaultDevice.Id))
+        {
+            return defaultDevice.Id.Trim();
+        }
+
+        return null;
+    }
+
+    private async Task SyncSystemDefaultEndpointPinningAsync(AudioRole role, CancellationToken cancellationToken)
+    {
+        if (_selectedInputDeviceId is null)
+        {
+            if (role == AudioRole.NonDuckingMedia)
+            {
+                string? targetInput = ResolveTransportDeviceId(null, isInput: true, role);
+                if (targetInput is not null)
+                {
+                    (bool ok, _) = await TryApplyInputDeviceAsync(targetInput, cancellationToken).ConfigureAwait(false);
+                    _pinnedDefaultInputId = ok ? targetInput : null;
+                }
+            }
+            else if (_pinnedDefaultInputId is not null)
+            {
+                await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+                _pinnedDefaultInputId = null;
+            }
+        }
+
+        if (_selectedOutputDeviceId is null)
+        {
+            if (role == AudioRole.NonDuckingMedia)
+            {
+                string? targetOutput = ResolveTransportDeviceId(null, isInput: false, role);
+                if (targetOutput is not null)
+                {
+                    (bool ok, _) = await TryApplyOutputDeviceAsync(targetOutput, cancellationToken).ConfigureAwait(false);
+                    _pinnedDefaultOutputId = ok ? targetOutput : null;
+                }
+            }
+            else if (_pinnedDefaultOutputId is not null)
+            {
+                await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+                _pinnedDefaultOutputId = null;
+            }
+        }
+    }
+
+    private void RefreshAudioRoleStatusFromTransport()
+    {
+        AudioRoleStatus = _transport.AudioRoleStatus;
+    }
+
     private void ApplyAudioDeviceList(
         AudioDeviceList devices,
         string? nativeError,
@@ -1510,7 +1701,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         InputDevices = devices.Inputs;
         OutputDevices = devices.Outputs;
-        if (_selectedInputDeviceId is null && devices.SelectedInputId is not null)
+        if (_selectedInputDeviceId is null
+            && devices.SelectedInputId is not null
+            && !string.Equals(devices.SelectedInputId, _pinnedDefaultInputId, StringComparison.OrdinalIgnoreCase))
         {
             SelectedInputDeviceId = AudioDeviceInfo.ResolveSelectedDeviceId(devices.SelectedInputId, devices.Inputs);
         }
@@ -1521,7 +1714,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             SelectedInputDeviceId = null;
         }
 
-        if (_selectedOutputDeviceId is null && devices.SelectedOutputId is not null)
+        if (_selectedOutputDeviceId is null
+            && devices.SelectedOutputId is not null
+            && !string.Equals(devices.SelectedOutputId, _pinnedDefaultOutputId, StringComparison.OrdinalIgnoreCase))
         {
             SelectedOutputDeviceId = AudioDeviceInfo.ResolveSelectedDeviceId(devices.SelectedOutputId, devices.Outputs);
         }
@@ -1588,6 +1783,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         try
         {
             await RefreshAudioDevicesAsync().ConfigureAwait(false);
+            if (!IsDisposed() && _audioPreferencesRestored && _audioRole == AudioRole.NonDuckingMedia)
+            {
+                await SyncSystemDefaultEndpointPinningAsync(_audioRole, CancellationToken.None).ConfigureAwait(false);
+                RefreshAudioRoleStatusFromTransport();
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1609,7 +1809,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             AudioProfile: AudioQualityDefaults.ToWireName(_audioQualityProfile),
             AudioBitrateBps: _audioBitrateBps,
             HiResAudioEnabled: _hiResAudioEnabled,
-            AutoGainControlEnabled: _autoGainControlEnabled));
+            AutoGainControlEnabled: _autoGainControlEnabled,
+            AudioRole: AudioRoleDefaults.ToWireName(_audioRole)));
 
     private async Task<(bool Success, string? ErrorMessage)> TryApplyInputDeviceAsync(
         string? deviceId,
@@ -7422,6 +7623,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         float localInputMonitorLevel = LocalInputMonitorLevel;
         float localInputMonitorDbfs = LocalInputMonitorDbfs;
         IReadOnlyList<ParticipantState> participants = _transport.Participants;
+        RefreshAudioRoleStatusFromTransport();
 
         if (_lastVoiceState != voiceState)
         {

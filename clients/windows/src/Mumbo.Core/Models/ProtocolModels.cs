@@ -2965,14 +2965,336 @@ public sealed record AudioDeviceList(
     public static AudioDeviceList Empty { get; } = new([], []);
 }
 
-/// <summary>Persisted user preferences for audio input/output devices and audio quality settings.</summary>
+/// <summary>Desktop audio session role controlling OS ducking and Bluetooth profile behavior.</summary>
+public enum AudioRole
+{
+    /// <summary>Non-ducking media/console role (<c>WASAPI eConsole</c> / <c>WinRtAudioDeviceRole.Default</c>).</summary>
+    NonDuckingMedia = 0,
+
+    /// <summary>OS communications/call role (opt-in on desktop; standard on iOS/Android).</summary>
+    SystemCallMode = 1,
+}
+
+/// <summary>Platform-neutral default audio endpoint role lookup order mirroring WinRT <c>AudioDeviceRole</c>.</summary>
+public enum AudioDeviceRoleLookup
+{
+    /// <summary>Default console/multimedia role (<c>eConsole</c>).</summary>
+    Default = 0,
+
+    /// <summary>Communications/call role (<c>eCommunications</c>).</summary>
+    Communications = 1,
+}
+
+/// <summary>Truthful active acoustic echo cancellation (AEC) mode matching <c>mumbo-voice</c>.</summary>
+public enum ActiveAecMode
+{
+    /// <summary>Echo cancellation is inactive (disconnected, <c>music_hifi</c>, <c>hi_res_audio</c>, or user opt-out).</summary>
+    None = 0,
+
+    /// <summary>WebRTC software AEC3 echo cancellation is active.</summary>
+    SoftwareAec3 = 1,
+
+    /// <summary>Platform/hardware built-in echo cancellation is active.</summary>
+    Hardware = 2,
+}
+
+/// <summary>
+/// Strictly redacted diagnostic snapshot for desktop <see cref="AudioRole"/> and AEC3 state
+/// matching <c>mumbo_voice_audio_role_status_json</c>.
+/// </summary>
+public sealed record AudioRoleStatus(
+    [property: JsonPropertyName("audio_role")] AudioRole AudioRole = AudioRole.NonDuckingMedia,
+    [property: JsonPropertyName("applied_mechanism")] string AppliedMechanism = "uninitialized",
+    [property: JsonPropertyName("linux_pre_adm_env_applied")] bool LinuxPreAdmEnvApplied = false,
+    [property: JsonPropertyName("windows_endpoint_pinned")] bool WindowsEndpointPinned = false,
+    [property: JsonPropertyName("active_aec_mode")] ActiveAecMode ActiveAecMode = ActiveAecMode.None,
+    [property: JsonPropertyName("effective_echo_cancellation")] bool EffectiveEchoCancellation = true)
+{
+    public static AudioRoleStatus CreateDefault(AudioRole role = AudioRole.NonDuckingMedia) =>
+        new(
+            AudioRole: role,
+            AppliedMechanism: role == AudioRole.SystemCallMode ? "system_call_mode" : "uninitialized",
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: false,
+            ActiveAecMode: ActiveAecMode.None,
+            EffectiveEchoCancellation: true);
+
+    /// <summary>
+    /// Parses a strictly redacted <c>mumbo_voice_audio_role_status_json</c> payload without
+    /// throwing on malformed, partial, or unknown enum values.
+    /// </summary>
+    public static bool TryParseJson(string? json, out AudioRoleStatus? status)
+    {
+        status = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (document)
+        {
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string? roleRaw = root.TryGetProperty("audio_role", out JsonElement roleEl) && roleEl.ValueKind == JsonValueKind.String
+                ? roleEl.GetString()
+                : null;
+            string? mechanismRaw = root.TryGetProperty("applied_mechanism", out JsonElement mechEl) && mechEl.ValueKind == JsonValueKind.String
+                ? mechEl.GetString()
+                : null;
+            bool linuxPreAdmEnvApplied = root.TryGetProperty("linux_pre_adm_env_applied", out JsonElement linuxEl)
+                && linuxEl.ValueKind == JsonValueKind.True;
+            bool windowsEndpointPinned = root.TryGetProperty("windows_endpoint_pinned", out JsonElement winEl)
+                && winEl.ValueKind == JsonValueKind.True;
+            string? aecRaw = root.TryGetProperty("active_aec_mode", out JsonElement aecEl) && aecEl.ValueKind == JsonValueKind.String
+                ? aecEl.GetString()
+                : null;
+            bool effectiveEchoCancellation = !root.TryGetProperty("effective_echo_cancellation", out JsonElement effEl)
+                || effEl.ValueKind == JsonValueKind.True;
+
+            AudioRole role = AudioRoleDefaults.ParseAudioRole(roleRaw);
+            string mechanism = string.IsNullOrWhiteSpace(mechanismRaw)
+                ? (role == AudioRole.SystemCallMode ? "system_call_mode" : "uninitialized")
+                : mechanismRaw.Trim();
+            ActiveAecMode aecMode = AudioRoleDefaults.ParseActiveAecMode(aecRaw);
+
+            status = new AudioRoleStatus(
+                AudioRole: role,
+                AppliedMechanism: mechanism,
+                LinuxPreAdmEnvApplied: linuxPreAdmEnvApplied,
+                WindowsEndpointPinned: windowsEndpointPinned,
+                ActiveAecMode: aecMode,
+                EffectiveEchoCancellation: effectiveEchoCancellation);
+            return true;
+        }
+    }
+}
+
+/// <summary>
+/// Wire serialization, default-role lookup order, WASAPI endpoint checks, and Apple-benchmark
+/// display copy for desktop <see cref="AudioRole"/> and <see cref="ActiveAecMode"/>.
+/// </summary>
+public static class AudioRoleDefaults
+{
+    public const string NonDuckingMediaWireName = "non_ducking_media";
+    public const string SystemCallModeWireName = "system_call_mode";
+    public const string AecNoneWireName = "none";
+    public const string AecSoftwareAec3WireName = "software_aec3";
+    public const string AecHardwareWireName = "hardware";
+
+    private static readonly AudioDeviceRoleLookup[] NonDuckingLookupOrder =
+    [
+        AudioDeviceRoleLookup.Default,
+        AudioDeviceRoleLookup.Communications,
+    ];
+
+    private static readonly AudioDeviceRoleLookup[] SystemCallLookupOrder =
+    [
+        AudioDeviceRoleLookup.Communications,
+        AudioDeviceRoleLookup.Default,
+    ];
+
+    public static string ToWireName(AudioRole role) => role switch
+    {
+        AudioRole.SystemCallMode => SystemCallModeWireName,
+        _ => NonDuckingMediaWireName,
+    };
+
+    public static AudioRole ParseAudioRole(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            SystemCallModeWireName => AudioRole.SystemCallMode,
+            _ => AudioRole.NonDuckingMedia,
+        };
+
+    public static string ToWireName(ActiveAecMode mode) => mode switch
+    {
+        ActiveAecMode.SoftwareAec3 => AecSoftwareAec3WireName,
+        ActiveAecMode.Hardware => AecHardwareWireName,
+        _ => AecNoneWireName,
+    };
+
+    public static ActiveAecMode ParseActiveAecMode(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            AecSoftwareAec3WireName => ActiveAecMode.SoftwareAec3,
+            AecHardwareWireName => ActiveAecMode.Hardware,
+            _ => ActiveAecMode.None,
+        };
+
+    /// <summary>
+    /// Returns the deterministic OS default endpoint lookup order for <paramref name="role"/>:
+    /// <see cref="AudioRole.NonDuckingMedia"/> queries <c>Default</c> (<c>eConsole</c>) first,
+    /// while <see cref="AudioRole.SystemCallMode"/> queries <c>Communications</c> first.
+    /// </summary>
+    public static IReadOnlyList<AudioDeviceRoleLookup> GetDefaultDeviceLookupOrder(AudioRole role) =>
+        role == AudioRole.SystemCallMode ? SystemCallLookupOrder : NonDuckingLookupOrder;
+
+    /// <summary>
+    /// Resolves the first non-empty default endpoint ID following
+    /// <see cref="GetDefaultDeviceLookupOrder"/>, swallowing headless/service-disabled exceptions.
+    /// </summary>
+    public static string? ResolveDefaultDeviceId(
+        AudioRole role,
+        Func<AudioDeviceRoleLookup, string?> getter,
+        Func<string, string>? normalizer = null)
+    {
+        ArgumentNullException.ThrowIfNull(getter);
+
+        try
+        {
+            foreach (AudioDeviceRoleLookup lookup in GetDefaultDeviceLookupOrder(role))
+            {
+                string? raw = getter(lookup);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string normalized = normalizer is not null ? normalizer(raw) : raw.Trim();
+                if (!string.IsNullOrWhiteSpace(normalized))
+                {
+                    return normalized;
+                }
+            }
+        }
+        catch
+        {
+            // Headless hosts or disabled Windows Audio service may have no default endpoint.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="deviceId"/> is a normalized WASAPI
+    /// MMDevice endpoint ID (<c>{0.0.x.00000000}.{guid}</c>), matching Rust
+    /// <c>extract_wasapi_endpoint_id</c>.
+    /// </summary>
+    public static bool IsWasapiEndpointId(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return false;
+        }
+
+        string trimmed = deviceId.Trim();
+        return trimmed.Length >= 5
+            && trimmed.StartsWith("{0.0.", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Contains('#', StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Mirrors Rust <c>resolve_active_aec_mode</c>: unconditionally returns
+    /// <see cref="ActiveAecMode.None"/> when <paramref name="effectiveEchoCancellation"/> is false.
+    /// </summary>
+    public static ActiveAecMode ResolveActiveAecMode(
+        bool effectiveEchoCancellation,
+        bool hardwareAecAvailable)
+    {
+        if (!effectiveEchoCancellation)
+        {
+            return ActiveAecMode.None;
+        }
+
+        return hardwareAecAvailable ? ActiveAecMode.Hardware : ActiveAecMode.SoftwareAec3;
+    }
+
+    public static string FormatAudioRoleLabel(AudioRole role) => role switch
+    {
+        AudioRole.SystemCallMode => "OS System Call Mode",
+        _ => "Non-Ducking Media (Default)",
+    };
+
+    public static string FormatAudioRoleDescription(AudioRole role, bool hiResAudioEnabled)
+    {
+        if (hiResAudioEnabled)
+        {
+            return "Automatically bypassed in Hi-Res Audio mode to preserve full dynamic range.";
+        }
+
+        return role == AudioRole.SystemCallMode
+            ? "Uses OS System Call Mode (Windows Communications role). May duck other apps' audio (games, music, browsers) while in voice chat."
+            : "Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps).";
+    }
+
+    public static string FormatActiveAecReadout(
+        AudioRoleStatus status,
+        bool hiResAudioEnabled,
+        bool isConnected)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+
+        if (hiResAudioEnabled)
+        {
+            return "None — bypassed in Hi-Res Audio";
+        }
+
+        if (!status.EffectiveEchoCancellation)
+        {
+            return isConnected
+                ? "None — processing bypassed"
+                : (status.AudioRole == AudioRole.SystemCallMode
+                    ? "Configured: OS System Call Mode (may duck other apps when connected)"
+                    : "Configured: WebRTC software AEC3 (non-ducking when connected)");
+        }
+
+        if (!isConnected && status.ActiveAecMode == ActiveAecMode.None)
+        {
+            return status.AudioRole == AudioRole.SystemCallMode
+                ? "Configured: OS System Call Mode (may duck other apps when connected)"
+                : "Configured: WebRTC software AEC3 (non-ducking when connected)";
+        }
+
+        return status.ActiveAecMode switch
+        {
+            ActiveAecMode.SoftwareAec3 => status.AudioRole == AudioRole.SystemCallMode
+                ? "Software AEC3 (OS System Call Mode — may duck other apps)"
+                : "Software AEC3 (non-ducking)",
+            ActiveAecMode.Hardware => "Hardware",
+            _ => "Waiting for active capture",
+        };
+    }
+
+    public static string FormatEndpointPinBadge(AudioRoleStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+
+        if (status.WindowsEndpointPinned)
+        {
+            return status.AudioRole == AudioRole.NonDuckingMedia
+                ? "eConsole endpoint pinned"
+                : "Endpoint pinned";
+        }
+
+        return status.AudioRole == AudioRole.SystemCallMode
+            ? "OS Communications role"
+            : "System default (unpinned)";
+    }
+}
+
+/// <summary>Persisted user preferences for audio input/output devices, audio quality, and audio role settings.</summary>
 public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
     [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null,
     [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
     [property: JsonPropertyName("audio_bitrate_bps")] uint? AudioBitrateBps = null,
     [property: JsonPropertyName("hi_res_audio")] bool? HiResAudioEnabled = null,
-    [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null);
+    [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null,
+    [property: JsonPropertyName("audio_role")] string? AudioRole = null);
 
 /// <summary>Mutually exclusive audio loopback monitoring mode aligned with Apple benchmark.</summary>
 public enum LoopbackMode

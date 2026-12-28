@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, and <see cref="mumbo_voice_live_tracks_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_noise_suppression_status_json"/>, <see cref="mumbo_voice_audio_role_status_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, and <see cref="mumbo_voice_live_tracks_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -129,6 +129,12 @@ public static partial class MumboVoiceNative
         uint targetBitrateBps,
         [MarshalAs(UnmanagedType.U1)] bool hiResAudio,
         [MarshalAs(UnmanagedType.U1)] bool postVadAgcEnabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_audio_role")]
+    private static partial int mumbo_voice_set_audio_role(nint handle, nint roleNameUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_role_status_json")]
+    private static partial nint mumbo_voice_audio_role_status_json(nint handle);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_handle_channel_switch_rpc")]
     private static partial int mumbo_voice_handle_channel_switch_rpc(
@@ -636,6 +642,45 @@ public static partial class MumboVoiceNative
         handle == nint.Zero
             ? -1
             : mumbo_voice_set_audio_quality(handle, targetBitrateBps, hiResAudio, postVadAgcEnabled);
+
+    /// <summary>
+    /// Sets the desktop audio session role (<c>"non_ducking_media"</c> or <c>"system_call_mode"</c>)
+    /// on <paramref name="handle"/>. Returns <see cref="StatusOk"/> (0) on success and a negative
+    /// error code on failure.
+    /// </summary>
+    public static int SetAudioRole(nint handle, string roleName)
+    {
+        ArgumentNullException.ThrowIfNull(roleName);
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (string.IsNullOrWhiteSpace(roleName))
+        {
+            return ErrInvalidArg;
+        }
+
+        nint rolePtr = AllocUtf8OrZero(roleName.Trim());
+        try
+        {
+            return mumbo_voice_set_audio_role(handle, rolePtr);
+        }
+        finally
+        {
+            if (rolePtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(rolePtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>AudioRoleStatus</c> JSON snapshot from <paramref name="handle"/>.
+    /// Heap-allocated native strings are released via <c>mumbo_voice_free_string</c>.
+    /// </summary>
+    public static string? GetAudioRoleStatusJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_audio_role_status_json(handle));
 
     /// <summary>Validates an inbound <c>mumbo.channel.switch</c> RPC payload and returns the redacted acknowledgement JSON.</summary>
     public static (int StatusCode, string? AckJson) HandleChannelSwitchRpc(

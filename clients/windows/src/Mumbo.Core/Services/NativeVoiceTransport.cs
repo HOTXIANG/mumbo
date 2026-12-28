@@ -32,6 +32,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string?, int> _setInputDeviceNative;
     private readonly Func<nint, string?, int> _setOutputDeviceNative;
     private readonly Func<nint, uint, bool, bool, int> _setAudioQualityNative;
+    private readonly Func<nint, string, int> _setAudioRoleNative;
+    private readonly Func<nint, string?> _audioRoleStatusJsonNative;
     private readonly Func<nint, int> _startLocalMicPreviewNative;
     private readonly Func<nint, int> _stopLocalMicPreviewNative;
     private readonly Func<nint, bool> _isLocalMicPreviewActiveNative;
@@ -73,6 +75,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _disposed;
     private bool _warmSwitchSupported;
     private bool _liveStageSupported;
+    private bool _audioRoleSupported = true;
     private ulong _activeSwitchGeneration;
     private ulong _localNextSwitchGeneration;
     private string? _activeServerUrl;
@@ -91,6 +94,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
+    private AudioRole _audioRole = AudioRole.NonDuckingMedia;
+    private bool _hasLocalAudioRoleOverride;
+    private ActiveAecMode _activeAecMode = ActiveAecMode.None;
+    private AudioRoleStatus _audioRoleStatus = AudioRoleStatus.CreateDefault(AudioRole.NonDuckingMedia);
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
@@ -116,6 +123,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _setInputDeviceNative = MumboVoiceNative.SetInputDevice;
         _setOutputDeviceNative = MumboVoiceNative.SetOutputDevice;
         _setAudioQualityNative = MumboVoiceNative.SetAudioQuality;
+        _setAudioRoleNative = MumboVoiceNative.SetAudioRole;
+        _audioRoleStatusJsonNative = MumboVoiceNative.GetAudioRoleStatusJson;
         _startLocalMicPreviewNative = MumboVoiceNative.StartLocalMicPreview;
         _stopLocalMicPreviewNative = MumboVoiceNative.StopLocalMicPreview;
         _isLocalMicPreviewActiveNative = MumboVoiceNative.IsLocalMicPreviewActive;
@@ -156,7 +165,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string, bool, int>? setVideoTrackSubscribedNative = null,
         PollVideoFrameRgbaDelegate? pollVideoFrameRgbaNative = null,
         Func<nint, string?, float, int>? setScreenAudioVolumeNative = null,
-        Func<nint, bool, string?, int>? setScreenShareEnabledNative = null)
+        Func<nint, bool, string?, int>? setScreenShareEnabledNative = null,
+        Func<nint, string, int>? setAudioRoleNative = null,
+        Func<nint, string?>? audioRoleStatusJsonNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -166,6 +177,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _setAudioQualityNative = setAudioQualityNative ?? ((_, _, _, _) => 0);
+        _setAudioRoleNative = setAudioRoleNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioRoleStatusJsonNative = audioRoleStatusJsonNative ?? (_ => null);
+        _audioRoleSupported = true;
         _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
@@ -203,6 +217,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _setInputDeviceNative = (_, _) => 0;
         _setOutputDeviceNative = (_, _) => 0;
         _setAudioQualityNative = (_, _, _, _) => 0;
+        _setAudioRoleNative = (_, _) => MumboVoiceNative.StatusOk;
+        _audioRoleStatusJsonNative = _ => null;
         _startLocalMicPreviewNative = _ => 0;
         _stopLocalMicPreviewNative = _ => 0;
         _isLocalMicPreviewActiveNative = _ => false;
@@ -240,7 +256,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, int>? stopLocalMicPreviewNative = null,
         Func<nint, bool>? isLocalMicPreviewActiveNative = null,
         Func<nint, float>? localMicPreviewLevelNative = null,
-        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null)
+        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null,
+        Func<nint, string, int>? setAudioRoleNative = null,
+        Func<nint, string?>? audioRoleStatusJsonNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
@@ -249,6 +267,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _setAudioQualityNative = setAudioQualityNative ?? ((_, _, _, _) => 0);
+        _setAudioRoleNative = setAudioRoleNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioRoleStatusJsonNative = audioRoleStatusJsonNative ?? (_ => null);
+        _audioRoleSupported = true;
         _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
@@ -686,6 +707,38 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
     }
 
+    public AudioRole AudioRole
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AudioRole;
+            }
+
+            lock (_sync)
+            {
+                return _audioRole;
+            }
+        }
+    }
+
+    public AudioRoleStatus AudioRoleStatus
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AudioRoleStatus;
+            }
+
+            lock (_sync)
+            {
+                return _audioRoleStatus;
+            }
+        }
+    }
+
     public IReadOnlyList<ParticipantState> Participants
     {
         get
@@ -1008,6 +1061,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     ];
 
                     TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    if (!TryRefreshAudioRoleStatusLocked())
+                    {
+                        _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                    }
                     (staleCts, staleTask) = StartPollingLocked();
 
                     finalStatus = postSnap is { SwitchGeneration: var g } && g == generation
@@ -1223,6 +1280,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     ];
 
                     TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    if (!TryRefreshAudioRoleStatusLocked())
+                    {
+                        _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                    }
                     (CancellationTokenSource? staleCts, Task? staleTask) = StartPollingLocked();
                     if (staleCts is not null || staleTask is not null)
                     {
@@ -1320,6 +1381,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _localMicPreviewActive = false;
                 _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
+                _activeAecMode = ActiveAecMode.None;
+                if (!TryRefreshAudioRoleStatusLocked())
+                {
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                }
                 _lastSnapshotJson = null;
                 _nativeParticipants = [];
             }
@@ -1796,6 +1862,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 }
 
                 _selectedInputDeviceId = normalized;
+                if (!TryRefreshAudioRoleStatusLocked())
+                {
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                }
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -1833,6 +1903,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 }
 
                 _selectedOutputDeviceId = normalized;
+                if (!TryRefreshAudioRoleStatusLocked())
+                {
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                }
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -1887,10 +1961,146 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _autoGainControlEnabled = postVadAgcEnabled;
                 _audioQualityProfile = AudioQualityDefaults.InferProfile(storedBitrate, hiResAudio);
                 _hasLocalAudioQualityOverride = true;
+                if (hiResAudio)
+                {
+                    _activeAecMode = ActiveAecMode.None;
+                }
+                if (!TryRefreshAudioRoleStatusLocked())
+                {
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                }
             }
         }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
+    }
+
+    public async Task SetAudioRoleAsync(AudioRole role, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await _fallback.SetAudioRoleAsync(role, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        string wireRole = AudioRoleDefaults.ToWireName(role);
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                if (!_audioRoleSupported)
+                {
+                    _audioRole = role;
+                    _hasLocalAudioRoleOverride = true;
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                    return;
+                }
+
+                int code;
+                try
+                {
+                    code = _setAudioRoleNative(_handle, wireRole);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _audioRoleSupported = false;
+                    _audioRole = role;
+                    _hasLocalAudioRoleOverride = true;
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                    return;
+                }
+                catch (DllNotFoundException)
+                {
+                    _audioRoleSupported = false;
+                    _audioRole = role;
+                    _hasLocalAudioRoleOverride = true;
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                    return;
+                }
+
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    string message = string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_set_audio_role failed with code {code}."
+                        : $"mumbo_voice_set_audio_role failed (code {code}): {detail}";
+                    throw new InvalidOperationException(message);
+                }
+
+                _audioRole = role;
+                _hasLocalAudioRoleOverride = true;
+                _lastSnapshotJson = null;
+                if (!TryRefreshAudioRoleStatusLocked())
+                {
+                    _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        RaiseStateChanged();
+    }
+
+    private bool TryRefreshAudioRoleStatusLocked()
+    {
+        if (!_audioRoleSupported || _handle == nint.Zero)
+        {
+            return false;
+        }
+
+        string? json;
+        try
+        {
+            json = _audioRoleStatusJsonNative(_handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _audioRoleSupported = false;
+            return false;
+        }
+        catch (DllNotFoundException)
+        {
+            _audioRoleSupported = false;
+            return false;
+        }
+
+        if (!AudioRoleStatus.TryParseJson(json, out AudioRoleStatus? parsed) || parsed is null)
+        {
+            return false;
+        }
+
+        if (!_hasLocalAudioRoleOverride)
+        {
+            _audioRole = parsed.AudioRole;
+        }
+
+        _activeAecMode = parsed.ActiveAecMode;
+        _audioRoleStatus = parsed;
+        return true;
+    }
+
+    private AudioRoleStatus BuildFallbackAudioRoleStatusLocked()
+    {
+        bool effectiveEc = !_hiResAudioEnabled;
+        ActiveAecMode resolvedAec = _connectionState == VoiceConnectionState.Disconnected || !effectiveEc
+            ? ActiveAecMode.None
+            : (_activeAecMode == ActiveAecMode.Hardware ? ActiveAecMode.Hardware : ActiveAecMode.SoftwareAec3);
+        bool pinned = AudioRoleDefaults.IsWasapiEndpointId(_selectedInputDeviceId)
+            || AudioRoleDefaults.IsWasapiEndpointId(_selectedOutputDeviceId);
+        string mechanism = _audioRole == AudioRole.SystemCallMode
+            ? "system_call_mode"
+            : (pinned ? "wasapi_endpoint_pinned" : "wasapi_default_unpinned");
+        return new AudioRoleStatus(
+            AudioRole: _audioRole,
+            AppliedMechanism: mechanism,
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: pinned,
+            ActiveAecMode: resolvedAec,
+            EffectiveEchoCancellation: effectiveEc);
     }
 
     /// <summary>
@@ -2089,6 +2299,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 : ReadOptionalMonitorDbfs(root, "local_input_monitor_dbfs", localInputMonitorLevel);
             LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
             string? audioProfileWire = ReadOptionalString(root, "audio_profile");
+            string? audioRoleWire = ReadOptionalString(root, "audio_role");
+            string? activeAecModeWire = ReadOptionalString(root, "active_aec_mode");
             double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
                 && lbGainEl.TryGetDouble(out double parsedGain)
                 ? LoopbackDefaults.ClampGain(parsedGain)
@@ -2202,7 +2414,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 LocalMicPreviewLevel: localMicPreviewLevel,
                 AudioProfileWire: audioProfileWire,
                 LocalInputMonitorLevel: localInputMonitorLevel,
-                LocalInputMonitorDbfs: localInputMonitorDbfs);
+                LocalInputMonitorDbfs: localInputMonitorDbfs,
+                AudioRoleWire: audioRoleWire,
+                ActiveAecModeWire: activeAecModeWire);
             return true;
         }
     }
@@ -2245,6 +2459,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _localMicPreviewActive = false;
                 _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
+                _activeAecMode = ActiveAecMode.None;
                 _lastSnapshotJson = null;
                 _nativeParticipants = [];
             }
@@ -2315,13 +2530,23 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 return;
             }
 
+            AudioRole nextDisconnectedRole = !_hasLocalAudioRoleOverride && !string.IsNullOrWhiteSpace(snapshot.AudioRoleWire)
+                ? AudioRoleDefaults.ParseAudioRole(snapshot.AudioRoleWire)
+                : _audioRole;
+            ActiveAecMode nextDisconnectedAec = !string.IsNullOrWhiteSpace(snapshot.ActiveAecModeWire)
+                ? AudioRoleDefaults.ParseActiveAecMode(snapshot.ActiveAecModeWire)
+                : ActiveAecMode.None;
+            AudioRoleStatus prevDisconnectedRoleStatus = _audioRoleStatus;
+
             changed = _connectionState != VoiceConnectionState.Disconnected
                 || _activeChannelId is not null
                 || _activeRoomName is not null
                 || _localIdentity is not null
                 || _isTransmitting
                 || _localAudioLevel != 0f
-                || _nativeParticipants.Count > 0;
+                || _nativeParticipants.Count > 0
+                || _audioRole != nextDisconnectedRole
+                || _activeAecMode != nextDisconnectedAec;
             _connectionState = VoiceConnectionState.Disconnected;
             _activeChannelId = null;
             _activeRoomName = null;
@@ -2334,6 +2559,19 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _localInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs;
             _localMicPreviewActive = snapshot.LocalMicPreviewActive;
             _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
+            _audioRole = nextDisconnectedRole;
+            _activeAecMode = nextDisconnectedAec;
+            if (!TryRefreshAudioRoleStatusLocked())
+            {
+                _audioRoleStatus = BuildFallbackAudioRoleStatusLocked() with
+                {
+                    ActiveAecMode = nextDisconnectedAec,
+                };
+            }
+            if (_audioRoleStatus != prevDisconnectedRoleStatus)
+            {
+                changed = true;
+            }
             _nativeParticipants = [];
             shouldStopPolling = true;
             return;
@@ -2362,6 +2600,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             }
         }
 
+        AudioRole nextAudioRole = !_hasLocalAudioRoleOverride && !string.IsNullOrWhiteSpace(snapshot.AudioRoleWire)
+            ? AudioRoleDefaults.ParseAudioRole(snapshot.AudioRoleWire)
+            : _audioRole;
+        ActiveAecMode nextActiveAecMode = !string.IsNullOrWhiteSpace(snapshot.ActiveAecModeWire)
+            ? AudioRoleDefaults.ParseActiveAecMode(snapshot.ActiveAecModeWire)
+            : _activeAecMode;
+        AudioRoleStatus prevRoleStatus = _audioRoleStatus;
+
         if (_connectionState != snapshot.ConnectionState
             || !string.Equals(_activeChannelId, nextChannelId, StringComparison.Ordinal)
             || !string.Equals(_activeRoomName, nextRoomName, StringComparison.Ordinal)
@@ -2372,6 +2618,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _isPttActive != snapshot.PttActive
             || _isPostVadGateOpen != nextPostVadGateOpen
             || _audioQualityProfile != nextAudioQualityProfile
+            || _audioRole != nextAudioRole
+            || _activeAecMode != nextActiveAecMode
             || _localMicPreviewActive != snapshot.LocalMicPreviewActive
             || !AudioLevelsEqual(_localMicPreviewLevel, snapshot.LocalMicPreviewLevel)
             || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
@@ -2394,6 +2642,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isPttActive = snapshot.PttActive;
             _isPostVadGateOpen = nextPostVadGateOpen;
             _audioQualityProfile = nextAudioQualityProfile;
+            _audioRole = nextAudioRole;
+            _activeAecMode = nextActiveAecMode;
             _localMicPreviewActive = snapshot.LocalMicPreviewActive;
             _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _localAudioLevel = snapshot.LocalAudioLevel;
@@ -2405,6 +2655,21 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _loopbackAudioLevel = snapshot.LoopbackAudioLevel;
             _loopbackTelemetry = snapshot.LoopbackTelemetry;
             _nativeParticipants = snapshot.Participants;
+            changed = true;
+        }
+
+        if (!TryRefreshAudioRoleStatusLocked())
+        {
+            _audioRoleStatus = BuildFallbackAudioRoleStatusLocked() with
+            {
+                ActiveAecMode = !string.IsNullOrWhiteSpace(snapshot.ActiveAecModeWire)
+                    ? nextActiveAecMode
+                    : BuildFallbackAudioRoleStatusLocked().ActiveAecMode,
+            };
+        }
+
+        if (_audioRoleStatus != prevRoleStatus)
+        {
             changed = true;
         }
     }
@@ -2801,6 +3066,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 force_relay = false,
                 target_bitrate_bps = effectiveBitrate,
                 hi_res_audio = _hiResAudioEnabled,
+                audio_role = AudioRoleDefaults.ToWireName(_audioRole),
             },
         };
         return JsonSerializer.Serialize(payload);
@@ -3357,7 +3623,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         float LocalMicPreviewLevel = 0f,
         string? AudioProfileWire = null,
         float LocalInputMonitorLevel = 0f,
-        float LocalInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs);
+        float LocalInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs,
+        string? AudioRoleWire = null,
+        string? ActiveAecModeWire = null);
 
     private static float ReadOptionalMonitorDbfs(JsonElement root, string propertyName, float fallbackNormalizedLevel)
     {
