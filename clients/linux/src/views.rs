@@ -60,6 +60,7 @@ use crate::attachments::{
     PendingAttachmentStatus, TextureCacheKind, ALLOWED_IMAGE_MIME_TYPES, IMAGE_MIN_TAP_SIZE,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES, PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
+use crate::audio_role_view::AudioRoleSettingsSection;
 use crate::chat_presentation::{
     chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
     decide_clipboard_paste, decide_composer_key_with_quick_edit, default_sender_pill_metrics,
@@ -141,8 +142,8 @@ use crate::state::{
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
 use crate::voice::{
-    default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
-    ReconnectPolicy, TransmitMode,
+    default_voice_transport, ensure_linux_pre_adm_audio_role_env_once, sanitize_switch_error,
+    AudioRole, ChannelSwitchPhase, LoopbackMode, ReconnectPolicy, TransmitMode,
 };
 use crate::voice_ai_view::VoiceAiSettingsSection;
 
@@ -2027,6 +2028,7 @@ struct PreferencesWidgets {
     about_page: adw::PreferencesPage,
     chat_mention_row: adw::SwitchRow,
     agc_row: adw::SwitchRow,
+    audio_role_section: AudioRoleSettingsSection,
     vad_meter: gtk::DrawingArea,
     vad_level_state: Rc<Cell<f64>>,
     meter_row: adw::ActionRow,
@@ -2391,6 +2393,7 @@ fn has_active_bubble_text_selection(messages_box: &gtk::Box) -> bool {
 /// Builds and presents the primary Mumbo GTK4 / libadwaita window with
 /// NeoMumble Apple-reference styling and optional StatusNotifierItem tray.
 pub fn build_main_window(app: &adw::Application) {
+    ensure_linux_pre_adm_audio_role_env_once(AudioRole::NonDuckingMedia);
     install_css_provider();
 
     let initial_session = MumboSessionState::new(default_voice_transport());
@@ -5724,6 +5727,15 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     voice_group.add(&agc_row);
     audio_page.add(&voice_group);
 
+    let ctx_role_weak = Rc::downgrade(ctx);
+    let audio_role_section =
+        AudioRoleSettingsSection::build(Arc::clone(&ctx.session), move |snap| {
+            if let Some(ctx_role) = ctx_role_weak.upgrade() {
+                apply_snapshot(&ctx_role, snap);
+            }
+        });
+    audio_page.add(audio_role_section.group());
+
     let transmit_group = adw::PreferencesGroup::builder()
         .title("Transmission & VAD")
         .build();
@@ -6184,6 +6196,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         about_page: about_page.clone(),
         chat_mention_row,
         agc_row,
+        audio_role_section,
         vad_meter,
         vad_level_state,
         meter_row,
@@ -6299,6 +6312,7 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     pw.meter_row.set_subtitle(&meter_sub);
 
     let hi_res = snapshot.audio_settings.hi_res_audio;
+    pw.audio_role_section.refresh(snapshot);
     pw.voice_ai_section.refresh();
     pw.agc_row.set_sensitive(!hi_res);
     pw.agc_row.set_subtitle(if hi_res {

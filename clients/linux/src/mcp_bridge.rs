@@ -344,6 +344,8 @@ mod tests {
             mixer_tracks: crate::state::default_mixer_tracks(),
             selected_mixer_track: 0,
             audio_settings: crate::state::AudioSettings::default(),
+            audio_role: crate::state::AudioRole::default(),
+            audio_role_status: crate::state::AudioRoleStatus::default(),
             user_audio_settings: HashMap::new(),
             messages: Vec::new(),
             ptt_backend: crate::hotkey::PttBackend::WindowFocusFallback,

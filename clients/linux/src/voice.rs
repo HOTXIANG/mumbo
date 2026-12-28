@@ -14,12 +14,57 @@ pub use mumbo_voice::channel_switch::{
     ChannelSwitchTransitionSnapshot,
 };
 pub use mumbo_voice::{
-    clamp_loopback_gain, resolve_local_speaking, LiveVideoTrackOrigin, LiveVideoTrackSource,
-    LocalMicPreviewController, LocalSpeakingInputs, LoopbackMode, LoopbackState, LoopbackTelemetry,
-    ScreenAudioTrackSource, ScreenSharePreset, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
-    MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
+    clamp_loopback_gain, linux_audio_role_env_vars, resolve_active_aec_mode,
+    resolve_local_speaking, ActiveAecMode, AudioRole, AudioRoleStatus, LiveVideoTrackOrigin,
+    LiveVideoTrackSource, LocalMicPreviewController, LocalSpeakingInputs, LoopbackMode,
+    LoopbackState, LoopbackTelemetry, ScreenAudioTrackSource, ScreenSharePreset,
+    ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN, MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS,
+    SCREEN_AUDIO_VOLUME_BACKEND,
 };
 use serde::{Deserialize, Serialize};
+
+/// Computes the Linux PulseAudio / PipeWire environment variable pairs from
+/// [`linux_audio_role_env_vars`] that are currently unset according to `is_set`.
+///
+/// Never overrides explicit user-supplied values (including `phone` or custom
+/// `PIPEWIRE_PROPS` strings).
+pub fn missing_linux_audio_role_env_vars<F>(
+    role: AudioRole,
+    mut is_set: F,
+) -> Vec<(&'static str, &'static str)>
+where
+    F: FnMut(&str) -> bool,
+{
+    linux_audio_role_env_vars(role)
+        .iter()
+        .copied()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Applies non-`phone` PulseAudio / PipeWire role environment variables at most
+/// once per process on Linux before the first `PlatformAudio::new()` call,
+/// strictly preserving explicit user environment overrides.
+///
+/// No-op on non-Linux platforms.
+pub fn ensure_linux_pre_adm_audio_role_env_once(role: AudioRole) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Once;
+        static APPLIED: Once = Once::new();
+        APPLIED.call_once(|| {
+            let missing =
+                missing_linux_audio_role_env_vars(role, |key| std::env::var_os(key).is_some());
+            for (key, value) in missing {
+                std::env::set_var(key, value);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = role;
+    }
+}
 
 /// Metadata returned when polling an RGBA8888 video frame (`[R, G, B, A]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,6 +649,30 @@ pub trait VoiceTransport: Send {
         Ok(())
     }
 
+    /// Returns the configured desktop audio session role.
+    fn audio_role(&self) -> AudioRole {
+        AudioRole::NonDuckingMedia
+    }
+
+    /// Updates the desktop audio session role.
+    fn set_audio_role(&mut self, _role: AudioRole) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns a strictly redacted [`AudioRoleStatus`] snapshot.
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        let audio_role = self.audio_role();
+        AudioRoleStatus {
+            audio_role,
+            applied_mechanism: if audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "uninitialized".to_string()
+            },
+            ..AudioRoleStatus::default()
+        }
+    }
+
     /// Prepares non-capturing audio preferences/quality state ahead of channel
     /// media connect (never opens microphone or capture hardware while idle).
     /// Returns elapsed duration in milliseconds.
@@ -704,6 +773,9 @@ pub struct MockVoiceTransport {
     target_bitrate_bps: Option<u64>,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
+    mock_audio_role_status: Option<AudioRoleStatus>,
+    mock_hardware_aec_available: bool,
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
@@ -718,6 +790,7 @@ pub struct MockVoiceTransport {
     last_media_connect_ms: Option<u64>,
     prep_call_count: u64,
     audio_quality_call_count: u64,
+    audio_role_call_count: u64,
 }
 
 impl Default for MockVoiceTransport {
@@ -737,6 +810,9 @@ impl Default for MockVoiceTransport {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
+            mock_audio_role_status: None,
+            mock_hardware_aec_available: false,
             participants: Vec::new(),
             loopback: mumbo_voice::LoopbackController::default(),
             mic_preview: LocalMicPreviewController::default(),
@@ -751,6 +827,7 @@ impl Default for MockVoiceTransport {
             last_media_connect_ms: None,
             prep_call_count: 0,
             audio_quality_call_count: 0,
+            audio_role_call_count: 0,
         }
     }
 }
@@ -769,6 +846,21 @@ impl MockVoiceTransport {
     /// Returns the number of `set_audio_quality` calls observed by this mock.
     pub fn audio_quality_call_count(&self) -> u64 {
         self.audio_quality_call_count
+    }
+
+    /// Returns the number of `set_audio_role` calls observed by this mock.
+    pub fn audio_role_call_count(&self) -> u64 {
+        self.audio_role_call_count
+    }
+
+    /// Overrides the [`AudioRoleStatus`] returned by this mock for offline UI/state tests.
+    pub fn set_mock_audio_role_status(&mut self, status: Option<AudioRoleStatus>) {
+        self.mock_audio_role_status = status;
+    }
+
+    /// Configures whether the mock backend reports hardware AEC support while connected.
+    pub fn set_mock_hardware_aec_available(&mut self, available: bool) {
+        self.mock_hardware_aec_available = available;
     }
 
     /// Seeds a remote video track into the offline mock video stage controller.
@@ -1212,6 +1304,50 @@ impl VoiceTransport for MockVoiceTransport {
         Ok(())
     }
 
+    fn audio_role(&self) -> AudioRole {
+        self.audio_role
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        self.audio_role_call_count = self.audio_role_call_count.saturating_add(1);
+        self.audio_role = role;
+        if let Some(ref mut status) = self.mock_audio_role_status {
+            status.audio_role = role;
+        }
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        if let Some(status) = &self.mock_audio_role_status {
+            return status.clone();
+        }
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        let effective_echo_cancellation = !self.hi_res_audio;
+        let active_aec_mode = if connected {
+            resolve_active_aec_mode(
+                effective_echo_cancellation,
+                self.mock_hardware_aec_available,
+            )
+        } else {
+            ActiveAecMode::None
+        };
+        AudioRoleStatus {
+            audio_role: self.audio_role,
+            applied_mechanism: if self.audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "mock".to_string()
+            },
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode,
+            effective_echo_cancellation,
+        }
+    }
+
     fn prepare_audio_for_join(
         &mut self,
         target_bitrate_bps: Option<u64>,
@@ -1374,6 +1510,7 @@ pub struct DesktopVoiceAdapter {
     target_bitrate_bps: Option<u64>,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
     last_prep_ms: Option<u64>,
     last_media_connect_ms: Option<u64>,
     participants: Vec<ParticipantState>,
@@ -1391,6 +1528,7 @@ impl fmt::Debug for DesktopVoiceAdapter {
             .field("is_muted", &self.is_muted)
             .field("is_deafened", &self.is_deafened)
             .field("is_transmitting", &self.is_transmitting)
+            .field("audio_role", &self.audio_role)
             .field("participant_count", &self.participants.len())
             .finish()
     }
@@ -1422,6 +1560,7 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             last_prep_ms: None,
             last_media_connect_ms: None,
             participants: Vec::new(),
@@ -1447,6 +1586,7 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             last_prep_ms: None,
             last_media_connect_ms: None,
             participants: Vec::new(),
@@ -1589,6 +1729,7 @@ impl DesktopVoiceAdapter {
             allow_video: token.allow_video,
             target_bitrate_bps: self.target_bitrate_bps,
             hi_res_audio: self.hi_res_audio,
+            audio_role: self.audio_role,
             ..mumbo_voice::VoiceMediaOptions::default()
         };
         (params, options)
@@ -1948,6 +2089,24 @@ impl VoiceTransport for DesktopVoiceAdapter {
         self.inner
             .set_audio_quality(clamped, hi_res_audio, auto_gain_control)
             .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn audio_role(&self) -> AudioRole {
+        self.audio_role
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_audio_role(role)
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        self.audio_role = role;
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.audio_role_status()
     }
 
     fn prepare_audio_for_join(
@@ -2843,6 +3002,97 @@ mod tests {
         assert_eq!(
             transport.local_input_monitor_dbfs(),
             mumbo_voice::METER_FLOOR_DBFS
+        );
+    }
+
+    #[test]
+    fn audio_role_env_planner_never_overrides_explicit_user_env() {
+        let missing_all = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |_| false);
+        assert_eq!(
+            missing_all,
+            vec![
+                ("PULSE_PROP_media.role", "game"),
+                ("PIPEWIRE_PROPS", "{ media.role = Game }"),
+            ]
+        );
+
+        let keep_pulse = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |k| {
+            k == "PULSE_PROP_media.role"
+        });
+        assert_eq!(
+            keep_pulse,
+            vec![("PIPEWIRE_PROPS", "{ media.role = Game }")]
+        );
+
+        let keep_both = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |_| true);
+        assert!(keep_both.is_empty());
+
+        let system_call = missing_linux_audio_role_env_vars(AudioRole::SystemCallMode, |_| false);
+        assert!(system_call.is_empty());
+    }
+
+    #[test]
+    fn mock_voice_transport_audio_role_status_and_hires_aec_bypass() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.audio_role(), AudioRole::NonDuckingMedia);
+        assert_eq!(transport.audio_role_call_count(), 0);
+
+        let disconnected = transport.audio_role_status();
+        assert_eq!(disconnected.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(disconnected.active_aec_mode, ActiveAecMode::None);
+        assert!(disconnected.effective_echo_cancellation);
+
+        transport.connect(&sample_token()).expect("connect");
+        let connected = transport.audio_role_status();
+        assert_eq!(connected.active_aec_mode, ActiveAecMode::SoftwareAec3);
+        assert!(connected.effective_echo_cancellation);
+
+        // Hi-Res Audio forces effective AEC off and ActiveAecMode::None.
+        transport
+            .set_audio_quality(Some(256_000), true, true)
+            .expect("hi-res on");
+        let hi_res = transport.audio_role_status();
+        assert_eq!(hi_res.active_aec_mode, ActiveAecMode::None);
+        assert!(!hi_res.effective_echo_cancellation);
+
+        transport
+            .set_audio_quality(Some(128_000), false, true)
+            .expect("hi-res off");
+        transport.set_mock_hardware_aec_available(true);
+        assert_eq!(
+            transport.audio_role_status().active_aec_mode,
+            ActiveAecMode::Hardware
+        );
+        transport.set_mock_hardware_aec_available(false);
+
+        transport
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("switch to system call mode");
+        assert_eq!(transport.audio_role(), AudioRole::SystemCallMode);
+        assert_eq!(transport.audio_role_call_count(), 1);
+        assert_eq!(
+            transport.audio_role_status().applied_mechanism,
+            "system_call_mode"
+        );
+
+        // Configurable status override propagates verbatim for UI/restart tests.
+        let override_status = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env_user_override".to_string(),
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        transport.set_mock_audio_role_status(Some(override_status.clone()));
+        assert_eq!(transport.audio_role_status(), override_status);
+        transport
+            .set_audio_role(AudioRole::NonDuckingMedia)
+            .expect("set role with override");
+        assert_eq!(transport.audio_role_call_count(), 2);
+        assert_eq!(
+            transport.audio_role_status().applied_mechanism,
+            "linux_pre_adm_env_user_override"
         );
     }
 }
