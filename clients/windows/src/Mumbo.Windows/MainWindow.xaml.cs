@@ -2387,10 +2387,24 @@ public sealed partial class MainWindow : Window
 
     private async void ChannelTreePane_ChannelEditRequested(object? sender, Channel channel)
     {
+        if (_session.IsAdminAuthenticated && _session.AdminMediaNodes.Count == 0)
+        {
+            try
+            {
+                await _session.RefreshMediaNodesAsync();
+            }
+            catch
+            {
+                // Best-effort node list fetch; existing bound node IDs still render cleanly.
+            }
+        }
+
         var dialog = new ChannelEditDialog(
             channel,
             aclEntries: null,
-            canDelete: _session.CanDeleteChannel(channel.Id));
+            canDelete: _session.CanDeleteChannel(channel.Id),
+            mediaNodes: _session.AdminMediaNodes,
+            canEditMediaNodes: _session.IsAdminAuthenticated);
 
         ContentDialogResult? result = await ShowDialogSafeAsync(dialog);
         if (dialog.IsDeleteRequested)
@@ -2401,6 +2415,43 @@ public sealed partial class MainWindow : Window
 
         if (result == ContentDialogResult.Primary && dialog.Result is ChannelEditDraft draft)
         {
+            if (draft.HasMediaNodeChanges)
+            {
+                string? voiceNodeUpdate = !string.Equals(
+                    draft.VoiceNodeId ?? string.Empty,
+                    (channel.VoiceNodeId ?? string.Empty).Trim(),
+                    StringComparison.Ordinal)
+                    ? (draft.VoiceNodeId ?? string.Empty)
+                    : null;
+                string? streamNodeUpdate = !string.Equals(
+                    draft.StreamNodeId ?? string.Empty,
+                    (channel.StreamNodeId ?? string.Empty).Trim(),
+                    StringComparison.Ordinal)
+                    ? (draft.StreamNodeId ?? string.Empty)
+                    : null;
+                try
+                {
+                    await _session.UpdateChannelAsync(
+                        channel.Id,
+                        new UpdateChannelRequest(
+                            VoiceNodeId: voiceNodeUpdate,
+                            StreamNodeId: streamNodeUpdate));
+                    ToastBanner.Show(
+                        ToastKind.Success,
+                        $"Media nodes updated — #{draft.Name}",
+                        "Channel node routing saved. ACL edits remain staged locally.");
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    ToastBanner.Show(
+                        ToastKind.Error,
+                        "Channel node update failed",
+                        ChannelSwitchStatus.SanitizeError(ex.Message));
+                    return;
+                }
+            }
+
             ToastBanner.Show(
                 ToastKind.Info,
                 $"Channel draft saved — #{draft.Name}",
@@ -4213,6 +4264,18 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowCreateChannelDialogAsync(string parentId)
     {
+        if (_session.IsAdminAuthenticated && _session.AdminMediaNodes.Count == 0)
+        {
+            try
+            {
+                await _session.RefreshMediaNodesAsync();
+            }
+            catch
+            {
+                // Best-effort node list fetch; allow channel creation with default routing.
+            }
+        }
+
         var nameBox = new TextBox { Header = "Channel name", PlaceholderText = "General" };
         var descBox = new TextBox { Header = "Description", PlaceholderText = "Optional description" };
         var maxUsersBox = new TextBox { Header = "Max users (0 = unlimited)", PlaceholderText = "0" };
@@ -4220,6 +4283,34 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(nameBox);
         panel.Children.Add(descBox);
         panel.Children.Add(maxUsersBox);
+
+        ComboBox? voiceNodeBox = null;
+        ComboBox? streamNodeBox = null;
+        if (_session.IsAdminAuthenticated && _session.AdminMediaNodes.Count > 0)
+        {
+            voiceNodeBox = new ComboBox { Header = "Voice Node", HorizontalAlignment = HorizontalAlignment.Stretch };
+            voiceNodeBox.Items.Add(new ComboBoxItem { Content = "Default Node", Tag = string.Empty });
+            streamNodeBox = new ComboBox { Header = "Live-Stream Node", HorizontalAlignment = HorizontalAlignment.Stretch };
+            streamNodeBox.Items.Add(new ComboBoxItem { Content = "Default Node", Tag = string.Empty });
+
+            foreach (MediaNode node in _session.AdminMediaNodes.Where(n => n.Enabled))
+            {
+                if (node.SupportsVoice)
+                {
+                    voiceNodeBox.Items.Add(new ComboBoxItem { Content = node.DisplayLabel, Tag = node.Id });
+                }
+
+                if (node.SupportsStream)
+                {
+                    streamNodeBox.Items.Add(new ComboBoxItem { Content = node.DisplayLabel, Tag = node.Id });
+                }
+            }
+
+            voiceNodeBox.SelectedIndex = 0;
+            streamNodeBox.SelectedIndex = 0;
+            panel.Children.Add(voiceNodeBox);
+            panel.Children.Add(streamNodeBox);
+        }
 
         var dialog = new ContentDialog
         {
@@ -4235,13 +4326,21 @@ public sealed partial class MainWindow : Window
         }
 
         int maxUsers = int.TryParse(maxUsersBox.Text.Trim(), out int parsedMax) && parsedMax > 0 ? parsedMax : 0;
+        string? selectedVoiceNodeId = voiceNodeBox?.SelectedItem is ComboBoxItem { Tag: string vTag } && !string.IsNullOrWhiteSpace(vTag)
+            ? vTag.Trim()
+            : null;
+        string? selectedStreamNodeId = streamNodeBox?.SelectedItem is ComboBoxItem { Tag: string sTag } && !string.IsNullOrWhiteSpace(sTag)
+            ? sTag.Trim()
+            : null;
         try
         {
             await _session.CreateChannelAsync(new CreateChannelRequest(
                 ParentId: parentId,
                 Name: nameBox.Text.Trim(),
                 Description: descBox.Text.Trim(),
-                MaxUsers: maxUsers));
+                MaxUsers: maxUsers,
+                VoiceNodeId: selectedVoiceNodeId,
+                StreamNodeId: selectedStreamNodeId));
         }
         catch
         {

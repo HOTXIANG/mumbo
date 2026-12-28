@@ -78,11 +78,19 @@ public sealed record Channel(
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
     [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
     [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null,
-    [property: JsonPropertyName("has_password")] bool HasPassword = false)
+    [property: JsonPropertyName("has_password")] bool HasPassword = false,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null)
 {
     /// <summary>Whether this channel requires a password to join.</summary>
     [JsonIgnore]
     public bool IsPasswordProtected => HasPassword;
+
+    /// <summary>Whether this channel explicitly pins a separate Live-Stream node from its voice node.</summary>
+    [JsonIgnore]
+    public bool HasSplitStreamNode =>
+        !string.IsNullOrWhiteSpace(StreamNodeId)
+        && !string.Equals(StreamNodeId.Trim(), (VoiceNodeId ?? string.Empty).Trim(), StringComparison.Ordinal);
 
     /// <summary>
     /// Evaluated lock classification matching Apple <c>MumboChannel.lockState</c>.
@@ -175,7 +183,34 @@ public sealed record CreateChannelRequest(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
+    [property: JsonPropertyName("voice_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null);
+
+/// <summary>
+/// Request payload for <c>PATCH /api/v1/channels/{id}</c> and <c>PATCH /api/v1/admin/channels/{id}</c>.
+/// Null properties are omitted; passing <c>""</c> for <see cref="VoiceNodeId"/> or <see cref="StreamNodeId"/>
+/// explicitly clears the binding back to default routing.
+/// </summary>
+public sealed record UpdateChannelRequest(
+    [property: JsonPropertyName("parent_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentId = null,
+    [property: JsonPropertyName("name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null,
+    [property: JsonPropertyName("description"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Description = null,
+    [property: JsonPropertyName("position"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Position = null,
+    [property: JsonPropertyName("max_users"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxUsers = null,
+    [property: JsonPropertyName("temporary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Temporary = null,
+    [property: JsonPropertyName("password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null,
+    [property: JsonPropertyName("clear_password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? ClearPassword = null,
+    [property: JsonPropertyName("audio_profile"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AudioProfile = null,
+    [property: JsonPropertyName("e2ee_enabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? E2eeEnabled = null,
+    [property: JsonPropertyName("allow_screen_share"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowScreenShare = null,
+    [property: JsonPropertyName("allow_video"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowVideo = null,
+    [property: JsonPropertyName("voice_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null)
+{
+    public override string ToString() =>
+        $"UpdateChannelRequest(Name={Name ?? "(unchanged)"}, VoiceNodeId={VoiceNodeId ?? "(unchanged)"}, StreamNodeId={StreamNodeId ?? "(unchanged)"}, Password={(Password is null ? "(unchanged)" : "[REDACTED]")})";
+}
 
 /// <summary>Request payload for POST /api/v1/channels/{id}/token.</summary>
 public sealed record JoinTokenRequest(
@@ -211,7 +246,18 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
     [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
     [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
-    [property: JsonPropertyName("audio_preset")] AudioProfilePreset? AudioPreset = null);
+    [property: JsonPropertyName("audio_preset")] AudioProfilePreset? AudioPreset = null,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("voice_node_region")] string? VoiceNodeRegion = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false,
+    [property: JsonPropertyName("live_room_name")] string? LiveRoomName = null)
+{
+    /// <summary>Redacted summary that never exposes the minted JWT or URL query/userinfo.</summary>
+    public override string ToString() =>
+        $"JoinTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, Identity={Identity}, VoiceNodeId={VoiceNodeId ?? "(default)"}, StreamNodeId={StreamNodeId ?? "(default)"}, StreamSplit={StreamSplit}, LiveRoomName={LiveRoomName ?? "(none)"}, Token=[REDACTED])";
+}
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
 public sealed record ApiErrorDetail(
@@ -3496,7 +3542,17 @@ public sealed record ChannelLiveResponse(
     [property: JsonPropertyName("whip_available")] bool WhipAvailable,
     [property: JsonPropertyName("max_concurrent_streams")] int MaxConcurrentStreams,
     [property: JsonPropertyName("active_count")] int ActiveCount,
-    [property: JsonPropertyName("streams")] IReadOnlyList<LiveStream> Streams);
+    [property: JsonPropertyName("streams")] IReadOnlyList<LiveStream> Streams,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false)
+{
+    /// <summary>Compact read-only badge label matching Apple <c>ChannelLiveStateResponse.splitBadgeLabel</c>.</summary>
+    [JsonIgnore]
+    public string? SplitBadgeLabel =>
+        StreamRoomStatusSnapshot.FormatSplitBadgeLabel(StreamSplit, StreamNodeRegion, StreamNodeId);
+}
 
 /// <summary>Request payload for <c>POST /api/v1/channels/{id}/live/whip</c>.</summary>
 public sealed record CreateWhipIngressRequest(
@@ -3764,7 +3820,10 @@ public sealed record LiveTracksSnapshot(
     [property: JsonPropertyName("default_screen_audio_volume")] float DefaultScreenAudioVolume,
     [property: JsonPropertyName("local_screen_share")] LocalScreenShareSnapshot LocalScreenShare,
     [property: JsonPropertyName("video_tracks")] IReadOnlyList<LiveVideoTrackSnapshot> VideoTracks,
-    [property: JsonPropertyName("screen_audio_tracks")] IReadOnlyList<LiveScreenAudioTrackSnapshot> ScreenAudioTracks)
+    [property: JsonPropertyName("screen_audio_tracks")] IReadOnlyList<LiveScreenAudioTrackSnapshot> ScreenAudioTracks,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_room_state")] string? StreamRoomState = null)
 {
     private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
     {
@@ -3814,7 +3873,376 @@ public sealed record LiveTracksSnapshot(
     }
 }
 
-/// <summary>Pixel format conversion utilities strictly used at the WinUI presentation boundary.</summary>
+// ---------------------------------------------------------------------------
+// Distributed Media Nodes & Split Live-Stream Routing Models (#773)
+// ---------------------------------------------------------------------------
+
+/// <summary>Health status reported by <c>MediaNode.health_status</c> in <c>protocol/openapi.yaml</c>.</summary>
+public enum MediaNodeHealthStatus
+{
+    Unknown = 0,
+    Healthy = 1,
+    Degraded = 2,
+    Unhealthy = 3,
+}
+
+/// <summary>
+/// Redacted media node entry matching <c>MediaNode</c> in <c>protocol/openapi.yaml</c>.
+/// Never contains <c>api_secret</c> or raw <c>api_key</c>.
+/// </summary>
+public sealed record MediaNode(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("ws_url")] string WsUrl,
+    [property: JsonPropertyName("has_api_key")] bool HasApiKey,
+    [property: JsonPropertyName("has_api_secret")] bool HasApiSecret,
+    [property: JsonPropertyName("capabilities")] IReadOnlyList<string> Capabilities,
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("is_default")] bool IsDefault,
+    [property: JsonPropertyName("priority")] int Priority,
+    [property: JsonPropertyName("max_rooms")] int MaxRooms,
+    [property: JsonPropertyName("health_status")] string HealthStatus,
+    [property: JsonPropertyName("health_latency_ms")] int HealthLatencyMs,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("region")] string? Region = null,
+    [property: JsonPropertyName("api_url")] string? ApiUrl = null,
+    [property: JsonPropertyName("public_whip_url")] string? PublicWhipUrl = null,
+    [property: JsonPropertyName("api_key_hint")] string? ApiKeyHint = null,
+    [property: JsonPropertyName("last_probe_at")] string? LastProbeAt = null,
+    [property: JsonPropertyName("voice_channel_count")] int VoiceChannelCount = 0,
+    [property: JsonPropertyName("stream_channel_count")] int StreamChannelCount = 0)
+{
+    [JsonIgnore]
+    public bool SupportsVoice => Capabilities.Any(c => string.Equals(c, "voice", StringComparison.OrdinalIgnoreCase));
+
+    [JsonIgnore]
+    public bool SupportsStream => Capabilities.Any(c => string.Equals(c, "stream", StringComparison.OrdinalIgnoreCase));
+
+    [JsonIgnore]
+    public MediaNodeHealthStatus HealthStatusKind => ParseHealthStatus(HealthStatus);
+
+    [JsonIgnore]
+    public string DisplayLabel =>
+        !string.IsNullOrWhiteSpace(Region)
+            ? $"{Name} · {Region.Trim()}"
+            : Name;
+
+    public static MediaNodeHealthStatus ParseHealthStatus(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            "healthy" => MediaNodeHealthStatus.Healthy,
+            "degraded" => MediaNodeHealthStatus.Degraded,
+            "unhealthy" => MediaNodeHealthStatus.Unhealthy,
+            _ => MediaNodeHealthStatus.Unknown,
+        };
+
+    public override string ToString() =>
+        $"MediaNode(Id={Id}, Name={Name}, Region={Region ?? "(none)"}, WsUrl={StreamRoomStatusSnapshot.RedactUrlForLog(WsUrl)}, Enabled={Enabled}, IsDefault={IsDefault}, Health={HealthStatus}, ApiKeyHint={ApiKeyHint ?? "(none)"})";
+}
+
+/// <summary>Response payload from <c>GET /api/v1/admin/nodes</c>.</summary>
+public sealed record MediaNodeListResponse(
+    [property: JsonPropertyName("items")] IReadOnlyList<MediaNode> Items);
+
+/// <summary>Token role accepted by <c>POST /api/v1/channels/{id}/live/token</c>.</summary>
+public enum LiveStreamTokenRole
+{
+    Viewer = 0,
+    Broadcaster = 1,
+}
+
+public static class LiveStreamTokenRoleExtensions
+{
+    public static string ToWireName(this LiveStreamTokenRole role) =>
+        role == LiveStreamTokenRole.Broadcaster ? "broadcaster" : "viewer";
+
+    public static LiveStreamTokenRole ParseWireName(string? raw) =>
+        string.Equals(raw?.Trim(), "broadcaster", StringComparison.OrdinalIgnoreCase)
+            ? LiveStreamTokenRole.Broadcaster
+            : LiveStreamTokenRole.Viewer;
+}
+
+/// <summary>Request payload for <c>POST /api/v1/channels/{id}/live/token</c>.</summary>
+public sealed record LiveTokenRequest(
+    [property: JsonPropertyName("role")] string Role = "viewer");
+
+/// <summary>
+/// Response payload from <c>POST /api/v1/channels/{id}/live/token</c>.
+/// <see cref="ToString"/> strictly redacts the minted JWT and URL query/userinfo.
+/// </summary>
+public sealed record LiveTokenResponse(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("stream_node_id")] string StreamNodeId,
+    [property: JsonPropertyName("role")] string Role,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string DisplayName,
+    [property: JsonPropertyName("expires_at")] string ExpiresAt,
+    [property: JsonPropertyName("token_ttl_seconds")] int TokenTtlSeconds,
+    [property: JsonPropertyName("server_time")] string ServerTime,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null)
+{
+    [JsonIgnore]
+    public LiveStreamTokenRole RoleKind => LiveStreamTokenRoleExtensions.ParseWireName(Role);
+
+    public override string ToString() =>
+        $"LiveTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, StreamNodeId={StreamNodeId}, StreamNodeRegion={StreamNodeRegion ?? "(none)"}, Role={Role}, Identity={Identity}, Token=[REDACTED])";
+}
+
+/// <summary>Connection phase for the secondary Live-Stream room on a split media node.</summary>
+public enum StreamRoomConnectionPhase
+{
+    Disconnected = 0,
+    Connecting = 1,
+    Connected = 2,
+    Reconnecting = 3,
+    Failed = 4,
+}
+
+public static class StreamRoomConnectionPhaseExtensions
+{
+    public static string ToWireName(this StreamRoomConnectionPhase phase) => phase switch
+    {
+        StreamRoomConnectionPhase.Connecting => "connecting",
+        StreamRoomConnectionPhase.Connected => "connected",
+        StreamRoomConnectionPhase.Reconnecting => "reconnecting",
+        StreamRoomConnectionPhase.Failed => "failed",
+        _ => "disconnected",
+    };
+}
+
+/// <summary>
+/// Secondary Live-Stream room join payload matching Rust <c>StreamRoomJoinParams</c>
+/// (<c>mumbo_voice_connect_stream_room</c>). <see cref="ToString"/> strictly redacts <see cref="Token"/>.
+/// </summary>
+public sealed record StreamRoomJoinParams(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("channel_id")] string ChannelId = "",
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("identity")] string Identity = "",
+    [property: JsonPropertyName("display_name")] string DisplayName = "",
+    [property: JsonPropertyName("role"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Role = null)
+{
+    public static StreamRoomJoinParams FromLiveTokenResponse(LiveTokenResponse token)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        return new StreamRoomJoinParams(
+            Url: token.Url,
+            Token: token.Token,
+            RoomName: token.RoomName,
+            ChannelId: token.ChannelId,
+            StreamNodeId: token.StreamNodeId,
+            StreamNodeRegion: token.StreamNodeRegion,
+            Identity: token.Identity,
+            DisplayName: token.DisplayName,
+            Role: token.Role);
+    }
+
+    public override string ToString() =>
+        $"StreamRoomJoinParams(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, StreamNodeId={StreamNodeId ?? "(none)"}, StreamNodeRegion={StreamNodeRegion ?? "(none)"}, Identity={Identity}, Role={Role ?? "(none)"}, Token=[REDACTED])";
+}
+
+/// <summary>
+/// Strictly redacted snapshot matching Rust <c>StreamRoomStatusSnapshot</c>
+/// returned by <c>mumbo_voice_stream_room_status_json</c>.
+/// </summary>
+public sealed record StreamRoomStatusSnapshot(
+    StreamRoomConnectionPhase Phase = StreamRoomConnectionPhase.Disconnected,
+    bool StreamSplit = false,
+    string? StreamNodeId = null,
+    string? StreamNodeRegion = null,
+    string? RoomName = null,
+    string? LastError = null)
+{
+    public static readonly StreamRoomStatusSnapshot Disconnected = new();
+
+    [JsonIgnore]
+    public bool IsConnected => Phase == StreamRoomConnectionPhase.Connected;
+
+    [JsonIgnore]
+    public bool IsFailed => Phase == StreamRoomConnectionPhase.Failed;
+
+    [JsonIgnore]
+    public string? SplitBadgeLabel =>
+        FormatSplitBadgeLabel(StreamSplit, StreamNodeRegion, StreamNodeId);
+
+    public override string ToString() =>
+        $"StreamRoomStatusSnapshot(phase={Phase.ToWireName()}, stream_split={StreamSplit}, node={StreamNodeId ?? "(none)"}, region={StreamNodeRegion ?? "(none)"}, room={RoomName ?? "(none)"}, has_error={(LastError is not null)})";
+
+    /// <summary>Formats the read-only split-stream badge matching Apple <c>Stream · &lt;region&gt;</c>.</summary>
+    public static string? FormatSplitBadgeLabel(
+        bool streamSplit,
+        string? streamNodeRegion,
+        string? streamNodeId)
+    {
+        if (!streamSplit)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(streamNodeRegion))
+        {
+            return $"Stream · {streamNodeRegion.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(streamNodeId))
+        {
+            return $"Stream · {streamNodeId.Trim()}";
+        }
+
+        return "Split Live";
+    }
+
+    /// <summary>Formats the read-only voice node badge (<c>Voice · &lt;region&gt;</c>).</summary>
+    public static string? FormatVoiceBadgeLabel(string? voiceNodeRegion, string? voiceNodeId)
+    {
+        if (!string.IsNullOrWhiteSpace(voiceNodeRegion))
+        {
+            return $"Voice · {voiceNodeRegion.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(voiceNodeId))
+        {
+            return $"Voice · {voiceNodeId.Trim()}";
+        }
+
+        return null;
+    }
+
+    /// <summary>Formats concise non-secret routing origin metadata for the LiveStage stats HUD.</summary>
+    public static string FormatOriginMetadata(
+        bool streamSplit,
+        string? voiceNodeRegion,
+        string? voiceNodeId,
+        string? streamNodeRegion,
+        string? streamNodeId,
+        string? liveRoomName)
+    {
+        if (!streamSplit)
+        {
+            string? voiceLabel = FormatVoiceBadgeLabel(voiceNodeRegion, voiceNodeId);
+            return voiceLabel is null ? "Single-node" : $"Single-node ({voiceLabel})";
+        }
+
+        string voicePart = !string.IsNullOrWhiteSpace(voiceNodeRegion)
+            ? voiceNodeRegion.Trim()
+            : (!string.IsNullOrWhiteSpace(voiceNodeId) ? voiceNodeId.Trim() : "default");
+        string streamPart = !string.IsNullOrWhiteSpace(streamNodeRegion)
+            ? streamNodeRegion.Trim()
+            : (!string.IsNullOrWhiteSpace(streamNodeId) ? streamNodeId.Trim() : "split");
+        return !string.IsNullOrWhiteSpace(liveRoomName)
+            ? $"Split · {voicePart} → {streamPart} ({liveRoomName.Trim()})"
+            : $"Split · {voicePart} → {streamPart}";
+    }
+
+    /// <summary>Strips URL userinfo, query strings, fragments, and JWTs before logging or <c>ToString()</c>.</summary>
+    public static string RedactUrlForLog(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return "(none)";
+        }
+
+        string cleaned = ChannelSwitchStatus.SanitizeError(rawUrl);
+        return string.IsNullOrWhiteSpace(cleaned) ? "[redacted]" : cleaned;
+    }
+
+    /// <summary>Parses JSON returned by <c>mumbo_voice_stream_room_status_json</c> with strict error redaction.</summary>
+    public static bool TryParseJson(string? json, out StreamRoomStatusSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            StreamRoomConnectionPhase phase = StreamRoomConnectionPhase.Disconnected;
+            string? failedReason = null;
+            if (root.TryGetProperty("state", out JsonElement stateEl))
+            {
+                if (stateEl.ValueKind == JsonValueKind.String)
+                {
+                    phase = (stateEl.GetString() ?? string.Empty).Trim().ToLowerInvariant() switch
+                    {
+                        "connecting" => StreamRoomConnectionPhase.Connecting,
+                        "connected" => StreamRoomConnectionPhase.Connected,
+                        "reconnecting" => StreamRoomConnectionPhase.Reconnecting,
+                        "failed" => StreamRoomConnectionPhase.Failed,
+                        _ => StreamRoomConnectionPhase.Disconnected,
+                    };
+                }
+                else if (stateEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (stateEl.TryGetProperty("Reconnecting", out _)
+                        || stateEl.TryGetProperty("reconnecting", out _))
+                    {
+                        phase = StreamRoomConnectionPhase.Reconnecting;
+                    }
+                    else if (stateEl.TryGetProperty("Failed", out JsonElement failedEl)
+                        || stateEl.TryGetProperty("failed", out failedEl))
+                    {
+                        phase = StreamRoomConnectionPhase.Failed;
+                        if (failedEl.ValueKind == JsonValueKind.Object
+                            && failedEl.TryGetProperty("reason", out JsonElement reasonEl)
+                            && reasonEl.ValueKind == JsonValueKind.String)
+                        {
+                            failedReason = reasonEl.GetString();
+                        }
+                    }
+                }
+            }
+
+            bool streamSplit = root.TryGetProperty("stream_split", out JsonElement splitEl)
+                && splitEl.ValueKind == JsonValueKind.True;
+            string? streamNodeId = ReadOptionalNonEmptyString(root, "stream_node_id");
+            string? streamNodeRegion = ReadOptionalNonEmptyString(root, "stream_node_region");
+            string? roomName = ReadOptionalNonEmptyString(root, "room_name");
+            string? rawError = ReadOptionalNonEmptyString(root, "last_error") ?? failedReason;
+            string? safeError = string.IsNullOrWhiteSpace(rawError)
+                ? null
+                : ChannelSwitchStatus.SanitizeError(rawError);
+
+            snapshot = new StreamRoomStatusSnapshot(
+                Phase: phase,
+                StreamSplit: streamSplit,
+                StreamNodeId: streamNodeId,
+                StreamNodeRegion: streamNodeRegion,
+                RoomName: roomName,
+                LastError: safeError);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string? ReadOptionalNonEmptyString(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        string? value = el.GetString();
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+}
 public static class VideoFrameSwizzle
 {
     /// <summary>

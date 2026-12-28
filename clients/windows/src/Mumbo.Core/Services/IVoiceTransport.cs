@@ -197,6 +197,31 @@ public interface IVoiceTransport
         CancellationToken cancellationToken = default) =>
         Task.FromResult(0);
 
+    /// <summary>Active primary voice LiveKit server URL, if connected.</summary>
+    string? ActiveVoiceServerUrl => null;
+
+    /// <summary>Active secondary Live-Stream LiveKit server URL on Node B, if connected.</summary>
+    string? ActiveStreamServerUrl => null;
+
+    /// <summary>Strictly redacted status snapshot for the secondary Live-Stream room.</summary>
+    StreamRoomStatusSnapshot StreamRoomStatus => StreamRoomStatusSnapshot.Disconnected;
+
+    /// <summary>
+    /// Connects an independent secondary Live-Stream room on a split media node.
+    /// Must never enable microphone capture or disturb the active primary voice session on failure.
+    /// </summary>
+    Task<int> ConnectStreamRoomAsync(
+        StreamRoomJoinParams joinParams,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+
+    /// <summary>Disconnects the secondary Live-Stream room without disturbing primary voice.</summary>
+    Task<int> DisconnectStreamRoomAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+
+    /// <summary>Refreshes and returns the latest redacted <see cref="StreamRoomStatusSnapshot"/>.</summary>
+    StreamRoomStatusSnapshot GetStreamRoomStatus() => StreamRoomStatus;
+
     /// <summary>Redacted snapshot of the active SFrame E2EE configuration and state.</summary>
     E2eeStatusSnapshot E2eeStatus => E2eeStatusSnapshot.Disabled;
 
@@ -321,6 +346,35 @@ public sealed class MockVoiceTransport : IVoiceTransport
     private ulong _nextSwitchGeneration;
     private ulong _activeSwitchGeneration;
     private string? _activeServerUrl;
+    private string? _activeStreamServerUrl;
+    private StreamRoomStatusSnapshot _streamRoomStatus = StreamRoomStatusSnapshot.Disconnected;
+
+    public string? ActiveVoiceServerUrl => _activeServerUrl;
+
+    public string? ActiveStreamServerUrl => _activeStreamServerUrl;
+
+    public StreamRoomStatusSnapshot StreamRoomStatus => _streamRoomStatus;
+
+    /// <summary>Number of secondary Live-Stream room connect attempts recorded by this mock.</summary>
+    public int StreamRoomConnectCount { get; private set; }
+
+    /// <summary>Number of secondary Live-Stream room disconnects recorded by this mock.</summary>
+    public int StreamRoomDisconnectCount { get; private set; }
+
+    /// <summary>Always <see langword="false"/> — enforces zero microphone capture on the secondary stream room.</summary>
+    public bool StreamRoomMicrophoneCaptured { get; private set; }
+
+    /// <summary>Last parameters passed to <see cref="ConnectStreamRoomAsync"/> (never log raw tokens).</summary>
+    public StreamRoomJoinParams? LastStreamRoomJoinParams { get; private set; }
+
+    /// <summary>When <see langword="true"/>, <see cref="ConnectStreamRoomAsync"/> simulates a Node B failure without affecting Voice.</summary>
+    public bool SimulateStreamRoomFailure { get; set; }
+
+    /// <summary>Optional raw error string used when <see cref="SimulateStreamRoomFailure"/> is enabled (sanitized before surfacing).</summary>
+    public string? StreamRoomFailureMessage { get; set; }
+
+    /// <summary>Counts cold <see cref="DisconnectAsync"/> calls for cross-origin switch assertions.</summary>
+    public int DisconnectCount { get; private set; }
 
     public ChannelSwitchStatus ChannelSwitchStatus { get; private set; } = ChannelSwitchStatus.Idle;
 
@@ -375,6 +429,21 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
         bool sameServer = ConnectionState != VoiceConnectionState.Disconnected
             && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, token.Url);
+        if (!sameServer)
+        {
+            // Enforce cold teardown when switching across distinct LiveKit origins.
+            ResetStreamRoomState(countDisconnect: _streamRoomStatus.IsConnected || _activeStreamServerUrl is not null);
+            DisconnectCount++;
+            ConnectionState = VoiceConnectionState.Disconnected;
+            _activeServerUrl = null;
+        }
+        else if (!token.StreamSplit
+            || !string.Equals(token.StreamNodeId, _streamRoomStatus.StreamNodeId, StringComparison.Ordinal)
+            || !string.Equals(token.LiveRoomName, _streamRoomStatus.RoomName, StringComparison.Ordinal))
+        {
+            ResetStreamRoomState(countDisconnect: _streamRoomStatus.IsConnected || _activeStreamServerUrl is not null);
+        }
+
         ChannelSwitchStatus = ChannelSwitchStatus with
         {
             Phase = ChannelSwitchPhase.ConnectingMedia,
@@ -387,7 +456,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         };
         RaiseSwitchStatusChanged(ChannelSwitchStatus);
 
-        // Warm swap without invoking DisconnectAsync on the active room.
+        // Warm swap without invoking DisconnectAsync on the active same-origin room.
         ApplyConnectedState(token);
         _activeSwitchGeneration = 0;
         ChannelSwitchStatus = ChannelSwitchStatus with
@@ -519,6 +588,11 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ArgumentNullException.ThrowIfNull(token);
         cancellationToken.ThrowIfCancellationRequested();
 
+        if (_streamRoomStatus.IsConnected || _activeStreamServerUrl is not null)
+        {
+            ResetStreamRoomState(countDisconnect: true);
+        }
+
         ApplyConnectedState(token);
         RaiseStateChanged();
         return Task.CompletedTask;
@@ -551,6 +625,9 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        DisconnectCount++;
+        ResetStreamRoomState(countDisconnect: true);
 
         bool hadActiveSwitch = _activeSwitchGeneration != 0 || !ChannelSwitchStatus.IsIdle;
         _activeSwitchGeneration = 0;
@@ -985,6 +1062,89 @@ public sealed class MockVoiceTransport : IVoiceTransport
         _e2eeStatus = E2eeStatusSnapshot.Disabled;
         RaiseStateChanged();
         return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> ConnectStreamRoomAsync(
+        StreamRoomJoinParams joinParams,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(joinParams);
+        cancellationToken.ThrowIfCancellationRequested();
+        StreamRoomConnectCount++;
+        LastStreamRoomJoinParams = joinParams;
+
+        string trimmedUrl = (joinParams.Url ?? string.Empty).Trim();
+        bool validScheme = trimmedUrl.StartsWith("ws://", StringComparison.OrdinalIgnoreCase)
+            || trimmedUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
+        if (!validScheme || string.IsNullOrWhiteSpace(joinParams.RoomName) || string.IsNullOrWhiteSpace(joinParams.Token))
+        {
+            _activeStreamServerUrl = null;
+            _streamRoomStatus = new StreamRoomStatusSnapshot(
+                Phase: StreamRoomConnectionPhase.Failed,
+                StreamSplit: true,
+                StreamNodeId: joinParams.StreamNodeId,
+                StreamNodeRegion: joinParams.StreamNodeRegion,
+                RoomName: joinParams.RoomName,
+                LastError: "Invalid stream room endpoint or token.");
+            RaiseStateChanged();
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        if (SimulateStreamRoomFailure)
+        {
+            string safeError = ChannelSwitchStatus.SanitizeError(
+                StreamRoomFailureMessage ?? "Live-Stream node unavailable.");
+            _activeStreamServerUrl = null;
+            _streamRoomStatus = new StreamRoomStatusSnapshot(
+                Phase: StreamRoomConnectionPhase.Failed,
+                StreamSplit: true,
+                StreamNodeId: joinParams.StreamNodeId,
+                StreamNodeRegion: joinParams.StreamNodeRegion,
+                RoomName: joinParams.RoomName,
+                LastError: safeError);
+            RaiseStateChanged();
+            return Task.FromResult(Interop.MumboVoiceNative.ErrTransport);
+        }
+
+        // Enforce zero microphone capture on the secondary Live-Stream room.
+        StreamRoomMicrophoneCaptured = false;
+        _activeStreamServerUrl = trimmedUrl;
+        _streamRoomStatus = new StreamRoomStatusSnapshot(
+            Phase: StreamRoomConnectionPhase.Connected,
+            StreamSplit: true,
+            StreamNodeId: joinParams.StreamNodeId,
+            StreamNodeRegion: joinParams.StreamNodeRegion,
+            RoomName: joinParams.RoomName,
+            LastError: null);
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> DisconnectStreamRoomAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        bool hadState = _activeStreamServerUrl is not null
+            || _streamRoomStatus != StreamRoomStatusSnapshot.Disconnected;
+        ResetStreamRoomState(countDisconnect: true);
+        if (hadState)
+        {
+            RaiseStateChanged();
+        }
+
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public StreamRoomStatusSnapshot GetStreamRoomStatus() => _streamRoomStatus;
+
+    private void ResetStreamRoomState(bool countDisconnect)
+    {
+        if (countDisconnect)
+        {
+            StreamRoomDisconnectCount++;
+        }
+
+        _activeStreamServerUrl = null;
+        _streamRoomStatus = StreamRoomStatusSnapshot.Disconnected;
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);

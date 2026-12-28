@@ -36,7 +36,10 @@ public sealed record ChannelEditDraft(
     int MaxUsers,
     string? Password,
     IReadOnlyList<ChannelAclEntry> LocalAclEntries,
-    IReadOnlyList<ChannelAclEntry> InheritedAclEntries)
+    IReadOnlyList<ChannelAclEntry> InheritedAclEntries,
+    string? VoiceNodeId = null,
+    string? StreamNodeId = null,
+    bool HasMediaNodeChanges = false)
 {
     /// <summary>True when the user entered a new password rather than leaving the field blank.</summary>
     public bool HasPasswordChange => !string.IsNullOrEmpty(Password);
@@ -131,6 +134,7 @@ public sealed partial class ChannelEditDialog : ContentDialog
     private static readonly global::Windows.UI.Color InheritedCardFillColor = ColorHelper.FromArgb(0x14, 0x8E, 0x8E, 0x93);
     private static readonly global::Windows.UI.Color InheritedCardBorderColor = ColorHelper.FromArgb(0x2E, 0x8E, 0x8E, 0x93);
     private static readonly global::Windows.UI.Color BadgeFillColor = ColorHelper.FromArgb(0x1F, 0x8E, 0x8E, 0x93);
+    private static readonly global::Windows.UI.Color DegradedOrangeColor = ColorHelper.FromArgb(0xFF, 0xFF, 0x95, 0x00);
 
     private readonly SolidColorBrush _allowFillBrush;
     private readonly SolidColorBrush _allowBorderBrush;
@@ -144,10 +148,16 @@ public sealed partial class ChannelEditDialog : ContentDialog
     private readonly SolidColorBrush _inheritedCardFillBrush;
     private readonly SolidColorBrush _inheritedCardBorderBrush;
     private readonly SolidColorBrush _badgeFillBrush;
+    private readonly SolidColorBrush _degradedOrangeBrush;
     private readonly SolidColorBrush _transparentBrush;
 
     private string _channelId = string.Empty;
     private string _originalChannelName = string.Empty;
+    private string _originalVoiceNodeId = string.Empty;
+    private string _originalStreamNodeId = string.Empty;
+    private bool _canEditMediaNodes;
+    private bool _isUpdatingMediaNodePickers;
+    private IReadOnlyList<MediaNode> _mediaNodes = [];
     private bool _isAclTabActive;
     private bool _isDeleteConfirmVisible;
     private readonly List<ChannelAclEntry> _inheritedAcl = [];
@@ -184,6 +194,7 @@ public sealed partial class ChannelEditDialog : ContentDialog
         _inheritedCardFillBrush = new SolidColorBrush(InheritedCardFillColor);
         _inheritedCardBorderBrush = new SolidColorBrush(InheritedCardBorderColor);
         _badgeFillBrush = new SolidColorBrush(BadgeFillColor);
+        _degradedOrangeBrush = new SolidColorBrush(DegradedOrangeColor);
         _transparentBrush = new SolidColorBrush(Colors.Transparent);
 
         SelectTab(isAclTab: false);
@@ -195,10 +206,12 @@ public sealed partial class ChannelEditDialog : ContentDialog
     public ChannelEditDialog(
         Channel channel,
         IReadOnlyList<ChannelAclEntry>? aclEntries = null,
-        bool canDelete = false)
+        bool canDelete = false,
+        IReadOnlyList<MediaNode>? mediaNodes = null,
+        bool canEditMediaNodes = false)
         : this()
     {
-        LoadChannel(channel, aclEntries, canDelete);
+        LoadChannel(channel, aclEntries, canDelete, mediaNodes, canEditMediaNodes);
     }
 
     /// <summary>
@@ -208,12 +221,18 @@ public sealed partial class ChannelEditDialog : ContentDialog
     public void LoadChannel(
         Channel channel,
         IReadOnlyList<ChannelAclEntry>? aclEntries = null,
-        bool canDelete = false)
+        bool canDelete = false,
+        IReadOnlyList<MediaNode>? mediaNodes = null,
+        bool canEditMediaNodes = false)
     {
         ArgumentNullException.ThrowIfNull(channel);
 
         _channelId = channel.Id;
         _originalChannelName = channel.Name;
+        _originalVoiceNodeId = (channel.VoiceNodeId ?? string.Empty).Trim();
+        _originalStreamNodeId = (channel.StreamNodeId ?? string.Empty).Trim();
+        _canEditMediaNodes = canEditMediaNodes;
+        _mediaNodes = mediaNodes ?? [];
         CanDelete = canDelete;
         Result = null;
         IsDeleteRequested = false;
@@ -228,6 +247,7 @@ public sealed partial class ChannelEditDialog : ContentDialog
         UpdateHeaderTitle(channel.Name);
         HideValidationError();
         UpdateDeleteSectionState();
+        ConfigureMediaNodeSelectors();
 
         _inheritedAcl.Clear();
         _localAcl.Clear();
@@ -283,6 +303,12 @@ public sealed partial class ChannelEditDialog : ContentDialog
             inheritedSnapshot.Add(entry with { });
         }
 
+        string selectedVoiceNodeId = GetSelectedNodeId(VoiceNodeComboBox);
+        string selectedStreamNodeId = GetSelectedNodeId(StreamNodeComboBox);
+        bool hasMediaNodeChanges = _canEditMediaNodes
+            && (!string.Equals(selectedVoiceNodeId, _originalVoiceNodeId, StringComparison.Ordinal)
+                || !string.Equals(selectedStreamNodeId, _originalStreamNodeId, StringComparison.Ordinal));
+
         return new ChannelEditDraft(
             ChannelId: _channelId,
             Name: NameTextBox.Text.Trim(),
@@ -291,7 +317,164 @@ public sealed partial class ChannelEditDialog : ContentDialog
             MaxUsers: maxUsers,
             Password: password,
             LocalAclEntries: localSnapshot,
-            InheritedAclEntries: inheritedSnapshot);
+            InheritedAclEntries: inheritedSnapshot,
+            VoiceNodeId: _canEditMediaNodes ? selectedVoiceNodeId : null,
+            StreamNodeId: _canEditMediaNodes ? selectedStreamNodeId : null,
+            HasMediaNodeChanges: hasMediaNodeChanges);
+    }
+
+    private void ConfigureMediaNodeSelectors()
+    {
+        MediaNodesCardBorder.Visibility = _canEditMediaNodes ? Visibility.Visible : Visibility.Collapsed;
+        if (!_canEditMediaNodes)
+        {
+            return;
+        }
+
+        _isUpdatingMediaNodePickers = true;
+        try
+        {
+            PopulateNodeComboBox(VoiceNodeComboBox, isStreamPicker: false, _originalVoiceNodeId);
+            PopulateNodeComboBox(StreamNodeComboBox, isStreamPicker: true, _originalStreamNodeId);
+        }
+        finally
+        {
+            _isUpdatingMediaNodePickers = false;
+        }
+
+        UpdateSplitRoutingIndicator();
+    }
+
+    private void PopulateNodeComboBox(ComboBox comboBox, bool isStreamPicker, string selectedNodeId)
+    {
+        comboBox.Items.Clear();
+        var defaultItem = new ComboBoxItem
+        {
+            Tag = string.Empty,
+            Content = BuildNodeOptionContent("Default Node", MediaNodeHealthStatus.Unknown, showDot: false),
+        };
+        comboBox.Items.Add(defaultItem);
+
+        int selectedIndex = 0;
+        bool matchedSelected = string.IsNullOrEmpty(selectedNodeId);
+
+        foreach (MediaNode node in _mediaNodes)
+        {
+            bool capabilityMatches = isStreamPicker ? node.SupportsStream : node.SupportsVoice;
+            bool isCurrentlyBound = string.Equals(node.Id, selectedNodeId, StringComparison.Ordinal);
+            if (!isCurrentlyBound && (!node.Enabled || !capabilityMatches))
+            {
+                continue;
+            }
+
+            string optionLabel = node.Enabled ? node.DisplayLabel : $"{node.DisplayLabel} (disabled)";
+            var item = new ComboBoxItem
+            {
+                Tag = node.Id,
+                Content = BuildNodeOptionContent(optionLabel, node.HealthStatusKind, showDot: true),
+            };
+            comboBox.Items.Add(item);
+            if (isCurrentlyBound)
+            {
+                selectedIndex = comboBox.Items.Count - 1;
+                matchedSelected = true;
+            }
+        }
+
+        if (!matchedSelected && !string.IsNullOrEmpty(selectedNodeId))
+        {
+            var fallbackItem = new ComboBoxItem
+            {
+                Tag = selectedNodeId,
+                Content = BuildNodeOptionContent($"{selectedNodeId} (unavailable)", MediaNodeHealthStatus.Unknown, showDot: true),
+            };
+            comboBox.Items.Add(fallbackItem);
+            selectedIndex = comboBox.Items.Count - 1;
+        }
+
+        comboBox.SelectedIndex = selectedIndex;
+    }
+
+    private StackPanel BuildNodeOptionContent(string label, MediaNodeHealthStatus health, bool showDot)
+    {
+        var panel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 7,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (showDot)
+        {
+            SolidColorBrush dotBrush = health switch
+            {
+                MediaNodeHealthStatus.Healthy => _allowForegroundBrush,
+                MediaNodeHealthStatus.Degraded => _degradedOrangeBrush,
+                MediaNodeHealthStatus.Unhealthy => _denyForegroundBrush,
+                _ => _unsetForegroundBrush,
+            };
+            panel.Children.Add(new global::Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = dotBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        return panel;
+    }
+
+    private static string GetSelectedNodeId(ComboBox comboBox) =>
+        comboBox.SelectedItem is ComboBoxItem { Tag: string tag }
+            ? tag.Trim()
+            : string.Empty;
+
+    private void UpdateSplitRoutingIndicator()
+    {
+        if (!_canEditMediaNodes)
+        {
+            SplitLiveIndicatorPill.Visibility = Visibility.Collapsed;
+            SplitRoutingCallout.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string voiceId = GetSelectedNodeId(VoiceNodeComboBox);
+        string streamId = GetSelectedNodeId(StreamNodeComboBox);
+        bool isSplit = !string.IsNullOrEmpty(streamId)
+            && !string.Equals(streamId, voiceId, StringComparison.Ordinal);
+
+        SplitLiveIndicatorPill.Visibility = isSplit ? Visibility.Visible : Visibility.Collapsed;
+        SplitRoutingCallout.Visibility = isSplit ? Visibility.Visible : Visibility.Collapsed;
+
+        if (isSplit)
+        {
+            MediaNode? streamNode = _mediaNodes.FirstOrDefault(n => string.Equals(n.Id, streamId, StringComparison.Ordinal));
+            string? badge = StreamRoomStatusSnapshot.FormatSplitBadgeLabel(
+                streamSplit: true,
+                streamNodeRegion: streamNode?.Region,
+                streamNodeId: streamId);
+            SplitLiveIndicatorText.Text = badge ?? "Split Live";
+            SplitRoutingCalloutText.Text = streamNode is not null
+                ? $"Live streams will run in an isolated room on {streamNode.DisplayLabel}."
+                : $"Live streams will run in an isolated room on {streamId}.";
+        }
+    }
+
+    private void OnMediaNodeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingMediaNodePickers)
+        {
+            return;
+        }
+
+        UpdateSplitRoutingIndicator();
     }
 
     private void PopulateDefaultAclEntries()
