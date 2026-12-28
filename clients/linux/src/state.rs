@@ -57,9 +57,10 @@ use crate::voice::{
     ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
 };
 pub use crate::voice::{
-    LiveScreenAudioTrackSnapshot, LiveTracksSnapshot, LiveVideoTrackOrigin, LiveVideoTrackSnapshot,
-    LiveVideoTrackSource, LocalScreenShareSnapshot, ScreenAudioTrackSource, ScreenSharePreset,
-    VideoFrameMeta, MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
+    ActiveAecMode, AudioRole, AudioRoleStatus, LiveScreenAudioTrackSnapshot, LiveTracksSnapshot,
+    LiveVideoTrackOrigin, LiveVideoTrackSnapshot, LiveVideoTrackSource, LocalScreenShareSnapshot,
+    ScreenAudioTrackSource, ScreenSharePreset, VideoFrameMeta,
+    MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 
 /// Top-level workspace page matching Apple's `MumboWorkspacePage`.
@@ -379,6 +380,7 @@ pub struct AudioSettings {
     pub audio_bitrate_bps: u64,
     pub hi_res_audio: bool,
     pub auto_gain_control: bool,
+    pub audio_role: AudioRole,
     pub ptt_shortcut: String,
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
@@ -403,6 +405,7 @@ impl Default for AudioSettings {
             audio_bitrate_bps: DEFAULT_VOICE_BITRATE_BPS,
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
             appearance: AppearanceMode::System,
             close_to_tray: true,
@@ -474,6 +477,19 @@ impl AudioSettings {
     /// Returns whether speech-only post-VAD AGC should actively run.
     pub fn effective_post_vad_agc(&self) -> bool {
         self.auto_gain_control && !self.hi_res_audio
+    }
+
+    /// Returns `true` when echo cancellation is bypassed by Hi-Res Audio.
+    pub fn is_echo_cancellation_bypassed(&self) -> bool {
+        self.hi_res_audio
+    }
+
+    /// Returns whether echo cancellation should actively run.
+    ///
+    /// Always returns `false` when `hi_res_audio` is enabled so the UI never
+    /// misreports [`ActiveAecMode::SoftwareAec3`] during Hi-Res bypass.
+    pub fn effective_echo_cancellation(&self) -> bool {
+        !self.hi_res_audio
     }
 
     /// Clamps hold duration to `[0.0, MAX_VAD_HOLD_MS]`.
@@ -1524,6 +1540,150 @@ pub fn fetch_connect_bundle(
     })
 }
 
+/// Pure view-model readout for the Linux Audio Role & Software AEC3 settings
+/// panel, replicating `docs/ui-reference/desktop-non-ducking-audio/README.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRoleStatusReadout {
+    pub role_description: String,
+    pub backend_label: String,
+    pub env_status: String,
+    pub is_warning: bool,
+    pub restart_required: bool,
+    pub restart_hint: Option<String>,
+    pub controls_enabled: bool,
+}
+
+/// Computes truthful, strictly redacted UI copy for the desktop audio role and
+/// active AEC3 backend state (never exposes raw env values, paths, or tokens).
+pub fn describe_audio_role_status(
+    settings: &AudioSettings,
+    status: &AudioRoleStatus,
+    voice_connected: bool,
+) -> AudioRoleStatusReadout {
+    let hi_res = settings.hi_res_audio;
+    let role_description = if hi_res {
+        "Disabled while Hi-Res Audio is active (AEC, NS, and post-VAD AGC are bypassed)."
+            .to_string()
+    } else if settings.audio_role == AudioRole::NonDuckingMedia {
+        "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Switch to OS System Call Mode to let PipeWire / PulseAudio handle call routing (may duck other apps)."
+            .to_string()
+    } else {
+        "Uses PipeWire / PulseAudio system call mode. May duck other apps' audio (games, music, browsers) or switch Bluetooth headsets to HFP while in voice chat."
+            .to_string()
+    };
+
+    let backend_label = if hi_res {
+        "Bypassed (Hi-Res / Music Hi-Fi)".to_string()
+    } else if !voice_connected && status.active_aec_mode == ActiveAecMode::None {
+        if settings.audio_role == AudioRole::NonDuckingMedia {
+            "Configured: WebRTC software AEC3 (non-ducking when connected)".to_string()
+        } else {
+            "Configured: OS system call mode (may duck other apps when connected)".to_string()
+        }
+    } else {
+        match status.active_aec_mode {
+            ActiveAecMode::SoftwareAec3 if status.effective_echo_cancellation => {
+                if settings.audio_role == AudioRole::NonDuckingMedia {
+                    "Active backend: WebRTC software AEC3 (non-ducking)".to_string()
+                } else {
+                    "Active backend: WebRTC software AEC3".to_string()
+                }
+            }
+            ActiveAecMode::Hardware if status.effective_echo_cancellation => {
+                "Active backend: Hardware AEC".to_string()
+            }
+            _ => "Active backend: Processing bypassed".to_string(),
+        }
+    };
+
+    let (env_status, restart_required, restart_hint, env_warning) =
+        match status.applied_mechanism.as_str() {
+            "linux_pre_adm_env" => (
+                "PipeWire/PulseAudio role: non-ducking pre-ADM env applied".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "linux_pre_adm_env_user_override" => (
+                "PipeWire/PulseAudio role: user env override preserved (may duck other apps)"
+                    .to_string(),
+                false,
+                None,
+                true,
+            ),
+            "linux_pre_adm_env_missing" => (
+                "PipeWire/PulseAudio role: pre-ADM env missing".to_string(),
+                true,
+                Some(
+                    "Audio subsystem initialized without non-ducking env vars. Restart Mumbo to apply Non-Ducking Media."
+                        .to_string(),
+                ),
+                true,
+            ),
+            "linux_pre_adm_env_pending" => (
+                "PipeWire/PulseAudio role: pending first audio init".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "system_call_mode" if status.linux_pre_adm_env_applied => (
+                "OS system call mode selected after pre-ADM init".to_string(),
+                true,
+                Some(
+                    "Non-ducking env vars were already locked in at startup. Restart Mumbo to switch PipeWire/PulseAudio to OS System Call Mode."
+                        .to_string(),
+                ),
+                true,
+            ),
+            "system_call_mode" => (
+                "OS system call mode active (may duck other apps)".to_string(),
+                false,
+                None,
+                true,
+            ),
+            "wasapi_endpoint_pinned" => (
+                "Non-ducking endpoint pinned".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "wasapi_default_unpinned" => (
+                "Non-ducking default requested (endpoint not yet pinned)".to_string(),
+                false,
+                None,
+                true,
+            ),
+            _ if settings.audio_role == AudioRole::NonDuckingMedia => (
+                "PipeWire/PulseAudio role: non-ducking default (pending audio init)".to_string(),
+                false,
+                None,
+                false,
+            ),
+            _ => (
+                "OS system call mode (may duck other apps)".to_string(),
+                false,
+                None,
+                true,
+            ),
+        };
+
+    let role_mismatch = settings.audio_role == AudioRole::NonDuckingMedia
+        && (status.audio_role == AudioRole::SystemCallMode
+            || (voice_connected
+                && status.effective_echo_cancellation
+                && status.active_aec_mode == ActiveAecMode::Hardware));
+
+    AudioRoleStatusReadout {
+        role_description,
+        backend_label,
+        env_status,
+        is_warning: !hi_res && (env_warning || role_mismatch),
+        restart_required,
+        restart_hint,
+        controls_enabled: !hi_res,
+    }
+}
+
 /// Snapshot of state consumed by GTK4 views and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -1565,6 +1725,8 @@ pub struct SessionSnapshot {
     pub mixer_tracks: Vec<MixerTrackState>,
     pub selected_mixer_track: usize,
     pub audio_settings: AudioSettings,
+    pub audio_role: AudioRole,
+    pub audio_role_status: AudioRoleStatus,
     pub user_audio_settings: HashMap<String, UserAudioSetting>,
     pub messages: Vec<ChannelMessage>,
     pub ptt_backend: PttBackend,
@@ -4287,11 +4449,20 @@ impl MumboSessionState {
     }
 
     fn sync_audio_quality_to_transport(&mut self) -> Result<(), SessionError> {
+        self.voice.set_audio_role(self.audio_settings.audio_role)?;
         self.voice.set_audio_quality(
             Some(self.audio_settings.audio_bitrate_bps),
             self.audio_settings.hi_res_audio,
             self.audio_settings.auto_gain_control,
         )?;
+        Ok(())
+    }
+
+    /// Selects the desktop audio session role (`NonDuckingMedia` or
+    /// `SystemCallMode`) and forwards it to the active voice transport.
+    pub fn set_audio_role(&mut self, role: AudioRole) -> Result<(), SessionError> {
+        self.voice.set_audio_role(role)?;
+        self.audio_settings.audio_role = role;
         Ok(())
     }
 
@@ -4865,6 +5036,7 @@ impl MumboSessionState {
     /// Prepares non-capturing audio preferences/quality state ahead of or
     /// overlapping token minting. Never starts microphone capture or preview.
     pub fn prepare_audio_for_join(&mut self) -> Result<u64, SessionError> {
+        self.voice.set_audio_role(self.audio_settings.audio_role)?;
         let elapsed_ms = self.voice.prepare_audio_for_join(
             Some(self.audio_settings.audio_bitrate_bps),
             self.audio_settings.hi_res_audio,
@@ -6383,6 +6555,15 @@ impl MumboSessionState {
             mixer_tracks: self.mixer_tracks.clone(),
             selected_mixer_track: self.selected_mixer_track,
             audio_settings: self.audio_settings.clone(),
+            audio_role: self.audio_settings.audio_role,
+            audio_role_status: {
+                let mut status = self.voice.audio_role_status();
+                if self.audio_settings.hi_res_audio {
+                    status.effective_echo_cancellation = false;
+                    status.active_aec_mode = ActiveAecMode::None;
+                }
+                status
+            },
             user_audio_settings: self.user_audio_settings.clone(),
             messages,
             ptt_backend: self.ptt_controller.backend(),
@@ -7573,6 +7754,131 @@ mod tests {
         assert!(!session.audio_settings().effective_post_vad_agc());
         session.set_auto_gain_control(true).expect("agc on");
         assert!(session.audio_settings().effective_post_vad_agc());
+    }
+
+    #[test]
+    fn audio_role_defaults_hires_bypass_join_sync_and_redacted_readout() {
+        let defaults = AudioSettings::default();
+        assert_eq!(defaults.audio_role, AudioRole::NonDuckingMedia);
+        assert!(defaults.effective_echo_cancellation());
+        assert!(!defaults.is_echo_cancellation_bypassed());
+
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let init_snap = session.snapshot();
+        assert_eq!(init_snap.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(
+            init_snap.audio_role_status.active_aec_mode,
+            ActiveAecMode::None
+        );
+        let init_readout = describe_audio_role_status(
+            &init_snap.audio_settings,
+            &init_snap.audio_role_status,
+            false,
+        );
+        assert!(init_readout.controls_enabled);
+        assert!(!init_readout.is_warning);
+        assert!(init_readout
+            .backend_label
+            .contains("WebRTC software AEC3 (non-ducking when connected)"));
+
+        // Prepare ahead of join syncs audio role without connecting hardware.
+        session.prepare_audio_for_join().expect("prep");
+        assert_eq!(
+            session.audio_settings().audio_role,
+            AudioRole::NonDuckingMedia
+        );
+
+        // Hi-Res bypasses echo cancellation truthfully even if backend status were stale.
+        session.set_hi_res_audio(true).expect("hi-res on");
+        assert!(session.audio_settings().is_echo_cancellation_bypassed());
+        assert!(!session.audio_settings().effective_echo_cancellation());
+        let hi_res_snap = session.snapshot();
+        assert_eq!(
+            hi_res_snap.audio_role_status.active_aec_mode,
+            ActiveAecMode::None
+        );
+        assert!(!hi_res_snap.audio_role_status.effective_echo_cancellation);
+        let stale_status = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env".to_string(),
+            linux_pre_adm_env_applied: true,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let hi_res_readout =
+            describe_audio_role_status(&hi_res_snap.audio_settings, &stale_status, true);
+        assert!(!hi_res_readout.controls_enabled);
+        assert_eq!(
+            hi_res_readout.backend_label,
+            "Bypassed (Hi-Res / Music Hi-Fi)"
+        );
+        assert!(!hi_res_readout.backend_label.contains("Software AEC3"));
+
+        // Leaving Hi-Res restores truthful software AEC3 readout.
+        session.set_hi_res_audio(false).expect("hi-res off");
+        let active_readout =
+            describe_audio_role_status(session.audio_settings(), &stale_status, true);
+        assert!(active_readout.controls_enabled);
+        assert!(!active_readout.is_warning);
+        assert!(!active_readout.restart_required);
+        assert_eq!(
+            active_readout.backend_label,
+            "Active backend: WebRTC software AEC3 (non-ducking)"
+        );
+
+        // User env override preserves warning styling without claiming non-ducking env applied.
+        let override_status = AudioRoleStatus {
+            applied_mechanism: "linux_pre_adm_env_user_override".to_string(),
+            linux_pre_adm_env_applied: false,
+            ..stale_status.clone()
+        };
+        let override_readout =
+            describe_audio_role_status(session.audio_settings(), &override_status, true);
+        assert!(override_readout.is_warning);
+        assert!(!override_readout.restart_required);
+        assert!(override_readout.env_status.contains("override preserved"));
+
+        // Switching to OS System Call Mode after pre-ADM init flags restart_required.
+        session
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("switch to system call mode");
+        let sys_snap = session.snapshot();
+        assert_eq!(sys_snap.audio_role, AudioRole::SystemCallMode);
+        assert_eq!(
+            sys_snap.audio_role_status.audio_role,
+            AudioRole::SystemCallMode
+        );
+        let post_adm_sys = AudioRoleStatus {
+            audio_role: AudioRole::SystemCallMode,
+            applied_mechanism: "system_call_mode".to_string(),
+            linux_pre_adm_env_applied: true,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let sys_readout = describe_audio_role_status(&sys_snap.audio_settings, &post_adm_sys, true);
+        assert!(sys_readout.is_warning);
+        assert!(sys_readout.restart_required);
+        assert!(sys_readout.restart_hint.is_some());
+
+        // Missing pre-ADM env when preferring NonDuckingMedia also flags restart_required.
+        session
+            .set_audio_role(AudioRole::NonDuckingMedia)
+            .expect("back to non-ducking");
+        let missing_env = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env_missing".to_string(),
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let missing_readout =
+            describe_audio_role_status(session.audio_settings(), &missing_env, true);
+        assert!(missing_readout.is_warning);
+        assert!(missing_readout.restart_required);
+        assert!(missing_readout.restart_hint.is_some());
     }
 
     #[test]
