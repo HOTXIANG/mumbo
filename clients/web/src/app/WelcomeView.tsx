@@ -1,6 +1,13 @@
 import { useRef } from "preact/hooks";
+import {
+  classifyLatencyTone,
+  formatServerUserCountAriaLabel,
+  formatServerUserCountLabel,
+  isServerCapacityFull,
+  normalizePreconnectServerUrl,
+} from "./state.ts";
 import type { ThemePreference, WebAppViewState } from "./state.ts";
-import { IconLink, IconMoon, IconServer, IconSun } from "./Icons.tsx";
+import { IconLink, IconMoon, IconRefresh, IconServer, IconSun, IconUsers } from "./Icons.tsx";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 
 interface WelcomeViewProps {
@@ -9,6 +16,7 @@ interface WelcomeViewProps {
   onDisplayNameChange: (name: string) => void;
   onIdentityChange: (identity: string) => void;
   onCycleTheme: () => void;
+  onRefreshStatus: () => void;
   onConnect: () => void;
 }
 
@@ -29,13 +37,31 @@ export function WelcomeView({
   onDisplayNameChange,
   onIdentityChange,
   onCycleTheme,
+  onRefreshStatus,
   onConnect,
 }: WelcomeViewProps) {
   const sidebarRef = useRef<HTMLElement | null>(null);
   const { edges: sidebarEdges } = useScrollEdges(sidebarRef, {
     hasContent: true,
-    deps: [state.inviteChannelId, state.serverError],
+    deps: [state.inviteChannelId, state.serverError, state.preconnectStatus],
   });
+
+  const normalizedUrl = normalizePreconnectServerUrl(state.serverUrl);
+  const status =
+    state.preconnectStatus && normalizedUrl && state.preconnectStatus.url === normalizedUrl
+      ? state.preconnectStatus
+      : null;
+  const userCountLabel =
+    status && !status.failed
+      ? formatServerUserCountLabel(status.activeUsers, status.maxUsers)
+      : null;
+  const userCountAria =
+    status && !status.failed
+      ? formatServerUserCountAriaLabel(status.activeUsers, status.maxUsers)
+      : null;
+  const isFull =
+    status && !status.failed ? isServerCapacityFull(status.activeUsers, status.maxUsers) : false;
+  const rttTone = status && !status.failed ? classifyLatencyTone(status.rttMs) : "unknown";
 
   const handleSubmit = (event: Event) => {
     event.preventDefault();
@@ -92,6 +118,46 @@ export function WelcomeView({
               required
               autoComplete="url"
             />
+          </div>
+
+          <div class="welcome-status-row" aria-live="polite">
+            <div class="welcome-status-pills">
+              {userCountLabel !== null && (
+                <span
+                  class={`server-users-pill${isFull ? " server-users-full" : ""}`}
+                  aria-label={userCountAria ?? undefined}
+                >
+                  <IconUsers size={11} />
+                  <span>{userCountLabel}</span>
+                </span>
+              )}
+              {status?.failed ? (
+                <span
+                  class={`rtt-dot ${status.rateLimited ? "warn tone-warn" : "bad tone-bad"}`}
+                  title={
+                    status.rateLimited
+                      ? "Too many status requests; polling paused briefly."
+                      : undefined
+                  }
+                >
+                  {status.rateLimited ? "Rate limited" : "Offline"}
+                </span>
+              ) : status?.rttMs !== null && status?.rttMs !== undefined ? (
+                <span class={`rtt-dot ${rttTone}`}>{status.rttMs} ms</span>
+              ) : status?.probing ? (
+                <span class="welcome-status-text">Checking…</span>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              class={`btn-ghost welcome-refresh-btn${status?.probing ? " is-probing" : ""}`}
+              onClick={onRefreshStatus}
+              disabled={!normalizedUrl || state.serverConnecting}
+              aria-label="Refresh server status"
+              title="Refresh server status"
+            >
+              <IconRefresh size={13} />
+            </button>
           </div>
 
           <div class="field-group">

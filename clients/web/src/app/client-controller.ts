@@ -104,6 +104,7 @@ import {
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
   nextTypingExpiryMs,
+  normalizePreconnectServerUrl,
   pruneExpiredTyping,
   resolveSelectedDeviceId,
   sanitizeIdentity,
@@ -135,6 +136,7 @@ import type {
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
+  PreconnectServerStatus,
   PreferencesTab,
   SpeakingStateSnapshot,
   StorageLike,
@@ -229,6 +231,9 @@ interface SpeculativeTokenEntry {
 }
 
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
+export const PRECONNECT_STATUS_DEBOUNCE_MS = 350;
+export const PRECONNECT_STATUS_POLL_INTERVAL_MS = 30_000;
+export const PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS = 60_000;
 
 export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
@@ -345,6 +350,14 @@ export class MumboWebClientController {
   private updateCheckAbort: AbortController | null = null;
   private updateCheckGen = 0;
   private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectProbeGen = 0;
+  private preconnectDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private preconnectAbort: AbortController | null = null;
+  private preconnectLastAttemptAtMs: number | null = null;
+  private preconnectBackoffUrl: string | null = null;
+  private preconnectBackoffUntilMs = 0;
+  private visibilityChangeHandler?: () => void;
   private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
@@ -490,6 +503,12 @@ export class MumboWebClientController {
       };
       window.addEventListener("pagehide", this.unloadHandler);
       window.addEventListener("beforeunload", this.unloadHandler);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityChangeHandler = () => {
+        this.handleVisibilityChange();
+      };
+      document.addEventListener("visibilitychange", this.visibilityChangeHandler);
     }
 
     if (options.attachMcpBridge) {
@@ -1073,7 +1092,256 @@ export class MumboWebClientController {
   }
 
   setServerUrl(serverUrl: string): void {
-    this.patch({ serverUrl, serverError: null });
+    const prevNormalized = normalizePreconnectServerUrl(this.state.serverUrl);
+    const nextNormalized = normalizePreconnectServerUrl(serverUrl);
+    const urlChanged = prevNormalized !== nextNormalized;
+
+    if (urlChanged || nextNormalized === null) {
+      this.cancelPreconnectProbe();
+      if (nextNormalized !== this.preconnectBackoffUrl) {
+        this.preconnectBackoffUrl = null;
+        this.preconnectBackoffUntilMs = 0;
+      }
+      this.preconnectLastAttemptAtMs = null;
+      this.patch({ serverUrl, serverError: null, preconnectStatus: null });
+    } else {
+      this.patch({ serverUrl, serverError: null });
+    }
+
+    if (
+      !this.disposed &&
+      !this.state.serverConnected &&
+      !this.state.serverConnecting &&
+      !this.isDocumentHidden() &&
+      nextNormalized !== null &&
+      (urlChanged || this.state.preconnectStatus === null)
+    ) {
+      this.schedulePreconnectDebounce();
+    }
+  }
+
+  private isDocumentHidden(): boolean {
+    return typeof document !== "undefined" && document.hidden === true;
+  }
+
+  private cancelPreconnectProbe(): void {
+    this.preconnectProbeGen += 1;
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+      this.preconnectDebounceTimer = null;
+    }
+    this.preconnectAbort?.abort();
+    this.preconnectAbort = null;
+  }
+
+  private schedulePreconnectDebounce(): void {
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+    }
+    this.preconnectDebounceTimer = setTimeout(() => {
+      this.preconnectDebounceTimer = null;
+      void this.refreshPreconnectStatus();
+    }, PRECONNECT_STATUS_DEBOUNCE_MS);
+  }
+
+  private handleVisibilityChange(): void {
+    if (this.disposed) return;
+    if (this.isDocumentHidden()) {
+      this.stopPreconnectStatusPolling();
+      return;
+    }
+    if (this.state.serverConnected || this.state.serverConnecting) {
+      return;
+    }
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    const stale =
+      this.preconnectLastAttemptAtMs === null ||
+      Date.now() - this.preconnectLastAttemptAtMs >= PRECONNECT_STATUS_POLL_INTERVAL_MS ||
+      this.state.preconnectStatus === null ||
+      this.state.preconnectStatus.url !== normalizedUrl;
+    this.startPreconnectStatusPolling({ immediate: stale });
+  }
+
+  startPreconnectStatusPolling(options?: { immediate?: boolean }): void {
+    if (
+      this.disposed ||
+      this.state.serverConnected ||
+      this.state.serverConnecting ||
+      this.isDocumentHidden()
+    ) {
+      return;
+    }
+    if (this.preconnectIntervalTimer === null) {
+      this.preconnectIntervalTimer = setInterval(() => {
+        if (
+          this.disposed ||
+          this.state.serverConnected ||
+          this.state.serverConnecting ||
+          this.isDocumentHidden()
+        ) {
+          this.stopPreconnectStatusPolling();
+          return;
+        }
+        void this.refreshPreconnectStatus();
+      }, PRECONNECT_STATUS_POLL_INTERVAL_MS);
+    }
+    if (options?.immediate !== false) {
+      void this.refreshPreconnectStatus();
+    }
+  }
+
+  stopPreconnectStatusPolling(): void {
+    if (this.preconnectIntervalTimer !== null) {
+      clearInterval(this.preconnectIntervalTimer);
+      this.preconnectIntervalTimer = null;
+    }
+    this.cancelPreconnectProbe();
+  }
+
+  async refreshPreconnectStatus(options?: { force?: boolean }): Promise<void> {
+    const force = options?.force === true;
+    if (this.disposed || this.state.serverConnected || this.state.serverConnecting) {
+      return;
+    }
+    if (!force && this.isDocumentHidden()) {
+      return;
+    }
+
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    if (!normalizedUrl) {
+      this.cancelPreconnectProbe();
+      if (this.state.preconnectStatus !== null) {
+        this.patch({ preconnectStatus: null });
+      }
+      return;
+    }
+
+    if (
+      !force &&
+      this.preconnectBackoffUrl === normalizedUrl &&
+      Date.now() < this.preconnectBackoffUntilMs
+    ) {
+      return;
+    }
+
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+      this.preconnectDebounceTimer = null;
+    }
+
+    const gen = ++this.preconnectProbeGen;
+    this.preconnectAbort?.abort();
+    const abort = new AbortController();
+    this.preconnectAbort = abort;
+    this.preconnectLastAttemptAtMs = Date.now();
+
+    const prev = this.state.preconnectStatus;
+    const nextProbingStatus: PreconnectServerStatus =
+      prev && prev.url === normalizedUrl
+        ? { ...prev, probing: true }
+        : {
+            url: normalizedUrl,
+            rttMs: null,
+            activeUsers: null,
+            maxUsers: null,
+            probing: true,
+            failed: false,
+            rateLimited: false,
+          };
+    this.patch({ preconnectStatus: nextProbingStatus });
+
+    const startMs = performance.now();
+    try {
+      const client = new MumboAPIClient(normalizedUrl, this.fetchImpl);
+      const status = await client.getPublicStatus(abort.signal);
+      if (
+        gen !== this.preconnectProbeGen ||
+        abort.signal.aborted ||
+        this.disposed ||
+        this.state.serverConnected ||
+        this.state.serverConnecting
+      ) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const activeUsers =
+        typeof status.active_users === "number" &&
+        Number.isFinite(status.active_users) &&
+        status.active_users >= 0
+          ? Math.floor(status.active_users)
+          : null;
+      const maxUsers =
+        typeof status.max_users === "number" &&
+        Number.isFinite(status.max_users) &&
+        status.max_users >= 0
+          ? Math.floor(status.max_users)
+          : null;
+      if (this.preconnectBackoffUrl === normalizedUrl) {
+        this.preconnectBackoffUrl = null;
+        this.preconnectBackoffUntilMs = 0;
+      }
+      this.patch({
+        preconnectStatus: {
+          url: normalizedUrl,
+          rttMs,
+          activeUsers,
+          maxUsers,
+          probing: false,
+          failed: false,
+          rateLimited: false,
+        },
+      });
+    } catch (err) {
+      if (
+        gen !== this.preconnectProbeGen ||
+        abort.signal.aborted ||
+        this.disposed ||
+        this.state.serverConnected ||
+        this.state.serverConnecting
+      ) {
+        return;
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
+      if (err instanceof MumboAPIError && err.status === 429) {
+        const retryAfterMs =
+          typeof err.retryAfterSeconds === "number" &&
+          Number.isFinite(err.retryAfterSeconds) &&
+          err.retryAfterSeconds > 0
+            ? Math.max(1_000, Math.min(300_000, Math.round(err.retryAfterSeconds * 1_000)))
+            : PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS;
+        this.preconnectBackoffUrl = normalizedUrl;
+        this.preconnectBackoffUntilMs = Date.now() + retryAfterMs;
+        this.patch({
+          preconnectStatus: {
+            url: normalizedUrl,
+            rttMs: null,
+            activeUsers: null,
+            maxUsers: null,
+            probing: false,
+            failed: true,
+            rateLimited: true,
+          },
+        });
+        return;
+      }
+      this.patch({
+        preconnectStatus: {
+          url: normalizedUrl,
+          rttMs: null,
+          activeUsers: null,
+          maxUsers: null,
+          probing: false,
+          failed: true,
+          rateLimited: false,
+        },
+      });
+    } finally {
+      if (this.preconnectAbort === abort) {
+        this.preconnectAbort = null;
+      }
+    }
   }
 
   setDisplayName(displayName: string): void {
@@ -1292,6 +1560,7 @@ export class MumboWebClientController {
       return false;
     }
 
+    this.stopPreconnectStatusPolling();
     const gen = ++this.serverConnectGen;
     this.sessionScopeGeneration += 1;
     this.speculativeToken = null;
@@ -1435,6 +1704,7 @@ export class MumboWebClientController {
         serverConnecting: false,
         serverError: message,
       });
+      this.startPreconnectStatusPolling({ immediate: false });
       this.pushToast("error", "Connection failed", message);
       return false;
     }
@@ -1833,6 +2103,7 @@ export class MumboWebClientController {
       serverConnecting: false,
       serverInfo: null,
       serverRttMs: null,
+      preconnectStatus: null,
       channels: [],
       participants: [],
       canModerateParticipants: false,
@@ -1856,6 +2127,7 @@ export class MumboWebClientController {
       connectionQuality: "unknown",
       eventStreamState: "closed",
     });
+    this.startPreconnectStatusPolling({ immediate: false });
   }
 
   async toggleMuted(): Promise<void> {
@@ -5314,6 +5586,15 @@ export class MumboWebClientController {
       window.removeEventListener("beforeunload", this.unloadHandler);
       this.unloadHandler = undefined;
     }
+    if (
+      this.visibilityChangeHandler &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", this.visibilityChangeHandler);
+      this.visibilityChangeHandler = undefined;
+    }
+    this.stopPreconnectStatusPolling();
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
     if (this.deferredUpdateTimer !== null) {

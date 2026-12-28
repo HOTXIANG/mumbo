@@ -181,6 +181,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   useEffect(() => controller.subscribe(setState), [controller]);
 
   useEffect(() => {
+    if (state.serverConnected) {
+      controller.stopPreconnectStatusPolling();
+      return;
+    }
+    controller.startPreconnectStatusPolling();
+    return () => {
+      controller.stopPreconnectStatusPolling();
+    };
+  }, [controller, state.serverConnected]);
+
+  useEffect(() => {
     const syncCapability = () => setLiquidGlassCapability(detectLiquidGlassCapability());
     syncCapability();
     return subscribeLiquidGlassEnvironment(syncCapability);
@@ -585,6 +596,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onDisplayNameChange={(name) => controller.setDisplayName(name)}
           onIdentityChange={(id) => controller.setIdentity(id)}
           onCycleTheme={() => controller.setTheme(nextTheme(state.theme))}
+          onRefreshStatus={() => {
+            void controller.refreshPreconnectStatus({ force: true });
+          }}
           onConnect={() => {
             void controller.connectToServer();
           }}
