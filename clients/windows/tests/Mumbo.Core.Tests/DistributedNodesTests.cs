@@ -775,6 +775,313 @@ public sealed class DistributedNodesTests
         Assert.False(store.IsActiveChannelStreamSplit);
     }
 
+    [Fact]
+    public async Task ConnectStreamRoomAsync_InvalidParams_PreservesActiveConnectedStreamRoom()
+    {
+        var mock = new MockVoiceTransport();
+        var validParams = new StreamRoomJoinParams(
+            Url: "wss://stream.example.invalid:7880",
+            Token: FakeJwt,
+            RoomName: "mumbo-live-ch-1",
+            StreamNodeId: "node-eu",
+            StreamNodeRegion: "eu-central");
+        Assert.Equal(MumboVoiceNative.StatusOk, await mock.ConnectStreamRoomAsync(validParams));
+        Assert.True(mock.StreamRoomStatus.IsConnected);
+
+        var invalidParams = validParams with { Url = "https://invalid.example.invalid" };
+        Assert.Equal(MumboVoiceNative.ErrInvalidArg, await mock.ConnectStreamRoomAsync(invalidParams));
+        Assert.True(mock.StreamRoomStatus.IsConnected);
+        Assert.Equal("wss://stream.example.invalid:7880", mock.ActiveStreamServerUrl);
+
+        bool streamConnected = false;
+        using var native = new NativeVoiceTransport(
+            handle: new nint(123),
+            connectNative: (_, _) => MumboVoiceNative.StatusOk,
+            disconnectNative: _ => MumboVoiceNative.StatusOk,
+            destroyNative: _ => { },
+            connectStreamRoomNative: (_, _) =>
+            {
+                streamConnected = true;
+                return MumboVoiceNative.StatusOk;
+            },
+            disconnectStreamRoomNative: _ =>
+            {
+                streamConnected = false;
+                return MumboVoiceNative.StatusOk;
+            },
+            streamRoomStatusJsonNative: _ => streamConnected
+                ? """{"state":"Connected","stream_split":true,"stream_node_id":"node-eu","stream_node_region":"eu-central","room_name":"mumbo-live-ch-1"}"""
+                : """{"state":"Disconnected","stream_split":false}""");
+
+        Assert.Equal(MumboVoiceNative.StatusOk, await native.ConnectStreamRoomAsync(validParams));
+        Assert.True(native.StreamRoomStatus.IsConnected);
+        Assert.Equal(MumboVoiceNative.ErrInvalidArg, await native.ConnectStreamRoomAsync(validParams with { Token = "" }));
+        Assert.True(native.StreamRoomStatus.IsConnected);
+        Assert.Equal("wss://stream.example.invalid:7880", native.ActiveStreamServerUrl);
+    }
+
+    [Fact]
+    public async Task SetScreenShareEnabledAsync_SupersededBroadcasterUpgrade_DoesNotTearDownNewChannelStreamRoom()
+    {
+        var broadcasterTokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBroadcasterToken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int broadcasterCalls = 0;
+        int screenShareEnableCalls = 0;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/health")
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"status":"ok"}""");
+            }
+
+            if (path == "/api/v1/server")
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"name":"Test","livekit_url":"wss://voice-a.example.invalid:7880","version":"1.0"}""");
+            }
+
+            if (path == "/api/v1/channels")
+            {
+                return JsonResponse(HttpStatusCode.OK, """
+                {
+                  "channels": [
+                    {
+                      "id": "ch-a",
+                      "parent_id": "root",
+                      "name": "Stage A",
+                      "description": "",
+                      "position": 0,
+                      "max_users": 0,
+                      "room_name": "mumbo-ch-a",
+                      "created_at": "2026-01-01T00:00:00Z",
+                      "allow_screen_share": true,
+                      "voice_node_id": "node-us",
+                      "stream_node_id": "node-eu"
+                    },
+                    {
+                      "id": "ch-b",
+                      "parent_id": "root",
+                      "name": "Stage B",
+                      "description": "",
+                      "position": 1,
+                      "max_users": 0,
+                      "room_name": "mumbo-ch-b",
+                      "created_at": "2026-01-01T00:00:00Z",
+                      "allow_screen_share": true,
+                      "voice_node_id": "node-us",
+                      "stream_node_id": "node-ap"
+                    }
+                  ]
+                }
+                """);
+            }
+
+            if (path == "/api/v1/presence")
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"participants":[]}""");
+            }
+
+            if (path == "/api/v1/channels/ch-a/token")
+            {
+                return JsonResponse(HttpStatusCode.OK, $$"""
+                {
+                  "url": "wss://voice-a.example.invalid:7880",
+                  "token": "{{FakeVoiceJwt}}",
+                  "channel_id": "ch-a",
+                  "room_name": "mumbo-ch-a",
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "expires_at": "2026-01-01T01:00:00Z",
+                  "allow_screen_share": true,
+                  "voice_node_id": "node-us",
+                  "voice_node_region": "us-west",
+                  "stream_node_id": "node-eu",
+                  "stream_node_region": "eu-central",
+                  "stream_split": true,
+                  "live_room_name": "mumbo-live-ch-a"
+                }
+                """);
+            }
+
+            if (path == "/api/v1/channels/ch-b/token")
+            {
+                return JsonResponse(HttpStatusCode.OK, $$"""
+                {
+                  "url": "wss://voice-a.example.invalid:7880",
+                  "token": "{{FakeVoiceJwt}}",
+                  "channel_id": "ch-b",
+                  "room_name": "mumbo-ch-b",
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "expires_at": "2026-01-01T01:00:00Z",
+                  "allow_screen_share": true,
+                  "voice_node_id": "node-us",
+                  "voice_node_region": "us-west",
+                  "stream_node_id": "node-ap",
+                  "stream_node_region": "ap-east",
+                  "stream_split": true,
+                  "live_room_name": "mumbo-live-ch-b"
+                }
+                """);
+            }
+
+            if (path == "/api/v1/channels/ch-a/live/token")
+            {
+                string body = req.Content is null ? "" : await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                bool isBroadcaster = body.Contains("broadcaster", StringComparison.OrdinalIgnoreCase);
+                if (isBroadcaster)
+                {
+                    broadcasterCalls++;
+                    broadcasterTokenStarted.TrySetResult();
+                    await releaseBroadcasterToken.Task.ConfigureAwait(false);
+                }
+
+                return JsonResponse(HttpStatusCode.OK, $$"""
+                {
+                  "url": "wss://stream-eu.example.invalid:7880",
+                  "token": "{{FakeJwt}}",
+                  "channel_id": "ch-a",
+                  "room_name": "mumbo-live-ch-a",
+                  "stream_node_id": "node-eu",
+                  "stream_node_region": "eu-central",
+                  "role": "{{(isBroadcaster ? "broadcaster" : "viewer")}}",
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "expires_at": "2026-01-01T01:00:00Z",
+                  "token_ttl_seconds": 300,
+                  "server_time": "2026-01-01T00:55:00Z"
+                }
+                """);
+            }
+
+            if (path == "/api/v1/channels/ch-b/live/token")
+            {
+                return JsonResponse(HttpStatusCode.OK, $$"""
+                {
+                  "url": "wss://stream-ap.example.invalid:7880",
+                  "token": "{{FakeJwt}}",
+                  "channel_id": "ch-b",
+                  "room_name": "mumbo-live-ch-b",
+                  "stream_node_id": "node-ap",
+                  "stream_node_region": "ap-east",
+                  "role": "viewer",
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "expires_at": "2026-01-01T01:00:00Z",
+                  "token_ttl_seconds": 300,
+                  "server_time": "2026-01-01T00:55:00Z"
+                }
+                """);
+            }
+
+            if (path.EndsWith("/live", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """
+                {
+                  "channel_id": "ch-a",
+                  "room_name": "mumbo-ch-a",
+                  "e2ee_enabled": false,
+                  "whip_available": true,
+                  "max_concurrent_streams": 2,
+                  "active_count": 0,
+                  "streams": []
+                }
+                """);
+            }
+
+            return JsonResponse(HttpStatusCode.OK, """{"messages":[],"has_more":false,"read_cursors":[]}""");
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new TrackingScreenShareMockTransport(() => screenShareEnableCalls++);
+        using var store = new MumboSessionStore(transport, clientFactory: baseUrl => new MumboApiClient(baseUrl, http));
+        await store.ConnectAsync(new ServerBookmark("srv-1", "Test", "https://control.example.invalid", "alice", "Alice"));
+
+        await store.JoinChannelAsync("ch-a");
+        await WaitUntilAsync(() => store.SplitStreamStatus.IsConnected && store.ActiveStreamNodeId == "node-eu");
+
+        Task<bool> staleShareTask = store.SetScreenShareEnabledAsync(true);
+        await broadcasterTokenStarted.Task;
+        Assert.Equal(1, broadcasterCalls);
+
+        // Switch to ch-b (Node AP) while ch-a broadcaster token request is still in flight.
+        await store.JoinChannelAsync("ch-b");
+        await WaitUntilAsync(() => store.SplitStreamStatus.IsConnected && store.ActiveStreamNodeId == "node-ap");
+        int connectsBeforeRelease = transport.StreamRoomConnectCount;
+        int disconnectsBeforeRelease = transport.StreamRoomDisconnectCount;
+
+        releaseBroadcasterToken.SetResult();
+        Assert.False(await staleShareTask);
+
+        // Superseded upgrade must NOT connect stale ch-a room, tear down ch-b, or publish screen share.
+        Assert.Equal(connectsBeforeRelease, transport.StreamRoomConnectCount);
+        Assert.Equal(disconnectsBeforeRelease, transport.StreamRoomDisconnectCount);
+        Assert.Equal(0, screenShareEnableCalls);
+        Assert.True(store.IsActiveChannelStreamSplit);
+        Assert.Equal("node-ap", store.ActiveStreamNodeId);
+        Assert.Equal("mumbo-live-ch-b", store.ActiveLiveRoomName);
+        Assert.True(store.SplitStreamStatus.IsConnected);
+        Assert.Null(store.SplitStreamError);
+    }
+
+    private sealed class TrackingScreenShareMockTransport(Action onEnable) : IVoiceTransport
+    {
+        private readonly MockVoiceTransport _inner = new();
+
+        public VoiceConnectionState ConnectionState => _inner.ConnectionState;
+        public string? ActiveChannelId => _inner.ActiveChannelId;
+        public string? ActiveRoomName => _inner.ActiveRoomName;
+        public bool IsMuted => _inner.IsMuted;
+        public bool IsDeafened => _inner.IsDeafened;
+        public bool IsTransmitting => _inner.IsTransmitting;
+        public IReadOnlyList<ParticipantState> Participants => _inner.Participants;
+        public string? ActiveVoiceServerUrl => _inner.ActiveVoiceServerUrl;
+        public string? ActiveStreamServerUrl => _inner.ActiveStreamServerUrl;
+        public StreamRoomStatusSnapshot StreamRoomStatus => _inner.StreamRoomStatus;
+        public int StreamRoomConnectCount => _inner.StreamRoomConnectCount;
+        public int StreamRoomDisconnectCount => _inner.StreamRoomDisconnectCount;
+
+        public event EventHandler? StateChanged
+        {
+            add => _inner.StateChanged += value;
+            remove => _inner.StateChanged -= value;
+        }
+
+        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default) =>
+            _inner.ConnectAsync(token, cancellationToken);
+
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) =>
+            _inner.DisconnectAsync(cancellationToken);
+
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
+            _inner.SetMutedAsync(muted, cancellationToken);
+
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) =>
+            _inner.SetDeafenedAsync(deafened, cancellationToken);
+
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default) =>
+            _inner.SetTransmittingAsync(transmitting, cancellationToken);
+
+        public Task<int> ConnectStreamRoomAsync(StreamRoomJoinParams joinParams, CancellationToken cancellationToken = default) =>
+            _inner.ConnectStreamRoomAsync(joinParams, cancellationToken);
+
+        public Task<int> DisconnectStreamRoomAsync(CancellationToken cancellationToken = default) =>
+            _inner.DisconnectStreamRoomAsync(cancellationToken);
+
+        public StreamRoomStatusSnapshot GetStreamRoomStatus() => _inner.GetStreamRoomStatus();
+
+        public Task<int> SetScreenShareEnabledAsync(bool enabled, ScreenSharePresetOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            if (enabled)
+            {
+                onEnable();
+            }
+
+            return _inner.SetScreenShareEnabledAsync(enabled, options, cancellationToken);
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 3000)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();

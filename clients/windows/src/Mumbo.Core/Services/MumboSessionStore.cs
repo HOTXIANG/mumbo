@@ -2507,10 +2507,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     return false;
                 }
 
-                bool upgraded;
+                BroadcasterUpgradeOutcome upgrade;
                 try
                 {
-                    upgraded = await EnsureSplitStreamBroadcasterConnectionAsync(
+                    upgrade = await EnsureSplitStreamBroadcasterConnectionAsync(
                         channel.Id,
                         voiceToken,
                         cancellationToken).ConfigureAwait(false);
@@ -2536,7 +2536,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     return false;
                 }
 
-                if (!upgraded)
+                if (upgrade == BroadcasterUpgradeOutcome.Superseded)
+                {
+                    return false;
+                }
+
+                if (upgrade == BroadcasterUpgradeOutcome.NotSplit)
                 {
                     // Server reported 409 stream_not_split; fall back cleanly to primary room.
                     await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken)
@@ -12805,7 +12810,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task<bool> EnsureSplitStreamBroadcasterConnectionAsync(
+    private enum BroadcasterUpgradeOutcome
+    {
+        Upgraded,
+        NotSplit,
+        Superseded,
+    }
+
+    private async Task<BroadcasterUpgradeOutcome> EnsureSplitStreamBroadcasterConnectionAsync(
         string channelId,
         string voiceToken,
         CancellationToken cancellationToken)
@@ -12813,6 +12825,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient client = RequireClient();
         CancellationTokenSource? previousCts;
         ulong splitGen;
+        ulong expectedSwitchGeneration = Volatile.Read(ref _switchGeneration);
         lock (_stateSync)
         {
             previousCts = _splitStreamCts;
@@ -12829,9 +12842,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 .RequestLiveJoinTokenAsync(channelId, voiceToken, LiveStreamTokenRole.Broadcaster, cancellationToken)
                 .ConfigureAwait(false);
 
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
             StreamRoomJoinParams joinParams = StreamRoomJoinParams.FromLiveTokenResponse(liveToken);
             int code = await _transport.ConnectStreamRoomAsync(joinParams, cancellationToken)
                 .ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested
+                || !IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
             if (code != MumboVoiceNative.StatusOk)
             {
                 StreamRoomStatusSnapshot snap = _transport.GetStreamRoomStatus();
@@ -12841,9 +12867,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             lock (_stateSync)
             {
-                if (splitGen != _splitStreamGeneration)
+                if (_disposed
+                    || _switchGeneration != expectedSwitchGeneration
+                    || splitGen != _splitStreamGeneration
+                    || !string.Equals(_transport.ActiveChannelId, channelId, StringComparison.Ordinal))
                 {
-                    return false;
+                    return BroadcasterUpgradeOutcome.Superseded;
                 }
 
                 _activeStreamNodeId = NormalizeOptionalToken(liveToken.StreamNodeId) ?? _activeStreamNodeId;
@@ -12855,11 +12884,26 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             RaiseSplitStreamPropertiesChanged();
-            return true;
+            return BroadcasterUpgradeOutcome.Upgraded;
         }
         catch (MumboApiException ex) when (ex.IsStreamNotSplit)
         {
-            return false;
+            return IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId)
+                ? BroadcasterUpgradeOutcome.NotSplit
+                : BroadcasterUpgradeOutcome.Superseded;
+        }
+        catch (MumboApiException ex) when (ex.IsE2eeLiveSplitForbidden)
+        {
+            if (!IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+            {
+                return BroadcasterUpgradeOutcome.Superseded;
+            }
+
+            throw;
+        }
+        catch (Exception) when (!IsCurrentSplitGeneration(expectedSwitchGeneration, splitGen, channelId))
+        {
+            return BroadcasterUpgradeOutcome.Superseded;
         }
     }
 

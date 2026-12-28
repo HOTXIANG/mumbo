@@ -313,10 +313,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         };
         _setScreenAudioVolumeNative = (_, _, _) => MumboVoiceNative.StatusOk;
         _setScreenShareEnabledNative = (_, _, _) => MumboVoiceNative.StatusOk;
-        _connectStreamRoomNative = (_, _) => MumboVoiceNative.StatusOk;
-        _disconnectStreamRoomNative = _ => MumboVoiceNative.StatusOk;
-        _streamRoomStatusJsonNative = _ => null;
-        _streamRoomSupported = false;
+        _streamRoomSupported = connectStreamRoomNative is not null
+            || disconnectStreamRoomNative is not null
+            || streamRoomStatusJsonNative is not null;
+        _connectStreamRoomNative = connectStreamRoomNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _disconnectStreamRoomNative = disconnectStreamRoomNative ?? (_ => MumboVoiceNative.StatusOk);
+        _streamRoomStatusJsonNative = streamRoomStatusJsonNative ?? (_ => null);
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -1070,7 +1072,32 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 RaiseSwitchStatusChanged(connectingStatus);
             }
 
-            await ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ChannelSwitchStatus? failedStatus = null;
+                lock (_sync)
+                {
+                    failedStatus = new ChannelSwitchStatus(
+                        Phase: ChannelSwitchPhase.Failed,
+                        SwitchGeneration: generation,
+                        Progress: _switchStatus.Progress,
+                        TargetChannelId: token.ChannelId,
+                        TargetRoomName: token.RoomName,
+                        WarmAudioRetained: false,
+                        SameServer: false,
+                        Error: ChannelSwitchStatus.SanitizeError(ex.Message),
+                        UpdatedAtMs: (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    _switchStatus = failedStatus;
+                }
+
+                RaiseSwitchStatusChanged(failedStatus);
+                throw;
+            }
+
             lock (_sync)
             {
                 _switchStatus = new ChannelSwitchStatus(
@@ -3491,19 +3518,29 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || trimmedUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
         if (!validScheme || string.IsNullOrWhiteSpace(joinParams.RoomName) || string.IsNullOrWhiteSpace(joinParams.Token))
         {
+            bool changed = false;
             lock (_sync)
             {
-                _activeStreamServerUrl = null;
-                _streamRoomStatus = new StreamRoomStatusSnapshot(
-                    Phase: StreamRoomConnectionPhase.Failed,
-                    StreamSplit: true,
-                    StreamNodeId: joinParams.StreamNodeId,
-                    StreamNodeRegion: joinParams.StreamNodeRegion,
-                    RoomName: joinParams.RoomName,
-                    LastError: "Invalid stream room endpoint or token.");
+                // Never clobber an active Connected secondary stream room on invalid rejoin parameters.
+                if (!_streamRoomStatus.IsConnected)
+                {
+                    _activeStreamServerUrl = null;
+                    _streamRoomStatus = new StreamRoomStatusSnapshot(
+                        Phase: StreamRoomConnectionPhase.Failed,
+                        StreamSplit: true,
+                        StreamNodeId: joinParams.StreamNodeId,
+                        StreamNodeRegion: joinParams.StreamNodeRegion,
+                        RoomName: joinParams.RoomName,
+                        LastError: "Invalid stream room endpoint or token.");
+                    changed = true;
+                }
             }
 
-            RaiseStateChanged();
+            if (changed)
+            {
+                RaiseStateChanged();
+            }
+
             return MumboVoiceNative.ErrInvalidArg;
         }
 
@@ -3514,6 +3551,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             lock (_sync)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_disposed || !_streamRoomSupported || _handle == nint.Zero)
                 {
                     _activeStreamServerUrl = null;

@@ -1078,15 +1078,20 @@ public sealed class MockVoiceTransport : IVoiceTransport
             || trimmedUrl.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
         if (!validScheme || string.IsNullOrWhiteSpace(joinParams.RoomName) || string.IsNullOrWhiteSpace(joinParams.Token))
         {
-            _activeStreamServerUrl = null;
-            _streamRoomStatus = new StreamRoomStatusSnapshot(
-                Phase: StreamRoomConnectionPhase.Failed,
-                StreamSplit: true,
-                StreamNodeId: joinParams.StreamNodeId,
-                StreamNodeRegion: joinParams.StreamNodeRegion,
-                RoomName: joinParams.RoomName,
-                LastError: "Invalid stream room endpoint or token.");
-            RaiseStateChanged();
+            // Never clobber an active Connected secondary stream room on invalid rejoin parameters.
+            if (!_streamRoomStatus.IsConnected)
+            {
+                _activeStreamServerUrl = null;
+                _streamRoomStatus = new StreamRoomStatusSnapshot(
+                    Phase: StreamRoomConnectionPhase.Failed,
+                    StreamSplit: true,
+                    StreamNodeId: joinParams.StreamNodeId,
+                    StreamNodeRegion: joinParams.StreamNodeRegion,
+                    RoomName: joinParams.RoomName,
+                    LastError: "Invalid stream room endpoint or token.");
+                RaiseStateChanged();
+            }
+
             return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
         }
 
