@@ -368,6 +368,16 @@ export interface ParticipantAudioPreference {
   muted: boolean;
 }
 
+export interface PreconnectServerStatus {
+  url: string;
+  rttMs: number | null;
+  activeUsers: number | null;
+  maxUsers: number | null;
+  probing: boolean;
+  failed: boolean;
+  rateLimited: boolean;
+}
+
 export interface WebAppViewState {
   theme: ThemePreference;
   serverUrl: string;
@@ -377,6 +387,7 @@ export interface WebAppViewState {
   inviteChannelName: string | null;
   serverInfo: ServerInfo | null;
   serverRttMs: number | null;
+  preconnectStatus: PreconnectServerStatus | null;
   eventStreamState: "idle" | "connecting" | "open" | "reconnecting" | "closed";
   serverConnected: boolean;
   serverConnecting: boolean;
@@ -848,6 +859,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   inviteChannelName: null,
   serverInfo: null,
   serverRttMs: null,
+  preconnectStatus: null,
   eventStreamState: "idle",
   serverConnected: false,
   serverConnecting: false,
@@ -946,6 +958,101 @@ export function classifyLatencyTone(rttMs: number | null | undefined): LatencyTo
 
 export function isChannelFull(channel: Pick<Channel, "max_users">, userCount: number): boolean {
   return channel.max_users > 0 && userCount >= channel.max_users;
+}
+
+/**
+ * Canonicalizes a server URL for pre-connect status probing per
+ * docs/ui-reference/welcome-server-status/README.md §5.2:
+ * lowercase scheme/host, strip default ports (80/443), trim trailing slashes,
+ * preserve non-default ports and path prefixes, reject non-http(s) / missing host /
+ * embedded userinfo, and strip query strings & fragments.
+ */
+export function normalizePreconnectServerUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  const isDefaultPort =
+    !parsed.port ||
+    (protocol === "http:" && parsed.port === "80") ||
+    (protocol === "https:" && parsed.port === "443");
+  const portSuffix = isDefaultPort ? "" : `:${parsed.port}`;
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${protocol}//${parsed.hostname.toLowerCase()}${portSuffix}${path}`;
+}
+
+/**
+ * Formats the pre-connect server online user count pill matching Apple
+ * `MumboPublicStatus.formattedOnlineUsersBadge`:
+ * returns `null` when `activeUsers` is absent (never fabricates `"0"`),
+ * `"0"` when `activeUsers === 0` and unlimited, `"N"` when `maxUsers <= 0`,
+ * and `"N/Max"` when `maxUsers > 0`.
+ */
+export function formatServerUserCountLabel(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): string | null {
+  if (typeof activeUsers !== "number" || !Number.isFinite(activeUsers)) {
+    return null;
+  }
+  const safe = Math.max(0, Math.floor(activeUsers));
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe}/${safeMax}`;
+    }
+  }
+  return `${safe}`;
+}
+
+/**
+ * Accessible label matching Apple `MumboPublicStatus.formattedOnlineUsersAccessibilityLabel`.
+ */
+export function formatServerUserCountAriaLabel(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): string | null {
+  if (typeof activeUsers !== "number" || !Number.isFinite(activeUsers)) {
+    return null;
+  }
+  const safe = Math.max(0, Math.floor(activeUsers));
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe} of ${safeMax} online`;
+    }
+  }
+  return `${safe} online`;
+}
+
+/**
+ * Returns `true` only when server reports finite capacity (`maxUsers > 0`)
+ * and `activeUsers >= maxUsers`. Unlimited servers are never marked full.
+ */
+export function isServerCapacityFull(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): boolean {
+  if (
+    typeof activeUsers !== "number" ||
+    !Number.isFinite(activeUsers) ||
+    typeof maxUsers !== "number" ||
+    !Number.isFinite(maxUsers)
+  ) {
+    return false;
+  }
+  const safeMax = Math.floor(maxUsers);
+  if (safeMax <= 0) return false;
+  return Math.max(0, Math.floor(activeUsers)) >= safeMax;
 }
 
 /**

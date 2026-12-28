@@ -186,6 +186,17 @@ export interface HealthResponse {
   status: string;
 }
 
+export interface PublicStatusResponse {
+  status: string;
+  version: string;
+  channel_count: number;
+  active_users?: number | null;
+  max_users?: number | null;
+  allow_anonymous: boolean;
+  server_loopback_enabled?: boolean;
+  server_time: string;
+}
+
 export interface RetentionPolicyInfo {
   message_retention_seconds: number;
   attachment_retention_seconds: number;
@@ -597,12 +608,16 @@ export interface FlatChannelRow {
 export class MumboAPIError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryAfterSeconds?: number) {
     super(message);
     this.name = "MumboAPIError";
     this.status = status;
     this.code = code;
+    if (typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds)) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
   }
 }
 
@@ -822,8 +837,39 @@ export class MumboAPIClient {
     this.fetchImpl = fetchImpl;
   }
 
-  async healthz(): Promise<HealthResponse> {
-    return this.request<HealthResponse>("GET", "/healthz");
+  async healthz(
+    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal">,
+  ): Promise<HealthResponse> {
+    return this.request<HealthResponse>("GET", "/healthz", undefined, options);
+  }
+
+  async getPublicStatus(signal?: AbortSignal): Promise<PublicStatusResponse> {
+    const requestOptions: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal"> = {
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "Cache-Control": "no-store" },
+      ...(signal !== undefined ? { signal } : {}),
+    };
+    try {
+      return await this.request<PublicStatusResponse>(
+        "GET",
+        "/api/v1/status",
+        undefined,
+        requestOptions,
+      );
+    } catch (err) {
+      if (err instanceof MumboAPIError && err.status === 404) {
+        const health = await this.healthz(requestOptions);
+        return {
+          status: health.status,
+          version: "",
+          channel_count: 0,
+          allow_anonymous: true,
+          server_time: "",
+        };
+      }
+      throw err;
+    }
   }
 
   async getServerInfo(): Promise<ServerInfo> {
@@ -2274,8 +2320,13 @@ export class MumboAPIClient {
     return new MumboAPIError(res.status, code, message);
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const { data } = await this.requestWithResponse<T>(method, path, body);
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal">,
+  ): Promise<T> {
+    const { data } = await this.requestWithResponse<T>(method, path, body, options);
     return data;
   }
 
@@ -2283,9 +2334,29 @@ export class MumboAPIClient {
     method: string,
     path: string,
     body?: unknown,
+    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal">,
   ): Promise<{ data: T; response: Response }> {
     const headers: Record<string, string> = { Accept: "application/json" };
-    const init: RequestInit = { method, headers };
+    if (options?.headers) {
+      if (options.headers instanceof Headers) {
+        options.headers.forEach((value, key) => {
+          headers[key] = value;
+        });
+      } else if (Array.isArray(options.headers)) {
+        for (const [key, value] of options.headers) {
+          headers[key] = value;
+        }
+      } else {
+        Object.assign(headers, options.headers);
+      }
+    }
+    const init: RequestInit = {
+      method,
+      headers,
+      ...(options?.cache !== undefined ? { cache: options.cache } : {}),
+      ...(options?.credentials !== undefined ? { credentials: options.credentials } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    };
 
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -2296,6 +2367,16 @@ export class MumboAPIClient {
     if (!res.ok) {
       let code = "http_error";
       let message = `HTTP ${res.status}`;
+      let retryAfterSeconds: number | undefined;
+      if (res.status === 429) {
+        const rawRetryAfter = res.headers?.get("retry-after")?.trim();
+        if (rawRetryAfter && /^\d+$/.test(rawRetryAfter)) {
+          const parsedSeconds = Number.parseInt(rawRetryAfter, 10);
+          if (Number.isFinite(parsedSeconds) && parsedSeconds >= 1) {
+            retryAfterSeconds = parsedSeconds;
+          }
+        }
+      }
       try {
         const parsed = (await res.json()) as Partial<APIErrorEnvelope>;
         if (parsed.error?.code) code = parsed.error.code;
@@ -2303,7 +2384,7 @@ export class MumboAPIClient {
       } catch {
         // Fallback to HTTP status message when response body is not JSON.
       }
-      throw new MumboAPIError(res.status, code, message);
+      throw new MumboAPIError(res.status, code, message, retryAfterSeconds);
     }
 
     if (res.status === 204) {
