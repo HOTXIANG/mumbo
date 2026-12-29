@@ -751,6 +751,7 @@ class Camera2LivePhotoController(
                         runCatching { camera.close() }
                         if (isEpochActive(epoch) && cameraDevice === camera) {
                             cameraDevice = null
+                            activeSessionLiveEnabled = null
                         }
                     }
 
@@ -758,6 +759,7 @@ class Camera2LivePhotoController(
                         runCatching { camera.close() }
                         if (isEpochActive(epoch) && cameraDevice === camera) {
                             cameraDevice = null
+                            activeSessionLiveEnabled = null
                             postToMainIfEpochCurrent(epoch) {
                                 callbacks.onCameraError("Camera device error ($error).")
                             }
@@ -843,7 +845,7 @@ class Camera2LivePhotoController(
                             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             builder.addTarget(preview)
                             videoInputSurface?.let { encSurface ->
-                                if (liveSupported && liveEnabled) {
+                                if (configuredLiveEnabled && liveSupported) {
                                     builder.addTarget(encSurface)
                                 }
                             }
@@ -856,6 +858,7 @@ class Camera2LivePhotoController(
                             previewRequestBuilder = builder
                             session.setRepeatingRequest(builder.build(), null, handler)
                         }.onFailure { err ->
+                            activeSessionLiveEnabled = null
                             postToMainIfEpochCurrent(epoch) {
                                 callbacks.onCameraError(err.message ?: "Failed to start camera preview.")
                             }
