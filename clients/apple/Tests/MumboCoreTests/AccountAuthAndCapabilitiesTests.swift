@@ -1365,7 +1365,7 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
         store.addBookmark(bookmark)
         let expired = try JSONDecoder().decode(AuthSessionResponse.self, from: authSessionJSON(accessToken: "mbs_dead", refreshToken: "mbr_dead"))
         try store.saveAuthenticatedSession(expired, forServerURL: baseURL.absoluteString)
-        try store.saveAccountPassword("correct_pw", forServerURL: baseURL.absoluteString)
+        try store.saveAccountPassword("correct_pw", forServerURL: baseURL.absoluteString, username: "alice")
 
         await store.connect(to: bookmark, autoJoinRoot: true)
         XCTAssertTrue(store.isSignedInToServerAccount)
@@ -1506,6 +1506,39 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
     }
 
     @MainActor
+    func testMissingPasswordOwnerMetadataFailsClosedEvenWithSingleOptedInBookmark() async throws {
+        let credStore = MumboInMemoryCredentialStore()
+        let (store, suite) = makeStore(credentialStore: credStore)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        // Orphaned password stored directly in Keychain with NO owner metadata in UserDefaults.
+        try credStore.saveAccountPassword("ownerless_pw", forServerURL: baseURL.absoluteString)
+        let bobBookmark = MumboServerBookmark(
+            name: "Bob Only",
+            baseURLString: baseURL.absoluteString,
+            identity: "bob",
+            displayName: "Bob",
+            authMode: .account,
+            savedUsername: "bob",
+            rememberPassword: true
+        )
+        store.addBookmark(bobBookmark)
+        store.hydrateSavedIdentities()
+
+        XCTAssertTrue(store.hasRememberedPassword(forServerURL: baseURL.absoluteString))
+        XCTAssertFalse(store.hasStoredAuthOrPassword(forServerURL: baseURL.absoluteString, expectedUsername: "bob"))
+
+        AccountAuthMockURLProtocol.install { request in
+            XCTFail("Must never send ownerless Keychain password for Bob (\(request.url?.path ?? ""))")
+            return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+        }
+        await store.connect(to: bobBookmark, autoJoinRoot: true)
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(store.toast?.type, .error)
+    }
+
+    @MainActor
     func testConnectStaleTaskAfterLogoutOrDisconnectDoesNotWriteBack() async throws {
         for cancelWithLogout in [true, false] {
             let credStore = MumboInMemoryCredentialStore()
@@ -1563,6 +1596,7 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
             XCTAssertNil(try credStore.loadAuthSession(forServerURL: baseURL.absoluteString))
             XCTAssertNil(try credStore.loadAccountPassword(forServerURL: baseURL.absoluteString))
             XCTAssertFalse(store.isConnectedToServer)
+            XCTAssertFalse(store.isLoading)
             XCTAssertNil(store.resolvedIdentity)
         }
     }

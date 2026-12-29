@@ -1063,9 +1063,9 @@ public struct PreferencesView: View {
                     LabeledContent(l10n("Display Name")) {
                         Text(identity.preferredDisplayLabel)
                     }
-                    if let username = identity.username, !username.isEmpty {
+                    if let handle = identity.preferredHandle {
                         LabeledContent(l10n("Username")) {
-                            Text("@\(username)")
+                            Text("@\(handle)")
                                 .font(.caption.monospaced())
                         }
                     }

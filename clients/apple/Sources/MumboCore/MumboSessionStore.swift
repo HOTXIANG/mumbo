@@ -547,21 +547,11 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func rememberedPasswordOwnerUsername(for canonicalURL: String) -> String? {
-        if let owner = accountPasswordOwners[canonicalURL].map(MumboAccountAuthValidation.normalizedUsername),
-           !owner.isEmpty {
-            return owner
+        guard let owner = accountPasswordOwners[canonicalURL].map(MumboAccountAuthValidation.normalizedUsername),
+              !owner.isEmpty else {
+            return nil
         }
-        let optedInUsers = Set(
-            bookmarks.compactMap { bm -> String? in
-                guard bm.rememberPassword,
-                      (try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: bm.baseURLString)) == canonicalURL else {
-                    return nil
-                }
-                let normalized = MumboAccountAuthValidation.normalizedUsername(bm.savedUsername ?? bm.identity)
-                return normalized.isEmpty ? nil : normalized
-            }
-        )
-        return optedInUsers.count == 1 ? optedInUsers.first : nil
+        return owner
     }
 
     /// Returns `true` if a remembered account password exists in secure storage for `serverURL`.
@@ -2997,7 +2987,7 @@ public final class MumboSessionStore: ObservableObject {
                                         && (try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: bm.baseURLString)) == canonicalURL
                                         && MumboAccountAuthValidation.normalizedUsername(bm.savedUsername ?? bm.identity) == sessionUsername
                                 }
-                                || accountPasswordOwners[canonicalURL] == sessionUsername
+                                || accountPasswordOwners[canonicalURL].map(MumboAccountAuthValidation.normalizedUsername) == sessionUsername
                             )
                             let storedPassword: String? = optedInBookmark
                                 ? (try? credentialStore.loadAccountPassword(forServerURL: canonicalURL))
@@ -3053,7 +3043,7 @@ public final class MumboSessionStore: ObservableObject {
                         // Non-401/403 refresh failures (transient network/offline) preserve the existing in-memory session.
                     }
                 }
-                if normalizedBookmark.authMode == .account && rememberPassword == false && isConnectStillCurrent() {
+                if normalizedBookmark.authMode == .account && rememberPassword == false && !preConnectLocked && isConnectStillCurrent() {
                     clearBookmarkRememberPassword(id: normalizedBookmark.id, canonicalURL: canonicalURL, username: expectedAccountUsername)
                 }
             } else if normalizedBookmark.authMode == .account {
@@ -3361,6 +3351,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func disconnectFromServer() async {
         connectGeneration &+= 1
+        isLoading = false
         cancelActiveChannelSwitch()
         stopEventStream()
         stopPresencePolling()
@@ -8403,6 +8394,7 @@ public final class MumboSessionStore: ObservableObject {
         keepConnectedAsGuest: Bool = false
     ) async {
         connectGeneration &+= 1
+        isLoading = false
         let targetURL = serverURL
             ?? activeAuthSession?.canonicalServerURL
             ?? resolvedIdentity?.canonicalServerURL

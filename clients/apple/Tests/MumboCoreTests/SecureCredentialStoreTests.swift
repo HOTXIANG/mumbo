@@ -770,7 +770,7 @@ final class SecureCredentialStoreTests: XCTestCase {
             authMethod: "local_login"
         )
         try store.saveAuthenticatedSession(resp, forServerURL: url)
-        try store.saveAccountPassword("saved_pw", forServerURL: url)
+        try store.saveAccountPassword("saved_pw", forServerURL: url, username: "alice")
         try store.saveServerPassphrase("server_pp", forServerURL: url)
 
         await store.connect(to: bookmark, autoJoinRoot: false)
@@ -872,7 +872,7 @@ final class SecureCredentialStoreTests: XCTestCase {
         )
         store.addBookmark(bm1)
         store.addBookmark(bm2)
-        try store.saveAccountPassword("super_secret_pw", forServerURL: url)
+        try store.saveAccountPassword("super_secret_pw", forServerURL: url, username: "alice")
 
         // Export preserves authMode & savedUsername, always emits rememberPassword: false, and never contains password/token keys.
         let exported = try store.exportBookmarksJSON()
@@ -986,6 +986,15 @@ final class SecureCredentialStoreTests: XCTestCase {
         {"schema_version":1,"bookmarks":[{"id":"\(acctBookmark.id.uuidString)","name":"Alice Account","baseURLString":"\(url)","identity":"alice","displayName":"Alice","authMode":"account","savedUsername":"alice","rememberPassword":true}]}
         """.data(using: .utf8)!
         _ = try store.importBookmarksJSON(replaceJSON, mergeStrategy: .replace)
+        XCTAssertEqual(store.bookmarks.first(where: { $0.id == acctBookmark.id })?.rememberPassword, false)
+        XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+
+        // Importing merge JSON that overwrites an opted-in bookmark also cleans up orphaned .accountPassword.
+        var reOpted = acctBookmark
+        reOpted.rememberPassword = true
+        store.updateBookmark(reOpted)
+        try store.saveAccountPassword("alice_pw_merge", forServerURL: url, username: "alice")
+        _ = try store.importBookmarksJSON(replaceJSON, mergeStrategy: .merge)
         XCTAssertEqual(store.bookmarks.first(where: { $0.id == acctBookmark.id })?.rememberPassword, false)
         XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
     }
