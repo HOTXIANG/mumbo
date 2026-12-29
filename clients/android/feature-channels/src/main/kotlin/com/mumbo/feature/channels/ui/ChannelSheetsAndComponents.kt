@@ -117,7 +117,10 @@ import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -276,8 +279,10 @@ import com.mumbo.feature.channels.ComposerQuickEditKeyAction
 import com.mumbo.feature.channels.EmojiOnlyMessageClassifier
 import com.mumbo.feature.channels.EmojiOnlyMessageKind
 import com.mumbo.feature.channels.EmojiOnlyMessageStyle
+import com.mumbo.feature.channels.FeedbackAction
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
+import com.mumbo.feature.channels.ResolvedAccountSummary
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.MentionCandidate
 import com.mumbo.feature.channels.MentionToken
@@ -414,6 +419,7 @@ fun VadAudioMeter(
 fun GlassToastBanner(
     feedback: FeedbackMessage,
     onDismiss: () -> Unit,
+    onAction: ((FeedbackAction) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -450,6 +456,24 @@ fun GlassToastBanner(
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
+            val feedbackAction = feedback.action
+            val feedbackActionLabel = feedback.actionLabel
+            if (feedbackAction != null && !feedbackActionLabel.isNullOrBlank() && onAction != null) {
+                Button(
+                    onClick = { onAction(feedbackAction) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accentBlue,
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 28.dp),
+                ) {
+                    Text(
+                        text = feedbackActionLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier.size(28.dp),
@@ -960,6 +984,8 @@ fun RoomChatPane(
         saver = ChatHistoryWindowState.Saver,
     ) { ChatHistoryWindowState() },
     onInspectSender: ((identity: String, displayName: String, anchorInWindow: Rect?) -> Unit)? = null,
+    showGuestDirectMessageBanner: Boolean = false,
+    onOpenAccountAuth: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -1959,6 +1985,13 @@ fun RoomChatPane(
 
             Column(modifier = Modifier.onSizeChanged { composerHeightPx = it.height }) {
             if (isDirectChat) {
+                if (showGuestDirectMessageBanner && onOpenAccountAuth != null) {
+                    GuestDirectMessageBanner(
+                        onSignIn = onOpenAccountAuth,
+                        isChinese = isChinese,
+                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
+                    )
+                }
                 val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
                 DirectMessagePrivacyFooter(
                     peerDisplayName = peerNameVal,
@@ -4903,6 +4936,10 @@ fun AudioSettingsSheet(
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     isMuted: Boolean = false,
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
+    activeAuthAccount: ResolvedAccountSummary? = null,
+    isAuthSessionLocked: Boolean = false,
+    onOpenAccountAuth: (() -> Unit)? = null,
+    onSignOutAccount: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedTransparency = LocalReducedTransparency.current
@@ -4910,6 +4947,7 @@ fun AudioSettingsSheet(
     val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
         sheetState.targetValue == SheetValue.Expanded
     val currentMonitorToggle by rememberUpdatedState(onLocalInputMonitorEnabledChange)
+    var showAccountSignOutConfirm by remember { mutableStateOf(false) }
 
     // Keep zero-uplink local microphone monitor active only while Preferences sheet is open.
     DisposableEffect(Unit) {
@@ -4943,6 +4981,90 @@ fun AudioSettingsSheet(
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
             )
+
+            // Account section (Entrypoint 2 — Apple Preferences Account tab parity)
+            if (onOpenAccountAuth != null || onSignOutAccount != null) {
+                val isChineseAccount = ReadReceiptPolicy.isChineseLocale()
+                val signedInAccount = activeAuthAccount?.takeIf { it.isSignedInAccount }
+                SettingsSectionLabel(if (isChineseAccount) "账号" else "Account")
+                SettingsGlassGroup {
+                    if (signedInAccount != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Verified,
+                                contentDescription = null,
+                                tint = palette.accentBlue,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = signedInAccount.displayName,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = palette.labelPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = signedInAccount.username.takeIf { it.isNotBlank() }?.let { "@$it" }
+                                        ?: signedInAccount.userId,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.labelSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (onSignOutAccount != null) {
+                                TextButton(onClick = { showAccountSignOutConfirm = true }) {
+                                    Text(
+                                        text = if (isChineseAccount) "退出登录" else "Sign Out",
+                                        color = palette.dangerRed,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (onOpenAccountAuth != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenAccountAuth)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = if (isAuthSessionLocked) Icons.Default.Lock else Icons.Default.Login,
+                                    contentDescription = null,
+                                    tint = if (isAuthSessionLocked) palette.warningOrange else palette.accentBlue,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = if (isChineseAccount) "登录 / 创建账号" else "Sign In / Create Account",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = palette.labelPrimary,
+                                )
+                            }
+                            Text(
+                                text = if (isAuthSessionLocked) {
+                                    if (isChineseAccount) "已锁定" else "Locked"
+                                } else {
+                                    if (isChineseAccount) "访客" else "Guest"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isAuthSessionLocked) palette.warningOrange else palette.labelSecondary,
+                            )
+                        }
+                    }
+                }
+            }
 
             // Processing card
             SettingsSectionLabel("Processing")
@@ -5165,6 +5287,51 @@ fun AudioSettingsSheet(
                 modifier = Modifier.matchParentSize(),
             )
         }
+    }
+
+    if (showAccountSignOutConfirm && onSignOutAccount != null) {
+        val isChineseConfirm = ReadReceiptPolicy.isChineseLocale()
+        AlertDialog(
+            onDismissRequest = { showAccountSignOutConfirm = false },
+            containerColor = palette.secondaryBackground,
+            title = {
+                Text(
+                    text = if (isChineseConfirm) "退出登录？" else "Sign Out?",
+                    color = palette.labelPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isChineseConfirm) {
+                        "将撤销当前会话并清除本机加密保存的登录凭据。"
+                    } else {
+                        "This revokes your active session and clears stored credentials on this device."
+                    },
+                    color = palette.labelSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAccountSignOutConfirm = false
+                        onSignOutAccount()
+                    },
+                ) {
+                    Text(
+                        text = if (isChineseConfirm) "退出登录" else "Sign Out",
+                        color = palette.dangerRed,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccountSignOutConfirm = false }) {
+                    Text(
+                        text = if (isChineseConfirm) "取消" else "Cancel",
+                        color = palette.labelSecondary,
+                    )
+                }
+            },
+        )
     }
 }
 

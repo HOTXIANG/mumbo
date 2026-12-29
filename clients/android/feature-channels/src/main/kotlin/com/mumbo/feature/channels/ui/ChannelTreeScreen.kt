@@ -159,6 +159,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
@@ -180,9 +181,11 @@ import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatHistoryWindowState
+import com.mumbo.feature.channels.FeedbackAction
 import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.ResolvedAccountSummary
 import com.mumbo.feature.channels.SidebarSearchState
 import com.mumbo.feature.channels.SpeakingState
 import com.mumbo.feature.channels.ToolbarControlSlot
@@ -577,6 +580,12 @@ fun ChannelTreeScreen(
     onOpenUnknownSourcesSettings: () -> Unit = {},
     onRetrySplitStream: () -> Unit = {},
     onCreateChannelWithNodes: ((parentId: String, name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit)? = null,
+    onOpenAccountAuth: () -> Unit = {},
+    onDismissAccountAuth: () -> Unit = {},
+    onClearAccountAuthError: () -> Unit = {},
+    onSubmitAccountAuth: (AuthSessionRequest) -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
+    onFeedbackAction: (FeedbackAction) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -635,14 +644,14 @@ fun ChannelTreeScreen(
     val activeDirectConv = activeDirectPeerId?.let { peerId ->
         state.directConversations.firstOrNull { it.peerIdentity == peerId }
     }
-    val localIdentity = state.activeBookmark?.identity?.trim()
+    val localIdentity = state.effectiveLocalIdentity
     val watermarkReadersByMsg = remember(
         activeChatChannelId,
         state.chatMessagesByChannel,
         state.channelReadCursorsByChannel,
         state.presenceParticipants,
         state.voiceParticipants,
-        state.activeBookmark?.identity,
+        state.effectiveLocalIdentity,
     ) {
         activeChatChannelId?.let { state.watermarkReadersByMessage(it) }.orEmpty()
     }
@@ -655,7 +664,7 @@ fun ChannelTreeScreen(
         state.chatMessagesByChannel,
         state.directMessagesByPeer,
         state.ignoredIdentities,
-        state.activeBookmark?.identity,
+        state.effectiveLocalIdentity,
     ) {
         state.buildMentionCandidates(
             isDirectMessage = isViewingDm,
@@ -743,6 +752,10 @@ fun ChannelTreeScreen(
                 onOpenStats = { showStatsSheet = true },
                 onOpenUpdates = onOpenUpdateSheet,
                 onOpenGoLive = onOpenGoLive,
+                activeAuthAccount = state.activeAuthAccount,
+                isAuthSessionLocked = state.isAuthSessionLocked,
+                onOpenAccountAuth = onOpenAccountAuth,
+                onSignOutAccount = onSignOutAccount,
             )
 
             // Apple-benchmark hairline progress indicator + translucent phase status capsule
@@ -793,6 +806,7 @@ fun ChannelTreeScreen(
                     GlassToastBanner(
                         feedback = feedback,
                         onDismiss = onDismissFeedback,
+                        onAction = onFeedbackAction,
                     )
                 }
             }
@@ -836,6 +850,8 @@ fun ChannelTreeScreen(
                             onOpenDirectConversation?.invoke(peerId, displayName)
                         },
                         onToggleIgnoreUser = onToggleIgnoreUser,
+                        onOpenAccountAuth = onOpenAccountAuth,
+                        onSignOutAccount = onSignOutAccount,
                         modifier = Modifier
                             .width(sidebarWidth)
                             .fillMaxHeight(),
@@ -973,6 +989,8 @@ fun ChannelTreeScreen(
                             onInspectSender = { id, displayName, anchor ->
                                 inspectedProfile = ProfileInspectorTarget(id, displayName, anchor)
                             },
+                            showGuestDirectMessageBanner = state.shouldShowGuestDirectMessageBanner,
+                            onOpenAccountAuth = onOpenAccountAuth,
                             onToggleIgnoreUser = onToggleIgnoreUser,
                             watermarkReadersLookup = { msg ->
                                 if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
@@ -1048,6 +1066,8 @@ fun ChannelTreeScreen(
                                     onOpenDirectConversation?.invoke(peerId, displayName)
                                 },
                                 onToggleIgnoreUser = onToggleIgnoreUser,
+                                onOpenAccountAuth = onOpenAccountAuth,
+                                onSignOutAccount = onSignOutAccount,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -1176,6 +1196,8 @@ fun ChannelTreeScreen(
                                     onInspectSender = { id, displayName, _ ->
                                         inspectedProfile = ProfileInspectorTarget(id, displayName)
                                     },
+                                    showGuestDirectMessageBanner = state.shouldShowGuestDirectMessageBanner,
+                                    onOpenAccountAuth = onOpenAccountAuth,
                                     onToggleIgnoreUser = onToggleIgnoreUser,
                                     watermarkReadersLookup = { msg ->
                                         if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
@@ -1287,7 +1309,29 @@ fun ChannelTreeScreen(
                 showAudioSettings = false
                 onOpenUpdateSheet()
             },
+            activeAuthAccount = state.activeAuthAccount,
+            isAuthSessionLocked = state.isAuthSessionLocked,
+            onOpenAccountAuth = {
+                showAudioSettings = false
+                onOpenAccountAuth()
+            },
+            onSignOutAccount = {
+                showAudioSettings = false
+                onSignOutAccount()
+            },
             onDismiss = { showAudioSettings = false },
+        )
+    }
+
+    if (state.isAccountAuthSheetVisible) {
+        AccountAuthSheet(
+            serverInfo = state.serverInfo,
+            defaultDisplayName = state.effectiveLocalDisplayName.takeUnless { it == "You" }.orEmpty(),
+            isSubmitting = state.isAuthenticatingAccount,
+            errorMessage = state.accountAuthError,
+            onClearError = onClearAccountAuthError,
+            onSubmit = onSubmitAccountAuth,
+            onDismiss = onDismissAccountAuth,
         )
     }
 
@@ -1547,8 +1591,13 @@ private fun NeoChannelTopBar(
     onOpenStats: () -> Unit,
     onOpenUpdates: () -> Unit = {},
     onOpenGoLive: () -> Unit,
+    activeAuthAccount: ResolvedAccountSummary? = null,
+    isAuthSessionLocked: Boolean = false,
+    onOpenAccountAuth: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
 ) {
     val palette = rememberNeoMumblePalette()
+    var showOverflowSignOutConfirm by remember { mutableStateOf(false) }
     val subtitle = when (connectionState) {
         is VoiceConnectionState.Connected -> "Connected"
         is VoiceConnectionState.Connecting -> "Connecting…"
@@ -1731,6 +1780,44 @@ private fun NeoChannelTopBar(
                         onOpenAudioSettings()
                     },
                 )
+                val isChineseMenu = ReadReceiptPolicy.isChineseLocale()
+                if (activeAuthAccount?.isSignedInAccount == true) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isChineseMenu) "退出登录" else "Sign Out",
+                                color = palette.dangerRed,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = palette.dangerRed)
+                        },
+                        onClick = {
+                            onMoreMenuChange(false)
+                            showOverflowSignOutConfirm = true
+                        },
+                    )
+                } else {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isChineseMenu) "登录 / 创建账号" else "Sign In / Create Account",
+                                color = palette.labelPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Login,
+                                contentDescription = null,
+                                tint = if (isAuthSessionLocked) palette.warningOrange else palette.accentBlue,
+                            )
+                        },
+                        onClick = {
+                            onMoreMenuChange(false)
+                            onOpenAccountAuth()
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -1832,6 +1919,51 @@ private fun NeoChannelTopBar(
             }
         }
     }
+
+    if (showOverflowSignOutConfirm) {
+        val isChineseConfirm = ReadReceiptPolicy.isChineseLocale()
+        AlertDialog(
+            onDismissRequest = { showOverflowSignOutConfirm = false },
+            containerColor = palette.secondaryBackground,
+            title = {
+                Text(
+                    text = if (isChineseConfirm) "退出登录？" else "Sign Out?",
+                    color = palette.labelPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isChineseConfirm) {
+                        "将撤销当前会话并清除本机加密保存的登录凭据。"
+                    } else {
+                        "This revokes your active session and clears stored credentials on this device."
+                    },
+                    color = palette.labelSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showOverflowSignOutConfirm = false
+                        onSignOutAccount()
+                    },
+                ) {
+                    Text(
+                        text = if (isChineseConfirm) "退出登录" else "Sign Out",
+                        color = palette.dangerRed,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverflowSignOutConfirm = false }) {
+                    Text(
+                        text = if (isChineseConfirm) "取消" else "Cancel",
+                        color = palette.labelSecondary,
+                    )
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1849,6 +1981,8 @@ private fun ChannelListPane(
     onOpenNewDm: () -> Unit = {},
     onOpenDmConversation: (peerIdentity: String, displayName: String?) -> Unit = { _, _ -> },
     onToggleIgnoreUser: ((String) -> Unit)? = null,
+    onOpenAccountAuth: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
     collapsedChannelIds: Set<String> = emptySet(),
     onToggleCollapseChannel: (String) -> Unit = {},
@@ -2128,7 +2262,7 @@ private fun ChannelListPane(
                         allowScreenShare = state.allowScreenShare,
                         participants = if (isCollapsed) emptyList() else participants,
                         speakingStateFlow = speakingStateFlow,
-                        localIdentity = state.activeBookmark?.identity,
+                        localIdentity = state.effectiveLocalIdentity,
                         ignoredIdentities = state.ignoredIdentities,
                         audioOverrideLookup = { state.userAudioOverride(it) },
                         onJoin = { onJoinChannel(row.channel) },
@@ -2152,7 +2286,7 @@ private fun ChannelListPane(
                     DirectMessageSection(
                         conversations = state.directConversations,
                         activeDirectPeer = state.activeDirectPeer,
-                        localIdentity = state.activeBookmark?.identity,
+                        localIdentity = state.effectiveLocalIdentity,
                         isExpanded = state.isDmSectionExpanded,
                         totalUnreadCount = state.totalDirectUnreadCount,
                         unreadCountLookup = { peerId -> state.unreadCountForDirectPeer(peerId) },
@@ -2172,6 +2306,15 @@ private fun ChannelListPane(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+
+        // Entrypoint 1: compact static workspace/sidebar identity footer (zero per-row shaders).
+        AccountIdentityFooter(
+            effectiveLocalIdentity = state.effectiveLocalIdentity,
+            activeAuthAccount = state.activeAuthAccount,
+            isAuthSessionLocked = state.isAuthSessionLocked,
+            onOpenAccountAuth = onOpenAccountAuth,
+            onSignOutAccount = onSignOutAccount,
+        )
     }
 }
 

@@ -110,6 +110,10 @@ object MentionsAndDmPolicy {
     const val MAX_DM_PREVIEW_CODE_POINTS: Int = 120
     const val IMAGE_PREVIEW_PLACEHOLDER: String = "[Image]"
     const val GENERIC_DM_SEND_ERROR: String = "Direct message could not be sent."
+    const val ACCOUNT_REQUIRED_DM_ERROR: String =
+        com.mumbo.core.network.AccountAuthCopy.DIRECT_MESSAGES_REQUIRE_ACCOUNT
+    const val SIGN_IN_REQUIRED_REASON: String =
+        com.mumbo.core.network.AccountAuthCopy.DIRECT_MESSAGE_FAILURE_REASON_SIGN_IN_REQUIRED
 
     private val ALL_ALIASES_LOWER: Set<String> = setOf("all", "所有人")
 

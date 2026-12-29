@@ -63,6 +63,18 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
 
         val isMessageDeleted: Boolean
             get() = statusCode == 409 && code == "message_deleted"
+
+        val isAccountRequired: Boolean
+            get() = statusCode == 403 && code == "account_required"
+
+        val isAuthSessionInvalid: Boolean
+            get() = statusCode == 401 && code.trim().lowercase(java.util.Locale.US) in setOf(
+                "unauthorized",
+                "session_revoked",
+                "refresh_token_reused",
+                "refresh_token_expired",
+                "invalid_refresh_token",
+            )
     }
 
     class DecodingError(reason: String, cause: Throwable? = null) :
@@ -111,6 +123,15 @@ interface MumboControlPlaneClient {
     suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse
 
     /**
+     * Optional authenticated variant sending [bearerToken] via header-only `Authorization: Bearer`.
+     */
+    suspend fun createChannelToken(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResponse = createChannelToken(channelId, request)
+
+    /**
      * Fetches a signed LiveKit join token paired with privacy-safe numeric `Server-Timing`
      * durations (when emitted by the server) and client-measured round-trip latency.
      */
@@ -122,6 +143,39 @@ interface MumboControlPlaneClient {
         val token = createChannelToken(channelId, request)
         val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
         return JoinTokenResult(token = token, serverTiming = null, tokenMintMs = elapsedMs)
+    }
+
+    /**
+     * Optional authenticated variant sending [bearerToken] via header-only `Authorization: Bearer`
+     * and `Cache-Control: no-store`.
+     */
+    suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResult = createChannelTokenWithTiming(channelId, request)
+
+    /** Creates an authenticated user session via `POST /api/v1/auth/session`. */
+    suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
+        throw UnsupportedOperationException("createAuthSession is not implemented")
+    }
+
+    /** Rotates a single-use refresh token via `POST /api/v1/auth/refresh`. */
+    suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse {
+        throw UnsupportedOperationException("refreshAuthSession is not implemented")
+    }
+
+    /** Revokes the current session token family via `POST /api/v1/auth/logout`. */
+    suspend fun logoutAuthSession(
+        bearerToken: String? = null,
+        refreshToken: String? = null,
+    ) {
+        throw UnsupportedOperationException("logoutAuthSession is not implemented")
+    }
+
+    /** Reads the currently authenticated user session via `GET /api/v1/auth/me`. */
+    suspend fun getAuthMe(bearerToken: String): AuthMeResponse {
+        throw UnsupportedOperationException("getAuthMe is not implemented")
     }
 
     /**
@@ -590,11 +644,23 @@ class MumboApiClient(
     override suspend fun createChannelToken(
         channelId: String,
         request: CreateTokenRequest,
-    ): JoinTokenResponse = createChannelTokenWithTiming(channelId, request).token
+    ): JoinTokenResponse = createChannelToken(channelId, request, bearerToken = null)
+
+    override suspend fun createChannelToken(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResponse = createChannelTokenWithTiming(channelId, request, bearerToken).token
 
     override suspend fun createChannelTokenWithTiming(
         channelId: String,
         request: CreateTokenRequest,
+    ): JoinTokenResult = createChannelTokenWithTiming(channelId, request, bearerToken = null)
+
+    override suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
     ): JoinTokenResult {
         require(channelId.isNotBlank()) { "Channel id must not be blank" }
         val startNs = System.nanoTime()
@@ -602,6 +668,7 @@ class MumboApiClient(
             requestSerializer = CreateTokenRequest.serializer(),
             requestBody = request,
             responseSerializer = JoinTokenResponse.serializer(),
+            bearerToken = bearerToken,
             "api",
             "v1",
             "channels",
@@ -614,6 +681,77 @@ class MumboApiClient(
             serverTiming = serverTiming,
             tokenMintMs = elapsedMs,
         )
+    }
+
+    override suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
+        val encoded = json.encodeToString(AuthSessionRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "session"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val secrets = listOfNotNull(
+            request.password?.takeIf { it.isNotEmpty() },
+            request.passphrase?.takeIf { it.isNotEmpty() },
+            request.inviteCode?.takeIf { it.isNotEmpty() },
+        )
+        val body = execute(httpRequest, redactSecret = null, extraSecrets = secrets)
+        return decode(AuthSessionResponse.serializer(), body)
+    }
+
+    override suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse {
+        val cleanRefresh = request.refreshToken.trim()
+        require(cleanRefresh.isNotEmpty()) { "Refresh token must not be blank" }
+        val encoded = json.encodeToString(
+            AuthRefreshRequest.serializer(),
+            AuthRefreshRequest(refreshToken = cleanRefresh),
+        )
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "refresh"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanRefresh)
+        return decode(AuthSessionResponse.serializer(), body)
+    }
+
+    override suspend fun logoutAuthSession(
+        bearerToken: String?,
+        refreshToken: String?,
+    ) {
+        val cleanBearer = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanRefresh = refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+        val encoded = json.encodeToString(
+            AuthLogoutRequest.serializer(),
+            AuthLogoutRequest(refreshToken = cleanRefresh),
+        )
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "logout"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+        cleanBearer?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        execute(
+            request = reqBuilder.build(),
+            redactSecret = cleanBearer,
+            extraSecrets = listOfNotNull(cleanRefresh),
+        )
+    }
+
+    override suspend fun getAuthMe(bearerToken: String): AuthMeResponse {
+        val cleanBearer = bearerToken.trim()
+        require(cleanBearer.isNotEmpty()) { "Bearer token must not be blank" }
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "me"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanBearer")
+            .get()
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanBearer)
+        return decode(AuthMeResponse.serializer(), body)
     }
 
     override suspend fun prewarmSfuHost(livekitUrl: String): Boolean =
@@ -1495,20 +1633,25 @@ class MumboApiClient(
         requestSerializer: SerializationStrategy<Req>,
         requestBody: Req,
         responseSerializer: DeserializationStrategy<Resp>,
+        bearerToken: String? = null,
         vararg segments: String,
     ): Pair<Resp, TokenServerTiming?> {
         val encoded = json.encodeToString(requestSerializer, requestBody)
-        val request = Request.Builder()
+        val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val reqBuilder = Request.Builder()
             .url(buildUrl(*segments))
             .header("Accept", JSON_MEDIA_TYPE_VALUE)
             .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        val call = client.newCall(request)
+        if (cleanToken != null) {
+            reqBuilder.header("Cache-Control", "no-store")
+            reqBuilder.header("Authorization", "Bearer $cleanToken")
+        }
+        val call = client.newCall(reqBuilder.build())
         val response = call.await()
         val (rawBody, serverTiming) = response.use { res ->
             val bodyText = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                throw parseHttpError(res.code, res.message, bodyText)
+                throw parseHttpError(res.code, res.message, bodyText, redactSecret = cleanToken)
             }
             val timingHeader = res.headers("Server-Timing")
                 .takeIf { it.isNotEmpty() }
@@ -1694,6 +1837,7 @@ class MumboApiClient(
         const val HEALTHZ_PROBE_TIMEOUT_MS = 2_500L
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+        private val SESSION_TOKEN_REGEX = Regex("mb[sr]_[A-Za-z0-9_-]+")
 
         /**
          * Validated SFU endpoint coordinates with path, query, fragment, and userinfo stripped.
@@ -1818,7 +1962,10 @@ class MumboApiClient(
                     cleaned = cleaned.replace(candidate, "<redacted>")
                 }
             }
-            return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
+            return SESSION_TOKEN_REGEX.replace(
+                JWT_TOKEN_REGEX.replace(cleaned, "<redacted>"),
+                "<redacted>",
+            )
         }
 
         private fun sanitizeMultipartFilename(raw: String, defaultName: String = "image.jpg"): String {

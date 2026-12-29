@@ -54,6 +54,208 @@ data class ServerInfo(
     val mcpEndpoint: String? = null,
     @SerialName("retention_policy")
     val retentionPolicy: RetentionPolicyInfo? = null,
+    @SerialName("auth_mode")
+    val authMode: String? = null,
+    @SerialName("allow_local_accounts")
+    val allowLocalAccounts: Boolean? = null,
+    @SerialName("guest_direct_messages")
+    val guestDirectMessages: Boolean? = null,
+    @SerialName("admin_api_available")
+    val adminApiAvailable: Boolean? = null,
+) {
+    val normalizedAuthMode: String?
+        get() = authMode?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotEmpty() }
+
+    val requiresPassphraseForAccountRegistration: Boolean
+        get() = normalizedAuthMode == "passphrase"
+
+    val requiresInviteForAccountRegistration: Boolean
+        get() = normalizedAuthMode == "invite_only"
+
+    val areLocalAccountsExplicitlyDisabled: Boolean
+        get() = allowLocalAccounts == false
+
+    val areGuestDirectMessagesExplicitlyDisabled: Boolean
+        get() = guestDirectMessages == false
+
+    val isAdminApiExplicitlyUnavailable: Boolean
+        get() = adminApiAvailable == false
+}
+
+// ---- Account Authentication & Capabilities (protocol/openapi.yaml) ----
+
+enum class AccountAuthMode(val wireValue: String, val displayTitle: String) {
+    LOCAL_LOGIN("local_login", "Sign In"),
+    LOCAL_REGISTER("local_register", "Create Account"),
+    INVITE("invite", "Invite Code"),
+    PASSPHRASE("passphrase", "Passphrase"),
+}
+
+/**
+ * Client-side input validation matching `server/internal/auth/service.go`
+ * (`validateUsername` and password rules).
+ */
+object AccountAuthValidation {
+    const val MIN_USERNAME_LENGTH = 3
+    const val MAX_USERNAME_LENGTH = 64
+    const val MIN_PASSWORD_LENGTH = 8
+    const val MAX_PASSWORD_LENGTH = 128
+
+    fun normalizedUsername(raw: String): String =
+        raw.trim().lowercase(java.util.Locale.ROOT)
+
+    fun validateUsername(raw: String): String? {
+        val normalized = normalizedUsername(raw)
+        if (normalized.length < MIN_USERNAME_LENGTH) {
+            return "Username must be at least 3 characters."
+        }
+        if (normalized.length > MAX_USERNAME_LENGTH) {
+            return "Username must be 64 characters or fewer."
+        }
+        for (ch in normalized) {
+            val isLowerAlpha = ch in 'a'..'z'
+            val isDigit = ch in '0'..'9'
+            val isAllowedPunct = ch == '_' || ch == '-' || ch == '.'
+            if (!isLowerAlpha && !isDigit && !isAllowedPunct) {
+                return "Username may only contain letters, numbers, '_', '-', and '.'."
+            }
+        }
+        return null
+    }
+
+    fun validateRegistrationPassword(raw: String): String? {
+        if (raw.length < MIN_PASSWORD_LENGTH) {
+            return "Password must be at least 8 characters."
+        }
+        if (raw.length > MAX_PASSWORD_LENGTH) {
+            return "Password must be 128 characters or fewer."
+        }
+        return null
+    }
+}
+
+/**
+ * Static, privacy-safe copy for account auth and guest DM access denial.
+ * Never echoes passwords, passphrases, invite codes, bearer tokens, peer IDs, or message bodies.
+ */
+object AccountAuthCopy {
+    const val DIRECT_MESSAGES_REQUIRE_ACCOUNT = "Direct messages require a signed-in account."
+    const val DIRECT_MESSAGE_FAILURE_REASON_SIGN_IN_REQUIRED = "Sign in required"
+}
+
+/**
+ * Maps `POST /api/v1/auth/session` and auth endpoint errors to static, secret-free messages.
+ */
+object AccountAuthErrorMapper {
+    fun userMessage(error: Throwable): String {
+        val httpError = error as? MumboApiException.HttpError
+            ?: return "Unable to reach the server. Please check your connection and try again."
+        return when (httpError.code.trim().lowercase(java.util.Locale.US)) {
+            "invalid_credentials" -> "Invalid username or password."
+            "username_taken" -> "That username is already taken."
+            "invalid_invite" -> "The invite code is invalid."
+            "invite_required" -> "An invite code is required for this server."
+            "invite_expired" -> "This invite code has expired."
+            "invite_revoked" -> "This invite code has been revoked."
+            "invite_exhausted" -> "This invite code has reached its usage limit."
+            "local_accounts_disabled" -> "Local accounts are disabled on this server."
+            "passphrase_required" -> "A server passphrase is required."
+            "invalid_passphrase" -> "The server passphrase is incorrect."
+            "invalid_request", "invalid_input" -> "Please check your details and try again."
+            "rate_limited" -> "Too many attempts. Please wait and try again."
+            "auth_unavailable" -> "Authentication is temporarily unavailable on this server."
+            "federation_not_implemented" -> "External sign-in is not supported on this server."
+            "refresh_token_reused", "session_revoked", "refresh_token_expired",
+            "invalid_refresh_token", "unauthorized",
+            -> "Your session has expired. Please sign in again."
+            else -> "Authentication failed (HTTP ${httpError.statusCode})."
+        }
+    }
+}
+
+@Serializable
+data class AuthUser(
+    @SerialName("user_id")
+    val userId: String,
+    @SerialName("display_name")
+    val displayName: String,
+    val username: String = "",
+    val provider: String = "guest",
+    @SerialName("created_at")
+    val createdAt: String = "",
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+    @SerialName("last_seen_at")
+    val lastSeenAt: String = "",
+)
+
+@Serializable
+data class AuthSessionRequest(
+    val mode: String? = null,
+    @SerialName("display_name")
+    val displayName: String? = null,
+    val passphrase: String? = null,
+    @SerialName("invite_code")
+    val inviteCode: String? = null,
+    val username: String? = null,
+    val password: String? = null,
+) {
+    override fun toString(): String =
+        "AuthSessionRequest(mode=$mode, displayName=$displayName, username=$username, " +
+            "passphrase=${if (passphrase.isNullOrEmpty()) "null" else "<redacted>"}, " +
+            "inviteCode=${if (inviteCode.isNullOrEmpty()) "null" else "<redacted>"}, " +
+            "password=${if (password.isNullOrEmpty()) "null" else "<redacted>"})"
+}
+
+@Serializable
+data class AuthSessionResponse(
+    val user: AuthUser,
+    @SerialName("access_token")
+    val accessToken: String,
+    @SerialName("access_expires_at")
+    val accessExpiresAt: String,
+    @SerialName("refresh_token")
+    val refreshToken: String,
+    @SerialName("refresh_expires_at")
+    val refreshExpiresAt: String,
+    @SerialName("family_id")
+    val familyId: String,
+    @SerialName("auth_method")
+    val authMethod: String,
+) {
+    override fun toString(): String =
+        "AuthSessionResponse(userId=${user.userId}, provider=${user.provider}, " +
+            "authMethod=$authMethod, familyId=$familyId, accessExpiresAt=$accessExpiresAt, " +
+            "refreshExpiresAt=$refreshExpiresAt, accessToken=<redacted>, refreshToken=<redacted>)"
+}
+
+@Serializable
+data class AuthRefreshRequest(
+    @SerialName("refresh_token")
+    val refreshToken: String,
+) {
+    override fun toString(): String =
+        "AuthRefreshRequest(refreshToken=<redacted>)"
+}
+
+@Serializable
+data class AuthLogoutRequest(
+    @SerialName("refresh_token")
+    val refreshToken: String? = null,
+) {
+    override fun toString(): String =
+        "AuthLogoutRequest(refreshToken=${if (refreshToken.isNullOrEmpty()) "null" else "<redacted>"})"
+}
+
+@Serializable
+data class AuthMeResponse(
+    val user: AuthUser,
+    @SerialName("family_id")
+    val familyId: String,
+    @SerialName("access_expires_at")
+    val accessExpiresAt: String,
+    @SerialName("auth_method")
+    val authMethod: String,
 )
 
 @Serializable
