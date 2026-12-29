@@ -1,19 +1,22 @@
 # Welcome Hub Live Pre-Connect Server Online User Counts (Apple-First Benchmark)
 
 > **Source Benchmark**: `clients/apple/` (macOS 14+ / iOS 17+, SwiftUI + Liquid Glass / `.regularMaterial` fallback, 100% synthetic demo data only).
-> **Linked Issue**: `#903` (Backend contract: `GET /api/v1/status` in [`protocol/openapi.yaml`](../../../protocol/openapi.yaml)).
+> **Linked Issues**: `#903` (Backend contract: `GET /api/v1/status` in [`protocol/openapi.yaml`](../../../protocol/openapi.yaml)), `#917` (Two-tier `1 s` `/healthz` RTT + `30 s` `/api/v1/status` user counts + in-channel `1 s` leaf-only RTT).
 > **Parent Layout Baseline**: [`docs/ui-reference/apple-native-parity/README.md`](../apple-native-parity/README.md) (`macos-612-welcome-light.png` / `macos-612-welcome-dark.png`, captured from focused active-key `WelcomeView`). Dedicated pill-state macOS screenshots are outside `#903`'s strict scope and should be captured via the real `MumboApp` `.app` bundle when screenshot baselines are refreshed.
-> **Cross-Platform Mandate**: Windows (WinUI 3), Linux (GTK4/libadwaita), Android (Jetpack Compose), and Web (TypeScript) MUST faithfully replicate the online user count pill, visibility rules, `30 s` foreground refresh lifecycle, and `/api/v1/status` + `404` `/healthz` fallback contract using their native UI SDKs per [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) and [`ADR-0002`](../../adr/0002-native-client-sdks.md).
+> **Cross-Platform Mandate**: Windows (WinUI 3), Linux (GTK4/libadwaita), Android (Jetpack Compose), and Web (TypeScript) MUST faithfully replicate the online user count pill, visibility rules, two-tier `1 s` `/healthz` RTT + `30 s` `/api/v1/status` foreground refresh lifecycle, `>= 5 s` per-URL recovery cooldown, and in-channel `1 s` leaf-only `SidebarLatencyBadgeView` design tokens using their native UI SDKs per [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) and [`ADR-0002`](../../adr/0002-native-client-sdks.md).
 
 ---
 
 ## 1. Authoritative Apple Entrypoints
 
-- `clients/apple/Sources/MumboCore/Models.swift` — `MumboPublicStatus.formattedOnlineUsersBadge` & `formattedOnlineUsersAccessibilityLabel` (existing `isFull` unchanged).
-- `clients/apple/Sources/MumboUI/FavouriteServerListView.swift` — `FavouriteServerProbeViewModel` (non-colliding `bookmark:<uuid>` / `recent:<id>` namespace keys, canonical URL deduplication, monotonic generation guards), `ServerStatusLocalization`, `ServerOnlineUsersPill`, and `FavouriteServerRowView`.
-- `clients/apple/Sources/MumboUI/WelcomeView.swift` — `WelcomeHubState` (`quickPublicStatus`, `checkLatency(using:)` with `404` fallback to `GET /healthz`, `30 s` foreground periodic auto-refresh coordinator, `#if os(macOS) && DEBUG` capture stub preserved), `WelcomeSidebarContent.savedBookmarkRow(_:)`, `WelcomeDetailToolbarContent`, `WelcomeDetailContent.bookmarkCard(_:)`, `WelcomeCompactScrollView`, `WelcomeRecentSection.recentRow(_:)`, and `WelcomeQuickConnectCard`.
+- `clients/apple/Sources/MumboCore/Models.swift` — `MumboPublicStatus.formattedOnlineUsersBadge` & `formattedOnlineUsersAccessibilityLabel` (existing `isFull` unchanged), `MumboStatusProbeResult`, and `MumboHealthProbeResult` (`rttMs`, `isReusedConnection`, `handshakeMs`).
+- `clients/apple/Sources/MumboCore/MumboAPIClient.swift` — `probeHealthz(timeoutInterval:)` (`GET /healthz`, `.reloadIgnoringLocalCacheData`, `Cache-Control: no-cache`, `Accept: application/json`, bounded `2.5 s` timeout, `httpShouldHandleCookies = false`, persistent keep-alive `URLSession` reuse) and updated `healthz()`.
+- `clients/apple/Sources/MumboCore/MumboSessionStore.swift` — `serverLatencyPollInterval` (default `1 s`), dedicated serial wait-after-complete keep-alive `GET /healthz` loop while connected and `isApplicationActive == true`, generation-guarded on disconnect/logout/server switch/`deinit`, updating ONLY `latencyStore` without firing `MumboSessionStore.objectWillChange`.
+- `clients/apple/Sources/MumboUI/FavouriteServerListView.swift` — `FavouriteServerProbeViewModel` (non-colliding `bookmark:<uuid>` / `recent:<id>` namespace keys, canonical URL deduplication, `healthProbeHandler`, `healthResultsByID` / `recentHealthResultsByID`, status preservation across `/healthz` ticks, `>= 5 s` per-URL recovery cooldown, monotonic generation guards), `FavouriteServerListView` (`scenePhase`-gated two-tier periodic probing), `ServerStatusLocalization`, `ServerOnlineUsersPill`, and `FavouriteServerRowView`.
+- `clients/apple/Sources/MumboUI/WelcomeView.swift` — `WelcomeHubState` (`quickPublicStatus`, `healthPingInterval` default `1 s`, `autoRefreshInterval` default `30 s`, `quickHealthProbeHandler`, `checkLatency(using:)` with `404` fallback to `GET /healthz`, silent Quick Connect `1 s` `/healthz` refresh with zero `isPinging` flicker, recovery cooldown refresh, `#if os(macOS) && DEBUG` capture stub preserved), `WelcomeSidebarContent.savedBookmarkRow(_:)`, `WelcomeDetailToolbarContent`, `WelcomeDetailContent.bookmarkCard(_:)`, `WelcomeStatusDot`, `WelcomeCompactScrollView`, `WelcomeRecentSection.recentRow(_:)`, and `WelcomeQuickConnectCard`.
+- `clients/apple/Sources/MumboUI/MumboRootView.swift` & `clients/apple/Sources/MumboUI/UserStatsView.swift` & `clients/apple/Sources/MumboUI/ChannelTreeView.swift` — `SidebarLatencyPresentation`, `SidebarLatencyBadgeView`, `LiveSidebarLatencyBadge`, `LiveServerInfoSection`, and `ChannelTreeView.latencyTierColor(_:)`. `MumboRootView` no longer passes `store.latencyStore.serverLatencyMs` or `activeServerLatencyTier(...)` into `ChannelTreeView`.
 - `clients/apple/Sources/MumboUI/Resources/Localizable.xcstrings` — `en` / `zh-Hans` strings (`"%lld online"`, `"%lld of %lld online"`, `"Refresh Ping"`, `"Refresh server ping"`).
-- `clients/apple/Tests/MumboUITests/WelcomeServerUserCountTests.swift` — Offline unit tests covering formatting, `0` vs `nil` vs full-capacity states, non-colliding keying, URL deduplication, `404` `/healthz` fallback, stale-response isolation, and `30 s` refresh lifecycle gating.
+- `clients/apple/Tests/MumboUITests/WelcomeServerUserCountTests.swift`, `clients/apple/Tests/MumboCoreTests/StatusProbeTests.swift`, and `clients/apple/Tests/MumboCoreTests/TelemetryInvalidationIsolationTests.swift` — Offline deterministic unit tests covering formatting, `0` vs `nil` vs full-capacity states, non-colliding keying, URL deduplication, `404` `/healthz` fallback, headers/cachePolicy/timeout/zero-auth, serial non-overlapping cadence, status preservation, `>= 5 s` recovery cooldown, zero spinner/dot flicker, lifecycle pause/resume/cancel, in-channel generation guarding, and `MumboSessionStore` invalidation isolation.
 
 ---
 
@@ -87,26 +90,63 @@ Synthetic demo examples (RFC 2606 only):
 
 ---
 
-## 6. `30 s` Foreground Refresh Cadence & Cancellation
+## 6. Two-Tier Foreground Refresh Cadence (`1 s` RTT + `30 s` Status) & Cancellation
 
-- **Interval:** `30 s` (`2 req/min` per distinct canonical endpoint, far below server `DefaultStatusRateLimitPerMin = 120`).
+- **High-frequency RTT tier (`1 s` serial wait-after-complete `GET /healthz`):**
+  - Sends `GET /healthz` with `Cache-Control: no-cache`, `Accept: application/json`, `.reloadIgnoringLocalCacheData`, bounded `2.5 s` timeout, `httpShouldHandleCookies = false`, zero `Authorization`/cookies/tokens, reusing the persistent keep-alive `URLSession` (never allocating a `URLSession` per tick).
+  - Always sleeps `1 s` **after** the current tick completes (strictly serial, never overlapping concurrent ticks).
+  - Deduplicates identical canonical URLs across Saved Bookmarks, Recent Connections, and Quick Connect into a single request per tick.
+  - Preserves previously fetched `MumboPublicStatus` (`activeUsers`/`maxUsers`) when `/healthz` succeeds; clears both cached status and RTT and marks offline/unreachable when `/healthz` fails (non-cancellation error).
+  - **Offline → online recovery cooldown (`>= 5 s` per canonical URL):** when a previously failed target recovers on `GET /healthz`, fires a single cooldown-guarded `GET /api/v1/status` refresh (at most once per `5 s` per canonical URL; suppressed recoveries defer via `pendingRecoveryEndpoints` until cooldown expires, and HTTP `404` on recovery keeps the healthy `/healthz` RTT without retrying or flickering).
+  - **Zero spinner / dot flicker:** silent `1 s` `/healthz` ticks (and periodic `30 s` `/api/v1/status` ticks) NEVER insert targets into `probingIDs` / `recentProbingIDs` or toggle `isPinging = true`, and never clear prior `quickLatencyMs` / `quickPublicStatus` before completion. Spinners and pending gray `WelcomeStatusDot` states appear ONLY on cold initial probes (no prior result or failure state) or explicit manual Refresh / Ping taps.
+- **Metadata / user-count tier (`30 s` `GET /api/v1/status`):**
+  - Interval: `30 s` (`2 req/min` per distinct canonical endpoint, far below server `DefaultStatusRateLimitPerMin = 120`). Never poll `GET /api/v1/status` at `1 s`.
+  - Preserves Quick Connect HTTP `404` → `GET /healthz` fallback.
 - **Starts only when ALL hold:**
-  1. At least one Welcome Hub surface is visible (`sidebar`, `detail`, or `compact`).
+  1. At least one Welcome Hub surface (`sidebar`, `detail`, or `compact`) or `FavouriteServerListView` sheet is visible.
   2. App/scene is active in the foreground (`scenePhase == .active`).
   3. Not currently connecting (`!store.isLoading`).
 - **Strictly cancels on:**
-  - `.onDisappear` of all mounted Welcome Hub surfaces (e.g., entering connected workspace or closing view).
+  - `.onDisappear` of all mounted Welcome Hub surfaces or `FavouriteServerListView` sheet (e.g., entering connected workspace or closing view).
   - Entering connecting state (`store.isLoading == true`).
   - Leaving foreground (`scenePhase != .active`).
-- **Resuming foreground:** When transitioning from inactive back to active while still visible and disconnected, trigger one immediate deduplicated refresh and restart the `30 s` loop.
-- **Manual Refresh:** Preserved on `.favourites` toolbar, exposed on `.recent` toolbar, and provided as a compact `arrow.clockwise` button in the `Recent Connections` header (covering compact iOS/iPadOS). Always refreshes both saved bookmarks and recent servers with canonical URL deduplication.
+- **Resuming foreground:** When transitioning from inactive back to active while still visible and disconnected, trigger one immediate deduplicated silent refresh and restart both the `1 s` `/healthz` and `30 s` `/api/v1/status` loops.
+- **Manual Refresh:** Preserved on `.favourites` toolbar, `FavouriteServerListView` toolbar, exposed on `.recent` toolbar, and provided as a compact `arrow.clockwise` button in the `Recent Connections` header (covering compact iOS/iPadOS). Always refreshes with `silent: false` (normal spinner feedback) and canonical URL deduplication.
 - **Split-view double-mount safety:** On macOS and regular-width iPadOS, `sidebar` and `detail` register distinct surface IDs so appearing together fires only one initial probe, and collapsing the sidebar does not prematurely cancel probes while `detail` remains visible.
+
+### In-Channel Live `1 s` Keep-Alive RTT & Leaf-Only Render Isolation
+
+- **Loop lifecycle (`MumboSessionStore`):**
+  - Dedicated serial wait-after-complete `1 s` `GET /healthz` loop reusing the session's persistent `apiClient` keep-alive `URLSession` while connected and `isApplicationActive == true`.
+  - Starts after successful `connect(to:)` (sleeping `1 s` first after the initial connect RTT measurement); wired to `setApplicationActive(_:)` so backgrounding/minimizing cancels immediately and returning active (when `apiClient != nil`) restarts with an immediate `/healthz` probe.
+  - Cancels, bumps `serverLatencyPollGeneration`, and resets `latencyStore` on `disconnectFromServer()`, `logoutAndClearCredentials(...)`, server switch inside `connect(to:)`, and `deinit`. Every completion checks `serverLatencyPollGeneration`, `sessionScopeGeneration`, and `apiClient?.baseURL`.
+  - Updates **only** `latencyStore` (`setServerLatencyMs` / `beginPing` / `completePing` / `failPing`), never mutating any `@Published` property on `MumboSessionStore` (zero `MumboSessionStore.objectWillChange` emissions).
+  - Legacy `pingServer`, `pingBookmark`, and `pingLatency` all route through `MumboAPIClient.probeHealthz()`.
+- **Leaf-only UI invalidation:**
+  - `MumboRootView` does NOT read or pass `store.latencyStore.serverLatencyMs` or `activeServerLatencyTier(...)` into `ChannelTreeView`; `1 Hz` updates invalidate only leaf observers (`LiveSidebarLatencyBadge` and `LiveServerInfoSection`), preventing full channel-tree or chat-timeline re-renders.
+
+### Canonical `SidebarLatencyBadgeView` Design Tokens
+
+Source: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`SidebarLatencyPresentation`, `SidebarLatencyBadgeView`) and `clients/apple/Sources/MumboUI/ChannelTreeView.swift` (`latencyTierColor(_:)`).
+
+| Token | Value |
+| --- | --- |
+| Status dot | `6 pt × 6 pt` filled circle |
+| Tier colors | `.good` (≤ 125 ms) green, `.fair` (126–250 ms) yellow, `.poor` (> 250 ms) orange, `.unreachable` red |
+| Dot-to-label spacing | `3 pt` |
+| Typography | `.caption2.monospacedDigit()`, `.secondary` foreground |
+| Display text | `"<N> ms"` (e.g., `"42 ms"`, `"0 ms"`; hidden when `latencyMs == nil`) |
+| Wrapping | `.lineLimit(1)`, `.fixedSize(horizontal: true, vertical: false)` |
+| Accessibility grouping | `.accessibilityElement(children: .ignore)` |
+| Accessibility label | `"Server latency <N> ms"` |
+| Accessibility identifier | `"sidebar-server-rtt"` |
+| Tooltip / help text | `"Server round-trip latency"` |
 
 ---
 
 ## 7. Privacy & Audio Lifecycle Invariants
 
-- Pre-connect probes (`GET /api/v1/status` and fallback `GET /healthz`) MUST NEVER:
+- Pre-connect and in-channel `/healthz` probes (`GET /api/v1/status` and `GET /healthz`) MUST NEVER:
   - send `Authorization` headers, cookies, embedded URL userinfo, or user identity;
   - mint a join token or open WebSocket/SSE connections;
   - display usernames, participant lists, or channel names;
@@ -126,8 +166,9 @@ Only the 5 narrow OS-chrome exceptions in [`docs/UI_DESIGN_RULES.md`](../../UI_D
 | **Web** | TypeScript (`clients/web/`) | Zero-CDN inline SVG people icon + rounded pill (`border-radius: 9999px`), flat tinted background (no per-row `backdrop-filter`) | `font-variant-numeric: tabular-nums` | `document.visibilityState === "visible"` + view mounted + not connecting |
 
 Every platform must implement:
-1. `GET /api/v1/status` with `Cache-Control: no-cache` and graceful HTTP `404` fallback to `GET /healthz`.
-2. Strict `active_users == nil` omission (never fabricating `"0"`).
-3. Canonical URL deduplication and non-colliding saved vs. recent keys.
-4. `30 s` foreground refresh with immediate cancellation on hide/background/connect.
-5. Zero auth headers, tokens, identity, or microphone access during pre-connect probing.
+1. Two-tier probing: `1 s` serial wait-after-complete `GET /healthz` (reusing keep-alive pool, `Cache-Control: no-cache`, bounded `2.5 s` timeout, zero cookies/auth) + `30 s` `GET /api/v1/status` with graceful HTTP `404` fallback to `GET /healthz`.
+2. Strict `active_users == nil` omission (never fabricating `"0"`), plus status preservation across `/healthz` ticks and `>= 5 s` per-URL recovery cooldown on `offline -> online`.
+3. Canonical URL deduplication across bookmarks/recents/Quick Connect and non-colliding saved vs. recent keys.
+4. Zero spinner/dot flicker on silent ticks, plus immediate cancellation on hide/background/connect and foreground resume.
+5. In-channel `1 s` leaf-only RTT badge matching `SidebarLatencyBadgeView` tokens (`6 pt` tier dot + `3 pt` spacing + caption2 tabular `"<N> ms"`, single-line, merged accessibility label `"Server latency <N> ms"`).
+6. Zero auth headers, tokens, identity, or microphone access during pre-connect probing.

@@ -557,6 +557,7 @@ public final class MumboSessionStore: ObservableObject {
     private let recentServersStorageKey: String
     private let apiClientFactory: @Sendable (URL) -> MumboAPIClient
     private let presencePollInterval: Duration
+    private let serverLatencyPollInterval: Duration
     private let eventReconnectPolicy: MumboReconnectPolicy
     private let eventStreamFactory: @Sendable (MumboAPIClient, String?, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
     private let supportsAuthenticatedEventStream: Bool
@@ -571,6 +572,9 @@ public final class MumboSessionStore: ObservableObject {
     private var lastEventID: String?
     private var lastSeenPublicEventID: UInt64 = 0
     private var presencePollTask: Task<Void, Never>?
+    private var serverLatencyPollTask: Task<Void, Never>?
+    private var serverLatencyPollGeneration: UInt64 = 0
+    internal var isServerLatencyPollingActive: Bool { serverLatencyPollTask != nil }
     private var loopbackTelemetryTask: Task<Void, Never>?
     private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
@@ -624,6 +628,7 @@ public final class MumboSessionStore: ObservableObject {
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
         sessionRestoreStorageKey: String = MumboSessionRestoreStore.defaultStorageKey,
         presencePollInterval: Duration = .seconds(5),
+        serverLatencyPollInterval: Duration = .seconds(1),
         eventReconnectPolicy: MumboReconnectPolicy = MumboReconnectPolicy(
             baseDelaySeconds: 0.25,
             multiplier: 2.0,
@@ -654,6 +659,7 @@ public final class MumboSessionStore: ObservableObject {
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
+        self.serverLatencyPollInterval = serverLatencyPollInterval
         self.eventReconnectPolicy = eventReconnectPolicy
         self.readCursorDebounceDuration = readCursorDebounceDuration
         self.typingHeartbeatInterval = typingHeartbeatInterval
@@ -743,6 +749,7 @@ public final class MumboSessionStore: ObservableObject {
     deinit {
         eventStreamTask?.cancel()
         presencePollTask?.cancel()
+        serverLatencyPollTask?.cancel()
         loopbackTelemetryTask?.cancel()
         toastDismissTask?.cancel()
         #if canImport(Network)
@@ -1677,8 +1684,14 @@ public final class MumboSessionStore: ObservableObject {
     public func setApplicationActive(_ isActive: Bool) {
         guard isApplicationActive != isActive else { return }
         isApplicationActive = isActive
-        guard isActive else { return }
-        reportLatestReadForFocusedConversationIfEligible()
+        if isActive {
+            if isConnectedToServer && apiClient != nil {
+                startServerLatencyPolling(immediateFirstProbe: true)
+            }
+            reportLatestReadForFocusedConversationIfEligible()
+        } else {
+            stopServerLatencyPolling()
+        }
     }
 
     public func requestOpenNotificationDestination(_ destination: MumboNotificationDestination) {
@@ -2483,18 +2496,9 @@ public final class MumboSessionStore: ObservableObject {
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: baseURL)) ?? baseURL.absoluteString
         let generation = activeID.map { latencyStore.beginPing(for: $0, urlKey: urlKey) }
         let client = apiClientFactory(baseURL)
-        let clock = ContinuousClock()
-        let start = clock.now
         do {
-            _ = try await client.healthz()
-            let elapsed = start.duration(to: clock.now)
-            let ms = max(
-                0,
-                Int(
-                    elapsed.components.seconds * 1000
-                        + elapsed.components.attoseconds / 1_000_000_000_000_000
-                )
-            )
+            let probe = try await client.probeHealthz()
+            let ms = probe.rttMs
             if let activeID, let generation {
                 guard latencyStore.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
                     return latencyStore.latencyMs(for: activeID)
@@ -2527,18 +2531,9 @@ public final class MumboSessionStore: ObservableObject {
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: url)) ?? trimmed
         let generation = latencyStore.beginPing(for: bookmark.id, urlKey: urlKey)
         let client = apiClientFactory(url)
-        let clock = ContinuousClock()
-        let start = clock.now
         do {
-            _ = try await client.healthz()
-            let elapsed = start.duration(to: clock.now)
-            let ms = max(
-                0,
-                Int(
-                    elapsed.components.seconds * 1000
-                        + elapsed.components.attoseconds / 1_000_000_000_000_000
-                )
-            )
+            let probe = try await client.probeHealthz()
+            let ms = probe.rttMs
             let accepted = latencyStore.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
             if accepted, activeBookmark?.id == bookmark.id {
                 latencyStore.setServerLatencyMs(ms)
@@ -2566,18 +2561,8 @@ public final class MumboSessionStore: ObservableObject {
 
     public func pingLatency(baseURL: URL) async -> Int? {
         let client = apiClientFactory(baseURL)
-        let clock = ContinuousClock()
-        let start = clock.now
         do {
-            _ = try await client.healthz()
-            let elapsed = start.duration(to: clock.now)
-            return max(
-                0,
-                Int(
-                    elapsed.components.seconds * 1000
-                        + elapsed.components.attoseconds / 1_000_000_000_000_000
-                )
-            )
+            return try await client.probeHealthz().rttMs
         } catch {
             return nil
         }
@@ -2673,13 +2658,13 @@ public final class MumboSessionStore: ObservableObject {
             let elapsed = start.duration(to: clock.now)
             let nowNs = mumboMonotonicNowNs()
             let serverConnectMs = nowNs >= startNs ? Double(nowNs - startNs) / 1_000_000.0 : 0.0
-            latencyStore.setServerLatencyMs(max(
+            let connectLatencyMs = max(
                 0,
                 Int(
                     elapsed.components.seconds * 1000
                         + elapsed.components.attoseconds / 1_000_000_000_000_000
                 )
-            ))
+            )
 
             let previousServerKey = currentServerKey
             let previousIdentity = activeBookmark?.identity
@@ -2692,10 +2677,13 @@ public final class MumboSessionStore: ObservableObject {
                 return previousServerKey != nextServerKey || previousIdentity != normalizedBookmark.identity
             }()
 
+            stopServerLatencyPolling()
             if isSwitchingServerOrIdentity {
+                latencyStore.reset()
                 cancelActiveChannelSwitch()
                 await stopLoopback(silent: true)
             }
+            latencyStore.setServerLatencyMs(connectLatencyMs)
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
                 cancelActiveChannelSwitch()
                 resetLiveStageSessionState()
@@ -2732,6 +2720,7 @@ public final class MumboSessionStore: ObservableObject {
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
             startEventStream(for: client)
             startPresencePolling()
+            startServerLatencyPolling()
 
             if autoJoinRoot {
                 ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
@@ -2823,6 +2812,8 @@ public final class MumboSessionStore: ObservableObject {
         cancelActiveChannelSwitch()
         stopEventStream()
         stopPresencePolling()
+        stopServerLatencyPolling()
+        latencyStore.reset()
         await stopLoopback(silent: true)
         await voiceTransport.disconnect()
         apiClient = nil
@@ -7519,11 +7510,17 @@ public final class MumboSessionStore: ObservableObject {
 
         isCredentialStoreLocked = wipedLocked
 
-        if isConnectedToServer,
-           let activeURL = activeBookmark?.baseURLString,
+        if let activeURL = activeBookmark?.baseURLString,
            let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeURL),
            canonicalTarget == nil || activeCanonical == canonicalTarget {
-            await disconnectFromServer()
+            stopServerLatencyPolling()
+            latencyStore.reset()
+            if isConnectedToServer {
+                await disconnectFromServer()
+            }
+        } else if canonicalTarget == nil && apiClient != nil {
+            stopServerLatencyPolling()
+            latencyStore.reset()
         }
         if wipedLocked {
             showToast("Signed out on server; local credential wipe pending unlock", type: .info)
@@ -8541,6 +8538,109 @@ public final class MumboSessionStore: ObservableObject {
     private func stopPresencePolling() {
         presencePollTask?.cancel()
         presencePollTask = nil
+    }
+
+    private func startServerLatencyPolling(immediateFirstProbe: Bool = false) {
+        stopServerLatencyPolling()
+        guard isApplicationActive, let client = apiClient else { return }
+        let generation = serverLatencyPollGeneration
+        let scopeGeneration = sessionScopeGeneration
+        let interval = serverLatencyPollInterval
+        let expectedBaseURL = client.baseURL
+        let expectedBookmarkID = activeBookmark?.id
+        let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: expectedBaseURL)) ?? expectedBaseURL.absoluteString
+
+        serverLatencyPollTask = Task { [weak self] in
+            var shouldSleepFirst = !immediateFirstProbe
+            while !Task.isCancelled {
+                if shouldSleepFirst {
+                    do {
+                        try await Task.sleep(for: interval)
+                    } catch {
+                        return
+                    }
+                }
+                shouldSleepFirst = true
+                guard !Task.isCancelled else { return }
+
+                let pingGeneration = await MainActor.run { () -> (Bool, UInt64?) in
+                    guard let self,
+                          self.serverLatencyPollGeneration == generation,
+                          self.sessionScopeGeneration == scopeGeneration,
+                          self.isApplicationActive,
+                          self.apiClient?.baseURL == expectedBaseURL else {
+                        return (false, nil)
+                    }
+                    let pingGen = expectedBookmarkID.flatMap { bookmarkID -> UInt64? in
+                        guard self.activeBookmark?.id == bookmarkID else { return nil }
+                        return self.latencyStore.beginPing(for: bookmarkID, urlKey: urlKey)
+                    }
+                    return (true, pingGen)
+                }
+                guard pingGeneration.0 else { return }
+
+                // Reuse the session's persistent `apiClient` (keep-alive `URLSession`);
+                // never allocate a `URLSession` per tick.
+                let outcome: Result<MumboHealthProbeResult, Error>
+                do {
+                    outcome = .success(try await client.probeHealthz())
+                } catch {
+                    outcome = .failure(error)
+                }
+
+                guard !Task.isCancelled else { return }
+
+                let shouldContinue = await MainActor.run { () -> Bool in
+                    guard let self else { return false }
+                    guard self.serverLatencyPollGeneration == generation,
+                          self.sessionScopeGeneration == scopeGeneration,
+                          self.isApplicationActive,
+                          self.apiClient?.baseURL == expectedBaseURL else {
+                        return false
+                    }
+                    switch outcome {
+                    case let .success(health):
+                        if let bookmarkID = expectedBookmarkID,
+                           let pingGen = pingGeneration.1,
+                           self.activeBookmark?.id == bookmarkID {
+                            guard self.latencyStore.completePing(
+                                id: bookmarkID,
+                                generation: pingGen,
+                                latencyMs: health.rttMs,
+                                urlKey: urlKey
+                            ) else {
+                                return true
+                            }
+                        }
+                        self.latencyStore.setServerLatencyMs(health.rttMs)
+                    case let .failure(error):
+                        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                            return false
+                        }
+                        if let bookmarkID = expectedBookmarkID,
+                           let pingGen = pingGeneration.1,
+                           self.activeBookmark?.id == bookmarkID {
+                            guard self.latencyStore.failPing(
+                                id: bookmarkID,
+                                generation: pingGen,
+                                urlKey: urlKey
+                            ) else {
+                                return true
+                            }
+                        }
+                        self.latencyStore.setServerLatencyMs(nil)
+                    }
+                    return true
+                }
+                if !shouldContinue { return }
+            }
+        }
+    }
+
+    private func stopServerLatencyPolling() {
+        serverLatencyPollGeneration &+= 1
+        serverLatencyPollTask?.cancel()
+        serverLatencyPollTask = nil
     }
 
     // MARK: - Moderation, Bans, Registered Users & Channel Role/ACL

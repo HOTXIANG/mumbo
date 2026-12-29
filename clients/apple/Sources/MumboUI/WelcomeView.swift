@@ -33,8 +33,12 @@ enum WelcomeSection: String, Hashable, CaseIterable, Identifiable {
 final class WelcomeHubState: ObservableObject {
     typealias QuickStatusProbeHandler = @Sendable (URL) async throws -> MumboStatusProbeResult
     typealias QuickHealthFallbackHandler = @Sendable (URL) async -> Int?
+    typealias QuickHealthProbeHandler = @Sendable (URL) async throws -> MumboHealthProbeResult
+    typealias NowProvider = @Sendable () -> ContinuousClock.Instant
 
     nonisolated static let defaultAutoRefreshInterval: Duration = .seconds(30)
+    nonisolated static let defaultHealthPingInterval: Duration = .seconds(1)
+    nonisolated static let defaultRecoveryCooldown: Duration = .seconds(5)
 
     @Published var selectedSection: WelcomeSection = .quickConnect
     @Published var quickURLString: String = MumboServerBookmark.localDevDefault.baseURLString {
@@ -63,9 +67,15 @@ final class WelcomeHubState: ObservableObject {
 
     private let quickStatusProbeHandler: QuickStatusProbeHandler
     private let quickHealthFallbackHandler: QuickHealthFallbackHandler?
+    private let quickHealthProbeHandler: QuickHealthProbeHandler
     private let autoRefreshInterval: Duration
+    private let healthPingInterval: Duration
+    private let recoveryCooldown: Duration
+    private let nowProvider: NowProvider
 
     private var quickProbeTask: Task<Void, Never>?
+    private var quickRecoveryTask: Task<Void, Never>?
+    private var pendingQuickRecoveryCanonicalURL: String?
     private var quickProbeGeneration: UInt64 = 0
     private var quickProbeNormalizedURL: String?
 
@@ -73,37 +83,71 @@ final class WelcomeHubState: ObservableObject {
     private var isSceneActive = true
     private var isConnecting = false
     private var autoRefreshTask: Task<Void, Never>?
+    private var healthPingTask: Task<Void, Never>?
+    private var healthPingGeneration: UInt64 = 0
     private var probeModelCancellable: AnyCancellable?
 
     var isAutoRefreshActive: Bool {
         autoRefreshTask != nil
     }
 
+    var isHealthPingActive: Bool {
+        healthPingTask != nil
+    }
+
     private var shouldRunAutoRefresh: Bool {
         !visibleSurfaces.isEmpty && isSceneActive && !isConnecting
     }
 
-    private static func makeDefaultProbeModel() -> FavouriteServerProbeViewModel {
+    private static func makeDefaultProbeModel(
+        recoveryCooldown: Duration = defaultRecoveryCooldown,
+        nowProvider: @escaping NowProvider = { ContinuousClock.now }
+    ) -> FavouriteServerProbeViewModel {
         #if os(macOS) && DEBUG
         if ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" {
-            return FavouriteServerProbeViewModel { url in
+            return FavouriteServerProbeViewModel(
+                probeHandler: { url in
+                    let isLab = url.host?.contains("lab.") == true
+                    return MumboStatusProbeResult(
+                        status: MumboPublicStatus(
+                            status: "ok",
+                            version: "1.0.0",
+                            channelCount: isLab ? 4 : 6,
+                            activeUsers: isLab ? 3 : 8,
+                            maxUsers: 64,
+                            allowAnonymous: true,
+                            serverTime: "2026-12-27T05:00:00Z"
+                        ),
+                        rttMs: isLab ? 24 : 12
+                    )
+                },
+                healthProbeHandler: { url in
+                    let isLab = url.host?.contains("lab.") == true
+                    return MumboHealthProbeResult(rttMs: isLab ? 24 : 12, isReusedConnection: true)
+                },
+                recoveryCooldown: recoveryCooldown,
+                nowProvider: nowProvider
+            )
+        }
+        #endif
+        return FavouriteServerProbeViewModel(
+            recoveryCooldown: recoveryCooldown,
+            nowProvider: nowProvider
+        )
+    }
+
+    private static func makeDefaultQuickHealthProbeHandler() -> QuickHealthProbeHandler {
+        #if os(macOS) && DEBUG
+        if ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" {
+            return { url in
                 let isLab = url.host?.contains("lab.") == true
-                return MumboStatusProbeResult(
-                    status: MumboPublicStatus(
-                        status: "ok",
-                        version: "1.0.0",
-                        channelCount: isLab ? 4 : 6,
-                        activeUsers: isLab ? 3 : 8,
-                        maxUsers: 64,
-                        allowAnonymous: true,
-                        serverTime: "2026-12-27T05:00:00Z"
-                    ),
-                    rttMs: isLab ? 24 : 12
-                )
+                return MumboHealthProbeResult(rttMs: isLab ? 24 : 12, isReusedConnection: true)
             }
         }
         #endif
-        return FavouriteServerProbeViewModel()
+        return { url in
+            try await MumboAPIClient(baseURL: url).probeHealthz()
+        }
     }
 
     init(
@@ -112,12 +156,31 @@ final class WelcomeHubState: ObservableObject {
             try await MumboAPIClient(baseURL: url).probeStatus()
         },
         quickHealthFallbackHandler: QuickHealthFallbackHandler? = nil,
-        autoRefreshInterval: Duration = WelcomeHubState.defaultAutoRefreshInterval
+        quickHealthProbeHandler: QuickHealthProbeHandler? = nil,
+        autoRefreshInterval: Duration = WelcomeHubState.defaultAutoRefreshInterval,
+        healthPingInterval: Duration = WelcomeHubState.defaultHealthPingInterval,
+        recoveryCooldown: Duration = WelcomeHubState.defaultRecoveryCooldown,
+        nowProvider: @escaping NowProvider = { ContinuousClock.now }
     ) {
-        self.probeModel = probeModel ?? Self.makeDefaultProbeModel()
+        self.probeModel = probeModel ?? Self.makeDefaultProbeModel(
+            recoveryCooldown: recoveryCooldown,
+            nowProvider: nowProvider
+        )
         self.quickStatusProbeHandler = quickStatusProbeHandler
         self.quickHealthFallbackHandler = quickHealthFallbackHandler
+        self.quickHealthProbeHandler = quickHealthProbeHandler ?? Self.makeDefaultQuickHealthProbeHandler()
         self.autoRefreshInterval = autoRefreshInterval
+        self.healthPingInterval = healthPingInterval
+        self.recoveryCooldown = recoveryCooldown
+        self.nowProvider = nowProvider
+        self.probeModel.onRecoveryStatusUpdated = { [weak self] canonicalURL, result in
+            guard let self else { return }
+            guard self.shouldRunAutoRefresh, !self.isPinging else { return }
+            guard Self.normalizedQuickURLKey(self.quickURLString) == canonicalURL else { return }
+            self.quickLatencyMs = result.rttMs
+            self.quickPublicStatus = result.status
+            self.pingFailed = false
+        }
         probeModelCancellable = self.probeModel.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -153,9 +216,9 @@ final class WelcomeHubState: ObservableObject {
         )
     }
 
-    func refreshAllServers(using store: MumboSessionStore) {
+    func refreshAllServers(using store: MumboSessionStore, silent: Bool = false) {
         guard !store.isLoading else { return }
-        probeModel.probeAll(bookmarks: store.bookmarks, recentServers: store.recentServers)
+        probeModel.probeAll(bookmarks: store.bookmarks, recentServers: store.recentServers, silent: silent)
     }
 
     func surfaceDidAppear(_ surfaceID: String, store: MumboSessionStore, isSceneActive: Bool) {
@@ -164,7 +227,7 @@ final class WelcomeHubState: ObservableObject {
         self.isSceneActive = isSceneActive
         self.isConnecting = store.isLoading
         if !wasVisible && shouldRunAutoRefresh {
-            refreshAllServers(using: store)
+            refreshAllServers(using: store, silent: false)
         }
         reconcileAutoRefresh(using: store)
     }
@@ -183,10 +246,12 @@ final class WelcomeHubState: ObservableObject {
         isSceneActive = isActive
         if !isActive {
             stopAutoRefresh()
+            cancelQuickProbe()
+            probeModel.cancelAll()
             return
         }
         if becameActive && shouldRunAutoRefresh {
-            refreshAllServers(using: store)
+            refreshAllServers(using: store, silent: true)
         }
         reconcileAutoRefresh(using: store)
     }
@@ -205,11 +270,16 @@ final class WelcomeHubState: ObservableObject {
     func stopAutoRefresh() {
         autoRefreshTask?.cancel()
         autoRefreshTask = nil
+        healthPingGeneration &+= 1
+        healthPingTask?.cancel()
+        healthPingTask = nil
     }
 
     func cancelQuickProbe() {
         quickProbeTask?.cancel()
         quickProbeTask = nil
+        quickRecoveryTask?.cancel()
+        quickRecoveryTask = nil
         quickProbeGeneration &+= 1
         quickProbeNormalizedURL = nil
         isPinging = false
@@ -217,6 +287,7 @@ final class WelcomeHubState: ObservableObject {
 
     private func clearQuickProbeState() {
         cancelQuickProbe()
+        pendingQuickRecoveryCanonicalURL = nil
         quickLatencyMs = nil
         quickPublicStatus = nil
         pingFailed = false
@@ -227,26 +298,222 @@ final class WelcomeHubState: ObservableObject {
             stopAutoRefresh()
             return
         }
-        guard autoRefreshTask == nil else { return }
-        let interval = autoRefreshInterval
-        autoRefreshTask = Task { [weak self, weak store] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: interval)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else { return }
-                let shouldContinue = await MainActor.run { () -> Bool in
-                    guard let self, let store else { return false }
-                    guard self.shouldRunAutoRefresh, !store.isLoading else {
-                        self.autoRefreshTask = nil
-                        return false
+        if autoRefreshTask == nil {
+            let interval = autoRefreshInterval
+            autoRefreshTask = Task { [weak self, weak store] in
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: interval)
+                    } catch {
+                        return
                     }
-                    self.refreshAllServers(using: store)
-                    return true
+                    guard !Task.isCancelled else { return }
+                    let shouldContinue = await MainActor.run { () -> Bool in
+                        guard let self, let store else { return false }
+                        guard self.shouldRunAutoRefresh, !store.isLoading else {
+                            self.autoRefreshTask = nil
+                            return false
+                        }
+                        self.refreshAllServers(using: store, silent: true)
+                        return true
+                    }
+                    if !shouldContinue { return }
                 }
-                if !shouldContinue { return }
+            }
+        }
+        if healthPingTask == nil {
+            let interval = healthPingInterval
+            let loopGeneration = healthPingGeneration
+            healthPingTask = Task { [weak self, weak store] in
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: interval)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    guard let self, let store else { return }
+                    let snapshot = await MainActor.run { () -> (Bool, [MumboServerBookmark], [MumboRecentServer], URL?, String?, UInt64, Bool, Bool) in
+                        guard self.healthPingGeneration == loopGeneration,
+                              self.shouldRunAutoRefresh,
+                              !store.isLoading else {
+                            if self.healthPingGeneration == loopGeneration {
+                                self.healthPingTask = nil
+                            }
+                            return (false, [], [], nil, nil, 0, false, false)
+                        }
+                        let quickURL = try? MumboServerURLNormalizer.normalize(self.quickURLString)
+                        let shouldProbeQuick = (quickURL != nil && !self.isPinging && self.quickRecoveryTask == nil)
+                        return (
+                            true,
+                            store.bookmarks,
+                            store.recentServers,
+                            shouldProbeQuick ? quickURL : nil,
+                            shouldProbeQuick ? quickURL?.absoluteString : nil,
+                            self.quickProbeGeneration,
+                            self.pingFailed,
+                            shouldProbeQuick
+                        )
+                    }
+                    guard snapshot.0 else { return }
+
+                    let additional = snapshot.4.map { [$0] } ?? []
+                    guard !snapshot.1.isEmpty || !snapshot.2.isEmpty || !additional.isEmpty else { continue }
+
+                    let outcomes = await self.probeModel.probeHealthzAll(
+                        bookmarks: snapshot.1,
+                        recentServers: snapshot.2,
+                        additionalURLs: additional,
+                        additionalHealthProbeHandler: self.quickHealthProbeHandler,
+                        now: self.nowProvider(),
+                        cooldown: self.recoveryCooldown
+                    )
+                    guard !Task.isCancelled else { return }
+
+                    let shouldContinue = await MainActor.run { () -> Bool in
+                        guard self.healthPingGeneration == loopGeneration,
+                              self.shouldRunAutoRefresh,
+                              !store.isLoading else {
+                            if self.healthPingGeneration == loopGeneration {
+                                self.healthPingTask = nil
+                            }
+                            return false
+                        }
+                        if snapshot.7,
+                           let quickURL = snapshot.3,
+                           let quickKey = snapshot.4,
+                           let outcome = outcomes[quickKey] {
+                            self.applyQuickHealthOutcome(
+                                outcome,
+                                wasFailed: snapshot.6,
+                                canonicalKey: quickKey,
+                                url: quickURL,
+                                expectedGeneration: snapshot.5,
+                                store: store
+                            )
+                        }
+                        return true
+                    }
+                    if !shouldContinue { return }
+                }
+            }
+        }
+    }
+
+    private func applyQuickHealthOutcome(
+        _ outcome: Result<MumboHealthProbeResult, Error>,
+        wasFailed: Bool,
+        canonicalKey: String,
+        url: URL,
+        expectedGeneration: UInt64,
+        store: MumboSessionStore
+    ) {
+        guard !isPinging,
+              quickProbeGeneration == expectedGeneration,
+              Self.normalizedQuickURLKey(quickURLString) == canonicalKey else {
+            return
+        }
+
+        switch outcome {
+        case let .success(health):
+            if quickLatencyMs != health.rttMs {
+                quickLatencyMs = health.rttMs
+            }
+            if pingFailed {
+                pingFailed = false
+            }
+            guard wasFailed || pendingQuickRecoveryCanonicalURL == canonicalKey else { return }
+            if let existingStatus = probeModel.publicStatus(forCanonicalURL: canonicalKey) {
+                pendingQuickRecoveryCanonicalURL = nil
+                quickPublicStatus = existingStatus
+                return
+            }
+            if probeModel.claimRecoveryRefresh(
+                forCanonicalURL: canonicalKey,
+                now: nowProvider(),
+                cooldown: recoveryCooldown
+            ) {
+                pendingQuickRecoveryCanonicalURL = nil
+                triggerQuickRecoveryStatusRefresh(
+                    url: url,
+                    canonicalKey: canonicalKey,
+                    generation: expectedGeneration,
+                    store: store
+                )
+            } else {
+                pendingQuickRecoveryCanonicalURL = canonicalKey
+            }
+        case let .failure(error):
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                return
+            }
+            pendingQuickRecoveryCanonicalURL = nil
+            quickLatencyMs = nil
+            quickPublicStatus = nil
+            pingFailed = true
+        }
+    }
+
+    private func triggerQuickRecoveryStatusRefresh(
+        url: URL,
+        canonicalKey: String,
+        generation: UInt64,
+        store: MumboSessionStore
+    ) {
+        quickRecoveryTask?.cancel()
+        let statusHandler = quickStatusProbeHandler
+        quickRecoveryTask = Task { [weak self, weak store] in
+            do {
+                let result = try await statusHandler(url)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          let store,
+                          !store.isLoading,
+                          self.shouldRunAutoRefresh,
+                          !self.isPinging,
+                          self.quickProbeGeneration == generation,
+                          Self.normalizedQuickURLKey(self.quickURLString) == canonicalKey else { return }
+                    self.quickRecoveryTask = nil
+                    self.quickLatencyMs = result.rttMs
+                    self.quickPublicStatus = result.status
+                    self.pingFailed = false
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self, self.quickProbeGeneration == generation else { return }
+                    self.quickRecoveryTask = nil
+                }
+            } catch let apiError as MumboAPIError {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.quickProbeGeneration == generation,
+                          Self.normalizedQuickURLKey(self.quickURLString) == canonicalKey else { return }
+                    self.quickRecoveryTask = nil
+                    if case .httpError(statusCode: 404, _, _) = apiError {
+                        self.pendingQuickRecoveryCanonicalURL = nil
+                        self.quickPublicStatus = nil
+                        self.pingFailed = false
+                    } else if !self.isPinging {
+                        self.quickPublicStatus = nil
+                        self.quickLatencyMs = nil
+                        self.pingFailed = true
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.quickProbeGeneration == generation,
+                          Self.normalizedQuickURLKey(self.quickURLString) == canonicalKey else { return }
+                    self.quickRecoveryTask = nil
+                    if !self.isPinging {
+                        self.quickPublicStatus = nil
+                        self.quickLatencyMs = nil
+                        self.pingFailed = true
+                    }
+                }
             }
         }
     }
@@ -254,6 +521,9 @@ final class WelcomeHubState: ObservableObject {
     func checkLatency(using store: MumboSessionStore) {
         quickProbeTask?.cancel()
         quickProbeTask = nil
+        quickRecoveryTask?.cancel()
+        quickRecoveryTask = nil
+        pendingQuickRecoveryCanonicalURL = nil
         let generation = quickProbeGeneration &+ 1
         quickProbeGeneration = generation
 
@@ -600,14 +870,14 @@ struct WelcomeSidebarContent: View {
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if let probe = state.probeModel.resultsByID[bookmark.id] {
+                    if let latencyMs = state.probeModel.latencyMs(for: bookmark.id) {
                         HStack(spacing: 6) {
-                            Text("\(probe.rttMs) ms")
+                            Text("\(latencyMs) ms")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: true, vertical: false)
                             ServerOnlineUsersPill(
-                                status: probe.status,
+                                status: state.probeModel.resultsByID[bookmark.id]?.status,
                                 iconFontSize: 8.5,
                                 textFontSize: 10,
                                 showCapsuleBackground: true
@@ -886,6 +1156,7 @@ struct WelcomeDetailContent: View {
 
     private func bookmarkCard(_ bookmark: MumboServerBookmark) -> some View {
         let probe = state.probeModel.resultsByID[bookmark.id]
+        let latencyMs = state.probeModel.latencyMs(for: bookmark.id)
         let isProbing = state.probeModel.probingIDs.contains(bookmark.id)
         let failed = state.probeModel.failedIDs.contains(bookmark.id)
 
@@ -910,18 +1181,18 @@ struct WelcomeDetailContent: View {
 
                 Spacer(minLength: 8)
 
-                if isProbing && probe == nil {
+                if isProbing && latencyMs == nil {
                     ProgressView()
                         .controlSize(.small)
-                } else if let probe {
+                } else if let latencyMs {
                     HStack(spacing: 8) {
                         ServerOnlineUsersPill(
-                            status: probe.status,
+                            status: probe?.status,
                             iconFontSize: 9.5,
                             textFontSize: 11,
                             showCapsuleBackground: true
                         )
-                        Text("\(probe.rttMs) ms")
+                        Text("\(latencyMs) ms")
                             .font(.caption.monospacedDigit().weight(.medium))
                             .foregroundStyle(.green)
                             .fixedSize(horizontal: true, vertical: false)
@@ -1006,7 +1277,7 @@ private struct WelcomeStatusDot: View {
     var body: some View {
         let color: Color = {
             if probeModel.probingIDs.contains(bookmarkID) { return .secondary }
-            if probeModel.resultsByID[bookmarkID] != nil { return .green }
+            if probeModel.latencyMs(for: bookmarkID) != nil { return .green }
             if probeModel.failedIDs.contains(bookmarkID) { return .red }
             return .secondary.opacity(0.45)
         }()
@@ -1271,6 +1542,7 @@ private struct WelcomeRecentSection: View {
 
     private func recentRow(_ recent: MumboRecentServer) -> some View {
         let probe = state.probeModel.probeResult(for: recent)
+        let latencyMs = state.probeModel.latencyMs(for: recent)
         let isProbing = state.probeModel.isProbing(for: recent)
         let failed = state.probeModel.isFailed(for: recent)
 
@@ -1296,18 +1568,18 @@ private struct WelcomeRecentSection: View {
 
                 Spacer(minLength: 8)
 
-                if isProbing && probe == nil {
+                if isProbing && latencyMs == nil {
                     ProgressView()
                         .controlSize(.small)
-                } else if let probe {
+                } else if let latencyMs {
                     HStack(spacing: 6) {
                         ServerOnlineUsersPill(
-                            status: probe.status,
+                            status: probe?.status,
                             iconFontSize: 9,
                             textFontSize: 11,
                             showCapsuleBackground: true
                         )
-                        Text("\(probe.rttMs) ms")
+                        Text("\(latencyMs) ms")
                             .font(.caption2.monospacedDigit().weight(.medium))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: true, vertical: false)

@@ -116,6 +116,24 @@ public struct MumboStatusProbeResult: Equatable, Sendable {
     }
 }
 
+/// Result of probing `GET /healthz`, distinguishing initial TCP/TLS
+/// handshake probes from reused keep-alive connection probes.
+public struct MumboHealthProbeResult: Equatable, Sendable {
+    public let rttMs: Int
+    public let isReusedConnection: Bool
+    public let handshakeMs: Int?
+
+    public init(
+        rttMs: Int,
+        isReusedConnection: Bool = false,
+        handshakeMs: Int? = nil
+    ) {
+        self.rttMs = max(0, rttMs)
+        self.isReusedConnection = isReusedConnection
+        self.handshakeMs = handshakeMs.map { max(0, $0) }
+    }
+}
+
 /// Server retention policy metadata advertised by `GET /api/v1/server`.
 public struct MumboRetentionPolicy: Codable, Equatable, Sendable {
     public let messageRetentionSeconds: Int64
