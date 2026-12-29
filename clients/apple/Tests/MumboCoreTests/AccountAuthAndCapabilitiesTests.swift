@@ -52,16 +52,20 @@ private final class AccountAuthMockURLProtocol: URLProtocol, @unchecked Sendable
         return data.isEmpty ? nil : data
     }
 
+    private let stateLock = NSLock()
+    private var isStopped = false
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        let req = request
         let record = RecordedRequest(
-            method: request.httpMethod ?? "",
-            path: request.url?.path ?? "",
-            query: request.url?.query,
-            authorization: request.value(forHTTPHeaderField: "Authorization"),
-            body: Self.readBody(from: request)
+            method: req.httpMethod ?? "",
+            path: req.url?.path ?? "",
+            query: req.url?.query,
+            authorization: req.value(forHTTPHeaderField: "Authorization"),
+            body: Self.readBody(from: req)
         )
         Self.lock.lock()
         Self.recorded.append(record)
@@ -72,17 +76,32 @@ private final class AccountAuthMockURLProtocol: URLProtocol, @unchecked Sendable
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
-        do {
-            let (response, data) = try currentHandler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let (response, data) = try currentHandler(req)
+                self.stateLock.lock()
+                let stopped = self.isStopped
+                self.stateLock.unlock()
+                guard !stopped else { return }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.stateLock.lock()
+                let stopped = self.isStopped
+                self.stateLock.unlock()
+                guard !stopped else { return }
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stateLock.lock()
+        isStopped = true
+        stateLock.unlock()
+    }
 }
 
 private actor SSECapture {
@@ -955,6 +974,227 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
         XCTAssertFalse(ok)
         XCTAssertFalse(store.moderationError?.contains(operatorSecret) ?? false)
         XCTAssertEqual(store.moderationError, "Operator token was rejected (HTTP 401).")
+    }
+
+    // MARK: - 7. Rework regression tests: server-switch/logout races & remint failure
+
+    @MainActor
+    func testAuthenticateSessionDiscardsStaleResponseAfterServerSwitch() async throws {
+        let suite = "com.mumbo.tests.account-auth.race.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let credStore = MumboInMemoryCredentialStore()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccountAuthMockURLProtocol.self]
+        let urlSession = URLSession(configuration: config)
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore,
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            authenticatedEventStreamFactory: { _, _, _ in AsyncThrowingStream { $0.onTermination = { _ in } } },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) }
+        )
+
+        let alphaURL = URL(string: "https://alpha.example.test")!
+        let betaURL = URL(string: "https://beta.example.test")!
+        let authEntered = DispatchSemaphore(value: 0)
+        let releaseAuth = DispatchSemaphore(value: 0)
+
+        AccountAuthMockURLProtocol.install { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/server" {
+                let serverID = host == "beta.example.test" ? "srv_beta" : "srv_alpha"
+                let json = """
+                {"server_id":"\(serverID)","name":"\(host)","version":"1.0.0","protocol_version":"1","livekit_url":"wss://lk.example.test","root_channel_id":"root","channel_count":1,"auth_mode":"optional","allow_local_accounts":true,"guest_direct_messages":false,"admin_api_available":true}
+                """
+                return (self.makeHTTPResponse(for: request), Data(json.utf8))
+            }
+            if path == "/api/v1/channels" { return (self.makeHTTPResponse(for: request), self.channelsJSON()) }
+            if path == "/api/v1/presence" { return (self.makeHTTPResponse(for: request), Data(#"{"participants":[]}"#.utf8)) }
+            if path == "/api/v1/channels/root/token" {
+                return (
+                    self.makeHTTPResponse(for: request),
+                    self.joinTokenJSON(token: "jwt_\(host)", identity: "guest-\(host)", displayName: "Guest")
+                )
+            }
+            if path == "/api/v1/auth/session" && host == "alpha.example.test" {
+                authEntered.signal()
+                _ = releaseAuth.wait(timeout: .now() + 5)
+                return (
+                    self.makeHTTPResponse(for: request),
+                    self.authSessionJSON(userID: "usr_alpha_stale", accessToken: "mbs_alpha_stale", refreshToken: "mbr_alpha_stale")
+                )
+            }
+            return (self.makeHTTPResponse(for: request), Data(#"{"read_cursors":[]}"#.utf8))
+        }
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Alpha", baseURLString: alphaURL.absoluteString, identity: "guest-a", displayName: "Guest A"),
+            autoJoinRoot: false
+        )
+
+        let loginTask = Task { @MainActor in
+            try await store.authenticateSession(
+                request: AuthSessionRequest(mode: "local_login", username: "alice", password: "password123")
+            )
+        }
+        let entered = await Task.detached { authEntered.wait(timeout: .now() + 5) == .success }.value
+        XCTAssertTrue(entered)
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Beta", baseURLString: betaURL.absoluteString, identity: "guest-b", displayName: "Guest B"),
+            autoJoinRoot: false
+        )
+        releaseAuth.signal()
+
+        do {
+            _ = try await loginTask.value
+            XCTFail("Expected CancellationError when server switched mid-login")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        XCTAssertNil(try credStore.loadAuthSession(forServerURL: alphaURL.absoluteString))
+        XCTAssertNil(try credStore.loadAuthSession(forServerURL: betaURL.absoluteString))
+        XCTAssertEqual(store.effectiveLocalIdentity, "guest-b")
+        XCTAssertFalse(store.isSignedInToServerAccount)
+        XCTAssertFalse(
+            AccountAuthMockURLProtocol.requests().contains {
+                $0.authorization == "Bearer mbs_alpha_stale"
+            }
+        )
+    }
+
+    @MainActor
+    func testValidateAuthenticatedSessionDiscardsStale200And401AfterLogout() async throws {
+        for statusCode in [200, 401] {
+            let credStore = MumboInMemoryCredentialStore()
+            let (store, suite) = makeStore(credentialStore: credStore)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            let meEntered = DispatchSemaphore(value: 0)
+            let releaseMe = DispatchSemaphore(value: 0)
+
+            AccountAuthMockURLProtocol.install { request in
+                let path = request.url?.path ?? ""
+                if path == "/api/v1/server" { return (self.makeHTTPResponse(for: request), self.serverInfoJSON()) }
+                if path == "/api/v1/channels" { return (self.makeHTTPResponse(for: request), self.channelsJSON()) }
+                if path == "/api/v1/presence" { return (self.makeHTTPResponse(for: request), Data(#"{"participants":[]}"#.utf8)) }
+                if path == "/api/v1/auth/logout" { return (self.makeHTTPResponse(for: request), Data(#"{"revoked":true}"#.utf8)) }
+                if path == "/api/v1/auth/me" {
+                    meEntered.signal()
+                    _ = releaseMe.wait(timeout: .now() + 5)
+                    if statusCode == 401 {
+                        return (self.makeHTTPResponse(for: request, status: 401), Data(#"{"error":{"code":"unauthorized","message":"expired"}}"#.utf8))
+                    }
+                    return (
+                        self.makeHTTPResponse(for: request),
+                        Data(#"{"user":{"user_id":"usr_alice_42","display_name":"Alice Zombie","username":"alice","provider":"local","created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:10:00Z","last_seen_at":"2026-12-28T00:10:00Z"},"family_id":"fam_test_1","access_expires_at":"2026-12-28T02:00:00Z","auth_method":"local_login"}"#.utf8)
+                    )
+                }
+                if path == "/api/v1/auth/refresh" {
+                    XCTFail("Stale 401 from /auth/me after logout must never trigger /auth/refresh")
+                    return (self.makeHTTPResponse(for: request), self.authSessionJSON())
+                }
+                return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+            }
+
+            let session = try JSONDecoder().decode(AuthSessionResponse.self, from: authSessionJSON())
+            try store.saveAuthenticatedSession(session, forServerURL: baseURL.absoluteString)
+            await store.connect(
+                to: MumboServerBookmark(name: "T", baseURLString: baseURL.absoluteString, identity: "guest-1", displayName: "Guest"),
+                autoJoinRoot: false
+            )
+
+            let validateTask = Task { @MainActor in
+                await store.validateAuthenticatedSession()
+            }
+            let entered = await Task.detached { meEntered.wait(timeout: .now() + 5) == .success }.value
+            XCTAssertTrue(entered)
+
+            await store.logoutAndClearCredentials()
+            releaseMe.signal()
+
+            let outcome = await validateTask.value
+            guard case .none = outcome else {
+                return XCTFail("Expected .none after logout invalidated in-flight /auth/me (status \(statusCode))")
+            }
+            XCTAssertNil(try credStore.loadAuthSession(forServerURL: baseURL.absoluteString))
+            XCTAssertNil(store.resolvedIdentity)
+            XCTAssertFalse(
+                AccountAuthMockURLProtocol.requests().contains { $0.path == "/api/v1/auth/refresh" }
+            )
+        }
+    }
+
+    @MainActor
+    func testAuthenticateSessionRemintFailureClearsStaleGuestTokenAndSkipsDMReload() async throws {
+        let sseCapture = SSECapture()
+        let credStore = MumboInMemoryCredentialStore()
+        let (store, suite) = makeStore(credentialStore: credStore, sseCapture: sseCapture)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        AccountAuthMockURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/server" { return (self.makeHTTPResponse(for: request), self.serverInfoJSON(guestDirectMessages: false)) }
+            if path == "/api/v1/channels" { return (self.makeHTTPResponse(for: request), self.channelsJSON()) }
+            if path == "/api/v1/presence" { return (self.makeHTTPResponse(for: request), Data(#"{"participants":[]}"#.utf8)) }
+            if path == "/api/v1/channels/root/token" {
+                if request.value(forHTTPHeaderField: "Authorization") != nil {
+                    return (
+                        self.makeHTTPResponse(for: request, status: 403),
+                        Data(#"{"error":{"code":"channel_password_required","message":"password required"}}"#.utf8)
+                    )
+                }
+                return (
+                    self.makeHTTPResponse(for: request),
+                    self.joinTokenJSON(token: "jwt_guest_alice", identity: "guest-alice", displayName: "Guest Alice")
+                )
+            }
+            if path == "/api/v1/auth/session" {
+                return (
+                    self.makeHTTPResponse(for: request),
+                    self.authSessionJSON(userID: "usr_alice_42", displayName: "Alice Account", accessToken: "mbs_auth_pw", refreshToken: "mbr_auth_pw")
+                )
+            }
+            return (self.makeHTTPResponse(for: request), Data(#"{"read_cursors":[]}"#.utf8))
+        }
+
+        await store.connect(
+            to: MumboServerBookmark(name: "T", baseURLString: baseURL.absoluteString, identity: "guest-alice", displayName: "Guest Alice"),
+            autoJoinRoot: true
+        )
+        XCTAssertEqual(store.activeJoinTokenIdentity, "guest-alice")
+        store.setFocusedDirectPeer("usr_bob")
+        try await Task.sleep(for: .milliseconds(25))
+        let guestSSETokensBefore = await sseCapture.snapshot()
+        let guestSSECountBefore = guestSSETokensBefore.filter { $0 == "jwt_guest_alice" }.count
+        let dmCallsBefore = AccountAuthMockURLProtocol.requests().filter {
+            $0.path.hasPrefix("/api/v1/direct-messages") && $0.authorization == "Bearer jwt_guest_alice"
+        }.count
+
+        let summary = try await store.authenticateSession(
+            request: AuthSessionRequest(mode: "local_login", username: "alice", password: "password123")
+        )
+        XCTAssertEqual(summary.userID, "usr_alice_42")
+        XCTAssertNil(store.activeChannelID)
+        XCTAssertNil(store.activeJoinTokenIdentity)
+        XCTAssertEqual(store.effectiveLocalIdentity, "usr_alice_42")
+        XCTAssertTrue(store.isSignedInToServerAccount)
+
+        try await Task.sleep(for: .milliseconds(25))
+        let guestSSETokensAfter = await sseCapture.snapshot()
+        XCTAssertEqual(
+            guestSSETokensAfter.filter { $0 == "jwt_guest_alice" }.count,
+            guestSSECountBefore,
+            "Must never restart SSE with stale guest join token after failed re-mint"
+        )
+        let dmCallsAfter = AccountAuthMockURLProtocol.requests().filter {
+            $0.path.hasPrefix("/api/v1/direct-messages") && $0.authorization == "Bearer jwt_guest_alice"
+        }.count
+        XCTAssertEqual(dmCallsAfter, dmCallsBefore, "Must never call DM APIs with stale guest join token after failed re-mint")
     }
 
     private static func readStreamBody(_ request: URLRequest) -> Data? {

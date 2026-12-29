@@ -32,7 +32,7 @@ public struct ToastView: View {
                 .foregroundStyle(iconColor)
                 .font(.system(size: 16, weight: .semibold))
 
-            Text(toast.message)
+            Text(l10n(toast.message))
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.leading)

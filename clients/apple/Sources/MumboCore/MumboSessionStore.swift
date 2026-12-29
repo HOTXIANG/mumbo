@@ -7472,37 +7472,80 @@ public final class MumboSessionStore: ObservableObject {
     /// Creates an auth session on the connected control plane, persists credentials in Keychain,
     /// immediately re-mints the active channel join token with `Authorization: Bearer <access_token>`,
     /// restarts SSE / rebinds voice transport, and reloads DM conversations & any open DM thread.
+    /// Guards every async boundary against server switches and disconnects.
     @discardableResult
     public func authenticateSession(
         request: AuthSessionRequest,
         roles: [String] = []
     ) async throws -> MumboResolvedIdentitySummary {
-        guard let apiClient, let activeBookmark else {
+        guard let initialClient = apiClient, let initialBookmark = activeBookmark else {
             throw MumboAPIError.invalidURL("Not connected to a Mumbo server.")
         }
-        let response = try await apiClient.createAuthSession(request)
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedBookmarkURL = initialBookmark.baseURLString
+        let expectedBaseURL = initialClient.baseURL
+
+        let response = try await initialClient.createAuthSession(request)
+        guard sessionScopeGeneration == expectedScope,
+              currentServerKey == expectedServerKey,
+              activeBookmark?.baseURLString == expectedBookmarkURL,
+              apiClient?.baseURL == expectedBaseURL else {
+            throw CancellationError()
+        }
+
         let summary = try saveAuthenticatedSession(
             response,
-            forServerURL: activeBookmark.baseURLString,
+            forServerURL: expectedBookmarkURL,
             roles: roles
         )
         directMessageRequiresAccount = false
 
+        var reminted = false
         if let activeID = activeChannelID,
            let channel = channels.first(where: { $0.id == activeID }) {
-            let reminted = await performJoinChannel(
+            reminted = await performJoinChannel(
                 channel,
                 password: nil,
                 isUserInitiated: false,
                 speculativeAttempt: nil
             )
-            if !reminted, activeJoinToken != nil, supportsAuthenticatedEventStream {
-                startEventStream(for: apiClient)
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.baseURLString == expectedBookmarkURL,
+                  apiClient?.baseURL == expectedBaseURL else {
+                throw CancellationError()
+            }
+            if !reminted {
+                // Never leave a stale Guest join token bound or use it for SSE/DM after signing in.
+                await voiceTransport.disconnect()
+                guard sessionScopeGeneration == expectedScope,
+                      currentServerKey == expectedServerKey,
+                      activeBookmark?.baseURLString == expectedBookmarkURL,
+                      apiClient?.baseURL == expectedBaseURL else {
+                    throw CancellationError()
+                }
+                activeChannelID = nil
+                activeJoinToken = nil
+                activeJoinTokenIdentity = nil
+                if supportsAuthenticatedEventStream, let currentClient = apiClient {
+                    startEventStream(for: currentClient)
+                }
+                showToast(
+                    "Signed in. Rejoin the channel to refresh your channel session.",
+                    type: .info
+                )
             }
         }
 
-        if activeJoinToken != nil {
+        if reminted, activeJoinToken != nil {
             _ = await refreshDirectConversations()
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.baseURLString == expectedBookmarkURL,
+                  apiClient?.baseURL == expectedBaseURL else {
+                throw CancellationError()
+            }
             if let peer = focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !peer.isEmpty {
                 _ = await loadDirectMessages(peerIdentity: peer, loadMore: false)
@@ -7513,6 +7556,7 @@ public final class MumboSessionStore: ObservableObject {
 
     /// Validates the active stored session via `GET /api/v1/auth/me` and hydrates
     /// `activeAuthSession` and `resolvedIdentity` without exposing tokens or downgrading locked sessions.
+    /// Guards every async boundary so concurrent logouts or server switches never resurrect cleared sessions.
     @discardableResult
     public func validateAuthenticatedSession(
         serverURL: String? = nil
@@ -7524,11 +7568,26 @@ public final class MumboSessionStore: ObservableObject {
         guard case let .resolved(session, summary) = initial else {
             return initial
         }
-        guard let apiClient, let accessToken = session.accessToken, !accessToken.isEmpty else {
+        guard let initialClient = apiClient, let accessToken = session.accessToken, !accessToken.isEmpty else {
             return .preservedCachedIdentity(summary)
         }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedCanonicalURL = session.canonicalServerURL
+        let expectedAccessToken = accessToken
+
+        func isSameActiveSession() -> Bool {
+            sessionScopeGeneration == expectedScope
+                && currentServerKey == expectedServerKey
+                && activeAuthSession?.canonicalServerURL == expectedCanonicalURL
+                && activeAuthSession?.accessToken == expectedAccessToken
+        }
+
         do {
-            let me = try await apiClient.fetchAuthMe(accessToken: accessToken)
+            let me = try await initialClient.fetchAuthMe(accessToken: accessToken)
+            guard isSameActiveSession() else {
+                return .none
+            }
             let updated = MumboStoredAuthSession(
                 canonicalServerURL: session.canonicalServerURL,
                 user: me.user,
@@ -7551,14 +7610,23 @@ public final class MumboSessionStore: ObservableObject {
             isCredentialStoreLocked = false
             return .resolved(session: updated, summary: updatedSummary)
         } catch let error as MumboCredentialStoreError where error.isTransientLock {
+            guard isSameActiveSession() else {
+                return .none
+            }
             identityCache.markCredentialStoreLocked(forServerURL: session.canonicalServerURL, locked: true)
             isCredentialStoreLocked = true
             let lockedSummary = summary.withCredentialStoreLocked(true)
             resolvedIdentity = lockedSummary
             return .deferredKeychainLocked(cachedIdentity: lockedSummary)
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 401 {
+            guard isSameActiveSession() else {
+                return .none
+            }
             return await refreshAuthenticatedSessionForReconnect(serverURL: session.canonicalServerURL)
         } catch {
+            guard isSameActiveSession() else {
+                return .none
+            }
             return .preservedCachedIdentity(summary)
         }
     }
@@ -7755,6 +7823,8 @@ public final class MumboSessionStore: ObservableObject {
                 resolvedIdentity = guest
                 if let activeID = activeChannelID,
                    let channel = channels.first(where: { $0.id == activeID }) {
+                    // Disconnect the signed-in voice session first so rejoining as Guest cannot warm-switch.
+                    await voiceTransport.disconnect()
                     let rejoinedAsGuest = await performJoinChannel(
                         channel,
                         password: nil,
