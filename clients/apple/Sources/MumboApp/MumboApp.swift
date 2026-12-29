@@ -9,6 +9,8 @@ import Combine
 import UIKit
 #endif
 
+extension LiveKitVideoViewFactory: LiveVideoViewProviding {}
+
 @main
 struct MumboApp: App {
     @Environment(\.scenePhase) private var scenePhase
@@ -17,6 +19,9 @@ struct MumboApp: App {
     #endif
     @StateObject private var store: MumboSessionStore
     private let videoViewProvider: any LiveVideoViewProviding
+    #if os(iOS)
+    private let voiceCallController: MumboVoiceCallController
+    #endif
     @StateObject private var preferences: MumboPreferencesStore
     @StateObject private var updateService: AppUpdateService
     @StateObject private var rackManager: AudioPluginRackManager
@@ -99,6 +104,9 @@ struct MumboApp: App {
         )
         _rackManager = StateObject(wrappedValue: AudioPluginRackManager.shared)
         self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
+        #if os(iOS)
+        self.voiceCallController = MumboVoiceCallController(store: sessionStore, transport: transport)
+        #endif
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
@@ -516,8 +524,6 @@ private struct MumboAppCommands: Commands {
         }
     }
 }
-
-extension LiveKitVideoViewFactory: LiveVideoViewProviding {}
 
 @MainActor
 private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
