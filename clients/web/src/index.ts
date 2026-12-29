@@ -212,7 +212,194 @@ export interface ServerInfo {
   channel_count: number;
   mcp_endpoint?: string;
   server_loopback_enabled?: boolean;
+  /** Optional for older servers (`undefined` preserved vs explicit mode). */
+  auth_mode?: string;
+  /** Optional for older servers (`undefined` preserved vs explicit `false`). */
+  allow_local_accounts?: boolean;
+  /** Optional for older servers (`undefined` preserved vs explicit `false`). */
+  guest_direct_messages?: boolean;
+  /** Optional for older servers (`undefined` preserved vs explicit `false`). */
+  admin_api_available?: boolean;
   retention_policy?: RetentionPolicyInfo;
+}
+
+export type AuthIdentityProvider = "guest" | "passphrase" | "invite" | "local" | "oidc" | "passkey";
+
+export interface AuthExternalIdentity {
+  provider: string;
+  subject: string;
+  issuer?: string;
+  verified_at?: string;
+}
+
+export interface AuthUser {
+  user_id: string;
+  display_name: string;
+  username?: string;
+  provider: AuthIdentityProvider | string;
+  external_identities?: AuthExternalIdentity[];
+  created_at: string;
+  updated_at: string;
+  last_seen_at: string;
+}
+
+export type AccountAuthMode = "local_login" | "local_register" | "invite" | "passphrase";
+
+export type AuthSessionRequestMode =
+  | "guest"
+  | "passphrase"
+  | "invite"
+  | "local_register"
+  | "local_login"
+  | "oidc"
+  | "passkey";
+
+export interface AuthSessionRequest {
+  mode?: AuthSessionRequestMode | string;
+  display_name?: string;
+  passphrase?: string;
+  invite_code?: string;
+  username?: string;
+  password?: string;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser;
+  access_token: string;
+  access_expires_at: string;
+  refresh_token: string;
+  refresh_expires_at: string;
+  family_id: string;
+  auth_method: string;
+}
+
+export interface AuthRefreshRequest {
+  refresh_token: string;
+}
+
+export interface AuthLogoutRequest {
+  refresh_token?: string;
+}
+
+export interface AuthMeResponse {
+  user: AuthUser;
+  family_id: string;
+  access_expires_at: string;
+  auth_method: string;
+}
+
+export const AUTH_MIN_USERNAME_LENGTH = 3;
+export const AUTH_MAX_USERNAME_LENGTH = 64;
+export const AUTH_MIN_PASSWORD_LENGTH = 8;
+export const AUTH_MAX_PASSWORD_LENGTH = 128;
+
+export const DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE =
+  "Direct messages require a signed-in account.";
+export const DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON = "Sign in required";
+
+export function normalizeAuthMode(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): string | null {
+  const raw = typeof serverInfo?.auth_mode === "string" ? serverInfo.auth_mode.trim().toLowerCase() : "";
+  return raw.length > 0 ? raw : null;
+}
+
+export function normalizeAuthUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/**
+ * Client-side username validation matching `server/internal/auth/service.go`.
+ */
+export function validateAuthUsername(raw: string): string | null {
+  const normalized = normalizeAuthUsername(raw);
+  if (normalized.length < AUTH_MIN_USERNAME_LENGTH) {
+    return "Username must be at least 3 characters.";
+  }
+  if (normalized.length > AUTH_MAX_USERNAME_LENGTH) {
+    return "Username must be 64 characters or fewer.";
+  }
+  if (!/^[a-z0-9_.-]+$/.test(normalized)) {
+    return "Username may only contain letters, numbers, '_', '-', and '.'.";
+  }
+  return null;
+}
+
+/**
+ * Client-side password validation matching `server/internal/auth/service.go`.
+ */
+export function validateAuthRegistrationPassword(raw: string): string | null {
+  if (raw.length < AUTH_MIN_PASSWORD_LENGTH) {
+    return "Password must be at least 8 characters.";
+  }
+  if (raw.length > AUTH_MAX_PASSWORD_LENGTH) {
+    return "Password must be 128 characters or fewer.";
+  }
+  return null;
+}
+
+export function isDirectMessageAccountRequiredError(err: unknown): boolean {
+  return err instanceof MumboAPIError && err.status === 403 && err.code === "account_required";
+}
+
+/**
+ * Maps auth API errors to static, secret-free user-facing copy.
+ * Never echoes passwords, passphrases, invite codes, tokens, or raw server internals.
+ */
+export function mapAccountAuthErrorMessage(err: unknown): string {
+  if (!(err instanceof MumboAPIError)) {
+    return "Unable to reach the server. Please check your connection and try again.";
+  }
+  const code = err.code.trim().toLowerCase();
+  switch (code) {
+    case "invalid_credentials":
+      return "Invalid username or password.";
+    case "username_taken":
+      return "That username is already taken.";
+    case "invalid_invite":
+      return "The invite code is invalid.";
+    case "invite_required":
+      return "An invite code is required for this server.";
+    case "invite_expired":
+      return "This invite code has expired.";
+    case "invite_revoked":
+      return "This invite code has been revoked.";
+    case "invite_exhausted":
+      return "This invite code has reached its usage limit.";
+    case "local_accounts_disabled":
+      return "Local accounts are disabled on this server.";
+    case "passphrase_required":
+      return "A server passphrase is required.";
+    case "invalid_passphrase":
+      return "The server passphrase is incorrect.";
+    case "invalid_request":
+    case "invalid_input":
+      return "Please check your details and try again.";
+    case "refresh_token_reused":
+    case "session_revoked":
+      return "Your session was revoked. Please sign in again.";
+    case "refresh_token_expired":
+    case "invalid_refresh_token":
+    case "unauthorized":
+      return "Your session has expired. Please sign in again.";
+    case "rate_limited":
+      return "Too many attempts. Please wait and try again.";
+    case "auth_unavailable":
+      return "Account sign-in is unavailable on this server.";
+    case "federation_not_implemented":
+      return "External sign-in is not available on this server.";
+    default:
+      if (err.status === 429) {
+        return "Too many attempts. Please wait and try again.";
+      }
+      if (err.status === 401) {
+        return "Authentication failed. Please check your credentials and try again.";
+      }
+      if (err.status === 403) {
+        return "Access denied by server policy.";
+      }
+      return "Unable to complete sign-in. Please try again.";
+  }
 }
 
 export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
@@ -1460,11 +1647,108 @@ export class MumboAPIClient {
     await this.request<void>("DELETE", `/api/v1/channels/${encodeURIComponent(id)}`);
   }
 
-  async requestJoinToken(channelId: string, body: JoinTokenRequest): Promise<JoinTokenResponse> {
+  async createAuthSession(body: AuthSessionRequest): Promise<AuthSessionResponse> {
+    const secrets = [body.password, body.passphrase, body.invite_code];
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/session`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      },
+      cache: "no-store",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secrets);
+    }
+    return (await res.json()) as AuthSessionResponse;
+  }
+
+  async refreshAuthSession(body: AuthRefreshRequest): Promise<AuthSessionResponse> {
+    const secrets = [body.refresh_token];
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      },
+      cache: "no-store",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secrets);
+    }
+    return (await res.json()) as AuthSessionResponse;
+  }
+
+  async logoutAuthSession(
+    body: AuthLogoutRequest = {},
+    bearerToken?: string | null,
+  ): Promise<void> {
+    const trimmedToken = bearerToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    };
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    const secrets = [trimmedToken, body.refresh_token];
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/logout`, {
+      method: "POST",
+      headers,
+      cache: "no-store",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secrets);
+    }
+  }
+
+  async getAuthMe(bearerToken: string): Promise<AuthMeResponse> {
+    const trimmedToken = bearerToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer session token is required.");
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/me`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "Cache-Control": "no-store",
+        Authorization: `Bearer ${trimmedToken}`,
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as AuthMeResponse;
+  }
+
+  async requestJoinToken(
+    channelId: string,
+    body: JoinTokenRequest,
+    bearerToken?: string | null,
+  ): Promise<JoinTokenResponse> {
+    const trimmedBearer = bearerToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      "Cache-Control": "no-store",
+    };
+    if (trimmedBearer.length > 0) {
+      headers.Authorization = `Bearer ${trimmedBearer}`;
+    }
     const { data, response } = await this.requestWithResponse<JoinTokenResponse>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(channelId)}/token`,
       body,
+      {
+        headers,
+        cache: "no-store",
+        secrets: trimmedBearer ? [trimmedBearer] : undefined,
+      },
     );
     const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
     const normalized: JoinTokenResponse = {
@@ -2319,6 +2603,16 @@ export class MumboAPIClient {
   ): Promise<MumboAPIError> {
     let code = "http_error";
     let message = `HTTP ${res.status}`;
+    let retryAfterSeconds: number | undefined;
+    if (res.status === 429) {
+      const rawRetryAfter = res.headers?.get("retry-after")?.trim();
+      if (rawRetryAfter && /^\d+$/.test(rawRetryAfter)) {
+        const parsedSeconds = Number.parseInt(rawRetryAfter, 10);
+        if (Number.isFinite(parsedSeconds) && parsedSeconds >= 1) {
+          retryAfterSeconds = parsedSeconds;
+        }
+      }
+    }
     try {
       const parsed = (await res.json()) as Partial<APIErrorEnvelope>;
       if (parsed.error?.code) code = redactSecretsFromError(parsed.error.code, secrets);
@@ -2326,14 +2620,16 @@ export class MumboAPIClient {
     } catch {
       // Fallback to HTTP status message when response body is not JSON.
     }
-    return new MumboAPIError(res.status, code, message);
+    return new MumboAPIError(res.status, code, message, retryAfterSeconds);
   }
 
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
-    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal">,
+    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal"> & {
+      secrets?: readonly (string | null | undefined)[];
+    },
   ): Promise<T> {
     const { data } = await this.requestWithResponse<T>(method, path, body, options);
     return data;
@@ -2343,7 +2639,9 @@ export class MumboAPIClient {
     method: string,
     path: string,
     body?: unknown,
-    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal">,
+    options?: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal"> & {
+      secrets?: readonly (string | null | undefined)[];
+    },
   ): Promise<{ data: T; response: Response }> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (options?.headers) {
@@ -2374,26 +2672,7 @@ export class MumboAPIClient {
 
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, init);
     if (!res.ok) {
-      let code = "http_error";
-      let message = `HTTP ${res.status}`;
-      let retryAfterSeconds: number | undefined;
-      if (res.status === 429) {
-        const rawRetryAfter = res.headers?.get("retry-after")?.trim();
-        if (rawRetryAfter && /^\d+$/.test(rawRetryAfter)) {
-          const parsedSeconds = Number.parseInt(rawRetryAfter, 10);
-          if (Number.isFinite(parsedSeconds) && parsedSeconds >= 1) {
-            retryAfterSeconds = parsedSeconds;
-          }
-        }
-      }
-      try {
-        const parsed = (await res.json()) as Partial<APIErrorEnvelope>;
-        if (parsed.error?.code) code = parsed.error.code;
-        if (parsed.error?.message) message = parsed.error.message;
-      } catch {
-        // Fallback to HTTP status message when response body is not JSON.
-      }
-      throw new MumboAPIError(res.status, code, message, retryAfterSeconds);
+      throw await this.parseAPIError(res, options?.secrets ?? []);
     }
 
     if (res.status === 204) {

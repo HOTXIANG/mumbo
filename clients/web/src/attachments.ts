@@ -1007,7 +1007,7 @@ export function formatAttachmentDimensions(width: number, height: number): strin
 }
 
 const SECRET_KV_RE =
-  /((?:^|[\s?&#;,{(\[])["']?(?:x-api-key|access_token|refresh_token|id_token|client_secret|api_secret|api_key|stream_key|token|jwt|secret|password|key|sig)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;})\]#]+)/gi;
+  /((?:^|[\s?&#;,{(\[])["']?(?:x-api-key|access_token|refresh_token|id_token|client_secret|api_secret|api_key|stream_key|invite_code|passphrase|token|jwt|secret|password|key|sig)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;})\]#]+)/gi;
 
 /**
  * Redacts raw bearer JWTs, URL query/fragment/key-value secrets, or explicitly

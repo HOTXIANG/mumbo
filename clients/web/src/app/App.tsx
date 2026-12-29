@@ -6,6 +6,7 @@ import {
   canMoveParticipant,
   classifyLatencyTone,
   computeSplitViewEnabled,
+  effectiveLocalIdentityFromState,
   formatChannelSwitchPhaseLabel,
 } from "./state.ts";
 import type {
@@ -28,6 +29,7 @@ import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
 import { ChannelNodeSettingsModal } from "./ChannelNodeSettingsModal.tsx";
+import { AccountAuthModal } from "./AccountAuthModal.tsx";
 import { UpdatePromptPill } from "./UpdatePromptPill.tsx";
 import {
   buildAllLiquidGlassFilterConfigs,
@@ -279,7 +281,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         !audioModalUser &&
         !movePickerUser &&
         !pendingMovePassword &&
-        !state.goLiveModalOpen
+        !state.goLiveModalOpen &&
+        !state.accountAuthModalOpen
       ) {
         e.preventDefault();
         if (!splitEnabled) setCompactPane("channels");
@@ -600,6 +603,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               <strong>{toast.title}</strong>
               {toast.detail && <span>{toast.detail}</span>}
             </div>
+            {toast.actionKind === "open_account_auth" && toast.actionLabel && (
+              <button
+                type="button"
+                class="btn-primary toast-action-btn"
+                onClick={() => {
+                  controller.dismissToast(toast.id);
+                  controller.openAccountAuthModal();
+                }}
+              >
+                {toast.actionLabel}
+              </button>
+            )}
             <button
               type="button"
               class="btn-ghost"
@@ -646,6 +661,15 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             controller.resetWhipIngress(title, preset, password)
           }
           onClose={() => controller.closeGoLiveModal()}
+        />
+      )}
+
+      {state.accountAuthModalOpen && (
+        <AccountAuthModal
+          state={state}
+          initialMode={state.accountAuthInitialMode}
+          onAuthenticate={(request) => controller.authenticateSession(request)}
+          onClose={() => controller.closeAccountAuthModal()}
         />
       )}
 
@@ -1000,6 +1024,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 onOpenDirectMessage={handleOpenDirectMessage}
                 onToggleDirectSection={handleToggleDirectSection}
                 onToggleIgnoreUser={handleToggleIgnoreUser}
+                onOpenAccountAuth={() => controller.openAccountAuthModal()}
                 getCachedUserAvatarUrl={handleGetCachedUserAvatarUrl}
                 onLoadUserAvatarUrl={handleLoadUserAvatarUrl}
               />
@@ -1039,6 +1064,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onEditDirectMessage={handleEditDirectMessage}
                   onOpenDirectMessage={handleOpenDirectMessage}
                   onCloseDirectMessage={handleCloseDirectMessage}
+                  onOpenAccountAuth={() => controller.openAccountAuthModal()}
                   onOpenParticipantAudio={(p) => setAudioModalUser(p)}
                   onUploadImage={handleUploadImage}
                   onUploadDirectImage={handleUploadDirectImage}
@@ -1108,6 +1134,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             controller.closePreferences();
             controller.setWorkspacePage("mixer");
           }}
+          onOpenAccountAuth={() => controller.openAccountAuthModal()}
+          onSignOutAccount={() => void controller.logoutAuthSession()}
           onCheckForUpdates={() => void controller.checkForUpdates()}
           onUpdateChannelChange={(channel) => controller.setUpdateChannel(channel)}
           onCustomManifestUrlApply={(url) => controller.setCustomUpdateManifestUrl(url)}
@@ -1136,7 +1164,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           preference={state.participantAudio[audioModalUser.identity] ?? { gain: 1, muted: false }}
           canMove={canMoveParticipant({
             participantIdentity: audioModalUser.identity,
-            selfIdentity: state.identity,
+            selfIdentity: effectiveLocalIdentityFromState(state),
             sourceChannelId: audioModalUser.channel_id,
             channels: state.channels,
             canModerateParticipants: state.canModerateParticipants,
@@ -1151,7 +1179,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       {movePickerUser && (
         <MoveParticipantModal
           participant={movePickerUser}
-          selfIdentity={state.identity}
+          selfIdentity={effectiveLocalIdentityFromState(state)}
           channels={state.channels}
           canModerateParticipants={state.canModerateParticipants}
           onSelectTarget={(targetChannelId) => {
@@ -1219,6 +1247,15 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           />
         );
       })()}
+
+      {state.accountAuthModalOpen && (
+        <AccountAuthModal
+          state={state}
+          initialMode={state.accountAuthInitialMode}
+          onAuthenticate={(request) => controller.authenticateSession(request)}
+          onClose={() => controller.closeAccountAuthModal()}
+        />
+      )}
 
       {renderToasts()}
       <UpdatePromptPill

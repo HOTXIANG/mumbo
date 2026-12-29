@@ -1,0 +1,1128 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+  DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+  LiveKitWebVoiceTransport,
+  MumboAPIClient,
+  MumboAPIError,
+  isDirectMessageAccountRequiredError,
+  mapAccountAuthErrorMessage,
+  redactSecretsFromError,
+  validateAuthRegistrationPassword,
+  validateAuthUsername,
+} from "../src/index.ts";
+import type {
+  AuthSessionResponse,
+  LiveKitEventHandler,
+  LiveKitRoomFactory,
+  LiveKitRoomLike,
+  ServerInfo,
+} from "../src/index.ts";
+import { MumboWebClientController } from "../src/app/client-controller.ts";
+import {
+  WEB_SESSION_MEMORY_NOTICE,
+  buildAccountAuthRequest,
+  buildAccountSummary,
+  canSubmitAccountAuthForm,
+  effectiveLocalIdentityFromState,
+  getAvailableAccountAuthModes,
+  getDefaultAccountAuthMode,
+  isSignedInToAccount,
+  resolveEffectiveLocalIdentity,
+  shouldShowGuestDirectMessageBanner,
+} from "../src/app/state.ts";
+import type { StorageLike } from "../src/app/state.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = path.resolve(__dirname, "..");
+
+class SpyStorage implements StorageLike {
+  readonly data = new Map<string, string>();
+  readonly writes: Array<{ key: string; value: string }> = [];
+  getItem(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.writes.push({ key, value });
+    this.data.set(key, value);
+  }
+}
+
+class FakeRoom implements LiveKitRoomLike {
+  isRecording = false;
+  connectCalls: Array<{ url: string; token: string }> = [];
+  disconnectCount = 0;
+  sentTexts: Array<{ text: string; topic: string }> = [];
+  localParticipant = {
+    identity: "guest-1",
+    setMicrophoneEnabled: async () => undefined,
+    sendText: async (text: string, options?: { topic?: string }) => {
+      this.sentTexts.push({ text, topic: options?.topic ?? "" });
+    },
+  };
+  private readonly handlers = new Map<string, Set<LiveKitEventHandler>>();
+  async connect(url: string, token: string): Promise<void> {
+    this.connectCalls.push({ url, token });
+  }
+  async disconnect(): Promise<void> {
+    this.disconnectCount += 1;
+  }
+  on(event: string, handler: LiveKitEventHandler): void {
+    const bucket = this.handlers.get(event) ?? new Set<LiveKitEventHandler>();
+    bucket.add(handler);
+    this.handlers.set(event, bucket);
+  }
+  off(event: string, handler: LiveKitEventHandler): void {
+    this.handlers.get(event)?.delete(handler);
+  }
+  registerTextStreamHandler(): void {}
+  unregisterTextStreamHandler(): void {}
+}
+
+function makeRoomFactory(rooms: FakeRoom[]): LiveKitRoomFactory {
+  return {
+    createRoom: () => {
+      const room = new FakeRoom();
+      rooms.push(room);
+      return room;
+    },
+  };
+}
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeAuthResponse(overrides: Partial<AuthSessionResponse> = {}): AuthSessionResponse {
+  return {
+    user: {
+      user_id: "usr_alice01",
+      display_name: "Alice",
+      username: "alice",
+      provider: "local",
+      created_at: "2026-12-29T00:00:00Z",
+      updated_at: "2026-12-29T00:00:00Z",
+      last_seen_at: "2026-12-29T00:00:00Z",
+    },
+    access_token: "at_super_secret_alice_token_value",
+    access_expires_at: "2026-12-29T01:00:00Z",
+    refresh_token: "rt_super_secret_alice_refresh_value",
+    refresh_expires_at: "2027-01-29T00:00:00Z",
+    family_id: "fam_01",
+    auth_method: "local_login",
+    ...overrides,
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Headers;
+  cache?: RequestCache;
+  bodyText: string;
+}
+
+function createDeferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("ServerInfo preserves tri-state optional capability fields", async () => {
+  const legacy: ServerInfo = {
+    name: "Legacy",
+    version: "0.1.0",
+    protocol_version: "1",
+    root_channel_id: "root",
+    channel_count: 1,
+  };
+  const modernFalse: ServerInfo = {
+    name: "Strict",
+    version: "0.2.0",
+    protocol_version: "1",
+    root_channel_id: "root",
+    channel_count: 1,
+    auth_mode: "invite_only",
+    allow_local_accounts: false,
+    guest_direct_messages: false,
+    admin_api_available: false,
+  };
+
+  let idx = 0;
+  const fetchImpl: typeof fetch = async () => {
+    idx += 1;
+    return makeJsonResponse(idx === 1 ? legacy : modernFalse);
+  };
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const parsedLegacy = await client.getServerInfo();
+  assert.equal(parsedLegacy.auth_mode, undefined);
+  assert.equal(parsedLegacy.allow_local_accounts, undefined);
+  assert.equal(parsedLegacy.guest_direct_messages, undefined);
+  assert.equal(parsedLegacy.admin_api_available, undefined);
+
+  const parsedModern = await client.getServerInfo();
+  assert.equal(parsedModern.auth_mode, "invite_only");
+  assert.equal(parsedModern.allow_local_accounts, false);
+  assert.equal(parsedModern.guest_direct_messages, false);
+  assert.equal(parsedModern.admin_api_available, false);
+});
+
+test("Auth API client uses Cache-Control: no-store, header-only Bearer auth, and redacts secrets", async () => {
+  const calls: RecordedCall[] = [];
+  const authRes = makeAuthResponse();
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    calls.push({
+      url,
+      method: (init?.method ?? "GET").toUpperCase(),
+      headers,
+      cache: init?.cache,
+      bodyText: typeof init?.body === "string" ? init.body : "",
+    });
+    if (url.endsWith("/api/v1/auth/session")) {
+      if (calls.length === 1) return makeJsonResponse(authRes);
+      return makeJsonResponse(
+        {
+          error: {
+            code: "invalid_credentials",
+            message: "bad password=my-secret-pw invite_code=inv-secret-99 passphrase=pp-secret-77",
+          },
+        },
+        401,
+      );
+    }
+    if (url.endsWith("/api/v1/auth/refresh")) return makeJsonResponse(authRes);
+    if (url.endsWith("/api/v1/auth/me")) {
+      return makeJsonResponse({
+        user: authRes.user,
+        family_id: authRes.family_id,
+        access_expires_at: authRes.access_expires_at,
+        auth_method: authRes.auth_method,
+      });
+    }
+    if (url.endsWith("/api/v1/auth/logout")) return new Response(null, { status: 204 });
+    if (url.includes("/api/v1/channels/ch-1/token")) {
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "join_jwt_value",
+        channel_id: "ch-1",
+        room_name: "room-ch-1",
+        identity: "usr_alice01",
+        display_name: "Alice",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  await client.createAuthSession({
+    mode: "local_login",
+    username: "alice",
+    password: "my-secret-pw",
+  });
+  await assert.rejects(
+    () =>
+      client.createAuthSession({
+        mode: "local_register",
+        username: "alice",
+        password: "my-secret-pw",
+        invite_code: "inv-secret-99",
+        passphrase: "pp-secret-77",
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.code, "invalid_credentials");
+      assert.equal(err.message.includes("my-secret-pw"), false);
+      assert.equal(err.message.includes("inv-secret-99"), false);
+      assert.equal(err.message.includes("pp-secret-77"), false);
+      return true;
+    },
+  );
+  await client.refreshAuthSession({ refresh_token: authRes.refresh_token });
+  await client.getAuthMe(authRes.access_token);
+  await client.logoutAuthSession({ refresh_token: authRes.refresh_token }, authRes.access_token);
+  await client.requestJoinToken("ch-1", { identity: "usr_alice01", display_name: "Alice" }, authRes.access_token);
+  await client.requestJoinToken("ch-1", { identity: "guest-1", display_name: "Guest" });
+
+  for (const call of calls) {
+    assert.equal(call.headers.get("cache-control"), "no-store", `missing no-store on ${call.url}`);
+    assert.equal(call.cache, "no-store", `missing fetch cache no-store on ${call.url}`);
+    assert.equal(call.url.includes(authRes.access_token), false);
+    assert.equal(call.url.includes(authRes.refresh_token), false);
+  }
+  assert.equal(calls[3].headers.get("authorization"), `Bearer ${authRes.access_token}`);
+  assert.equal(calls[4].headers.get("authorization"), `Bearer ${authRes.access_token}`);
+  assert.equal(calls[5].headers.get("authorization"), `Bearer ${authRes.access_token}`);
+  assert.equal(calls[6].headers.get("authorization"), null);
+
+  assert.equal(
+    redactSecretsFromError("echo invite_code=abc123 passphrase=xyz789").includes("abc123"),
+    false,
+  );
+  assert.equal(
+    redactSecretsFromError("echo invite_code=abc123 passphrase=xyz789").includes("xyz789"),
+    false,
+  );
+});
+
+test("Account auth error mapper returns static secret-free messages", () => {
+  const cases: Array<[number, string, string]> = [
+    [401, "invalid_credentials", "Invalid username or password."],
+    [409, "username_taken", "That username is already taken."],
+    [403, "invalid_invite", "The invite code is invalid."],
+    [403, "invite_required", "An invite code is required for this server."],
+    [403, "invite_expired", "This invite code has expired."],
+    [403, "invite_revoked", "This invite code has been revoked."],
+    [403, "invite_exhausted", "This invite code has reached its usage limit."],
+    [403, "local_accounts_disabled", "Local accounts are disabled on this server."],
+    [403, "passphrase_required", "A server passphrase is required."],
+    [403, "invalid_passphrase", "The server passphrase is incorrect."],
+    [400, "invalid_request", "Please check your details and try again."],
+    [400, "invalid_input", "Please check your details and try again."],
+    [401, "refresh_token_reused", "Your session was revoked. Please sign in again."],
+    [401, "session_revoked", "Your session was revoked. Please sign in again."],
+    [429, "rate_limited", "Too many attempts. Please wait and try again."],
+  ];
+  for (const [status, code, expected] of cases) {
+    const mapped = mapAccountAuthErrorMessage(
+      new MumboAPIError(status, code, "raw-secret-server-detail"),
+    );
+    assert.equal(mapped, expected);
+    assert.equal(mapped.includes("raw-secret-server-detail"), false);
+  }
+  assert.equal(isDirectMessageAccountRequiredError(new MumboAPIError(403, "account_required", "x")), true);
+  assert.equal(isDirectMessageAccountRequiredError(new MumboAPIError(403, "forbidden", "x")), false);
+});
+
+test("AccountAuthModal policy helpers validate credentials and gate modes by ServerInfo", () => {
+  assert.equal(validateAuthUsername("ab"), "Username must be at least 3 characters.");
+  assert.equal(validateAuthUsername("a".repeat(65)), "Username must be 64 characters or fewer.");
+  assert.equal(validateAuthUsername("bad user!"), "Username may only contain letters, numbers, '_', '-', and '.'.");
+  assert.equal(validateAuthUsername("  Alice_01.- "), null);
+  assert.equal(validateAuthRegistrationPassword("short"), "Password must be at least 8 characters.");
+  assert.equal(validateAuthRegistrationPassword("p".repeat(129)), "Password must be 128 characters or fewer.");
+  assert.equal(validateAuthRegistrationPassword("validpass1"), null);
+
+  assert.deepEqual(
+    getAvailableAccountAuthModes({ auth_mode: "invite_only", allow_local_accounts: false }),
+    ["invite", "passphrase"],
+  );
+  assert.equal(
+    getDefaultAccountAuthMode({ auth_mode: "invite_only", allow_local_accounts: false }),
+    "invite",
+  );
+  assert.deepEqual(
+    getAvailableAccountAuthModes({ auth_mode: "passphrase", allow_local_accounts: false }),
+    ["passphrase", "invite"],
+  );
+  assert.equal(
+    getDefaultAccountAuthMode({ auth_mode: "passphrase", allow_local_accounts: true }),
+    "passphrase",
+  );
+  assert.equal(
+    getDefaultAccountAuthMode({ auth_mode: "optional", allow_local_accounts: true }),
+    "local_login",
+  );
+
+  const inviteRegInfo = { auth_mode: "invite_only", allow_local_accounts: true };
+  assert.equal(
+    canSubmitAccountAuthForm({
+      mode: "local_register",
+      serverInfo: inviteRegInfo,
+      username: "alice",
+      password: "password123",
+      displayName: "Alice",
+      inviteCode: "",
+      passphrase: "",
+    }),
+    false,
+  );
+  assert.equal(
+    canSubmitAccountAuthForm({
+      mode: "local_register",
+      serverInfo: inviteRegInfo,
+      username: "alice",
+      password: "password123",
+      displayName: "Alice",
+      inviteCode: "INV-1",
+      passphrase: "",
+    }),
+    true,
+  );
+  assert.deepEqual(
+    buildAccountAuthRequest({
+      mode: "local_register",
+      serverInfo: inviteRegInfo,
+      username: "  Alice ",
+      password: "password123",
+      displayName: " Alice W ",
+      inviteCode: " INV-1 ",
+      passphrase: "ignored",
+    }),
+    {
+      mode: "local_register",
+      username: "alice",
+      password: "password123",
+      invite_code: "INV-1",
+      display_name: "Alice W",
+    },
+  );
+});
+
+test("resolveEffectiveLocalIdentity enforces token > account > guest precedence", () => {
+  assert.equal(
+    resolveEffectiveLocalIdentity({
+      activeJoinTokenIdentity: "usr_from_token",
+      accountSummary: { user_id: "usr_from_account", is_guest: false },
+      identity: "guest-1",
+      hasActiveJoinToken: true,
+    }),
+    "usr_from_token",
+  );
+  assert.equal(
+    resolveEffectiveLocalIdentity({
+      activeJoinTokenIdentity: "usr_stale_token",
+      accountSummary: { user_id: "usr_from_account", is_guest: false },
+      identity: "guest-1",
+      hasActiveJoinToken: false,
+    }),
+    "usr_from_account",
+  );
+  assert.equal(
+    resolveEffectiveLocalIdentity({
+      activeJoinTokenIdentity: null,
+      accountSummary: { user_id: "usr_guest_session", is_guest: true },
+      identity: "guest-1",
+      hasActiveJoinToken: false,
+    }),
+    "guest-1",
+  );
+  assert.equal(
+    effectiveLocalIdentityFromState({
+      activeJoinTokenIdentity: null,
+      accountSummary: buildAccountSummary(makeAuthResponse().user, "local_login"),
+      identity: "guest-1",
+    }),
+    "usr_alice01",
+  );
+  assert.equal(
+    shouldShowGuestDirectMessageBanner({
+      activeDirectPeer: "bob",
+      accountSummary: null,
+      serverInfo: {
+        name: "Srv",
+        version: "1",
+        protocol_version: "1",
+        root_channel_id: "root",
+        channel_count: 1,
+        guest_direct_messages: false,
+      },
+      directMessageRequiresAccount: false,
+      directMessagesByPeer: {},
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowGuestDirectMessageBanner({
+      activeDirectPeer: "bob",
+      accountSummary: buildAccountSummary(makeAuthResponse().user, "local_login"),
+      serverInfo: {
+        name: "Srv",
+        version: "1",
+        protocol_version: "1",
+        root_channel_id: "root",
+        channel_count: 1,
+        guest_direct_messages: false,
+      },
+      directMessageRequiresAccount: true,
+      directMessagesByPeer: {},
+    }),
+    false,
+  );
+});
+
+test("Sign-in in channel re-mints Bearer join token, updates identity, reloads DMs, and never writes tokens to storage", async () => {
+  const storage = new SpyStorage();
+  const rooms: FakeRoom[] = [];
+  const calls: RecordedCall[] = [];
+  const authRes = makeAuthResponse();
+  let joinCount = 0;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    calls.push({
+      url,
+      method: (init?.method ?? "GET").toUpperCase(),
+      headers,
+      cache: init?.cache,
+      bodyText: typeof init?.body === "string" ? init.body : "",
+    });
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+        auth_mode: "optional",
+        allow_local_accounts: true,
+        guest_direct_messages: false,
+        admin_api_available: false,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages") && (!init?.method || init.method === "GET")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) {
+      return makeJsonResponse({ streams: [] });
+    }
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      joinCount += 1;
+      if (joinCount === 1) {
+        return makeJsonResponse({
+          url: "ws://127.0.0.1:7880",
+          token: "guest_join_jwt",
+          channel_id: "ch-1",
+          room_name: "room-lobby",
+          identity: "guest-jordan",
+          display_name: "Jordan Guest",
+          expires_at: "2026-12-29T01:00:00Z",
+        });
+      }
+      assert.equal(headers.get("authorization"), `Bearer ${authRes.access_token}`);
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "alice_account_join_jwt",
+        channel_id: "ch-1",
+        room_name: "room-lobby",
+        identity: "usr_alice01",
+        display_name: "Alice",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/v1/auth/session")) return makeJsonResponse(authRes);
+    if (url.endsWith("/api/v1/auth/logout")) return new Response(null, { status: 204 });
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      const auth = headers.get("authorization");
+      if (auth === "Bearer alice_account_join_jwt") {
+        return makeJsonResponse({
+          conversations: [
+            {
+              peer_identity: "usr_bob02",
+              peer_display_name: "Bob",
+              last_message_id: "dm-1",
+              last_message_sender_identity: "usr_bob02",
+              last_message_preview: "Welcome back",
+              last_message_at: "2026-12-29T00:05:00Z",
+              unread_count: 1,
+            },
+          ],
+          has_more: false,
+        });
+      }
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.includes("/api/v1/direct-messages/usr_bob02?limit=")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/direct-messages/usr_bob02") && init?.method === "POST") {
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { body?: string };
+      return makeJsonResponse({
+        message: {
+          id: "dm-sent-1",
+          sender_identity: "usr_alice01",
+          sender_display_name: "Alice",
+          recipient_identity: "usr_bob02",
+          body: body.body ?? "",
+          created_at: "2026-12-29T00:06:00Z",
+        },
+      });
+    }
+    if (url.endsWith("/api/v1/channels/ch-1/messages") && init?.method === "POST") {
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { body?: string };
+      return makeJsonResponse({
+        message: {
+          id: "msg-alice-1",
+          channel_id: "ch-1",
+          sender_identity: "usr_alice01",
+          sender_display_name: "Alice",
+          body: body.body ?? "",
+          created_at: "2026-12-29T00:07:00Z",
+        },
+      });
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+    storage,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setDisplayName("Jordan Guest");
+  controller.setIdentity("guest-jordan");
+
+  try {
+    await controller.connectToServer();
+    await controller.joinChannel("ch-1");
+    controller.openDirectMessage("usr_bob02", "Bob");
+
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "super-secret-password",
+    });
+
+    await waitFor(() => controller.getState().directConversations.length === 1);
+
+    const state = controller.getState();
+    assert.equal(isSignedInToAccount(state.accountSummary), true);
+    assert.equal(state.accountSummary?.user_id, "usr_alice01");
+    assert.equal(state.activeJoinTokenIdentity, "usr_alice01");
+    assert.equal(state.identity, "usr_alice01");
+    assert.equal(state.directMessageRequiresAccount, false);
+    assert.equal(effectiveLocalIdentityFromState(state), "usr_alice01");
+    assert.equal("access_token" in (state.accountSummary as unknown as Record<string, unknown>), false);
+    assert.equal("refresh_token" in (state.accountSummary as unknown as Record<string, unknown>), false);
+
+    // Ensure Room rebound onto Alice's account JWT and DM inbox used Alice's token.
+    assert.ok(rooms.length >= 2);
+    assert.equal(rooms[1].connectCalls[0]?.token, "alice_account_join_jwt");
+    const postAuthDmList = calls.filter(
+      (c) =>
+        c.url.includes("/api/v1/direct-messages?limit=") &&
+        c.headers.get("authorization") === "Bearer alice_account_join_jwt",
+    );
+    assert.ok(postAuthDmList.length >= 1);
+
+    // Outbound channel and DM messages use effectiveLocalIdentity (`usr_alice01`).
+    await controller.sendChatMessage("hello from alice");
+    assert.equal(
+      controller.getState().messagesByChannel["ch-1"]?.some((m) => m.senderId === "usr_alice01"),
+      true,
+    );
+    assert.equal(await controller.sendDirectMessage("usr_bob02", "hi bob"), true);
+    assert.equal(
+      controller.getState().directMessagesByPeer.usr_bob02?.some((m) => m.senderId === "usr_alice01"),
+      true,
+    );
+
+    // Zero writes of secrets or tokens to storage or toasts.
+    const serializedWrites = JSON.stringify(storage.writes);
+    assert.equal(serializedWrites.includes(authRes.access_token), false);
+    assert.equal(serializedWrites.includes(authRes.refresh_token), false);
+    assert.equal(serializedWrites.includes("super-secret-password"), false);
+    const serializedToasts = JSON.stringify(controller.getState().toasts);
+    assert.equal(serializedToasts.includes(authRes.access_token), false);
+    assert.equal(serializedToasts.includes(authRes.refresh_token), false);
+
+    // Sign out restores prior Guest identity (`guest-jordan`) and calls /api/v1/auth/logout.
+    await controller.logoutAuthSession();
+    assert.equal(controller.getState().accountSummary, null);
+    assert.equal(controller.getState().activeJoinTokenIdentity, null);
+    assert.equal(controller.getState().identity, "guest-jordan");
+    assert.equal(controller.getState().joinedChannelId, null);
+    const logoutCall = calls.find((c) => c.url.endsWith("/api/v1/auth/logout"));
+    assert.ok(logoutCall);
+    assert.equal(logoutCall.headers.get("authorization"), `Bearer ${authRes.access_token}`);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("Failed post-sign-in re-mint clears stale Guest join token and never reuses it for DMs", async () => {
+  const rooms: FakeRoom[] = [];
+  const dmAuthHeaders: Array<string | null> = [];
+  const authRes = makeAuthResponse();
+  let joinAttempt = 0;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) return makeJsonResponse({ streams: [] });
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      joinAttempt += 1;
+      if (joinAttempt === 1) {
+        return makeJsonResponse({
+          url: "ws://127.0.0.1:7880",
+          token: "guest_stale_jwt",
+          channel_id: "ch-1",
+          room_name: "room-lobby",
+          identity: "guest-1",
+          display_name: "Guest",
+          expires_at: "2026-12-29T01:00:00Z",
+        });
+      }
+      return makeJsonResponse({ error: { code: "forbidden", message: "remint denied" } }, 403);
+    }
+    if (url.endsWith("/api/v1/auth/session")) return makeJsonResponse(authRes);
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      dmAuthHeaders.push(headers.get("authorization"));
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setDisplayName("Guest");
+  controller.setIdentity("guest-1");
+
+  try {
+    await controller.connectToServer();
+    await controller.joinChannel("ch-1");
+    dmAuthHeaders.length = 0;
+
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+
+    const state = controller.getState();
+    assert.equal(state.joinedChannelId, null);
+    assert.equal(state.activeJoinTokenIdentity, null);
+    assert.equal(state.eventStreamState, "closed");
+    assert.equal(dmAuthHeaders.length, 0);
+    assert.equal(await controller.refreshDirectConversations(), false);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("403 account_required maps to static privacy-safe DM copy with Sign In CTA", async () => {
+  const rooms: FakeRoom[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+        guest_direct_messages: false,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) return makeJsonResponse({ streams: [] });
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "guest_jwt",
+        channel_id: "ch-1",
+        room_name: "room-lobby",
+        identity: "guest-1",
+        display_name: "Guest",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/direct-messages/peer-secret-id") && init?.method === "POST") {
+      return makeJsonResponse(
+        {
+          error: {
+            code: "account_required",
+            message: "peer-secret-id secret-dm-body internal-stack",
+          },
+        },
+        403,
+      );
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setDisplayName("Guest");
+  controller.setIdentity("guest-1");
+
+  try {
+    await controller.connectToServer();
+    await controller.joinChannel("ch-1");
+    const ok = await controller.sendDirectMessage("peer-secret-id", "secret-dm-body");
+    assert.equal(ok, false);
+
+    const state = controller.getState();
+    assert.equal(state.directMessageRequiresAccount, true);
+    const failed = state.directMessagesByPeer["peer-secret-id"]?.[0];
+    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.errorMessage, DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE);
+
+    const toast = state.toasts.find((t) => t.title === DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON);
+    assert.ok(toast);
+    assert.equal(toast.detail, DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE);
+    assert.equal(toast.actionLabel, "Sign In");
+    assert.equal(toast.actionKind, "open_account_auth");
+
+    const serializedToasts = JSON.stringify(state.toasts);
+    assert.equal(serializedToasts.includes("peer-secret-id"), false);
+    assert.equal(serializedToasts.includes("secret-dm-body"), false);
+    assert.equal(serializedToasts.includes("internal-stack"), false);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("Stale auth/me/refresh responses after disconnect or logout cannot resurrect a session", async () => {
+  const deferredAuth = createDeferred<Response>();
+  const deferredRefresh = createDeferred<Response>();
+  const authRes = makeAuthResponse();
+  let sessionCallCount = 0;
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) return makeJsonResponse({ channels: [] });
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.endsWith("/api/v1/auth/session")) {
+      sessionCallCount += 1;
+      return sessionCallCount === 1 ? deferredAuth.promise : makeJsonResponse(authRes);
+    }
+    if (url.endsWith("/api/v1/auth/refresh")) return deferredRefresh.promise;
+    if (url.endsWith("/api/v1/auth/logout")) return new Response(null, { status: 204 });
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory([]);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setDisplayName("Guest");
+  controller.setIdentity("guest-1");
+
+  try {
+    await controller.connectToServer();
+    const staleSignIn = controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+    await controller.disconnectServer();
+    deferredAuth.resolve(makeJsonResponse(authRes));
+    await assert.rejects(() => staleSignIn, (err: unknown) => {
+      return err instanceof MumboAPIError && err.code === "stale_session";
+    });
+    assert.equal(controller.getState().accountSummary, null);
+
+    await controller.connectToServer();
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+    assert.equal(controller.getState().accountSummary?.user_id, "usr_alice01");
+
+    const staleRefresh = controller.refreshAuthSession();
+    await controller.logoutAuthSession();
+    deferredRefresh.resolve(makeJsonResponse(makeAuthResponse({ access_token: "at_resurrected" })));
+    assert.equal(await staleRefresh, null);
+    assert.equal(controller.getState().accountSummary, null);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("joinChannel after out-of-channel sign-in preserves account display_name", async () => {
+  const rooms: FakeRoom[] = [];
+  const authRes = makeAuthResponse();
+  let capturedJoinBody: { identity?: string; display_name?: string } | null = null;
+  let capturedJoinAuth: string | null = null;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) return makeJsonResponse({ streams: [] });
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/auth/session")) return makeJsonResponse(authRes);
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      capturedJoinAuth = headers.get("authorization");
+      capturedJoinBody = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        identity?: string;
+        display_name?: string;
+      };
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "alice_join_jwt",
+        channel_id: "ch-1",
+        room_name: "room-lobby",
+        identity: "usr_alice01",
+        display_name: "Alice",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setIdentity("guest-1");
+
+  try {
+    await controller.connectToServer();
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+    assert.equal(await controller.joinChannel("ch-1"), true);
+    assert.equal(capturedJoinAuth, `Bearer ${authRes.access_token}`);
+    assert.deepEqual(capturedJoinBody, {
+      identity: "usr_alice01",
+      display_name: "Alice",
+    });
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("AccountAuthModal, CSS, and copy adhere to zero-CDN and secret-clearing rules", () => {
+  const modalSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/AccountAuthModal.tsx"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  const prefsSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/PreferencesModal.tsx"), "utf8");
+  const treeSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/ChannelTreePane.tsx"), "utf8");
+  const chatSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+
+  assert.equal(/https?:\/\//i.test(modalSrc), false);
+  assert.equal(modalSrc.includes('type="password"'), true);
+  assert.equal(modalSrc.includes('autoComplete="off"'), true);
+  assert.equal(modalSrc.includes("clearSecrets()"), true);
+  assert.equal(modalSrc.includes('window.addEventListener("keydown", onKeyDown, true)'), true);
+  assert.equal(modalSrc.includes('window.removeEventListener("keydown", onKeyDown, true)'), true);
+  assert.equal(modalSrc.includes("e.stopImmediatePropagation()"), true);
+  assert.equal(prefsSrc.includes('window.addEventListener("keydown", onKeyDown);'), true);
+  assert.equal(WEB_SESSION_MEMORY_NOTICE.toLowerCase().includes("memory"), true);
+
+  // Mirror real DOM CAPTURING_PHASE -> BUBBLING_PHASE order (where keydown targets a child
+  // element, not `window`): AccountAuthModal capture listener fires before PreferencesModal
+  // bubble listener even though PreferencesModal mounted earlier.
+  const win = new EventTarget();
+  let prefsClosed = false;
+  let authClosed = false;
+  let submitting = true;
+  win.addEventListener(
+    "keydown",
+    (e) => {
+      if ((e as Event & { key?: string }).key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (!submitting) authClosed = true;
+      }
+    },
+    true,
+  );
+  win.addEventListener("keydown", (e) => {
+    if ((e as Event & { key?: string }).key === "Escape") prefsClosed = true;
+  });
+  const makeEscEvent = () =>
+    Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+  const escWhileSubmitting = makeEscEvent();
+  win.dispatchEvent(escWhileSubmitting);
+  assert.equal(prefsClosed, false);
+  assert.equal(authClosed, false);
+  assert.equal(escWhileSubmitting.defaultPrevented, true);
+
+  submitting = false;
+  win.dispatchEvent(makeEscEvent());
+  assert.equal(prefsClosed, false);
+  assert.equal(authClosed, true);
+
+  assert.equal(prefsSrc.includes("Sign In / Create Account"), true);
+  assert.equal(prefsSrc.includes("Sign Out"), true);
+  assert.equal(treeSrc.includes("btn-signin-mini"), true);
+  assert.equal(chatSrc.includes("dm-guest-banner"), true);
+  assert.equal(cssSrc.includes(".dm-guest-banner"), true);
+  assert.equal(cssSrc.includes(".account-auth-modal"), true);
+  assert.equal(cssSrc.includes(".btn-signin-mini"), true);
+});
