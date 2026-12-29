@@ -295,14 +295,6 @@ final class LiveStageAndWhipTests: XCTestCase {
         await store.leaveChannel()
         XCTAssertNil(store.activeWhipSession)
 
-        // Recreate & verify handleApplicationWillTerminate wipes secret
-        await store.joinChannel(channel, isUserInitiated: true)
-        XCTAssertEqual(store.activeChannelID, "studio-a")
-        let started3 = await store.startWhipIngress(title: "Demo 3", preset: .bypass)
-        XCTAssertTrue(started3)
-        await store.handleApplicationWillTerminate()
-        XCTAssertNil(store.activeWhipSession)
-
         // Recreate & verify unexpected disconnect wipes secret and clears session
         await store.joinChannel(channel, isUserInitiated: true)
         let started4 = await store.startWhipIngress(title: "Demo 4", preset: .bypass)
@@ -310,6 +302,15 @@ final class LiveStageAndWhipTests: XCTestCase {
         XCTAssertTrue(store.activeWhipSession?.hasLiveSecret == true)
         await mockTransport.disconnect()
         XCTAssertNil(store.activeWhipSession)
+
+        // Recreate & verify handleApplicationWillTerminate wipes secret and terminates session
+        await store.joinChannel(channel, isUserInitiated: true)
+        XCTAssertEqual(store.activeChannelID, "studio-a")
+        let started3 = await store.startWhipIngress(title: "Demo 3", preset: .bypass)
+        XCTAssertTrue(started3)
+        await store.handleApplicationWillTerminate()
+        XCTAssertNil(store.activeWhipSession)
+        XCTAssertFalse(store.isConnectedToServer)
     }
 
     @MainActor
