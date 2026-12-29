@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using Microsoft.UI.Xaml;
+using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
 
@@ -12,7 +13,8 @@ namespace Mumbo.Windows;
 public partial class App : Application
 {
     private readonly WindowsAudioDeviceService _audioDeviceService;
-    private Window? _mainWindow;
+    private readonly SystemNotificationService _notifications = new();
+    private MainWindow? _mainWindow;
 
     public App()
     {
@@ -53,11 +55,34 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        _notifications.Clicked += Notifications_Clicked;
+        _notifications.Register();
+
         _mainWindow = new MainWindow(Session, _audioDeviceService);
+        _mainWindow.Closed += MainWindow_Closed;
+        Session.MessageAlertRaised += Session_MessageAlertRaised;
         _mainWindow.Activate();
 #if VISUAL_REVIEW
-        ((MainWindow)_mainWindow).RunVisualReview();
+        _mainWindow.RunVisualReview();
 #endif
+    }
+
+    private void Session_MessageAlertRaised(object? sender, MessageAlert alert) => _notifications.Show(alert);
+
+    private void Notifications_Clicked(object? sender, MessageAlertTarget target)
+    {
+        if (_mainWindow is { } window)
+        {
+            window.DispatcherQueue.TryEnqueue(() => window.OpenMessageAlert(target));
+        }
+    }
+
+    private void MainWindow_Closed(object sender, WindowEventArgs args)
+    {
+        Session.MessageAlertRaised -= Session_MessageAlertRaised;
+        _notifications.Clicked -= Notifications_Clicked;
+        _notifications.Dispose();
+        _mainWindow = null;
     }
 
     private static WindowsAudioDeviceService CreateAudioDeviceService()

@@ -12,6 +12,7 @@ clients/linux/
     ├── api.rs            # HttpTransport, StdHttpTransport, SSE /api/v1/events client & parser
     ├── voice.rs          # VoiceTransport trait, MockVoiceTransport & livekit-voice DesktopVoiceAdapter
     ├── state.rs          # MumboSessionState (mumbo-core tree/flatten, SSE sync, search, bookmarks, toasts)
+    ├── message_alerts.rs # Rules and wording for mention / DM system notifications
     ├── mcp_bridge.rs     # Zero-new-dep ClientMcpServer adapter & sanitized voice state snapshot
     ├── views.rs          # GTK4 / libadwaita AdwNavigationSplitView UI + SSE background sync (feature = "gui")
     └── main.rs           # AdwApplication entrypoint (io.github.mumboorg.mumbo.linux)
@@ -50,6 +51,19 @@ cargo run
 ```
 
 In debug builds, the app spawns the loopback-only MCP debug bridge (`mumbo_core::mcp_http::spawn_loopback_http_bridge`) on `127.0.0.1:8082` (override via `MUMBO_CLIENT_MCP_ADDR`).
+
+### System Notifications
+
+Mentions and direct messages raise desktop notifications through `gio::Notification` (GLib picks the desktop portal, GNOME Shell, or `org.freedesktop.Notifications`). Without a notification service nothing is shown and nothing fails.
+
+GNOME Shell only shows notifications from apps with an installed desktop entry, so install it once, with `mumbo-linux` on your `PATH`:
+
+```bash
+install -Dm644 clients/linux/packaging/io.github.mumboorg.mumbo.linux.desktop \
+  ~/.local/share/applications/io.github.mumboorg.mumbo.linux.desktop
+install -Dm644 docs/ui-reference/neomumble/assets/logo-purple-glass.png \
+  ~/.local/share/icons/hicolor/512x512/apps/io.github.mumboorg.mumbo.linux.png
+```
 
 ### Optional Real LiveKit Voice Backend (`--features livekit-voice`)
 
