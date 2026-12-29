@@ -797,6 +797,10 @@ type serverInfoResponse struct {
 	ChannelCount          int                  `json:"channel_count"`
 	MCPEndpoint           string               `json:"mcp_endpoint,omitempty"`
 	ServerLoopbackEnabled bool                 `json:"server_loopback_enabled"`
+	AuthMode              string               `json:"auth_mode,omitempty"`
+	AllowLocalAccounts    bool                 `json:"allow_local_accounts"`
+	GuestDirectMessages   bool                 `json:"guest_direct_messages"`
+	AdminAPIAvailable     bool                 `json:"admin_api_available"`
 	RetentionPolicy       *retentionPolicyInfo `json:"retention_policy,omitempty"`
 }
 
@@ -906,6 +910,10 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 		ChannelCount:          s.channels.Count(),
 		MCPEndpoint:           mcpEndpoint,
 		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
+		AuthMode:              string(s.cfg.EffectiveAuthMode()),
+		AllowLocalAccounts:    s.cfg.AuthAllowLocalAccounts,
+		GuestDirectMessages:   s.cfg.GuestDirectMessages,
+		AdminAPIAvailable:     s.sharedAdminRoutes && s.cfg.AdminReady() && s.admin != nil,
 		RetentionPolicy:       retPolicy,
 	})
 }
