@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Controls;
@@ -44,6 +45,7 @@ public sealed partial class GlassToastBanner : UserControl
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private readonly LiquidGlassBrush _toastGlassBrush;
     private DispatcherQueueTimer? _dismissTimer;
+    private ToastAction _activeAction = ToastAction.None;
 
     public GlassToastBanner()
     {
@@ -67,6 +69,11 @@ public sealed partial class GlassToastBanner : UserControl
     public event EventHandler? Dismissed;
 
     /// <summary>
+    /// Raised when the user clicks an actionable toast's inline CTA button (e.g. Sign In).
+    /// </summary>
+    public event EventHandler<ToastAction>? ActionInvoked;
+
+    /// <summary>
     /// Gets whether the toast banner is currently visible.
     /// </summary>
     public bool IsShowing { get; private set; }
@@ -81,27 +88,52 @@ public sealed partial class GlassToastBanner : UserControl
     /// and auto-dismiss duration (defaults to 3s for system notifications and 6s for chat).
     /// Safe to invoke from any thread.
     /// </summary>
-    public void Show(ToastKind kind, string? title, string message, TimeSpan? duration = null)
+    public void Show(ToastKind kind, string? title, string message, TimeSpan? duration = null) =>
+        Show(kind, title, message, duration, ToastAction.None, actionLabel: null);
+
+    public void Show(
+        ToastKind kind,
+        string? title,
+        string message,
+        TimeSpan? duration,
+        ToastAction action,
+        string? actionLabel)
     {
         if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
         {
-            dispatcher.TryEnqueue(() => ShowCore(kind, title, message, duration));
+            dispatcher.TryEnqueue(() => ShowCore(kind, title, message, duration, action, actionLabel));
             return;
         }
 
-        ShowCore(kind, title, message, duration);
+        ShowCore(kind, title, message, duration, action, actionLabel);
     }
 
-    private void ShowCore(ToastKind kind, string? title, string message, TimeSpan? duration)
+    private void ShowCore(
+        ToastKind kind,
+        string? title,
+        string message,
+        TimeSpan? duration,
+        ToastAction action,
+        string? actionLabel)
     {
         CurrentKind = kind;
+        _activeAction = action;
 
         bool hasTitle = !string.IsNullOrWhiteSpace(title);
-        TitleText.Text = hasTitle ? title!.Trim() : string.Empty;
+        TitleText.Text = hasTitle ? AccountAuthLocalization.TranslateStaticMessage(title!.Trim()) : string.Empty;
         TitleText.Visibility = hasTitle ? Visibility.Visible : Visibility.Collapsed;
 
-        string safeMessage = message?.Trim() ?? string.Empty;
+        string safeMessage = AccountAuthLocalization.TranslateStaticMessage(message?.Trim() ?? string.Empty);
         MessageText.Text = safeMessage;
+
+        bool hasAction = action != ToastAction.None && !string.IsNullOrWhiteSpace(actionLabel);
+        ActionButton.Visibility = hasAction ? Visibility.Visible : Visibility.Collapsed;
+        if (hasAction)
+        {
+            string label = AccountAuthLocalization.TranslateStaticMessage(actionLabel!.Trim());
+            ActionButton.Content = label;
+            AutomationProperties.SetName(ActionButton, label);
+        }
 
         AutomationProperties.SetName(
             this,
@@ -117,7 +149,7 @@ public sealed partial class GlassToastBanner : UserControl
 
         TimeSpan effectiveDuration = duration is { } custom && custom > TimeSpan.Zero
             ? custom
-            : (kind == ToastKind.Chat ? DefaultChatDuration : DefaultSystemDuration);
+            : (kind == ToastKind.Chat || hasAction ? DefaultChatDuration : DefaultSystemDuration);
 
         StartDismissTimer(effectiveDuration);
     }
@@ -137,7 +169,7 @@ public sealed partial class GlassToastBanner : UserControl
             _ => ToastKind.Info,
         };
 
-        Show(kind, toast.Title, toast.Message, duration);
+        Show(kind, toast.Title, toast.Message, duration, toast.Action, toast.ActionLabel);
     }
 
     /// <summary>
@@ -153,6 +185,8 @@ public sealed partial class GlassToastBanner : UserControl
         }
 
         IsShowing = false;
+        _activeAction = ToastAction.None;
+        ActionButton.Visibility = Visibility.Collapsed;
         Opacity = 0.0;
         IsHitTestVisible = false;
         Visibility = Visibility.Collapsed;
@@ -196,6 +230,16 @@ public sealed partial class GlassToastBanner : UserControl
     {
         Hide();
         e.Handled = true;
+    }
+
+    private void ActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        ToastAction action = _activeAction;
+        Hide();
+        if (action != ToastAction.None)
+        {
+            ActionInvoked?.Invoke(this, action);
+        }
     }
 
     private void DismissButton_Click(object sender, RoutedEventArgs e)

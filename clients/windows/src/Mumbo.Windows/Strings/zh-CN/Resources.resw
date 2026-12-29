@@ -53,4 +53,56 @@
   <data name="UpdateReadOnlyFallbackBanner" xml:space="preserve"><value>当前安装目录为只读。已将校验通过的更新压缩包保存到可写文件夹，无需管理员提权。</value></data>
   <data name="UpdateCustomMirrorError" xml:space="preserve"><value>清单 URL 必须以 https:// 开头，且不能包含内嵌凭据或空白字符。</value></data>
   <data name="UpdateSha256VerifiedPrefix" xml:space="preserve"><value>SHA-256 已校验</value></data>
+  <data name="AuthDialogTitle" xml:space="preserve"><value>账号</value></data>
+  <data name="AuthSignIn" xml:space="preserve"><value>登录</value></data>
+  <data name="AuthSignInOrRegister" xml:space="preserve"><value>登录 / 创建账号</value></data>
+  <data name="AuthCreateAccount" xml:space="preserve"><value>创建账号</value></data>
+  <data name="AuthInviteCode" xml:space="preserve"><value>邀请码</value></data>
+  <data name="AuthPassphrase" xml:space="preserve"><value>口令</value></data>
+  <data name="AuthServerPassphrase" xml:space="preserve"><value>服务器口令</value></data>
+  <data name="AuthRedeemInvite" xml:space="preserve"><value>兑换邀请码</value></data>
+  <data name="AuthContinue" xml:space="preserve"><value>继续</value></data>
+  <data name="AuthSignOut" xml:space="preserve"><value>退出登录</value></data>
+  <data name="AuthStayConnectedAsGuest" xml:space="preserve"><value>以访客身份保持连接</value></data>
+  <data name="AuthSignOutConfirmTitle" xml:space="preserve"><value>退出登录？</value></data>
+  <data name="AuthSignOutConfirmBody" xml:space="preserve"><value>当前设备会话将在服务器上注销，并从 Windows 安全存储中清除。</value></data>
+  <data name="AuthCancel" xml:space="preserve"><value>取消</value></data>
+  <data name="AuthUsername" xml:space="preserve"><value>用户名</value></data>
+  <data name="AuthPassword" xml:space="preserve"><value>密码</value></data>
+  <data name="AuthDisplayNameOptional" xml:space="preserve"><value>显示名称（可选）</value></data>
+  <data name="AuthLocalAccountFooter" xml:space="preserve"><value>凭据将换取设备会话，并使用 Windows DPAPI（CurrentUser）加密保存。</value></data>
+  <data name="AuthRegisterFooter" xml:space="preserve"><value>请使用 3–64 位字符（a–z、0–9、'_'、'-'、'.'）及 8–128 位密码。</value></data>
+  <data name="AuthInviteFooter" xml:space="preserve"><value>兑换服务器管理员签发的一次性或多次邀请码。</value></data>
+  <data name="AuthPassphraseFooter" xml:space="preserve"><value>输入服务器管理员配置的共享口令。</value></data>
+  <data name="AuthConnectRequired" xml:space="preserve"><value>请先连接到服务器再登录或创建账号。</value></data>
+  <data name="AuthVaultLocked" xml:space="preserve"><value>正在等待安全存储解锁后重新连接。</value></data>
+  <data name="AuthGuestDmBanner" xml:space="preserve"><value>发送私信需要先登录账号。</value></data>
+  <data name="AuthSignInRequired" xml:space="preserve"><value>需要登录</value></data>
+  <data name="AuthLocalDisabledInvite" xml:space="preserve"><value>此服务器已禁用本地账号，请兑换邀请码以登录。</value></data>
+  <data name="AuthLocalDisabledPassphrase" xml:space="preserve"><value>此服务器已禁用本地账号，请输入服务器口令以登录。</value></data>
+  <data name="AuthLocalDisabledDefault" xml:space="preserve"><value>此服务器已禁用本地账号，请改用邀请码或服务器口令登录。</value></data>
+  <data name="AuthErrInvalidCredentials" xml:space="preserve"><value>用户名或密码错误。</value></data>
+  <data name="AuthErrUsernameTaken" xml:space="preserve"><value>该用户名已被占用。</value></data>
+  <data name="AuthErrInvalidInvite" xml:space="preserve"><value>邀请码无效。</value></data>
+  <data name="AuthErrInviteRequired" xml:space="preserve"><value>此服务器需要邀请码。</value></data>
+  <data name="AuthErrInviteExpired" xml:space="preserve"><value>该邀请码已过期。</value></data>
+  <data name="AuthErrInviteRevoked" xml:space="preserve"><value>该邀请码已被吊销。</value></data>
+  <data name="AuthErrInviteExhausted" xml:space="preserve"><value>该邀请码已达到使用次数上限。</value></data>
+  <data name="AuthErrLocalAccountsDisabled" xml:space="preserve"><value>此服务器已禁用本地账号。</value></data>
+  <data name="AuthErrPassphraseRequired" xml:space="preserve"><value>需要输入服务器口令。</value></data>
+  <data name="AuthErrInvalidPassphrase" xml:space="preserve"><value>服务器口令不正确。</value></data>
+  <data name="AuthErrInvalidInput" xml:space="preserve"><value>请检查输入信息后重试。</value></data>
+  <data name="AuthErrRateLimited" xml:space="preserve"><value>尝试次数过多，请稍后再试。</value></data>
+  <data name="AuthErrAuthUnavailable" xml:space="preserve"><value>服务器身份认证服务暂不可用。</value></data>
+  <data name="AuthErrFederationNotImplemented" xml:space="preserve"><value>此服务器暂不支持外部账号登录。</value></data>
+  <data name="AuthErrUnauthorized" xml:space="preserve"><value>当前会话未授权，请重新登录。</value></data>
+  <data name="AuthErrNetwork" xml:space="preserve"><value>无法连接到服务器，请检查网络后重试。</value></data>
+  <data name="OperatorAboutHeader" xml:space="preserve"><value>关于运维令牌</value></data>
+  <data name="OperatorAboutBody" xml:space="preserve"><value>运维令牌（MUMBO_ADMIN_BOOTSTRAP_TOKEN）仅用于服务器管理，与普通用户账号密码相互独立。</value></data>
+  <data name="OperatorUnavailableTitle" xml:space="preserve"><value>此监听地址未启用管理 API</value></data>
+  <data name="OperatorUnavailableBody" xml:space="preserve"><value>管理 API 未挂载在当前客户端主监听地址上。请在服务器上启用 MUMBO_ADMIN_ENABLED=true 并设置 MUMBO_ADMIN_LISTEN_ADDR="" 后再使用运维令牌管理。运维令牌与普通用户账号密码相互独立。</value></data>
+  <data name="OperatorNotFoundBody" xml:space="preserve"><value>未找到管理 API 端点（HTTP 404）。它可能已禁用，或仅绑定在独立的本地回环监听地址（MUMBO_ADMIN_LISTEN_ADDR）。请设置 MUMBO_ADMIN_ENABLED=true 与 MUMBO_ADMIN_LISTEN_ADDR="" 以在此处使用。</value></data>
+  <data name="OperatorMenuUnavailable" xml:space="preserve"><value>运维登录（不可用）…</value></data>
+  <data name="OperatorMenuDefault" xml:space="preserve"><value>管理控制台…</value></data>
+  <data name="OperatorTokenPlaceholder" xml:space="preserve"><value>运维令牌（MUMBO_ADMIN_BOOTSTRAP_TOKEN，仅驻内存）</value></data>
 </root>

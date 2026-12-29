@@ -165,6 +165,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
+    private readonly IAuthCredentialStore? _authCredentialStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
     private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
     private readonly ISocialListStore? _socialListStore;
@@ -203,6 +204,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private MumboApiClient? _apiClient;
     private string? _activeJoinToken;
     private string? _activeJoinTokenChannelId;
+    private string? _activeJoinTokenIdentity;
+    private StoredAuthSession? _activeAuthSession;
+    private ResolvedIdentitySummary? _resolvedIdentity;
+    private readonly Dictionary<string, ResolvedIdentitySummary> _identityCache = new(StringComparer.Ordinal);
+    private bool _isCredentialStoreLocked;
+    private bool _directMessageRequiresAccount;
+    private ulong _authOperationGeneration;
     private string? _adminBearerToken;
     private string? _adminCsrfToken;
     private bool _canModerateParticipants;
@@ -438,10 +446,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TimeSpan? serverLatencyPollInterval = null,
         TimeSpan? serverLatencyProbeTimeout = null,
         Func<MumboApiClient, CancellationToken, Task<long>>? serverLatencyProbe = null,
-        Func<TimeSpan, CancellationToken, Task>? serverLatencyDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? serverLatencyDelay = null,
+        IAuthCredentialStore? authCredentialStore = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
+        _authCredentialStore = authCredentialStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
         _socialListStore = socialListStore;
@@ -506,10 +516,250 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         private set => SetProperty(ref _activeBookmark, value);
     }
 
+    public string? ActiveJoinTokenIdentity
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _activeJoinToken is null ? null : _activeJoinTokenIdentity;
+            }
+        }
+    }
+
+    public ResolvedIdentitySummary? ResolvedIdentity
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _resolvedIdentity;
+            }
+        }
+    }
+
+    public bool IsCredentialStoreLocked
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _isCredentialStoreLocked;
+            }
+        }
+    }
+
+    public bool DirectMessageRequiresAccount
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _directMessageRequiresAccount;
+            }
+        }
+        private set
+        {
+            bool changed;
+            lock (_stateSync)
+            {
+                changed = _directMessageRequiresAccount != value;
+                if (changed)
+                {
+                    _directMessageRequiresAccount = value;
+                }
+            }
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(DirectMessageRequiresAccount));
+                OnPropertyChanged(nameof(IsDirectMessageGuestRestricted));
+            }
+        }
+    }
+
+    public bool IsSignedInToServerAccount
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return IsSignedInToServerAccountUnderLock();
+            }
+        }
+    }
+
+    public bool IsDirectMessageGuestRestricted
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return !IsSignedInToServerAccountUnderLock()
+                    && (_serverInfo?.AreGuestDirectMessagesExplicitlyDisabled == true
+                        || _directMessageRequiresAccount);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Authoritative local identity for outbound sends, edits, typing, read cursors,
+    /// mention self-filtering, and <c>isFromSelf</c> checks:
+    /// 1. Server-confirmed <see cref="ActiveJoinTokenIdentity"/> (bound to active join token)
+    /// 2. Active-server signed-in <c>user.user_id</c> (or locked cached non-guest identity)
+    /// 3. Guest fallback <c>ActiveBookmark.Identity</c>
+    /// </summary>
+    public string? EffectiveLocalIdentity
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return GetEffectiveLocalIdentityUnderLock();
+            }
+        }
+    }
+
+    /// <summary>Authoritative display name matching <see cref="EffectiveLocalIdentity"/>.</summary>
+    public string? EffectiveLocalDisplayName
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return GetEffectiveLocalDisplayNameUnderLock();
+            }
+        }
+    }
+
+    private StoredAuthSession? GetActiveServerScopedAuthSessionUnderLock()
+    {
+        if (_activeAuthSession is null || _activeBookmark is null)
+        {
+            return null;
+        }
+
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(_activeBookmark.BaseUrl, out string canonical))
+        {
+            return null;
+        }
+
+        return string.Equals(_activeAuthSession.CanonicalServerUrl, canonical, StringComparison.Ordinal)
+            ? _activeAuthSession
+            : null;
+    }
+
+    private bool IsSignedInToServerAccountUnderLock()
+    {
+        StoredAuthSession? session = GetActiveServerScopedAuthSessionUnderLock();
+        if (session is not null)
+        {
+            return !session.IsGuest;
+        }
+
+        if (_resolvedIdentity is not null
+            && _resolvedIdentity.IsSignedInAccount
+            && _activeBookmark is not null
+            && ServerUrlNormalizer.TryCredentialScopeKey(_activeBookmark.BaseUrl, out string canonical)
+            && string.Equals(_resolvedIdentity.CanonicalServerUrl, canonical, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private string? GetEffectiveLocalIdentityUnderLock()
+    {
+        if (!string.IsNullOrEmpty(_activeJoinToken) && !string.IsNullOrWhiteSpace(_activeJoinTokenIdentity))
+        {
+            return _activeJoinTokenIdentity.Trim();
+        }
+
+        StoredAuthSession? session = GetActiveServerScopedAuthSessionUnderLock();
+        if (session is not null && !session.IsGuest && !string.IsNullOrWhiteSpace(session.User.UserId))
+        {
+            return session.User.UserId.Trim();
+        }
+
+        if (_resolvedIdentity is not null
+            && _resolvedIdentity.IsSignedInAccount
+            && _activeBookmark is not null
+            && ServerUrlNormalizer.TryCredentialScopeKey(_activeBookmark.BaseUrl, out string canonical)
+            && string.Equals(_resolvedIdentity.CanonicalServerUrl, canonical, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(_resolvedIdentity.UserId))
+        {
+            return _resolvedIdentity.UserId.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(_activeBookmark?.Identity)
+            ? null
+            : _activeBookmark.Identity.Trim();
+    }
+
+    private string? GetEffectiveLocalDisplayNameUnderLock()
+    {
+        StoredAuthSession? session = GetActiveServerScopedAuthSessionUnderLock();
+        if (session is not null && !session.IsGuest)
+        {
+            string name = session.User.DisplayName?.Trim() ?? string.Empty;
+            if (name.Length > 0)
+            {
+                return name;
+            }
+        }
+
+        if (_resolvedIdentity is not null
+            && _resolvedIdentity.IsSignedInAccount
+            && _activeBookmark is not null
+            && ServerUrlNormalizer.TryCredentialScopeKey(_activeBookmark.BaseUrl, out string canonical)
+            && string.Equals(_resolvedIdentity.CanonicalServerUrl, canonical, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(_resolvedIdentity.DisplayName))
+        {
+            return _resolvedIdentity.DisplayName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName))
+        {
+            return _activeBookmark.DisplayName.Trim();
+        }
+
+        return GetEffectiveLocalIdentityUnderLock();
+    }
+
+    private string? GetActiveServerAccessTokenUnderLock()
+    {
+        StoredAuthSession? session = GetActiveServerScopedAuthSessionUnderLock();
+        if (session is null || string.IsNullOrWhiteSpace(session.AccessToken))
+        {
+            return null;
+        }
+
+        return session.AccessToken.Trim();
+    }
+
+    private void RaiseAuthIdentityPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(ActiveJoinTokenIdentity));
+        OnPropertyChanged(nameof(ResolvedIdentity));
+        OnPropertyChanged(nameof(IsCredentialStoreLocked));
+        OnPropertyChanged(nameof(IsSignedInToServerAccount));
+        OnPropertyChanged(nameof(DirectMessageRequiresAccount));
+        OnPropertyChanged(nameof(IsDirectMessageGuestRestricted));
+        OnPropertyChanged(nameof(EffectiveLocalIdentity));
+        OnPropertyChanged(nameof(EffectiveLocalDisplayName));
+    }
+
     public ServerInfo? ServerInfo
     {
         get => _serverInfo;
-        private set => SetProperty(ref _serverInfo, value);
+        private set
+        {
+            if (SetProperty(ref _serverInfo, value))
+            {
+                OnPropertyChanged(nameof(IsDirectMessageGuestRestricted));
+            }
+        }
     }
 
     public IReadOnlyList<Channel> Channels
@@ -3384,10 +3634,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         string trimmed = body.Trim();
-        string identity = _activeBookmark?.Identity ?? "local";
-        string displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
-            ? _activeBookmark.DisplayName
-            : identity;
+        string identity;
+        string displayName;
+        lock (_stateSync)
+        {
+            identity = GetEffectiveLocalIdentityUnderLock() ?? "local";
+            displayName = GetEffectiveLocalDisplayNameUnderLock() ?? identity;
+        }
         var message = new ChatMessage(
             Id: Guid.NewGuid().ToString("N"),
             ChannelId: channelId,
@@ -3912,7 +4165,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient client = RequireClient();
         string token = RequireJoinToken();
         string serverKey = client.BaseUri.AbsoluteUri;
-        string identity = _activeBookmark?.Identity ?? string.Empty;
+        string identity = EffectiveLocalIdentity ?? string.Empty;
 
         try
         {
@@ -3951,7 +4204,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient? client = _apiClient;
         string? token = GetActiveJoinToken();
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-        string identity = _activeBookmark?.Identity ?? string.Empty;
+        string identity = EffectiveLocalIdentity ?? string.Empty;
 
         if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
         {
@@ -4024,7 +4277,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient? client = _apiClient;
         string? token = GetActiveJoinToken();
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-        string identity = _activeBookmark?.Identity ?? string.Empty;
+        string identity = EffectiveLocalIdentity ?? string.Empty;
 
         if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
         {
@@ -4074,7 +4327,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient? client = _apiClient;
         string? token = GetActiveJoinToken();
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-        string identity = _activeBookmark?.Identity ?? string.Empty;
+        string identity = EffectiveLocalIdentity ?? string.Empty;
 
         if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
         {
@@ -4243,10 +4496,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 AttachmentUploadTarget.ForChannel(trimmedChannelId));
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
-            identity = _activeBookmark?.Identity ?? "local";
-            displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
-                ? _activeBookmark.DisplayName
-                : identity;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? "local";
+            displayName = GetEffectiveLocalDisplayNameUnderLock() ?? identity;
 
             bool hasToken = !string.IsNullOrEmpty(_activeJoinToken);
             bool tokenMatchesChannel = hasToken
@@ -4804,7 +5055,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private bool IsSelfIdentityLocked(string normalizedIdentity)
     {
-        string? localIdentity = SocialEntry.NormalizeUserId(_activeBookmark?.Identity);
+        string? localIdentity = SocialEntry.NormalizeUserId(GetEffectiveLocalIdentityUnderLock());
         return localIdentity is not null
             && string.Equals(localIdentity, normalizedIdentity, StringComparison.Ordinal);
     }
@@ -4902,12 +5153,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         ArgumentNullException.ThrowIfNull(bookmark);
         bool switchingServerOrIdentity;
+        ulong connectAuthGen;
         lock (_stateSync)
         {
             switchingServerOrIdentity = _activeBookmark is not null
                 && (!string.Equals(_activeBookmark.BaseUrl, bookmark.BaseUrl, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(_activeBookmark.Identity, bookmark.Identity, StringComparison.Ordinal));
+            connectAuthGen = ++_authOperationGeneration;
+            _activeAuthSession = null;
+            _resolvedIdentity = null;
+            _isCredentialStoreLocked = false;
+            _directMessageRequiresAccount = false;
+            _activeJoinTokenIdentity = null;
         }
+
+        RaiseAuthIdentityPropertiesChanged();
 
         CancelActiveSwitch();
         CancelPrewarm();
@@ -4924,6 +5184,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        IdentityResolutionOutcome restoredAuth = RestoreSessionForReconnect(bookmark.BaseUrl);
+        bool skipSpeculativeForLockedVault = restoredAuth.Kind == IdentityResolutionKind.DeferredVaultLocked;
+        string? initialBearerAccessToken = restoredAuth.Kind == IdentityResolutionKind.Resolved
+            ? restoredAuth.Session?.AccessToken
+            : null;
+        string? initialEffectiveIdentity = restoredAuth.Kind == IdentityResolutionKind.Resolved
+            && restoredAuth.Session is { IsGuest: false } resolvedSession
+            ? resolvedSession.User.UserId
+            : bookmark.Identity;
+        string? initialEffectiveDisplayName = restoredAuth.Kind == IdentityResolutionKind.Resolved
+            && restoredAuth.Session is { IsGuest: false } resolvedNameSession
+            && !string.IsNullOrWhiteSpace(resolvedNameSession.User.DisplayName)
+            ? resolvedNameSession.User.DisplayName
+            : bookmark.DisplayName;
 
         string? normalizedAutoJoinTarget = string.IsNullOrWhiteSpace(autoJoinChannelId)
             ? null
@@ -4943,11 +5218,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             Task<IReadOnlyList<Channel>> channelsTask = client.ListChannelsAsync(cancellationToken);
             Task<IReadOnlyList<PresenceParticipant>?> presenceTask = TryListPresenceAsync(client, cancellationToken);
 
-            if (normalizedAutoJoinTarget is not null)
+            if (normalizedAutoJoinTarget is not null && !skipSpeculativeForLockedVault)
             {
                 speculativeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 speculativeTask = TryFetchSpeculativeJoinTokenAsync(
-                    client, bookmark, normalizedAutoJoinTarget, speculativeCts.Token);
+                    client,
+                    bookmark,
+                    normalizedAutoJoinTarget,
+                    speculativeCts.Token,
+                    initialBearerAccessToken,
+                    initialEffectiveIdentity,
+                    initialEffectiveDisplayName);
             }
 
             await Task.WhenAll(healthTask, infoTask, channelsTask, presenceTask).ConfigureAwait(false);
@@ -4976,6 +5257,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             ServerInfo = info;
             LatencyMs = healthLatencyMs;
             IsConnected = true;
+            lock (_stateSync)
+            {
+                if (_authOperationGeneration != connectAuthGen)
+                {
+                    _activeAuthSession = null;
+                    _resolvedIdentity = null;
+                    _isCredentialStoreLocked = false;
+                }
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
 
             SetJoinTimingDiagnostics(new JoinTimingDiagnostics(ServerConnectMs: serverConnectMs));
 
@@ -5027,6 +5319,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             IsConnected = false;
+            lock (_stateSync)
+            {
+                if (_authOperationGeneration == connectAuthGen)
+                {
+                    _activeAuthSession = null;
+                    _resolvedIdentity = null;
+                    _isCredentialStoreLocked = false;
+                    _directMessageRequiresAccount = false;
+                }
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
             PushToast("Connection failed", ex.Message, ToastSeverity.Error);
             throw;
         }
@@ -5144,18 +5448,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient client,
         ServerBookmark bookmark,
         string channelId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? bearerAccessToken = null,
+        string? effectiveIdentity = null,
+        string? effectiveDisplayName = null)
     {
         try
         {
+            string identity = !string.IsNullOrWhiteSpace(effectiveIdentity)
+                ? effectiveIdentity.Trim()
+                : bookmark.Identity;
+            string displayName = !string.IsNullOrWhiteSpace(effectiveDisplayName)
+                ? effectiveDisplayName.Trim()
+                : (string.IsNullOrWhiteSpace(bookmark.DisplayName) ? identity : bookmark.DisplayName);
             var tokenRequest = new JoinTokenRequest(
-                Identity: bookmark.Identity,
-                DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
-                    ? bookmark.Identity
-                    : bookmark.DisplayName);
+                Identity: identity,
+                DisplayName: displayName);
             var sw = Stopwatch.StartNew();
             (JoinTokenResponse token, ServerTimingMetrics timing) = await client
-                .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, cancellationToken)
+                .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, cancellationToken, bearerAccessToken)
                 .ConfigureAwait(false);
             sw.Stop();
             return new SpeculativeTokenResult(token, timing, sw.Elapsed.TotalMilliseconds);
@@ -5265,6 +5576,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         SetLocalAudioLevel(0f);
         lock (_stateSync)
         {
+            _authOperationGeneration++;
+            _activeAuthSession = null;
+            _resolvedIdentity = null;
+            _isCredentialStoreLocked = false;
+            _directMessageRequiresAccount = false;
+            _activeJoinTokenIdentity = null;
             _chatSessionEpoch++;
             _chatMessagesByChannel.Clear();
             _chatHistoryCursorByChannel.Clear();
@@ -5273,12 +5590,882 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _chatHistoryGenerationByChannel.Clear();
         }
 
+        RaiseAuthIdentityPropertiesChanged();
+
         ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
         ApplyServerParticipants([]);
         ApplyChannels([]);
         OnPropertyChanged("ChatMessages");
         OnPropertyChanged("ReadReceipts");
         PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
+    }
+
+    // =========================================================================
+    // Account Auth Sessions, Vault-Lock Preservation & Post-Sign-In Re-Mint
+    // =========================================================================
+
+    /// <summary>
+    /// Persists an authenticated session strictly via <see cref="IAuthCredentialStore"/>
+    /// keyed by canonical server URL. Never writes tokens to plaintext JSON, logs, or MCP snapshots.
+    /// </summary>
+    public ResolvedIdentitySummary SaveAuthenticatedSession(
+        AuthSessionResponse response,
+        string serverUrl,
+        IReadOnlyList<string>? roles = null)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        StoredAuthSession stored = StoredAuthSession.FromResponse(serverUrl, response, roles);
+        _authCredentialStore?.SaveAuthSession(stored);
+
+        bool hasStored = _authCredentialStore is not null;
+        ResolvedIdentitySummary summary = stored.ToRedactedSummary(
+            hasStoredCredentials: hasStored,
+            isCredentialStoreLocked: false);
+
+        lock (_stateSync)
+        {
+            _identityCache[stored.CanonicalServerUrl] = summary;
+            _activeAuthSession = stored;
+            _resolvedIdentity = summary;
+            _isCredentialStoreLocked = false;
+            _directMessageRequiresAccount = false;
+        }
+
+        RaiseAuthIdentityPropertiesChanged();
+        return summary;
+    }
+
+    /// <summary>Returns the secret-free cached identity summary for <paramref name="serverUrl"/>, if any.</summary>
+    public ResolvedIdentitySummary? GetIdentitySummary(string serverUrl)
+    {
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _identityCache.GetValueOrDefault(canonical);
+        }
+    }
+
+    /// <summary>
+    /// Restores stored credentials for <paramref name="serverUrl"/> during connect or reconnect.
+    /// Never silently downgrades identity to Guest when the credential store is transiently locked.
+    /// </summary>
+    public IdentityResolutionOutcome RestoreSessionForReconnect(string serverUrl)
+    {
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+        }
+
+        ResolvedIdentitySummary? cached;
+        lock (_stateSync)
+        {
+            cached = _identityCache.GetValueOrDefault(canonical);
+        }
+
+        if (_authCredentialStore is null)
+        {
+            if (cached is not null)
+            {
+                lock (_stateSync)
+                {
+                    _resolvedIdentity = cached;
+                    _isCredentialStoreLocked = false;
+                }
+
+                RaiseAuthIdentityPropertiesChanged();
+                return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: cached);
+            }
+
+            lock (_stateSync)
+            {
+                _isCredentialStoreLocked = false;
+            }
+
+            return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+        }
+
+        try
+        {
+            StoredAuthSession? loaded = _authCredentialStore.LoadAuthSession(canonical);
+            if (loaded is null)
+            {
+                if (cached is not null && cached.IsSignedInAccount)
+                {
+                    lock (_stateSync)
+                    {
+                        _identityCache.Remove(canonical);
+                        if (_resolvedIdentity?.CanonicalServerUrl == canonical)
+                        {
+                            _resolvedIdentity = null;
+                        }
+
+                        _activeAuthSession = null;
+                        _isCredentialStoreLocked = false;
+                    }
+
+                    RaiseAuthIdentityPropertiesChanged();
+                    return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+                }
+
+                lock (_stateSync)
+                {
+                    _isCredentialStoreLocked = false;
+                }
+
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            ResolvedIdentitySummary summary = loaded.ToRedactedSummary(
+                hasStoredCredentials: true,
+                isCredentialStoreLocked: false);
+            lock (_stateSync)
+            {
+                _identityCache[canonical] = summary;
+                _activeAuthSession = loaded;
+                _resolvedIdentity = summary;
+                _isCredentialStoreLocked = false;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+            return new IdentityResolutionOutcome(
+                IdentityResolutionKind.Resolved,
+                Session: loaded,
+                Summary: summary);
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            ResolvedIdentitySummary? lockedSummary = cached?.WithCredentialStoreLocked(true);
+            lock (_stateSync)
+            {
+                if (lockedSummary is not null)
+                {
+                    _identityCache[canonical] = lockedSummary;
+                    _resolvedIdentity = lockedSummary;
+                }
+
+                _activeAuthSession = null;
+                _isCredentialStoreLocked = true;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+            return new IdentityResolutionOutcome(
+                IdentityResolutionKind.DeferredVaultLocked,
+                Summary: lockedSummary,
+                ErrorMessage: AccountAuthCopy.VaultLockedToast);
+        }
+        catch (Exception ex)
+        {
+            if (cached is not null)
+            {
+                lock (_stateSync)
+                {
+                    _resolvedIdentity = cached;
+                }
+
+                RaiseAuthIdentityPropertiesChanged();
+            }
+
+            return new IdentityResolutionOutcome(
+                IdentityResolutionKind.Failed,
+                Summary: cached,
+                ErrorMessage: ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Creates an account auth session on the connected server, stores credentials solely in
+    /// <see cref="IAuthCredentialStore"/>, cancels any guest speculative join token, immediately
+    /// re-mints the active channel join token with <c>Authorization: Bearer &lt;access_token&gt;</c>,
+    /// restarts SSE / reconnects voice session when in a channel, and reloads DMs.
+    /// Clears stale Guest join tokens on failed re-mint and guards every async boundary against
+    /// server switches, disconnects, and concurrent logouts.
+    /// </summary>
+    public async Task<ResolvedIdentitySummary> AuthenticateSessionAsync(
+        AuthSessionRequest request,
+        IReadOnlyList<string>? roles = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        MumboApiClient initialClient;
+        ServerBookmark initialBookmark;
+        ulong expectedScope;
+        string expectedServerKey;
+        string expectedBookmarkUrl;
+        string expectedBaseUrl;
+        ulong expectedAuthGen;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || _activeBookmark is null)
+            {
+                throw new InvalidOperationException("Not connected to a Mumbo server.");
+            }
+
+            initialClient = _apiClient;
+            initialBookmark = _activeBookmark;
+            expectedScope = _sessionScopeGeneration;
+            expectedServerKey = _apiClient.BaseUri.AbsoluteUri;
+            expectedBookmarkUrl = _activeBookmark.BaseUrl;
+            expectedBaseUrl = _apiClient.BaseUri.AbsoluteUri;
+            expectedAuthGen = _authOperationGeneration;
+        }
+
+        AuthSessionResponse response = await initialClient
+            .CreateAuthSessionAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+
+        ulong postSaveAuthGen;
+        bool isStillSameContext;
+        lock (_stateSync)
+        {
+            isStillSameContext = !_disposed
+                && _sessionScopeGeneration == expectedScope
+                && _authOperationGeneration == expectedAuthGen
+                && _apiClient is not null
+                && string.Equals(_apiClient.BaseUri.AbsoluteUri, expectedBaseUrl, StringComparison.OrdinalIgnoreCase)
+                && _activeBookmark is not null
+                && string.Equals(_activeBookmark.BaseUrl, expectedBookmarkUrl, StringComparison.OrdinalIgnoreCase);
+            postSaveAuthGen = isStillSameContext ? ++_authOperationGeneration : _authOperationGeneration;
+        }
+
+        if (!isStillSameContext)
+        {
+            throw new OperationCanceledException("Server context changed while signing in.");
+        }
+
+        ResolvedIdentitySummary summary = SaveAuthenticatedSession(
+            response,
+            expectedBookmarkUrl,
+            roles);
+
+        CancelAndClearSpeculativeJoinToken();
+
+        string? activeChannelId = ActiveChannelId;
+        bool channelExists = !string.IsNullOrWhiteSpace(activeChannelId)
+            && _channels.Any(c => string.Equals(c.Id, activeChannelId, StringComparison.Ordinal));
+        bool reminted = false;
+
+        if (!string.IsNullOrWhiteSpace(activeChannelId))
+        {
+            if (channelExists)
+            {
+                try
+                {
+                    reminted = await JoinChannelCoreAsync(
+                        activeChannelId,
+                        forceRemint: true,
+                        disconnectBeforeConnect: true,
+                        bypassSpeculative: true,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    reminted = false;
+                }
+            }
+
+            bool postRemintCurrent;
+            MumboApiClient? currentClient;
+            lock (_stateSync)
+            {
+                postRemintCurrent = !_disposed
+                    && _sessionScopeGeneration == expectedScope
+                    && _authOperationGeneration == postSaveAuthGen
+                    && _apiClient is not null
+                    && string.Equals(_apiClient.BaseUri.AbsoluteUri, expectedServerKey, StringComparison.OrdinalIgnoreCase)
+                    && _activeBookmark is not null
+                    && string.Equals(_activeBookmark.BaseUrl, expectedBookmarkUrl, StringComparison.OrdinalIgnoreCase);
+                currentClient = _apiClient;
+            }
+
+            if (!postRemintCurrent)
+            {
+                throw new OperationCanceledException("Server context changed while refreshing channel session.");
+            }
+
+            if (!reminted)
+            {
+                // Never leave a stale Guest join token bound or reuse it for SSE/DM after signing in.
+                await _transport.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
+                bool afterDisconnectCurrent;
+                lock (_stateSync)
+                {
+                    afterDisconnectCurrent = !_disposed
+                        && _sessionScopeGeneration == expectedScope
+                        && _authOperationGeneration == postSaveAuthGen
+                        && _apiClient is not null
+                        && string.Equals(_apiClient.BaseUri.AbsoluteUri, expectedServerKey, StringComparison.OrdinalIgnoreCase)
+                        && _activeBookmark is not null
+                        && string.Equals(_activeBookmark.BaseUrl, expectedBookmarkUrl, StringComparison.OrdinalIgnoreCase);
+                    currentClient = _apiClient;
+                }
+
+                if (!afterDisconnectCurrent)
+                {
+                    throw new OperationCanceledException("Server context changed while disconnecting stale guest session.");
+                }
+
+                ClearJoinTokenAndAttachmentState(restartEventStream: false, clearFocusedDirectPeer: false);
+                _activeVoiceServerUrl = null;
+                if (currentClient is not null)
+                {
+                    StartEventStream(currentClient);
+                }
+
+                RaiseAuthIdentityPropertiesChanged();
+                PushToast("Signed in", AccountAuthCopy.SignedInRejoinToast, ToastSeverity.Info);
+            }
+        }
+        else if (!string.IsNullOrEmpty(GetActiveJoinToken()))
+        {
+            ClearJoinTokenAndAttachmentState(restartEventStream: true, clearFocusedDirectPeer: false);
+        }
+
+        if (reminted && !string.IsNullOrEmpty(GetActiveJoinToken()))
+        {
+            _ = await LoadDirectConversationsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            bool postInboxCurrent;
+            string? focusedPeer;
+            lock (_stateSync)
+            {
+                postInboxCurrent = !_disposed
+                    && _sessionScopeGeneration == expectedScope
+                    && _authOperationGeneration == postSaveAuthGen
+                    && _apiClient is not null
+                    && string.Equals(_apiClient.BaseUri.AbsoluteUri, expectedServerKey, StringComparison.OrdinalIgnoreCase)
+                    && _activeBookmark is not null
+                    && string.Equals(_activeBookmark.BaseUrl, expectedBookmarkUrl, StringComparison.OrdinalIgnoreCase);
+                focusedPeer = _focusedDirectPeerIdentity;
+            }
+
+            if (!postInboxCurrent)
+            {
+                throw new OperationCanceledException("Server context changed while loading direct messages.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(focusedPeer))
+            {
+                _ = await LoadDirectMessagesAsync(focusedPeer, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return summary;
+    }
+
+    /// <summary>
+    /// Validates the active stored session via <c>GET /api/v1/auth/me</c> with generation,
+    /// server, and session guards so stale replies never resurrect cleared sessions.
+    /// </summary>
+    public async Task<IdentityResolutionOutcome> ValidateAuthenticatedSessionAsync(
+        string? serverUrl = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? targetUrl;
+        lock (_stateSync)
+        {
+            targetUrl = serverUrl ?? _activeBookmark?.BaseUrl ?? _resolvedIdentity?.CanonicalServerUrl;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetUrl))
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+        }
+
+        IdentityResolutionOutcome initial = RestoreSessionForReconnect(targetUrl);
+        if (initial.Kind != IdentityResolutionKind.Resolved
+            || initial.Session is not { } session
+            || initial.Summary is not { } summary)
+        {
+            return initial;
+        }
+
+        if (string.IsNullOrWhiteSpace(session.AccessToken))
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: summary);
+        }
+
+        MumboApiClient? initialClient;
+        ulong expectedScope;
+        ulong expectedAuthGen;
+        string expectedServerKey;
+        string expectedCanonical = session.CanonicalServerUrl;
+        string expectedAccessToken = session.AccessToken;
+        lock (_stateSync)
+        {
+            initialClient = _apiClient;
+            expectedScope = _sessionScopeGeneration;
+            expectedAuthGen = _authOperationGeneration;
+            expectedServerKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        }
+
+        if (initialClient is null)
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: summary);
+        }
+
+        bool IsSameActiveSession()
+        {
+            lock (_stateSync)
+            {
+                return !_disposed
+                    && _sessionScopeGeneration == expectedScope
+                    && _authOperationGeneration == expectedAuthGen
+                    && string.Equals(
+                        _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty,
+                        expectedServerKey,
+                        StringComparison.OrdinalIgnoreCase)
+                    && _activeAuthSession is not null
+                    && string.Equals(_activeAuthSession.CanonicalServerUrl, expectedCanonical, StringComparison.Ordinal)
+                    && string.Equals(_activeAuthSession.AccessToken, expectedAccessToken, StringComparison.Ordinal);
+            }
+        }
+
+        try
+        {
+            AuthMeResponse me = await initialClient
+                .GetAuthMeAsync(expectedAccessToken, cancellationToken)
+                .ConfigureAwait(false);
+            if (!IsSameActiveSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            StoredAuthSession updated = session with
+            {
+                User = me.User,
+                AccessExpiresAt = me.AccessExpiresAt,
+                FamilyId = me.FamilyId,
+                AuthMethod = me.AuthMethod,
+            };
+            _authCredentialStore?.SaveAuthSession(updated);
+            ResolvedIdentitySummary updatedSummary = updated.ToRedactedSummary(
+                hasStoredCredentials: _authCredentialStore is not null,
+                isCredentialStoreLocked: false);
+
+            lock (_stateSync)
+            {
+                if (_sessionScopeGeneration != expectedScope
+                    || _authOperationGeneration != expectedAuthGen
+                    || _activeAuthSession is null
+                    || !string.Equals(_activeAuthSession.CanonicalServerUrl, expectedCanonical, StringComparison.Ordinal)
+                    || !string.Equals(_activeAuthSession.AccessToken, expectedAccessToken, StringComparison.Ordinal))
+                {
+                    return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+                }
+
+                _identityCache[expectedCanonical] = updatedSummary;
+                _activeAuthSession = updated;
+                _resolvedIdentity = updatedSummary;
+                _isCredentialStoreLocked = false;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+            return new IdentityResolutionOutcome(IdentityResolutionKind.Resolved, updated, updatedSummary);
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            if (!IsSameActiveSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            ResolvedIdentitySummary lockedSummary = summary.WithCredentialStoreLocked(true);
+            lock (_stateSync)
+            {
+                _identityCache[expectedCanonical] = lockedSummary;
+                _activeAuthSession = null;
+                _resolvedIdentity = lockedSummary;
+                _isCredentialStoreLocked = true;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+            return new IdentityResolutionOutcome(
+                IdentityResolutionKind.DeferredVaultLocked,
+                Summary: lockedSummary,
+                ErrorMessage: AccountAuthCopy.VaultLockedToast);
+        }
+        catch (MumboApiException apiEx) when (apiEx.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            if (!IsSameActiveSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            return await RefreshAuthenticatedSessionForReconnectAsync(expectedCanonical, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            if (!IsSameActiveSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: summary);
+        }
+    }
+
+    /// <summary>
+    /// Rotates the stored refresh token via <c>POST /api/v1/auth/refresh</c>.
+    /// Preserves cached identity when the vault is locked and guards post-await writes against
+    /// concurrent logouts or server switches so stale responses never resurrect cleared sessions.
+    /// </summary>
+    public async Task<IdentityResolutionOutcome> RefreshAuthenticatedSessionForReconnectAsync(
+        string? serverUrl = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? targetUrl;
+        lock (_stateSync)
+        {
+            targetUrl = serverUrl ?? _activeBookmark?.BaseUrl ?? _resolvedIdentity?.CanonicalServerUrl;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetUrl))
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+        }
+
+        IdentityResolutionOutcome initial = RestoreSessionForReconnect(targetUrl);
+        if (initial.Kind != IdentityResolutionKind.Resolved
+            || initial.Session is not { } session
+            || initial.Summary is not { } summary)
+        {
+            if (initial.Kind == IdentityResolutionKind.DeferredVaultLocked)
+            {
+                PushToast("Vault locked", AccountAuthCopy.VaultLockedToast, ToastSeverity.Info);
+            }
+
+            return initial;
+        }
+
+        MumboApiClient? client;
+        ulong expectedScope;
+        ulong expectedAuthGen;
+        string expectedServerKey;
+        string expectedCanonical = session.CanonicalServerUrl;
+        string expectedRefreshToken = session.RefreshToken;
+        lock (_stateSync)
+        {
+            client = _apiClient;
+            expectedScope = _sessionScopeGeneration;
+            expectedAuthGen = _authOperationGeneration;
+            expectedServerKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        }
+
+        if (client is null || string.IsNullOrWhiteSpace(expectedRefreshToken))
+        {
+            return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: summary);
+        }
+
+        bool IsSameActiveRefreshSession()
+        {
+            lock (_stateSync)
+            {
+                return !_disposed
+                    && _sessionScopeGeneration == expectedScope
+                    && _authOperationGeneration == expectedAuthGen
+                    && string.Equals(
+                        _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty,
+                        expectedServerKey,
+                        StringComparison.OrdinalIgnoreCase)
+                    && _activeAuthSession is not null
+                    && string.Equals(_activeAuthSession.CanonicalServerUrl, expectedCanonical, StringComparison.Ordinal)
+                    && string.Equals(_activeAuthSession.RefreshToken, expectedRefreshToken, StringComparison.Ordinal);
+            }
+        }
+
+        try
+        {
+            AuthSessionResponse refreshed = await client
+                .RefreshAuthSessionAsync(new AuthRefreshRequest(expectedRefreshToken), cancellationToken)
+                .ConfigureAwait(false);
+            if (!IsSameActiveRefreshSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            ResolvedIdentitySummary updatedSummary = SaveAuthenticatedSession(
+                refreshed,
+                expectedCanonical,
+                session.Roles);
+            StoredAuthSession? updatedSession;
+            lock (_stateSync)
+            {
+                updatedSession = _activeAuthSession;
+            }
+
+            return updatedSession is not null
+                ? new IdentityResolutionOutcome(IdentityResolutionKind.Resolved, updatedSession, updatedSummary)
+                : new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: updatedSummary);
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            if (!IsSameActiveRefreshSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            ResolvedIdentitySummary lockedSummary = summary.WithCredentialStoreLocked(true);
+            lock (_stateSync)
+            {
+                _identityCache[expectedCanonical] = lockedSummary;
+                _activeAuthSession = null;
+                _resolvedIdentity = lockedSummary;
+                _isCredentialStoreLocked = true;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+            PushToast("Vault locked", AccountAuthCopy.VaultLockedToast, ToastSeverity.Info);
+            return new IdentityResolutionOutcome(
+                IdentityResolutionKind.DeferredVaultLocked,
+                Summary: lockedSummary,
+                ErrorMessage: AccountAuthCopy.VaultLockedToast);
+        }
+        catch
+        {
+            if (!IsSameActiveRefreshSession())
+            {
+                return new IdentityResolutionOutcome(IdentityResolutionKind.None);
+            }
+
+            return new IdentityResolutionOutcome(IdentityResolutionKind.PreservedCachedIdentity, Summary: summary);
+        }
+    }
+
+    /// <summary>
+    /// Revokes the active session on the server (best-effort), wipes credentials from
+    /// <see cref="IAuthCredentialStore"/>, clears in-memory auth state and join token identity,
+    /// and either re-mints a Guest join token (only when <paramref name="keepConnectedAsGuest"/> is
+    /// <see langword="true"/> on an <c>optional</c> server, disconnecting voice FIRST) or disconnects cleanly.
+    /// </summary>
+    public async Task LogoutAndClearCredentialsAsync(
+        string? serverUrl = null,
+        bool includePassphrase = true,
+        bool keepConnectedAsGuest = false,
+        CancellationToken cancellationToken = default)
+    {
+        string? rawTargetUrl;
+        string? accessToken;
+        string? refreshToken;
+        MumboApiClient? logoutClient;
+        ulong logoutAuthGen;
+        ulong expectedScope;
+        string? activeBookmarkUrl;
+        lock (_stateSync)
+        {
+            rawTargetUrl = serverUrl
+                ?? _activeAuthSession?.CanonicalServerUrl
+                ?? _resolvedIdentity?.CanonicalServerUrl
+                ?? _activeBookmark?.BaseUrl;
+            accessToken = _activeAuthSession?.AccessToken;
+            refreshToken = _activeAuthSession?.RefreshToken;
+            logoutClient = _apiClient;
+            activeBookmarkUrl = _activeBookmark?.BaseUrl;
+            expectedScope = _sessionScopeGeneration;
+            logoutAuthGen = ++_authOperationGeneration;
+        }
+
+        string? canonicalTarget = null;
+        if (ServerUrlNormalizer.TryCredentialScopeKey(rawTargetUrl, out string parsedCanonical))
+        {
+            canonicalTarget = parsedCanonical;
+        }
+
+        bool initialTargetsActive = IsTargetingActiveServer(canonicalTarget, activeBookmarkUrl);
+        if (initialTargetsActive)
+        {
+            lock (_stateSync)
+            {
+                _activeAuthSession = null;
+                _directMessageRequiresAccount = false;
+                _activeJoinTokenIdentity = null;
+                if (canonicalTarget is not null)
+                {
+                    _identityCache.Remove(canonicalTarget);
+                }
+
+                _resolvedIdentity = null;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+        }
+
+        if (logoutClient is not null && (!string.IsNullOrWhiteSpace(accessToken) || !string.IsNullOrWhiteSpace(refreshToken)))
+        {
+            try
+            {
+                await logoutClient.LogoutAuthSessionAsync(
+                    accessToken,
+                    string.IsNullOrWhiteSpace(refreshToken) ? null : new AuthLogoutRequest(refreshToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort server revocation; local wipe still proceeds.
+            }
+        }
+
+        bool wipedLocked = false;
+        if (_authCredentialStore is not null && canonicalTarget is not null)
+        {
+            try
+            {
+                _authCredentialStore.DeleteAuthSession(canonicalTarget);
+                if (includePassphrase)
+                {
+                    _authCredentialStore.DeleteServerPassphrase(canonicalTarget);
+                }
+            }
+            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+            {
+                wipedLocked = true;
+            }
+            catch
+            {
+                // Ignore unexpected store wipe errors; in-memory credentials are already cleared.
+            }
+        }
+
+        bool stillSameServerAfterLogout;
+        ServerBookmark? activeBookmark;
+        ServerInfo? activeServerInfo;
+        bool isConnected;
+        string? activeChannelId;
+        lock (_stateSync)
+        {
+            if (canonicalTarget is not null)
+            {
+                _identityCache.Remove(canonicalTarget);
+            }
+
+            isConnected = _isConnected;
+            activeBookmark = _activeBookmark;
+            activeServerInfo = _serverInfo;
+            activeChannelId = _transport.ActiveChannelId;
+            stillSameServerAfterLogout = !_disposed
+                && _sessionScopeGeneration == expectedScope
+                && _authOperationGeneration == logoutAuthGen
+                && IsTargetingActiveServer(canonicalTarget, _activeBookmark?.BaseUrl);
+
+            if (stillSameServerAfterLogout)
+            {
+                _activeAuthSession = null;
+                _resolvedIdentity = null;
+                _isCredentialStoreLocked = wipedLocked;
+                _directMessageRequiresAccount = false;
+                _activeJoinTokenIdentity = null;
+            }
+        }
+
+        if (stillSameServerAfterLogout)
+        {
+            RaiseAuthIdentityPropertiesChanged();
+            ClearJoinTokenAndAttachmentState(restartEventStream: false, clearFocusedDirectPeer: false);
+
+            bool canStayAsGuest = keepConnectedAsGuest
+                && !wipedLocked
+                && isConnected
+                && string.Equals(activeServerInfo?.NormalizedAuthMode, "optional", StringComparison.Ordinal)
+                && activeBookmark is not null;
+
+            if (canStayAsGuest && activeBookmark is not null)
+            {
+                if (ServerUrlNormalizer.TryCredentialScopeKey(activeBookmark.BaseUrl, out string activeCanonical))
+                {
+                    ResolvedIdentitySummary guest = ResolvedIdentitySummary.GuestFallback(
+                        activeCanonical,
+                        activeBookmark.Identity,
+                        activeBookmark.DisplayName);
+                    lock (_stateSync)
+                    {
+                        _identityCache[activeCanonical] = guest;
+                        _resolvedIdentity = guest;
+                    }
+
+                    RaiseAuthIdentityPropertiesChanged();
+                }
+
+                bool channelExists = !string.IsNullOrWhiteSpace(activeChannelId)
+                    && _channels.Any(c => string.Equals(c.Id, activeChannelId, StringComparison.Ordinal));
+                if (channelExists && !string.IsNullOrWhiteSpace(activeChannelId))
+                {
+                    // Disconnect the signed-in voice session FIRST so rejoining as Guest cannot warm-switch.
+                    await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+                    bool stillCurrentAfterDisconnect;
+                    lock (_stateSync)
+                    {
+                        stillCurrentAfterDisconnect = !_disposed
+                            && _sessionScopeGeneration == expectedScope
+                            && _authOperationGeneration == logoutAuthGen
+                            && _isConnected
+                            && _activeBookmark is not null
+                            && string.Equals(_activeBookmark.BaseUrl, activeBookmark.BaseUrl, StringComparison.OrdinalIgnoreCase);
+                    }
+
+                    if (stillCurrentAfterDisconnect)
+                    {
+                        bool rejoined;
+                        try
+                        {
+                            rejoined = await JoinChannelCoreAsync(
+                                activeChannelId,
+                                forceRemint: true,
+                                disconnectBeforeConnect: true,
+                                bypassSpeculative: true,
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            rejoined = false;
+                        }
+
+                        if (!rejoined)
+                        {
+                            await _transport.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
+                            ClearJoinTokenAndAttachmentState(restartEventStream: true, clearFocusedDirectPeer: false);
+                            _activeVoiceServerUrl = null;
+                        }
+                    }
+                }
+                else
+                {
+                    RestartEventStreamIfTokenChanged();
+                }
+            }
+            else if (isConnected)
+            {
+                await DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (wipedLocked)
+        {
+            PushToast("Signed out", AccountAuthCopy.SignedOutPendingWipeToast, ToastSeverity.Info);
+        }
+    }
+
+    private static bool IsTargetingActiveServer(string? canonicalTarget, string? activeBookmarkUrl)
+    {
+        if (canonicalTarget is null)
+        {
+            return true;
+        }
+
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(activeBookmarkUrl, out string activeCanonical))
+        {
+            return false;
+        }
+
+        return string.Equals(activeCanonical, canonicalTarget, StringComparison.Ordinal);
     }
 
     public async Task RefreshChannelsAsync(CancellationToken cancellationToken = default)
@@ -5419,18 +6606,51 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             : JoinChannelAsync(targetChannelId, cancellationToken);
     }
 
-    public async Task JoinChannelAsync(string channelId, CancellationToken cancellationToken = default)
+    public Task JoinChannelAsync(string channelId, CancellationToken cancellationToken = default) =>
+        JoinChannelCoreAsync(
+            channelId,
+            forceRemint: false,
+            disconnectBeforeConnect: false,
+            bypassSpeculative: false,
+            cancellationToken: cancellationToken);
+
+    private async Task<bool> JoinChannelCoreAsync(
+        string channelId,
+        bool forceRemint,
+        bool disconnectBeforeConnect,
+        bool bypassSpeculative,
+        CancellationToken cancellationToken = default)
     {
         MumboApiClient client = RequireClient();
         ServerBookmark bookmark = ActiveBookmark
             ?? throw new InvalidOperationException("No active server bookmark.");
 
-        if (_transport.ConnectionState == VoiceConnectionState.Connected
+        if (!forceRemint
+            && _transport.ConnectionState == VoiceConnectionState.Connected
             && string.Equals(_transport.ActiveChannelId, channelId, StringComparison.Ordinal)
             && !IsChannelSwitching)
         {
             SelectedChannelId = channelId;
-            return;
+            return true;
+        }
+
+        string? bearerAccessToken;
+        string requestIdentity;
+        string requestDisplayName;
+        bool vaultLocked;
+        lock (_stateSync)
+        {
+            vaultLocked = _isCredentialStoreLocked;
+            bearerAccessToken = GetActiveServerAccessTokenUnderLock();
+            requestIdentity = GetEffectiveLocalIdentityUnderLock() ?? bookmark.Identity;
+            requestDisplayName = GetEffectiveLocalDisplayNameUnderLock()
+                ?? (string.IsNullOrWhiteSpace(bookmark.DisplayName) ? requestIdentity : bookmark.DisplayName);
+        }
+
+        if (vaultLocked)
+        {
+            PushToast("Vault locked", AccountAuthCopy.VaultLockedToast, ToastSeverity.Warning);
+            return false;
         }
 
         Channel? targetChannel = _channels.FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
@@ -5484,7 +6704,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         double? tokenMintMs = null;
         double? mediaConnectMs = null;
         ServerTimingMetrics serverTiming = ServerTimingMetrics.Empty;
-        PendingSpeculativeJoinToken? pendingSpeculative = ConsumeMatchingSpeculativeJoinToken(channelId);
+        PendingSpeculativeJoinToken? pendingSpeculative = bypassSpeculative
+            ? null
+            : ConsumeMatchingSpeculativeJoinToken(channelId);
         try
         {
             // Overlap audio device enumeration/restore with BeginChannelSwitchAsync + token fetch.
@@ -5506,7 +6728,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
 
             JoinTokenResponse? token = null;
@@ -5534,14 +6756,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (token is null)
             {
                 var tokenRequest = new JoinTokenRequest(
-                    Identity: bookmark.Identity,
-                    DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
-                        ? bookmark.Identity
-                        : bookmark.DisplayName);
+                    Identity: requestIdentity,
+                    DisplayName: requestDisplayName);
 
                 var tokenSw = Stopwatch.StartNew();
                 (token, serverTiming) = await client
-                    .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, switchToken)
+                    .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, switchToken, bearerAccessToken)
                     .ConfigureAwait(false);
                 tokenSw.Stop();
                 tokenMintMs = tokenSw.Elapsed.TotalMilliseconds;
@@ -5554,7 +6774,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
 
             AdvanceChannelSwitchProgress(
@@ -5572,7 +6792,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                     }
 
-                    return;
+                    return false;
                 }
             }
 
@@ -5601,7 +6821,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
 
             if (_transport.IsLocalMicPreviewActive)
@@ -5614,11 +6834,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                     }
 
-                    return;
+                    return false;
                 }
             }
 
-            bool warmSwitchAllowed = hasActiveConnection && transportGen > 0UL && isSameServerOrigin;
+            bool warmSwitchAllowed = !disconnectBeforeConnect
+                && hasActiveConnection
+                && transportGen > 0UL
+                && isSameServerOrigin;
             bool shouldTeardownOldSplit = ShouldTeardownSplitStreamOnSwitch(isSameServerOrigin, token);
             if (shouldTeardownOldSplit)
             {
@@ -5631,7 +6854,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                     }
 
-                    return;
+                    return false;
                 }
             }
 
@@ -5644,7 +6867,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 mediaConnectMs = mediaSw.Elapsed.TotalMilliseconds;
                 if (!committed || !IsCurrentSwitchGeneration(generation, switchToken))
                 {
-                    return;
+                    return false;
                 }
             }
             else
@@ -5653,7 +6876,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 {
                     WipeEphemeralWhipSession();
                     ResetLiveStageLocalState(clearChannelStreams: false);
-                    ClearJoinTokenAndAttachmentState();
+                    ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: !forceRemint);
                     await _transport.DisconnectAsync(switchToken).ConfigureAwait(false);
                     if (!IsCurrentSwitchGeneration(generation, switchToken))
                     {
@@ -5662,7 +6885,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                         }
 
-                        return;
+                        return false;
                     }
                 }
 
@@ -5677,7 +6900,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
                     }
 
-                    return;
+                    return false;
                 }
             }
 
@@ -5694,7 +6917,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             WipeEphemeralWhipSession();
             ResetLiveStageLocalState(clearChannelStreams: false);
             ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
-            SetActiveJoinToken(token.Token, channelId);
+            SetActiveJoinToken(token.Token, channelId, token.Identity);
             _activeVoiceServerUrl = token.Url;
             ApplyActiveChannelNodeMetadata(token);
             SelectedChannelId = channelId;
@@ -5713,7 +6936,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     isCurrentGuard: () => IsCurrentSwitchGeneration(generation, switchToken)).ConfigureAwait(false);
                 if (!IsCurrentSwitchGeneration(generation, switchToken))
                 {
-                    return;
+                    return false;
                 }
             }
 
@@ -5750,6 +6973,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 ScheduleSplitStreamRoomConnect(channelId, token.Token, LiveStreamTokenRole.Viewer, generation);
             }
+
+            return true;
         }
         catch (OperationCanceledException)
         {
@@ -5766,6 +6991,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             ResetChannelSwitchIfCurrent(generation);
+            return false;
         }
         catch (Exception ex)
         {
@@ -5778,13 +7004,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (!IsCurrentSwitchGeneration(generation, CancellationToken.None))
             {
-                return;
+                return false;
             }
 
             string safeError = ChannelSwitchStatus.SanitizeError(ex.Message);
             if (_transport.ConnectionState == VoiceConnectionState.Disconnected)
             {
-                ClearJoinTokenAndAttachmentState();
+                ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: !forceRemint);
                 _activeVoiceServerUrl = null;
             }
 
@@ -6793,7 +8019,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                     changed = UpsertChatMessageUnderLock(incoming);
                                     if (changed)
                                     {
-                                        string? localId = _activeBookmark?.Identity;
+                                        string? localId = GetEffectiveLocalIdentityUnderLock();
                                         bool isSelf = !string.IsNullOrWhiteSpace(localId)
                                             && string.Equals(incoming.SenderIdentity, localId, StringComparison.Ordinal);
                                         bool isIgnored = IsIdentityIgnoredForTypingLocked(incoming.SenderIdentity);
@@ -6904,7 +8130,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                 && _chatSessionEpoch == expectedEpoch
                                 && _sessionScopeGeneration == expectedScopeGen)
                             {
-                                string? localId = _activeBookmark?.Identity;
+                                string? localId = GetEffectiveLocalIdentityUnderLock();
                                 if (ReadReceiptPolicy.IsAuthorizedDirectMessageEvent(updatedDmDto, localId))
                                 {
                                     string local = localId!.Trim();
@@ -6960,7 +8186,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                 && _chatSessionEpoch == expectedEpoch
                                 && _sessionScopeGeneration == expectedScopeGen)
                             {
-                                string? localId = _activeBookmark?.Identity;
+                                string? localId = GetEffectiveLocalIdentityUnderLock();
                                 if (ReadReceiptPolicy.IsAuthorizedDirectMessageEvent(dmDto, localId))
                                 {
                                     string local = localId!.Trim();
@@ -7081,7 +8307,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             {
                                 changed = _typingTracker.ApplyEvent(
                                     typingPayload,
-                                    _activeBookmark?.Identity,
+                                    GetEffectiveLocalIdentityUnderLock(),
                                     IsIdentityIgnoredForTypingLocked);
                                 if (changed)
                                 {
@@ -7605,23 +8831,45 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return token;
     }
 
-    private void SetActiveJoinToken(string? token, string channelId)
+    private void SetActiveJoinToken(string? token, string channelId, string? identity = null)
     {
+        bool identityChanged;
         lock (_stateSync)
         {
+            string? previousIdentity = _activeJoinTokenIdentity;
             if (_disposed || string.IsNullOrWhiteSpace(token))
             {
                 _activeJoinToken = null;
                 _activeJoinTokenChannelId = null;
+                _activeJoinTokenIdentity = null;
             }
             else
             {
-                _activeJoinToken = token.Trim();
+                string trimmedToken = token.Trim();
+                bool tokenChanged = !string.Equals(_activeJoinToken, trimmedToken, StringComparison.Ordinal);
+                _activeJoinToken = trimmedToken;
                 _activeJoinTokenChannelId = channelId;
+                if (identity is not null)
+                {
+                    string trimmedIdentity = identity.Trim();
+                    _activeJoinTokenIdentity = trimmedIdentity.Length == 0 ? null : trimmedIdentity;
+                }
+                else if (tokenChanged)
+                {
+                    _activeJoinTokenIdentity = null;
+                }
             }
+
+            identityChanged = !string.Equals(previousIdentity, _activeJoinTokenIdentity, StringComparison.Ordinal);
         }
 
         RestartEventStreamIfTokenChanged();
+        if (identityChanged)
+        {
+            OnPropertyChanged(nameof(ActiveJoinTokenIdentity));
+            OnPropertyChanged(nameof(EffectiveLocalIdentity));
+            OnPropertyChanged(nameof(EffectiveLocalDisplayName));
+        }
     }
 
     private string? GetActiveJoinTokenChannelId()
@@ -7639,6 +8887,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
+            _activeJoinTokenIdentity = null;
             _attachmentMetadataById.Clear();
             _attachmentUploadTargetsById.Clear();
             _directSelfCursorsByPeer.Clear();
@@ -7725,8 +8974,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void PushToast(string title, string message, ToastSeverity severity) =>
-        LatestToast = new ToastMessage(title, message, severity);
+    private void PushToast(
+        string title,
+        string message,
+        ToastSeverity severity,
+        ToastAction action = ToastAction.None,
+        string? actionLabel = null) =>
+        LatestToast = new ToastMessage(title, message, severity, action, actionLabel);
 
     private bool IsCurrentSwitchGeneration(ulong generation, CancellationToken token)
     {
@@ -8702,7 +9956,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             serverSnapshot = _serverParticipants;
             audioPrefsSnapshot = new Dictionary<string, ParticipantAudioPreference>(_participantAudioPreferences, StringComparer.Ordinal);
-            localIdentity = _activeBookmark?.Identity;
+            localIdentity = GetEffectiveLocalIdentityUnderLock();
         }
 
         IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> merged = MergeParticipantsByChannel(
@@ -9148,7 +10402,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private SessionScopeSnapshot CaptureSessionScopeUnderLock(string? joinTokenOverride)
     {
         string serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-        string identity = _activeBookmark?.Identity ?? string.Empty;
+        string identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         return new SessionScopeSnapshot(
             ScopeGeneration: _sessionScopeGeneration,
             ServerKey: serverKey,
@@ -9176,7 +10430,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return false;
         }
 
-        string currentIdentity = _activeBookmark?.Identity ?? string.Empty;
+        string currentIdentity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         if (!string.Equals(currentIdentity, expected.Identity, StringComparison.Ordinal))
         {
             return false;
@@ -9808,7 +11062,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (string.Equals(payload.Scope, "direct", StringComparison.Ordinal))
         {
             // Fail closed: reject any DM read-cursor event unless localIdentity is a participant.
-            string? localIdentity = _activeBookmark?.Identity;
+            string? localIdentity = GetEffectiveLocalIdentityUnderLock();
             if (!ReadReceiptPolicy.IsAuthorizedDirectEvent(payload, localIdentity))
             {
                 return false;
@@ -10064,7 +11318,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return 0;
             }
 
-            return ReadReceiptPolicy.ChannelReaderCount(list, messageId, seq, _activeBookmark?.Identity);
+            return ReadReceiptPolicy.ChannelReaderCount(list, messageId, seq, GetEffectiveLocalIdentityUnderLock());
         }
     }
 
@@ -10163,7 +11417,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             historyNames = _chatMessagesByChannel.TryGetValue(trimmedChannel, out List<ChatMessage>? msgs)
                 ? ReadReceiptPolicy.BuildHistorySenderNames(msgs)
                 : new Dictionary<string, string>(StringComparer.Ordinal);
-            defaultExclude = excludingIdentity ?? _activeBookmark?.Identity;
+            defaultExclude = excludingIdentity ?? GetEffectiveLocalIdentityUnderLock();
         }
 
         IReadOnlyDictionary<string, string>? aliases = BuildSocialAliasSnapshot(cursors.Select(c => c.Identity));
@@ -10209,7 +11463,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             participants = _participantsByChannel.TryGetValue(trimmedChannel, out IReadOnlyList<ParticipantState>? pList)
                 ? pList
                 : [];
-            localIdentity = _activeBookmark?.Identity;
+            localIdentity = GetEffectiveLocalIdentityUnderLock();
         }
 
         IReadOnlyDictionary<string, string>? aliases = BuildSocialAliasSnapshot(cursors.Select(c => c.Identity));
@@ -10242,7 +11496,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             presence = _serverParticipants.ToArray();
-            localIdentity = _activeBookmark?.Identity;
+            localIdentity = GetEffectiveLocalIdentityUnderLock();
 
             if (isDirectMessage)
             {
@@ -10627,12 +11881,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string selfId;
         lock (_stateSync)
         {
-            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(GetEffectiveLocalIdentityUnderLock()))
             {
                 throw new InvalidOperationException("Join a voice channel on a connected server to edit your profile.");
             }
 
-            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            selfId = UserProfileValidation.RequireValidUserId(GetEffectiveLocalIdentityUnderLock()!);
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
         }
 
@@ -10679,12 +11933,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string selfId;
         lock (_stateSync)
         {
-            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(GetEffectiveLocalIdentityUnderLock()))
             {
                 throw new InvalidOperationException("Join a voice channel on a connected server to update your avatar.");
             }
 
-            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            selfId = UserProfileValidation.RequireValidUserId(GetEffectiveLocalIdentityUnderLock()!);
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
         }
 
@@ -10746,12 +12000,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string selfId;
         lock (_stateSync)
         {
-            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(GetEffectiveLocalIdentityUnderLock()))
             {
                 throw new InvalidOperationException("Join a voice channel on a connected server to remove your avatar.");
             }
 
-            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            selfId = UserProfileValidation.RequireValidUserId(GetEffectiveLocalIdentityUnderLock()!);
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
         }
 
@@ -11159,10 +12413,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             expectedEpoch = _chatSessionEpoch;
-            identity = _activeBookmark?.Identity ?? string.Empty;
-            displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
-                ? _activeBookmark.DisplayName
-                : identity;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
+            displayName = GetEffectiveLocalDisplayNameUnderLock() ?? identity;
             if (string.IsNullOrWhiteSpace(identity) || string.Equals(identity, trimmedPeer, StringComparison.Ordinal))
             {
                 return false;
@@ -11242,7 +12494,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             return false;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             bool stillCurrent;
             lock (_stateSync)
@@ -11253,7 +12505,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (stillCurrent)
             {
-                PushToast("Direct message could not be sent.", "Please try again.", ToastSeverity.Error);
+                if (AccountAuthCopy.IsDirectMessageAccountRequiredError(ex))
+                {
+                    DirectMessageRequiresAccount = true;
+                    PushToast(
+                        AccountAuthCopy.DirectMessageFailureReasonSignInRequired,
+                        AccountAuthCopy.DirectMessagesRequireAccount,
+                        ToastSeverity.Error,
+                        ToastAction.OpenAccountAuth,
+                        "Sign In");
+                }
+                else
+                {
+                    PushToast("Direct message could not be sent.", "Please try again.", ToastSeverity.Error);
+                }
             }
 
             return false;
@@ -11276,7 +12541,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return [];
             }
 
-            string? localId = _activeBookmark?.Identity;
+            string? localId = GetEffectiveLocalIdentityUnderLock();
             return list
                 .Where(m =>
                     (!string.IsNullOrWhiteSpace(localId) && string.Equals(m.SenderIdentity, localId, StringComparison.Ordinal))
@@ -11392,7 +12657,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             string server = _apiClient.BaseUri.AbsoluteUri;
-            string identity = _activeBookmark?.Identity ?? string.Empty;
+            string identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
             byte[] tokenHash = System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes(_activeJoinToken));
             string digest = Convert.ToHexString(tokenHash.AsSpan(0, 8));
@@ -11617,7 +12882,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            localIdentity = _activeBookmark?.Identity?.Trim() ?? string.Empty;
+            localIdentity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
             if (localIdentity.Length == 0)
             {
                 return false;
@@ -11711,7 +12976,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 accepted = IsChatSessionCurrentUnderLock(
                         trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
-                    && string.Equals(_activeBookmark?.Identity?.Trim(), localIdentity, StringComparison.Ordinal);
+                    && string.Equals(GetEffectiveLocalIdentityUnderLock(), localIdentity, StringComparison.Ordinal);
                 if (accepted)
                 {
                     changed = UpsertChatMessageUnderLock(persisted);
@@ -11826,7 +13091,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            localIdentity = _activeBookmark?.Identity?.Trim() ?? string.Empty;
+            localIdentity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
             if (localIdentity.Length == 0 || string.Equals(localIdentity, trimmedPeer, StringComparison.Ordinal))
             {
                 return false;
@@ -11920,7 +13185,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 accepted = _chatSessionEpoch == expectedEpoch
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
-                    && string.Equals(_activeBookmark?.Identity?.Trim(), localIdentity, StringComparison.Ordinal);
+                    && string.Equals(GetEffectiveLocalIdentityUnderLock(), localIdentity, StringComparison.Ordinal);
                 if (accepted)
                 {
                     changed = UpsertDirectMessageUnderLock(trimmedPeer, persisted);
@@ -12501,7 +13766,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             serverKey = _apiClient.BaseUri.AbsoluteUri;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         return _attachmentCache.PrefetchOriginalAsync(
@@ -12525,7 +13790,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         return _attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity);
@@ -12553,7 +13818,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             serverKey = _apiClient.BaseUri.AbsoluteUri;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         _attachmentCache.EnqueueEagerOriginalDownloads(
@@ -12582,7 +13847,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             serverKey = _apiClient.BaseUri.AbsoluteUri;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         _attachmentCache.RetryOriginalDownload(
@@ -12607,7 +13872,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         string? resolved = _attachmentCache.GetCachedOriginalFilePath(attachmentId, serverKey, identity);
@@ -12629,7 +13894,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         if (_attachmentCache.TryGet(attachmentId, AttachmentVariant.Original, out CachedAttachmentEntry? entry, serverKey, identity))
@@ -12655,7 +13920,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
-            identity = _activeBookmark?.Identity ?? string.Empty;
+            identity = GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
         }
 
         if (_attachmentCache.TryGetDimensions(attachmentId, AttachmentVariant.Original, out int w, out int h, serverKey, identity))
@@ -13394,7 +14659,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return new ParticipantMoveResult(false, ErrorCode: "same_channel", ErrorMessage: "Participant is already in that channel.");
         }
 
-        bool isSelf = string.Equals(trimmedIdentity, ActiveBookmark?.Identity, StringComparison.Ordinal)
+        bool isSelf = string.Equals(trimmedIdentity, EffectiveLocalIdentity, StringComparison.Ordinal)
             || (ParticipantsByChannel.TryGetValue(trimmedSource, out IReadOnlyList<ParticipantState>? sourceList)
                 && sourceList.Any(p => p.IsLocal && string.Equals(p.Identity, trimmedIdentity, StringComparison.Ordinal)));
 

@@ -110,6 +110,48 @@
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
             BorderThickness="1">
             <StackPanel Spacing="8">
+                <!-- About Operator Tokens explanation (clearly distinguishes from normal user accounts) -->
+                <StackPanel Spacing="2">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xEA18;" FontSize="12" Foreground="#FF007AFF" VerticalAlignment="Center" />
+                        <TextBlock x:Name="OperatorAboutHeaderText"
+                                   Text="About Operator Tokens"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    </StackPanel>
+                    <TextBlock x:Name="OperatorAboutBodyText"
+                               Text="An Operator Token (MUMBO_ADMIN_BOOTSTRAP_TOKEN) is for server administration and is separate from a normal user account password."
+                               FontSize="11"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+
+                <!-- Unavailable Card shown when admin_api_available == false -->
+                <Border x:Name="OperatorUnavailableCard"
+                        Visibility="Collapsed"
+                        CornerRadius="10"
+                        Padding="10,8"
+                        Background="#24FF9500"
+                        BorderBrush="#52FF9500"
+                        BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE7BA;" FontSize="15" Foreground="#FFFF9500" VerticalAlignment="Top" Margin="0,1,0,0" />
+                        <StackPanel Spacing="2">
+                            <TextBlock x:Name="OperatorUnavailableTitleText"
+                                       Text="Admin API Unavailable on This Listener"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            <TextBlock x:Name="OperatorUnavailableBodyText"
+                                       Text="Admin API is not mounted on the main client listener. Enable MUMBO_ADMIN_ENABLED=true and set MUMBO_ADMIN_LISTEN_ADDR=&quot;&quot; on the server to use Operator Token moderation here. Operator Tokens are separate from normal user account passwords."
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <!-- Signed-Out View -->
                 <Grid x:Name="AuthSignedOutPanel" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
@@ -314,11 +356,13 @@
                 <StackPanel Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center">
                     <FontIcon Glyph="&#xE72E;" FontSize="28" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
                     <TextBlock
+                        x:Name="SignedOutPlaceholderTitle"
                         Text="Operator Authentication Required"
                         FontSize="14"
                         FontWeight="SemiBold"
                         HorizontalAlignment="Center" />
                     <TextBlock
+                        x:Name="SignedOutPlaceholderBody"
                         Text="Enter a valid operator bearer token above to view or manage bans, users, roles, and channel ACLs."
                         FontSize="12"
                         TextWrapping="Wrap"

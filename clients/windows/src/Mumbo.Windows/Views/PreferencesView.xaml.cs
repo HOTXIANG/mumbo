@@ -322,6 +322,12 @@ public sealed partial class PreferencesView : UserControl
     /// <summary>Raised when the user clicks "Reset Preferences" from the Advanced tab.</summary>
     public event EventHandler? ResetPreferencesRequested;
 
+    /// <summary>Raised when the user clicks "Sign In / Create Account" on the Account tab.</summary>
+    public event EventHandler? AccountSignInRequested;
+
+    /// <summary>Raised when the user clicks "Sign Out" on the Account tab.</summary>
+    public event EventHandler? AccountSignOutRequested;
+
     /// <summary>Gets the currently selected tab.</summary>
     public PreferencesTab SelectedTab => _selectedTab;
 
@@ -794,13 +800,61 @@ public sealed partial class PreferencesView : UserControl
         AdvancedLogPathText.Text = path;
     }
 
-    /// <summary>Updates the Account tab identity and server scope summary.</summary>
-    public void SetAccountContext(string? identity, string? displayName, string? serverUrl, bool isConnected)
+    /// <summary>Updates the Account tab identity, auth state, vault lock status, and server scope summary.</summary>
+    public void SetAccountContext(
+        string? identity,
+        string? displayName,
+        string? serverUrl,
+        bool isConnected,
+        bool isSignedInToServerAccount = false,
+        bool isCredentialStoreLocked = false,
+        string? authMethod = null)
     {
-        AccountStatusText.Text = isConnected ? "Connected" : "Disconnected";
+        if (!isConnected)
+        {
+            AccountStatusText.Text = "Disconnected";
+        }
+        else if (isCredentialStoreLocked)
+        {
+            AccountStatusText.Text = "Locked (Secure Storage)";
+        }
+        else if (isSignedInToServerAccount)
+        {
+            AccountStatusText.Text = string.IsNullOrWhiteSpace(authMethod)
+                ? "Signed In"
+                : $"Signed In ({authMethod})";
+        }
+        else
+        {
+            AccountStatusText.Text = "Connected (Guest)";
+        }
+
         AccountIdentityText.Text = string.IsNullOrWhiteSpace(identity) ? "—" : identity.Trim();
         AccountDisplayNameText.Text = string.IsNullOrWhiteSpace(displayName) ? "—" : displayName.Trim();
         AccountServerUrlText.Text = string.IsNullOrWhiteSpace(serverUrl) ? "Not connected" : serverUrl.Trim();
+
+        AccountSignInButtonText.Text = AccountAuthLocalization.Get("AuthSignInOrRegister");
+        AccountSignOutButtonText.Text = AccountAuthLocalization.Get("AuthSignOut");
+        AccountConnectRequiredText.Text = AccountAuthLocalization.Get("AuthConnectRequired");
+        AccountVaultLockedText.Text = AccountAuthLocalization.Get("AuthVaultLocked");
+
+        AccountVaultLockedNotice.Visibility = isCredentialStoreLocked ? Visibility.Visible : Visibility.Collapsed;
+        AccountSignInButton.Visibility = !isSignedInToServerAccount ? Visibility.Visible : Visibility.Collapsed;
+        AccountSignInButton.IsEnabled = isConnected;
+        AccountSignOutButton.Visibility = isSignedInToServerAccount ? Visibility.Visible : Visibility.Collapsed;
+        AccountConnectRequiredText.Visibility = !isSignedInToServerAccount && !isConnected
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void AccountSignInButton_Click(object sender, RoutedEventArgs e)
+    {
+        AccountSignInRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void AccountSignOutButton_Click(object sender, RoutedEventArgs e)
+    {
+        AccountSignOutRequested?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Applies an <see cref="AudioAppearancePreferences"/> snapshot without firing change events.</summary>

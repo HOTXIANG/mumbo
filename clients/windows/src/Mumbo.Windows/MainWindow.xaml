@@ -388,11 +388,12 @@
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <views:ChannelTreePane x:Name="ChannelTreePane" />
-                        <Border Grid.Row="1" BorderThickness="0,1,0,0" Padding="10,5"
+                        <Border Grid.Row="1" BorderThickness="0,1,0,0" Padding="10,6"
                                 BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
-                            <Grid ColumnSpacing="6" RowSpacing="2">
+                            <Grid ColumnSpacing="6" RowSpacing="3">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
@@ -404,11 +405,26 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <FontIcon Glyph="&#xE77B;" FontSize="11" />
+                                    <FontIcon x:Name="SidebarAuthStatusIcon" Glyph="&#xE77B;" FontSize="11" />
                                     <TextBlock x:Name="ConnectionStatusText" Grid.Column="1" FontSize="12"
                                                FontFamily="{StaticResource NeoMonoFontFamily}" TextTrimming="CharacterEllipsis" />
                                 </Grid>
-                                <Button Grid.Column="1" HorizontalAlignment="Right" Background="Transparent"
+                                <Button x:Name="SidebarSignInButton"
+                                        Grid.Column="1"
+                                        Visibility="Collapsed"
+                                        Padding="8,2"
+                                        MinHeight="22"
+                                        CornerRadius="6"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        Background="#FF007AFF"
+                                        Foreground="White"
+                                        BorderThickness="0"
+                                        Content="Sign In"
+                                        AutomationProperties.Name="Sign In"
+                                        ToolTipService.ToolTip="Sign In or Create Account"
+                                        Click="SidebarSignInButton_Click" />
+                                <Button Grid.Column="2" HorizontalAlignment="Right" Background="Transparent"
                                         Padding="4" BorderThickness="0" Click="DisconnectButton_Click"
                                         ToolTipService.ToolTip="Disconnect from Server" AutomationProperties.Name="Disconnect from Server">
                                     <FontIcon Glyph="&#xE7E8;" FontSize="12" />
@@ -422,7 +438,8 @@
                                     <TextBlock x:Name="BottomChannelNameText" Grid.Column="1" FontSize="11"
                                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                                 </Grid>
-                                <Button x:Name="LatencyPillButton" Grid.Row="1" Grid.Column="1" Padding="3,2"
+                                <Button x:Name="LatencyPillButton" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                        HorizontalAlignment="Right" Padding="3,2"
                                         Background="Transparent" BorderThickness="0" Click="StatsButton_Click"
                                         ToolTipService.ToolTip="View connection statistics and WebRTC QoS">
                                     <StackPanel Orientation="Horizontal" Spacing="4">
