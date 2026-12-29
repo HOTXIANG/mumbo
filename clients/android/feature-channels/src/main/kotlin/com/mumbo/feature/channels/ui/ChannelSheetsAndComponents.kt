@@ -1258,7 +1258,9 @@ fun RoomChatPane(
             )
         }
     }
+    val currentMessagesSize by rememberUpdatedState(messages.size)
     var isJumpingToBottom by remember(effectiveConversationKey) { mutableStateOf(false) }
+    val currentIsJumpingToBottom by rememberUpdatedState(isJumpingToBottom)
     var isLockedToBottom by remember(effectiveConversationKey) {
         mutableStateOf(listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0)
     }
@@ -1267,16 +1269,16 @@ fun RoomChatPane(
             ChatScrollPolicy.isLockedToBottom(timelineDistanceToBottomPx(), density.density) to
                 listState.isScrollInProgress
         }.collect { (isNearBottom, isScrolling) ->
-            // Content that grows under a resting timeline must not release the lock.
+            // Content that grows under a resting timeline or a programmatic jump must not release the lock.
             if (isNearBottom) {
                 isLockedToBottom = true
-            } else if (isScrolling) {
+            } else if (isScrolling && !currentIsJumpingToBottom) {
+                if (isLockedToBottom) {
+                    historyWindow.pin(currentMessagesSize)
+                }
                 isLockedToBottom = false
             }
         }
-    }
-    LaunchedEffect(effectiveConversationKey, isLockedToBottom) {
-        if (!isLockedToBottom) historyWindow.pin(messages.size)
     }
     var composerHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(effectiveConversationKey, timelineDistanceToBottomPx) {
@@ -1299,7 +1301,7 @@ fun RoomChatPane(
         }
     }
 
-    LaunchedEffect(channelName, messages.size) {
+    LaunchedEffect(effectiveConversationKey, messages.size) {
         if (messages.isEmpty()) return@LaunchedEffect
         if (!hasAnchoredInitialHistory) {
             hasAnchoredInitialHistory = true
@@ -1907,6 +1909,10 @@ fun RoomChatPane(
                     unreadCount = unseenBelowCount,
                     onClick = {
                         isJumpingToBottom = true
+                        isLockedToBottom = true
+                        unseenBelowCount = 0
+                        lastSeenMessageCount = messages.size
+                        currentOnReportLatestRead?.invoke()
                         coroutineScope.launch {
                             try {
                                 if (reducedMotion) {
@@ -1914,6 +1920,16 @@ fun RoomChatPane(
                                 } else {
                                     listState.animateScrollToItem(currentTimelineBottomIndex)
                                 }
+                            } catch (cancel: CancellationException) {
+                                val nearBottom = ChatScrollPolicy.isLockedToBottom(
+                                    timelineDistanceToBottomPx(),
+                                    density.density,
+                                )
+                                if (!nearBottom) {
+                                    historyWindow.pin(currentMessagesSize)
+                                }
+                                isLockedToBottom = nearBottom
+                                throw cancel
                             } finally {
                                 isJumpingToBottom = false
                             }
