@@ -2616,13 +2616,13 @@ private fun ChannelRowCard(
     val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
     val isFull = channel.maxUsers > 0 && participants.size >= channel.maxUsers
     val channelTitleColor = when {
-        isActive -> palette.activeGreen
+        isActive -> palette.activeChannelTitle
         isSwitchingTarget -> palette.accentBlue
         presentation.usesSecondaryTitle -> palette.labelSecondary
         else -> palette.labelPrimary
     }
     val leadingIconTint = when {
-        isActive -> palette.activeGreen
+        isActive -> palette.activeChannelTitle
         isSwitchingTarget -> palette.accentBlue
         presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
             palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)

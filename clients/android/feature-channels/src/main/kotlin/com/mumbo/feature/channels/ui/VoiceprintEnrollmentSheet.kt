@@ -31,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -395,7 +396,10 @@ fun VoiceprintEnrollmentSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
     val controller = remember { VoiceprintEnrollmentController() }
     var snapshot by remember { mutableStateOf(controller.snapshot()) }
 
@@ -449,8 +453,14 @@ fun VoiceprintEnrollmentSheet(
             latestOnDismiss()
         },
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(
+            palette = palette,
+            isExpanded = isExpanded,
+            reducedTransparency = reducedTransparency,
+        ),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         Box(
             modifier = Modifier

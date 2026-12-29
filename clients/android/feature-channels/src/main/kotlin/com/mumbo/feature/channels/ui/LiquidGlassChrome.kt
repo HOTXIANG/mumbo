@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
@@ -95,6 +96,8 @@ fun MochiStaticGlassChrome(
     backdrop: MochiBackdrop? = LocalMochiBackdrop.current,
     interactionSource: InteractionSource? = null,
     contentAlignment: Alignment = Alignment.Center,
+    showSpecularHighlight: Boolean = true,
+    shadowColor: Color? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -104,6 +107,26 @@ fun MochiStaticGlassChrome(
     }
     val useMochiGlass = backdrop != null &&
         (tier == LiquidGlassTier.REFRACTIVE_AGSL || tier == LiquidGlassTier.FROSTED_BLUR)
+    val resolvedShadowElevation = if (shadowElevation > 0.dp) shadowElevation else palette.glassShadowElevation
+    val shadowModifier = if (shadowColor != null && resolvedShadowElevation > 0.dp) {
+        Modifier.shadow(
+            elevation = resolvedShadowElevation,
+            shape = shape,
+            ambientColor = shadowColor,
+            spotColor = shadowColor,
+        )
+    } else {
+        Modifier.neoGlassShadow(
+            palette = palette,
+            shape = shape,
+            elevation = resolvedShadowElevation,
+        )
+    }
+    val specularModifier = Modifier.glassSpecularRim(
+        palette = palette,
+        shape = shape,
+        enabled = showSpecularHighlight,
+    )
 
     if (useMochiGlass) {
         val style = if (tier == LiquidGlassTier.REFRACTIVE_AGSL) {
@@ -119,13 +142,14 @@ fun MochiStaticGlassChrome(
                 fallback = fallbackColor,
             )
         }
-        val borderedModifier = if (border != null) {
-            modifier.border(border = border, shape = shape)
+        val baseModifier = modifier.then(shadowModifier)
+        val chromeModifier = if (border != null) {
+            baseModifier.border(border = border, shape = shape).then(specularModifier)
         } else {
-            modifier
+            baseModifier.then(specularModifier)
         }
         MochiGlassSurface(
-            modifier = borderedModifier,
+            modifier = chromeModifier,
             material = glass,
             backdrop = backdrop,
             cornerRadius = cornerRadius,
@@ -138,11 +162,9 @@ fun MochiStaticGlassChrome(
             shape = shape,
             color = fallbackColor,
             border = border,
-            modifier = modifier.neoGlassShadow(
-                palette = palette,
-                shape = shape,
-                elevation = if (shadowElevation > 0.dp) shadowElevation else palette.glassShadowElevation,
-            ),
+            modifier = modifier
+                .then(shadowModifier)
+                .then(specularModifier),
         ) {
             Box(
                 contentAlignment = contentAlignment,
@@ -165,6 +187,8 @@ fun MochiStaticGlassCapsule(
     backdrop: MochiBackdrop? = LocalMochiBackdrop.current,
     interactionSource: InteractionSource? = null,
     contentAlignment: Alignment = Alignment.Center,
+    showSpecularHighlight: Boolean = true,
+    shadowColor: Color? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     MochiStaticGlassChrome(
@@ -177,6 +201,8 @@ fun MochiStaticGlassCapsule(
         backdrop = backdrop,
         interactionSource = interactionSource,
         contentAlignment = contentAlignment,
+        showSpecularHighlight = showSpecularHighlight,
+        shadowColor = shadowColor,
         content = content,
     )
 }

@@ -160,6 +160,7 @@ fun UserProfileInspector(
                 reducedTransparency = reducedTransparency,
             ),
             contentColor = palette.labelPrimary,
+            scrimColor = palette.sheetScrim,
         ) {
             content(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 28.dp))
         }

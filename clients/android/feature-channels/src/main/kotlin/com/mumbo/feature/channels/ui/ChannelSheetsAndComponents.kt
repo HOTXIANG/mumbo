@@ -188,6 +188,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -433,6 +434,8 @@ fun GlassToastBanner(
         fallbackColor = palette.glassElevated,
         cornerRadius = NeoMumbleTokens.ToastCornerRadius,
         border = palette.glassBorderStroke(tint.copy(alpha = if (palette.isDark) 0.45f else 0.30f)),
+        shadowElevation = if (palette.isDark) 6.dp else 4.dp,
+        shadowColor = palette.toastShadow,
         modifier = modifier
             .widthIn(max = 620.dp)
             .fillMaxWidth(),
@@ -2198,6 +2201,7 @@ fun RoomChatPane(
                     ),
                     shadowElevation = 3.dp,
                     contentAlignment = Alignment.CenterStart,
+                    showSpecularHighlight = !isComposerFocused,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = NeoMumbleTokens.ChatComposerControlSize),
@@ -2387,6 +2391,12 @@ fun RoomChatPane(
                                     .then(
                                         if (canSend) {
                                             Modifier
+                                                .shadow(
+                                                    elevation = 4.dp,
+                                                    shape = CircleShape,
+                                                    ambientColor = palette.accentBlue.copy(alpha = 0.32f),
+                                                    spotColor = palette.accentBlue.copy(alpha = 0.32f),
+                                                )
                                                 .background(
                                                     brush = Brush.verticalGradient(
                                                         colors = listOf(
@@ -2397,8 +2407,8 @@ fun RoomChatPane(
                                                     shape = CircleShape,
                                                 )
                                                 .border(
-                                                    width = 0.75.dp,
-                                                    color = Color.White.copy(alpha = 0.28f),
+                                                    width = NeoMumbleTokens.GlassSpecularStrokeWidth,
+                                                    color = Color.White.copy(alpha = 0.26f),
                                                     shape = CircleShape,
                                                 )
                                         } else {
@@ -3185,6 +3195,12 @@ private fun ChatBubbleGroupItem(
 
     val baseBubbleModifier = when (tone) {
         ChatBubbleTone.OUTGOING -> Modifier
+            .shadow(
+                elevation = 3.dp,
+                shape = bubbleShape,
+                ambientColor = palette.outgoingBubbleShadow,
+                spotColor = palette.outgoingBubbleShadow,
+            )
             .clip(bubbleShape)
             .background(
                 brush = Brush.verticalGradient(
@@ -4363,6 +4379,7 @@ private fun ComposerEditBanner(
 ) {
     val palette = rememberNeoMumblePalette()
     val accent = palette.warningOrange
+    val labelColor = if (palette.isDark) palette.warningOrange else Color(0xFF92400E)
     val surfaceColor = if (palette.isDark) {
         Color.White.copy(alpha = 0.06f)
     } else {
@@ -4400,7 +4417,7 @@ private fun ComposerEditBanner(
                 text = if (isChinese) "编辑消息" else "Editing message",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = accent,
+                color = labelColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -4625,6 +4642,7 @@ fun ReaderInspectorBottomSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
@@ -4979,6 +4997,7 @@ fun AudioSettingsSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         val scrollState = rememberScrollState()
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -5400,6 +5419,7 @@ fun UserAudioSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         val scrollState = rememberScrollState()
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -5964,6 +5984,7 @@ fun ConnectionStatsSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         val scrollState = rememberScrollState()
         Box(modifier = Modifier.fillMaxWidth()) {

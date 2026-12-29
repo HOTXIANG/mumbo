@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -91,6 +92,9 @@ import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.VadDetectionMode
 import com.mumbo.feature.channels.normalizeServerStatusUrl
 import kotlinx.coroutines.flow.StateFlow
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import java.util.UUID
 
 /**
@@ -181,6 +185,8 @@ fun ServerListScreen(
         val isWide = maxWidth.value >= NeoMumbleTokens.WELCOME_SIDE_BY_SIDE_WIDTH_DP
         val sidebarWidth = welcomeSidebarWidthDp(maxWidth.value).dp
         val metrics = NeoMumbleTokens.metricsFor(isWide)
+        val welcomeBackdrop = rememberMochiBackdrop(background = palette.background)
+        CompositionLocalProvider(LocalMochiBackdrop provides welcomeBackdrop) {
         if (isWide) {
             // Chosen once, so adding or removing a server never moves the user to another section.
             var section by rememberSaveable {
@@ -202,6 +208,7 @@ fun ServerListScreen(
                 VerticalDivider(color = palette.glassBorder)
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     WelcomeFeedback(state, metrics, onDismissFeedback)
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth().mochiBackdropSource(welcomeBackdrop)) {
                     when (section) {
                         WelcomeSection.FAVOURITES -> WelcomeDetail(
                             title = "Favourite Servers",
@@ -267,6 +274,7 @@ fun ServerListScreen(
                             )
                         }
                     }
+                    }
                 }
             }
         } else {
@@ -318,9 +326,11 @@ fun ServerListScreen(
                     ),
                     modifier = Modifier
                         .fillMaxSize()
+                        .mochiBackdropSource(welcomeBackdrop)
                         .imePadding(),
                 )
             }
+        }
         }
     }
 
@@ -546,7 +556,7 @@ private fun WelcomeSidebarRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(glassRoundedShape(10.dp))
-            .background(if (isSelected) palette.accentBlue.copy(alpha = 0.18f) else Color.Transparent)
+            .background(if (isSelected) palette.activeChannelTint else Color.Transparent)
             .clickable(onClick = onClick)
             .semantics { selected = isSelected }
             .heightIn(min = NeoMumbleTokens.MinTouchTarget)
@@ -780,7 +790,10 @@ private fun QuickConnectCard(
         shape = shape,
         color = palette.clearGlassSurface,
         border = palette.glassBorderStroke(palette.clearGlassBorder),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .neoGlassShadow(palette, shape)
+            .glassSpecularRim(palette, shape),
     ) {
         val columnModifier = if (scrollable) {
             Modifier.verticalScroll(rememberScrollState()).padding(18.dp)
@@ -926,16 +939,19 @@ private fun CircularGlassButton(
 ) {
     val palette = rememberNeoMumblePalette()
     val shape = glassCapsuleShape()
-    Surface(
-        shape = shape,
-        color = palette.glassElevated,
+    MochiStaticGlassCapsule(
+        fallbackColor = palette.glassElevated,
         border = palette.glassBorderStroke(),
-        modifier = Modifier
-            .size(NeoMumbleTokens.MinTouchTarget)
-            .neoGlassShadow(palette, shape)
-            .clickable(onClick = onClick),
+        shadowElevation = palette.glassShadowElevation,
+        modifier = Modifier.size(NeoMumbleTokens.MinTouchTarget),
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(shape)
+                .clickable(onClick = onClick),
+        ) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
@@ -963,6 +979,7 @@ private fun FavouriteServerCard(
         modifier = Modifier
             .fillMaxWidth()
             .neoGlassShadow(palette, shape)
+            .glassSpecularRim(palette, shape)
             .clickable(onClick = onClick),
     ) {
         Row(
