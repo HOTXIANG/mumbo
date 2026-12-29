@@ -541,6 +541,7 @@ public struct PendingAttachmentQueueItem: Identifiable, Equatable {
     public var status: Status
     public var preview: PlatformImage?
     public var sourceData: Data?
+    public var isLivePhoto: Bool
 
     public var id: UUID { localID }
 
@@ -550,7 +551,8 @@ public struct PendingAttachmentQueueItem: Identifiable, Equatable {
         filename: String,
         status: Status = .compressing,
         preview: PlatformImage? = nil,
-        sourceData: Data? = nil
+        sourceData: Data? = nil,
+        isLivePhoto: Bool = false
     ) {
         self.localID = localID
         self.channelID = channelID
@@ -558,6 +560,7 @@ public struct PendingAttachmentQueueItem: Identifiable, Equatable {
         self.status = status
         self.preview = preview
         self.sourceData = sourceData
+        self.isLivePhoto = isLivePhoto
     }
 }
 
@@ -609,7 +612,8 @@ public struct MumboPendingAttachmentQueue: Equatable {
         filename: String,
         sourceData: Data,
         preview: PlatformImage? = nil,
-        localID: UUID = UUID()
+        localID: UUID = UUID(),
+        isLivePhoto: Bool = false
     ) -> PendingAttachmentQueueItem? {
         guard items.count < maxItems else { return nil }
         let item = PendingAttachmentQueueItem(
@@ -618,7 +622,8 @@ public struct MumboPendingAttachmentQueue: Equatable {
             filename: filename,
             status: .compressing,
             preview: preview,
-            sourceData: sourceData
+            sourceData: sourceData,
+            isLivePhoto: isLivePhoto
         )
         items.append(item)
         return item
@@ -639,6 +644,7 @@ public struct MumboPendingAttachmentQueue: Equatable {
     }
 
     /// Marks an item as uploaded and clears `sourceData` to bound peak memory usage.
+    /// Updates `isLivePhoto` authoritatively from `attachment.isLivePhoto`.
     @discardableResult
     public mutating func markUploaded(
         localID: UUID,
@@ -648,6 +654,7 @@ public struct MumboPendingAttachmentQueue: Equatable {
     ) -> Bool {
         guard let idx = index(for: localID, channelID: channelID) else { return false }
         items[idx].status = .uploaded(attachment)
+        items[idx].isLivePhoto = attachment.isLivePhoto
         items[idx].sourceData = nil
         if let preview { items[idx].preview = preview }
         return true
