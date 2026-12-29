@@ -588,66 +588,126 @@ final class MumboReferenceCaptureContext {
             break
         }
 
-        let captureWindowNumber = focusTarget.windowNumber
-        let finalPreSnapshot = MumboCaptureFocusSnapshot(
+        var captureWindowNumber = focusTarget.windowNumber
+        var postSnapshot = MumboCaptureFocusSnapshot(
             appIsActive: NSApp.isActive,
             windowIsKey: focusTarget.isKeyWindow,
             windowNumber: captureWindowNumber
         )
-        guard finalPreSnapshot.appIsActive && finalPreSnapshot.windowIsKey && finalPreSnapshot.windowNumber > 0 else {
-            failClosed(
-                "Target window failed final active/key focus assertion immediately before screencapture.",
-                diagnostics: [
-                    "windowNumber": finalPreSnapshot.windowNumber,
-                    "appIsActive": finalPreSnapshot.appIsActive,
-                    "windowIsKey": finalPreSnapshot.windowIsKey
-                ]
+        var capturedBytes = 0
+        var extraProvenance: [String: Any] = [:]
+
+        if config.scenario == .quickLook {
+            let outcome = await captureQuickLookWhenReady(
+                focusTarget: focusTarget,
+                parentWindow: targetWindow,
+                hasRetriedFocus: &hasRetriedFocus
             )
-        }
-
-        updateWatchdogSnapshot(windowIsKey: true, phase: "running-screencapture")
-        let result = runScreencapture(windowNumber: captureWindowNumber, to: config.outputURL)
-
-        // Immediately verify focus remained active/key throughout screencapture.
-        let postSnapshot = MumboCaptureFocusSnapshot(
-            appIsActive: NSApp.isActive,
-            windowIsKey: focusTarget.isKeyWindow,
-            windowNumber: captureWindowNumber
-        )
-        updateWatchdogSnapshot(windowIsKey: postSnapshot.windowIsKey, phase: "post-capture-focus-check")
-        if case let .fail(reason) = MumboCaptureFocusGate.evaluatePostCapture(snapshot: postSnapshot) {
-            removeOutputFileIfPresent()
-            failClosed(
-                reason,
-                diagnostics: [
-                    "windowNumber": postSnapshot.windowNumber,
-                    "appIsActive": postSnapshot.appIsActive,
-                    "windowIsKey": postSnapshot.windowIsKey
-                ]
+            switch outcome {
+            case let .ready(attempts, elapsedSeconds, evaluation, frameWidth, frameHeight, bytes):
+                captureWindowNumber = focusTarget.windowNumber
+                postSnapshot = MumboCaptureFocusSnapshot(
+                    appIsActive: NSApp.isActive,
+                    windowIsKey: focusTarget.isKeyWindow,
+                    windowNumber: captureWindowNumber
+                )
+                if case let .fail(reason) = MumboCaptureFocusGate.evaluatePostCapture(snapshot: postSnapshot) {
+                    removeOutputFileIfPresent()
+                    failClosed(
+                        reason,
+                        diagnostics: [
+                            "windowNumber": postSnapshot.windowNumber,
+                            "appIsActive": postSnapshot.appIsActive,
+                            "windowIsKey": postSnapshot.windowIsKey
+                        ]
+                    )
+                }
+                capturedBytes = bytes
+                extraProvenance["readinessAttempts"] = attempts
+                extraProvenance["readinessElapsedSeconds"] = (elapsedSeconds * 100).rounded() / 100
+                extraProvenance["readinessFrameSize"] = "\(frameWidth)x\(frameHeight)"
+                extraProvenance["readinessMetrics"] = evaluation.metrics.toDictionary()
+            case let .timedOut(attempts, elapsedSeconds, lastEvaluation, frameWidth, frameHeight, bytes):
+                removeOutputFileIfPresent()
+                let reason = lastEvaluation.reason?.rawValue ?? "unknown"
+                failClosed(
+                    "QLPreviewPanel failed content-readiness gate within \(MumboQuickLookReadinessConfig.defaultMaxWaitSeconds)s (lastReason=\(reason), attempts=\(attempts)).",
+                    diagnostics: [
+                        "windowNumber": focusTarget.windowNumber,
+                        "appIsActive": NSApp.isActive,
+                        "windowIsKey": focusTarget.isKeyWindow,
+                        "bytes": bytes,
+                        "readinessAttempts": attempts,
+                        "readinessTimeoutSeconds": MumboQuickLookReadinessConfig.defaultMaxWaitSeconds,
+                        "readinessElapsedSeconds": (elapsedSeconds * 100).rounded() / 100,
+                        "readinessFrameSize": "\(frameWidth)x\(frameHeight)",
+                        "lastReadinessReason": reason,
+                        "lastReadinessMetrics": lastEvaluation.metrics.toDictionary()
+                    ]
+                )
+            }
+        } else {
+            let finalPreSnapshot = MumboCaptureFocusSnapshot(
+                appIsActive: NSApp.isActive,
+                windowIsKey: focusTarget.isKeyWindow,
+                windowNumber: captureWindowNumber
             )
-        }
+            guard finalPreSnapshot.appIsActive && finalPreSnapshot.windowIsKey && finalPreSnapshot.windowNumber > 0 else {
+                failClosed(
+                    "Target window failed final active/key focus assertion immediately before screencapture.",
+                    diagnostics: [
+                        "windowNumber": finalPreSnapshot.windowNumber,
+                        "appIsActive": finalPreSnapshot.appIsActive,
+                        "windowIsKey": finalPreSnapshot.windowIsKey
+                    ]
+                )
+            }
 
-        guard result.exitCode == 0 else {
-            failClosed(
-                "screencapture exited with status \(result.exitCode).",
-                diagnostics: ["stderr": result.stderr, "windowNumber": captureWindowNumber]
+            updateWatchdogSnapshot(windowIsKey: true, phase: "running-screencapture")
+            let result = runScreencapture(windowNumber: captureWindowNumber, to: config.outputURL)
+
+            // Immediately verify focus remained active/key throughout screencapture.
+            postSnapshot = MumboCaptureFocusSnapshot(
+                appIsActive: NSApp.isActive,
+                windowIsKey: focusTarget.isKeyWindow,
+                windowNumber: captureWindowNumber
             )
+            updateWatchdogSnapshot(windowIsKey: postSnapshot.windowIsKey, phase: "post-capture-focus-check")
+            if case let .fail(reason) = MumboCaptureFocusGate.evaluatePostCapture(snapshot: postSnapshot) {
+                removeOutputFileIfPresent()
+                failClosed(
+                    reason,
+                    diagnostics: [
+                        "windowNumber": postSnapshot.windowNumber,
+                        "appIsActive": postSnapshot.appIsActive,
+                        "windowIsKey": postSnapshot.windowIsKey
+                    ]
+                )
+            }
+
+            guard result.exitCode == 0 else {
+                failClosed(
+                    "screencapture exited with status \(result.exitCode).",
+                    diagnostics: ["stderr": result.stderr, "windowNumber": captureWindowNumber]
+                )
+            }
+
+            guard let pngData = try? Data(contentsOf: config.outputURL) else {
+                failClosed("Captured PNG file missing or unreadable at \(config.outputURL.path).")
+            }
+            guard Self.hasPNGSignature(pngData) else {
+                failClosed("Captured file does not start with a valid PNG signature.", diagnostics: ["bytes": pngData.count])
+            }
+            guard pngData.count >= config.minimumPNGBytes else {
+                failClosed(
+                    "Captured PNG is too small (\(pngData.count) < \(config.minimumPNGBytes) bytes).",
+                    diagnostics: ["bytes": pngData.count]
+                )
+            }
+            capturedBytes = pngData.count
         }
 
-        guard let pngData = try? Data(contentsOf: config.outputURL) else {
-            failClosed("Captured PNG file missing or unreadable at \(config.outputURL.path).")
-        }
-        guard Self.hasPNGSignature(pngData) else {
-            failClosed("Captured file does not start with a valid PNG signature.", diagnostics: ["bytes": pngData.count])
-        }
-        guard pngData.count >= config.minimumPNGBytes else {
-            failClosed(
-                "Captured PNG is too small (\(pngData.count) < \(config.minimumPNGBytes) bytes).",
-                diagnostics: ["bytes": pngData.count]
-            )
-        }
-
-        let provenance: [String: Any] = [
+        var provenance: [String: Any] = [
             "scenario": config.scenario.rawValue,
             "scheme": config.scheme.rawValue,
             "scene": config.scenario.sceneName,
@@ -655,10 +715,13 @@ final class MumboReferenceCaptureContext {
             "windowNumber": postSnapshot.windowNumber,
             "appIsActive": postSnapshot.appIsActive,
             "windowIsKey": postSnapshot.windowIsKey,
-            "bytes": pngData.count,
+            "bytes": capturedBytes,
             "macOSVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "method": "screencapture -x -o -l"
         ]
+        for (key, value) in extraProvenance {
+            provenance[key] = value
+        }
         if let json = try? JSONSerialization.data(withJSONObject: provenance, options: [.sortedKeys]),
            let line = String(data: json, encoding: .utf8) {
             FileHandle.standardOutput.write(Data((line + "\n").utf8))
@@ -1104,6 +1167,196 @@ final class MumboReferenceCaptureContext {
             } else {
                 break
             }
+        }
+    }
+
+    private func captureQuickLookWhenReady(
+        focusTarget: NSWindow,
+        parentWindow: NSWindow,
+        hasRetriedFocus: inout Bool
+    ) async -> MumboQuickLookPollOutcome {
+        var attemptNumber = 0
+        var localHasRetriedFocus = hasRetriedFocus
+        let outcome = await MumboQuickLookReadinessPoller.waitUntilReady(
+            maxWaitSeconds: MumboQuickLookReadinessConfig.defaultMaxWaitSeconds,
+            pollIntervalSeconds: MumboQuickLookReadinessConfig.defaultPollIntervalSeconds,
+            requireConfirmation: true,
+            sleep: { interval in
+                await self.settleAsyncMainActor(duration: interval)
+                focusTarget.displayIfNeeded()
+                parentWindow.displayIfNeeded()
+            },
+            attempt: {
+                attemptNumber += 1
+
+                while true {
+                    let preSnapshot = MumboCaptureFocusSnapshot(
+                        appIsActive: NSApp.isActive,
+                        windowIsKey: focusTarget.isKeyWindow,
+                        windowNumber: focusTarget.windowNumber
+                    )
+                    self.updateWatchdogSnapshot(
+                        windowIsKey: preSnapshot.windowIsKey,
+                        phase: "quicklook-pre-poll-focus-check"
+                    )
+                    switch MumboCaptureFocusGate.evaluatePreCapture(
+                        snapshot: preSnapshot,
+                        hasRetried: localHasRetriedFocus
+                    ) {
+                    case .pass:
+                        break
+                    case .retryOnce:
+                        localHasRetriedFocus = true
+                        let reacquired = await self.waitForFocus(window: focusTarget, parentWindow: parentWindow)
+                        focusTarget.displayIfNeeded()
+                        parentWindow.displayIfNeeded()
+                        if !reacquired {
+                            self.failClosed(
+                                "QLPreviewPanel lost active/key focus during readiness polling.",
+                                diagnostics: [
+                                    "windowNumber": focusTarget.windowNumber,
+                                    "appIsActive": NSApp.isActive,
+                                    "windowIsKey": focusTarget.isKeyWindow,
+                                    "readinessAttempts": attemptNumber
+                                ]
+                            )
+                        }
+                        continue
+                    case let .fail(reason):
+                        self.failClosed(
+                            reason,
+                            diagnostics: [
+                                "windowNumber": preSnapshot.windowNumber,
+                                "appIsActive": preSnapshot.appIsActive,
+                                "windowIsKey": preSnapshot.windowIsKey,
+                                "readinessAttempts": attemptNumber
+                            ]
+                        )
+                    }
+                    break
+                }
+
+                let windowNumber = focusTarget.windowNumber
+                self.updateWatchdogSnapshot(
+                    windowIsKey: true,
+                    phase: "quicklook-running-screencapture-\(attemptNumber)"
+                )
+                let result = self.runScreencapture(windowNumber: windowNumber, to: self.config.outputURL)
+
+                let postSnapshot = MumboCaptureFocusSnapshot(
+                    appIsActive: NSApp.isActive,
+                    windowIsKey: focusTarget.isKeyWindow,
+                    windowNumber: windowNumber
+                )
+                self.updateWatchdogSnapshot(
+                    windowIsKey: postSnapshot.windowIsKey,
+                    phase: "quicklook-post-poll-focus-check"
+                )
+                if case let .fail(reason) = MumboCaptureFocusGate.evaluatePostCapture(snapshot: postSnapshot) {
+                    self.removeOutputFileIfPresent()
+                    self.failClosed(
+                        reason,
+                        diagnostics: [
+                            "windowNumber": postSnapshot.windowNumber,
+                            "appIsActive": postSnapshot.appIsActive,
+                            "windowIsKey": postSnapshot.windowIsKey,
+                            "readinessAttempts": attemptNumber
+                        ]
+                    )
+                }
+
+                guard result.exitCode == 0 else {
+                    self.failClosed(
+                        "screencapture exited with status \(result.exitCode).",
+                        diagnostics: [
+                            "stderr": result.stderr,
+                            "windowNumber": windowNumber,
+                            "readinessAttempts": attemptNumber
+                        ]
+                    )
+                }
+
+                guard let pngData = try? Data(contentsOf: self.config.outputURL) else {
+                    self.failClosed("Captured PNG file missing or unreadable at \(self.config.outputURL.path).")
+                }
+                guard Self.hasPNGSignature(pngData) else {
+                    self.failClosed(
+                        "Captured file does not start with a valid PNG signature.",
+                        diagnostics: ["bytes": pngData.count, "readinessAttempts": attemptNumber]
+                    )
+                }
+                guard pngData.count >= self.config.minimumPNGBytes else {
+                    self.failClosed(
+                        "Captured PNG is too small (\(pngData.count) < \(self.config.minimumPNGBytes) bytes).",
+                        diagnostics: ["bytes": pngData.count, "readinessAttempts": attemptNumber]
+                    )
+                }
+
+                let evaluation = Self.evaluateQuickLookPNGReadiness(from: pngData)
+                return MumboQuickLookPollAttempt(
+                    evaluation: evaluation,
+                    frameWidth: evaluation.metrics.width,
+                    frameHeight: evaluation.metrics.height,
+                    bytes: pngData.count
+                )
+            }
+        )
+        hasRetriedFocus = localHasRetriedFocus
+        return outcome
+    }
+
+    private static func evaluateQuickLookPNGReadiness(from pngData: Data) -> MumboQuickLookReadinessResult {
+        autoreleasepool {
+            let emptyMetrics = MumboQuickLookReadinessMetrics(
+                width: 0,
+                height: 0,
+                sampleCount: 0,
+                nonCenterSampleCount: 0,
+                uniqueQuantizedColors: 0,
+                modeFraction: 1.0,
+                maxChannelSpread: 0,
+                flatAchromaticCornerCount: 0,
+                maxCornerChannelDiff: 0,
+                flatAchromaticEdgeStripCount: 0
+            )
+            guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return .notReady(reason: .invalidImageBuffer, metrics: emptyMetrics)
+            }
+            let width = cgImage.width
+            let height = cgImage.height
+            let bytesPerRow = width * 4
+            guard width > 0, height > 0 else {
+                return .notReady(reason: .invalidImageBuffer, metrics: emptyMetrics)
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var rgbaBytes = [UInt8](repeating: 0, count: height * bytesPerRow)
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let drew: Bool = rgbaBytes.withUnsafeMutableBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress,
+                      let context = CGContext(
+                          data: baseAddress,
+                          width: width,
+                          height: height,
+                          bitsPerComponent: 8,
+                          bytesPerRow: bytesPerRow,
+                          space: colorSpace,
+                          bitmapInfo: bitmapInfo
+                      ) else {
+                    return false
+                }
+                context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            guard drew else {
+                return .notReady(reason: .invalidImageBuffer, metrics: emptyMetrics)
+            }
+            return MumboQuickLookCaptureReadiness.evaluate(
+                rgbaBytes: rgbaBytes,
+                width: width,
+                height: height,
+                bytesPerRow: bytesPerRow
+            )
         }
     }
 
