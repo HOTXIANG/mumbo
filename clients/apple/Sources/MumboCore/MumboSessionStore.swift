@@ -234,6 +234,8 @@ public final class MumboSessionStore: ObservableObject {
     public let audioTelemetry = MumboAudioTelemetryStore()
     /// Isolates ping tracking and active server RTT latency updates from root invalidations.
     public let latencyStore = MumboLatencyStore()
+    /// Isolates channel switch transition milestones from root invalidations.
+    public let channelSwitchStore = MumboChannelSwitchStore()
 
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
     public var localAudioLevel: Float { audioTelemetry.localAudioLevel }
@@ -426,7 +428,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var channelFilterText: String = ""
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
-    @Published public private(set) var channelSwitchTransition: ChannelSwitchTransition = .idle
+    public var channelSwitchTransition: ChannelSwitchTransition { channelSwitchStore.transition }
     public var serverLatencyMs: Int? { latencyStore.serverLatencyMs }
     private var channelSwitchGeneration: UInt64 = 0
     private var activeSwitchTask: Task<Bool, Never>?
@@ -715,6 +717,7 @@ public final class MumboSessionStore: ObservableObject {
     private let nowProvider: @Sendable () -> Date
     private let presencePollInterval: Duration
     private let serverLatencyPollInterval: Duration
+    private let postJoinBackgroundRefreshDelay: Duration
     private let eventReconnectPolicy: MumboReconnectPolicy
     private let eventStreamFactory: @Sendable (MumboAPIClient, String?, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
     private let supportsAuthenticatedEventStream: Bool
@@ -808,7 +811,8 @@ public final class MumboSessionStore: ObservableObject {
         avatarCache: MumboAvatarCache = MumboAvatarCache(),
         typingHeartbeatInterval: Duration = .milliseconds(3000),
         typingIdleTimeout: Duration = .milliseconds(4000),
-        typingClock: @escaping @Sendable () -> Date = { Date() }
+        typingClock: @escaping @Sendable () -> Date = { Date() },
+        postJoinBackgroundRefreshDelay: Duration = .milliseconds(275)
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
@@ -825,6 +829,7 @@ public final class MumboSessionStore: ObservableObject {
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
         self.serverLatencyPollInterval = serverLatencyPollInterval
+        self.postJoinBackgroundRefreshDelay = postJoinBackgroundRefreshDelay
         self.eventReconnectPolicy = eventReconnectPolicy
         self.readCursorDebounceDuration = readCursorDebounceDuration
         self.typingHeartbeatInterval = typingHeartbeatInterval
@@ -3323,7 +3328,9 @@ public final class MumboSessionStore: ObservableObject {
                 return
             }
             applyChannelUnreadCounts(from: fetchedChannels)
-            channels = fetchedChannels
+            if channels != fetchedChannels {
+                channels = fetchedChannels
+            }
             updateServerParticipants(fetchedPresence)
             syncServerModerationFromPresence()
             syncPrioritySpeakerOverridesToTransport()
@@ -3570,8 +3577,8 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func dismissChannelSwitchFailure() {
-        if channelSwitchTransition.isFailed {
-            channelSwitchTransition = channelSwitchTransition.reset(keepingGeneration: true)
+        if channelSwitchStore.transition.isFailed {
+            channelSwitchStore.reset(keepingGeneration: true)
         }
     }
 
@@ -3583,10 +3590,12 @@ public final class MumboSessionStore: ObservableObject {
         activeBackgroundRefreshTask?.cancel()
         activeBackgroundRefreshTask = nil
         channelSwitchGeneration &+= 1
-        channelSwitchTransition = ChannelSwitchTransition(
-            status: .idle,
-            generation: channelSwitchGeneration,
-            progress: 0.0
+        channelSwitchStore.update(
+            ChannelSwitchTransition(
+                status: .idle,
+                generation: channelSwitchGeneration,
+                progress: 0.0
+            )
         )
     }
 
@@ -3627,12 +3636,14 @@ public final class MumboSessionStore: ObservableObject {
 
         // Emit 0ms optimistic transition state before the first async suspension point.
         // Do not flip coarse `isLoading = true` so subsequent channel clicks can supersede this switch.
-        channelSwitchTransition = ChannelSwitchTransition.begin(
-            generation: generation,
-            sourceChannelID: sourceChannelID,
-            targetChannelID: channel.id,
-            targetChannelName: channel.name,
-            nowUptimeNs: mumboMonotonicNowNs()
+        channelSwitchStore.update(
+            ChannelSwitchTransition.begin(
+                generation: generation,
+                sourceChannelID: sourceChannelID,
+                targetChannelID: channel.id,
+                targetChannelName: channel.name,
+                nowUptimeNs: mumboMonotonicNowNs()
+            )
         )
 
         let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
@@ -3708,10 +3719,12 @@ public final class MumboSessionStore: ObservableObject {
                     return false
                 }
 
-                self.channelSwitchTransition = self.channelSwitchTransition.advance(
-                    to: .requestingToken,
-                    progress: 0.28,
-                    generation: generation
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.advance(
+                        to: .requestingToken,
+                        progress: 0.35,
+                        generation: generation
+                    )
                 )
 
                 let targetDeafened = self.isDeafened
@@ -3752,13 +3765,6 @@ public final class MumboSessionStore: ObservableObject {
                     }
                 }
 
-                // Advance UI phase before initiating media transport handoff.
-                self.channelSwitchTransition = self.channelSwitchTransition.advance(
-                    to: .requestingToken,
-                    progress: 0.40,
-                    generation: generation
-                )
-
                 // Replay server-scoped per-user volume/mute before switching so
                 // LiveKitVoiceTransport applies them immediately upon room join.
                 await self.replayParticipantAudioToTransport()
@@ -3770,7 +3776,7 @@ public final class MumboSessionStore: ObservableObject {
                 self.voiceTransport.setVADConfiguration(self.preferences.vadConfiguration)
                 self.voiceTransport.setInputMicGain(self.preferences.inputMicGain)
                 self.voiceTransport.setPostVADAGCEnabled(self.preferences.autoGainControlEnabled)
-                if self.transmitMode == .ptt {
+                if self.transmitMode == .ptt && !self.isMuted {
                     self.isMuted = true
                 }
                 // Pre-apply target audio intent before connect so redundant post-connect RPCs are skipped.
@@ -3781,31 +3787,36 @@ public final class MumboSessionStore: ObservableObject {
                     serverTiming: tokenResult.serverTiming
                 )
 
-                self.channelSwitchTransition = self.channelSwitchTransition.advance(
-                    to: .connectingMedia,
-                    progress: 0.50,
-                    generation: generation
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.advance(
+                        to: .connectingMedia,
+                        progress: ChannelSwitchPhase.connectingMedia.defaultProgress,
+                        generation: generation
+                    )
                 )
 
-                // Step smoothly through intermediate milestones during the opaque LiveKit room handshake
-                // so the progress bar glides forward instead of parking flat at 55%.
+                // Emit at most a single coarse midpoint advance if the opaque LiveKit room handshake
+                // stays in flight, avoiding a high-frequency progress tick storm.
                 self.activeSwitchProgressTask?.cancel()
-                let progressMilestones: [Double] = [0.57, 0.64, 0.70, 0.76, 0.81, 0.85, 0.88, 0.90, 0.92, 0.93]
                 let progressTask = Task { @MainActor [weak self] in
-                    for milestone in progressMilestones {
-                        try? await Task.sleep(nanoseconds: 110_000_000)
-                        guard let self,
-                              !Task.isCancelled,
-                              self.channelSwitchGeneration == generation,
-                              self.channelSwitchTransition.isSwitching else {
-                            return
-                        }
-                        self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                    do {
+                        try await Task.sleep(for: .milliseconds(250))
+                    } catch {
+                        return
+                    }
+                    guard let self,
+                          !Task.isCancelled,
+                          self.channelSwitchGeneration == generation,
+                          self.channelSwitchStore.transition.isSwitching else {
+                        return
+                    }
+                    self.channelSwitchStore.update(
+                        self.channelSwitchStore.transition.advance(
                             to: .connectingMedia,
-                            progress: milestone,
+                            progress: 0.78,
                             generation: generation
                         )
-                    }
+                    )
                 }
                 self.activeSwitchProgressTask = progressTask
 
@@ -3833,10 +3844,12 @@ public final class MumboSessionStore: ObservableObject {
                     return false
                 }
 
-                self.channelSwitchTransition = self.channelSwitchTransition.advance(
-                    to: .finalizing,
-                    progress: 0.96,
-                    generation: generation
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.advance(
+                        to: .finalizing,
+                        progress: 0.95,
+                        generation: generation
+                    )
                 )
 
                 let previousChannelID = self.activeChannelID
@@ -3894,38 +3907,89 @@ public final class MumboSessionStore: ObservableObject {
                     return false
                 }
 
-                self.savedIntentDeafened = targetDeafened
-                self.savedIntentMuted = targetMuted || targetDeafened
+                if self.savedIntentDeafened != targetDeafened {
+                    self.savedIntentDeafened = targetDeafened
+                }
+                let nextSavedIntentMuted = targetMuted || targetDeafened
+                if self.savedIntentMuted != nextSavedIntentMuted {
+                    self.savedIntentMuted = nextSavedIntentMuted
+                }
                 self.persistRestoreTarget(channelID: channel.id)
-                self.lastClientError = nil
-                self.mediaError = nil
-                self.pendingPasswordPrompt = nil
-                if !tokenResponse.isE2EEEnabled && !self.voiceTransport.e2eeConfiguration.enabled {
+                if self.lastClientError != nil {
+                    self.lastClientError = nil
+                }
+                if self.mediaError != nil {
+                    self.mediaError = nil
+                }
+                if self.pendingPasswordPrompt != nil {
+                    self.pendingPasswordPrompt = nil
+                }
+                if !tokenResponse.isE2EEEnabled && !self.voiceTransport.e2eeConfiguration.enabled,
+                   self.e2eeStatus != .disabled {
                     self.e2eeStatus = .disabled
                 }
                 self.syncFromTransport()
-                self.channelSwitchTransition = self.channelSwitchTransition.complete(generation: generation)
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.complete(generation: generation)
+                )
 
-                // Non-blocking, generation-guarded background refresh so HTTP presence never stalls UX.
+                // Non-blocking, deferred, generation-guarded background refresh so secondary HTTP requests
+                // never compete with the first post-join render frame or chat history mount.
+                // Capture directConversationsMutationGeneration before sleeping so real-time DM SSE
+                // events arriving during the delay window are preserved when GET /direct-messages settles.
+                let refreshDelay = self.postJoinBackgroundRefreshDelay
+                let scheduledDirectConversationsMutationGen = self.directConversationsMutationGeneration
                 self.activeBackgroundRefreshTask?.cancel()
                 self.activeBackgroundRefreshTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    if refreshDelay > .zero {
+                        do {
+                            try await Task.sleep(for: refreshDelay)
+                        } catch {
+                            return
+                        }
+                    }
+                    guard let self,
+                          !Task.isCancelled,
+                          self.channelSwitchGeneration == generation,
+                          self.sessionScopeGeneration == expectedScope,
+                          self.isConnectedToServer,
+                          self.apiClient != nil else {
+                        return
+                    }
                     await self.refreshChannelsAndPresence(silent: true, expectedSwitchGeneration: generation)
-                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    guard !Task.isCancelled,
+                          self.channelSwitchGeneration == generation,
+                          self.sessionScopeGeneration == expectedScope,
+                          self.isConnectedToServer else { return }
                     await self.refreshChannelLiveStreams(channelID: channel.id, expectedSwitchGeneration: generation)
-                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    guard !Task.isCancelled,
+                          self.channelSwitchGeneration == generation,
+                          self.sessionScopeGeneration == expectedScope,
+                          self.isConnectedToServer else { return }
                     await self.refreshChannelReadCursors(channelID: channel.id, expectedSwitchGeneration: generation)
-                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    guard !Task.isCancelled,
+                          self.channelSwitchGeneration == generation,
+                          self.sessionScopeGeneration == expectedScope,
+                          self.isConnectedToServer else { return }
                     if let focusedChannel = self.focusedChannelID, focusedChannel != channel.id {
                         await self.refreshChannelReadCursors(channelID: focusedChannel, expectedSwitchGeneration: generation)
-                        guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                        guard !Task.isCancelled,
+                              self.channelSwitchGeneration == generation,
+                              self.sessionScopeGeneration == expectedScope,
+                              self.isConnectedToServer else { return }
                     }
                     if let focusedPeer = self.focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !focusedPeer.isEmpty {
                         await self.refreshDirectReadCursor(peerIdentity: focusedPeer, expectedSwitchGeneration: generation)
-                        guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                        guard !Task.isCancelled,
+                              self.channelSwitchGeneration == generation,
+                              self.sessionScopeGeneration == expectedScope,
+                              self.isConnectedToServer else { return }
                     }
-                    _ = await self.refreshDirectConversations(expectedSwitchGeneration: generation)
+                    _ = await self.refreshDirectConversations(
+                        expectedSwitchGeneration: generation,
+                        expectedMutationGeneration: scheduledDirectConversationsMutationGen
+                    )
                 }
 
                 self.ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
@@ -3944,9 +4008,11 @@ public final class MumboSessionStore: ObservableObject {
                 } else {
                     self.activeChannelID = nil
                 }
-                self.channelSwitchTransition = self.channelSwitchTransition.fail(
-                    message: formatted,
-                    generation: generation
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.fail(
+                        message: formatted,
+                        generation: generation
+                    )
                 )
                 self.syncFromTransport()
                 self.showToast(formatted, type: .error)
@@ -3961,7 +4027,7 @@ public final class MumboSessionStore: ObservableObject {
                     self.activeChannelID = nil
                 }
                 if isUserInitiated {
-                    self.channelSwitchTransition = self.channelSwitchTransition.reset(keepingGeneration: true)
+                    self.channelSwitchStore.reset(keepingGeneration: true)
                     let isRetry = (password != nil) || (code == "invalid_channel_password")
                     let errorMessage: String? = isRetry
                         ? "Incorrect channel password. Please try again."
@@ -3972,9 +4038,11 @@ public final class MumboSessionStore: ObservableObject {
                         isRetry: isRetry
                     )
                 } else {
-                    self.channelSwitchTransition = self.channelSwitchTransition.fail(
-                        message: "Password required to join \(channel.name).",
-                        generation: generation
+                    self.channelSwitchStore.update(
+                        self.channelSwitchStore.transition.fail(
+                            message: "Password required to join \(channel.name).",
+                            generation: generation
+                        )
                     )
                     self.showToast("Password required to join \(channel.name).", type: .info)
                 }
@@ -3993,9 +4061,11 @@ public final class MumboSessionStore: ObservableObject {
                     self.activeChannelID = nil
                 }
                 let reason = clientError.errorDescription ?? error.localizedDescription
-                self.channelSwitchTransition = self.channelSwitchTransition.fail(
-                    message: reason,
-                    generation: generation
+                self.channelSwitchStore.update(
+                    self.channelSwitchStore.transition.fail(
+                        message: reason,
+                        generation: generation
+                    )
                 )
                 self.syncFromTransport()
                 self.showToast("Could not join \(channel.name): \(reason)", type: .error)
@@ -5472,13 +5542,14 @@ public final class MumboSessionStore: ObservableObject {
     @discardableResult
     public func refreshDirectConversations(
         limit: Int = 50,
-        expectedSwitchGeneration: UInt64? = nil
+        expectedSwitchGeneration: UInt64? = nil,
+        expectedMutationGeneration: UInt64? = nil
     ) async -> Bool {
         guard let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
         let expectedIdentity = effectiveLocalIdentity
-        let expectedMutationGen = directConversationsMutationGeneration
+        let expectedMutationGen = expectedMutationGeneration ?? directConversationsMutationGeneration
         do {
             let response = try await apiClient.listDirectConversations(
                 limit: limit,
@@ -6398,7 +6469,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             return state == .error || state == .keyMismatch
         }()
-        e2eeStatus = MumboE2EEStatus(
+        let nextStatus = MumboE2EEStatus(
             enabled: config.enabled,
             state: state,
             mode: config.mode,
@@ -6412,6 +6483,9 @@ public final class MumboSessionStore: ObservableObject {
             errorCode: preserveError ? e2eeStatus.errorCode : nil,
             error: preserveError ? e2eeStatus.error : nil
         )
+        if e2eeStatus != nextStatus {
+            e2eeStatus = nextStatus
+        }
     }
 
     private func handleE2EEDecryptionFailure(_ event: MumboE2EEDecryptionFailureEvent) {
@@ -6531,30 +6605,58 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func syncMediaFromTransport() {
-        channelMediaACL = voiceTransport.channelMediaACL
-        isScreenShareEnabled = voiceTransport.isScreenShareEnabled
-        isCameraEnabled = voiceTransport.isCameraEnabled
-        screenShareCaptureBackend = voiceTransport.screenShareCaptureBackend
-        remoteVideoTracks = voiceTransport.remoteVideoTracks
+        let nextMediaACL = voiceTransport.channelMediaACL
+        if channelMediaACL != nextMediaACL {
+            channelMediaACL = nextMediaACL
+        }
+        let nextScreenShareEnabled = voiceTransport.isScreenShareEnabled
+        if isScreenShareEnabled != nextScreenShareEnabled {
+            isScreenShareEnabled = nextScreenShareEnabled
+        }
+        let nextCameraEnabled = voiceTransport.isCameraEnabled
+        if isCameraEnabled != nextCameraEnabled {
+            isCameraEnabled = nextCameraEnabled
+        }
+        let nextCaptureBackend = voiceTransport.screenShareCaptureBackend
+        if screenShareCaptureBackend != nextCaptureBackend {
+            screenShareCaptureBackend = nextCaptureBackend
+        }
+        let nextRemoteVideoTracks = voiceTransport.remoteVideoTracks
+        if remoteVideoTracks != nextRemoteVideoTracks {
+            remoteVideoTracks = nextRemoteVideoTracks
+        }
         let transportSplit = voiceTransport.splitStreamState
         if splitStreamError == nil || transportSplit.status == .connected || transportSplit.status == .failed {
-            splitStreamState = transportSplit
+            if splitStreamState != transportSplit {
+                splitStreamState = transportSplit
+            }
         }
         if transportSplit.status == .connected {
-            splitStreamError = nil
+            if splitStreamError != nil {
+                splitStreamError = nil
+            }
         } else if transportSplit.status == .failed {
             let trimmed = transportSplit.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let fallback = "Live-Stream node disconnected."
-            splitStreamError = Self.redactErrorMessage(trimmed.isEmpty ? fallback : trimmed)
+            let nextError = Self.redactErrorMessage(trimmed.isEmpty ? fallback : trimmed)
+            if splitStreamError != nextError {
+                splitStreamError = nextError
+            }
         }
-        let presentIDs = Set(remoteVideoTracks.map(\.id))
+        let presentIDs = Set(nextRemoteVideoTracks.map(\.id))
         // Do NOT union transport-side `isSubscribed` unconditionally into `activeWatchedTrackIDs`;
         // keep watch intent strictly controlled by explicit `watchLiveTrack` / capped `autoWatchLiveStreams`.
-        activeWatchedTrackIDs = activeWatchedTrackIDs.intersection(presentIDs)
-        if let focused = focusedStageTrackID, !presentIDs.contains(focused) {
-            focusedStageTrackID = activeWatchedTrackIDs.first ?? remoteVideoTracks.first?.id
+        let nextWatched = activeWatchedTrackIDs.intersection(presentIDs)
+        if activeWatchedTrackIDs != nextWatched {
+            activeWatchedTrackIDs = nextWatched
         }
-        if !remoteVideoTracks.isEmpty && stageLayoutMode == .hidden {
+        if let focused = focusedStageTrackID, !presentIDs.contains(focused) {
+            let nextFocused = nextWatched.first ?? nextRemoteVideoTracks.first?.id
+            if focusedStageTrackID != nextFocused {
+                focusedStageTrackID = nextFocused
+            }
+        }
+        if !nextRemoteVideoTracks.isEmpty && stageLayoutMode == .hidden {
             stageLayoutMode = .inline
         }
     }
@@ -7548,11 +7650,17 @@ public final class MumboSessionStore: ObservableObject {
 
     private func updateServerParticipants(_ next: [PresenceParticipant]) {
         let previous = serverParticipants
-        serverParticipants = next
         guard hasLoadedInitialPresence else {
+            if previous != next {
+                serverParticipants = next
+            }
             hasLoadedInitialPresence = true
             return
         }
+        guard previous != next else {
+            return
+        }
+        serverParticipants = next
         let channelsByID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let events = MumboSystemEventSynthesizer.diff(
             previous: previous,
@@ -7758,14 +7866,18 @@ public final class MumboSessionStore: ObservableObject {
         let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
         let wasEnforced = isServerMuted || isServerDeafened
-        isServerDeafened = nextServerDeafened
-        isServerMuted = nextServerMuted
+        if isServerDeafened != nextServerDeafened {
+            isServerDeafened = nextServerDeafened
+        }
+        if isServerMuted != nextServerMuted {
+            isServerMuted = nextServerMuted
+        }
         if nextServerDeafened {
-            isDeafened = true
-            isMuted = true
+            if !isDeafened { isDeafened = true }
+            if !isMuted { isMuted = true }
             audioTelemetry.updateLocalAudioLevel(0.0)
         } else if nextServerMuted {
-            isMuted = true
+            if !isMuted { isMuted = true }
             audioTelemetry.updateLocalAudioLevel(0.0)
         }
         if (nextServerMuted || nextServerDeafened) && !wasEnforced {

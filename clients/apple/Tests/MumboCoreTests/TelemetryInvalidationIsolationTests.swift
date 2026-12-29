@@ -543,4 +543,89 @@ final class TelemetryInvalidationIsolationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertNil(store.serverLatencyMs, "Late /healthz response after disconnect must be discarded")
     }
+
+    @MainActor
+    func testChannelSwitchStoreIsolatesMilestonesAndSuppressesDuplicates() {
+        let defaults = makeDefaults()
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults
+        )
+
+        var cancellables = Set<AnyCancellable>()
+        var rootInvalidations = 0
+        var switchEmissions = 0
+
+        store.objectWillChange
+            .sink { rootInvalidations += 1 }
+            .store(in: &cancellables)
+        store.channelSwitchStore.objectWillChange
+            .sink { switchEmissions += 1 }
+            .store(in: &cancellables)
+
+        let begin = ChannelSwitchTransition.begin(
+            generation: 1,
+            sourceChannelID: "root",
+            targetChannelID: "lounge",
+            targetChannelName: "Lounge",
+            nowUptimeNs: 100
+        )
+        store.channelSwitchStore.update(begin)
+        store.channelSwitchStore.update(begin) // Duplicate must be suppressed.
+
+        let connecting = begin.advance(to: .connectingMedia, progress: 0.55, generation: 1)
+        store.channelSwitchStore.update(connecting)
+        store.channelSwitchStore.update(connecting) // Duplicate must be suppressed.
+
+        let midpoint = connecting.advance(to: .connectingMedia, progress: 0.78, generation: 1)
+        store.channelSwitchStore.update(midpoint)
+
+        let failed = midpoint.fail(message: "Timeout", generation: 1)
+        store.channelSwitchStore.update(failed)
+        XCTAssertTrue(store.channelSwitchTransition.isFailed)
+
+        store.dismissChannelSwitchFailure()
+        XCTAssertTrue(store.channelSwitchTransition.isIdle)
+        store.dismissChannelSwitchFailure() // Already idle; must be a no-op.
+
+        XCTAssertEqual(rootInvalidations, 0, "Channel switch progress and failure dismissal must emit zero MumboSessionStore.objectWillChange events")
+        XCTAssertEqual(switchEmissions, 5, "Leaf MumboChannelSwitchStore must emit once per distinct milestone (begin, connecting, midpoint, fail, dismiss)")
+    }
+
+    @MainActor
+    func testNoOpSyncCallbacksEmitZeroRedundantSessionStoreInvalidations() async throws {
+        let defaults = makeDefaults()
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults
+        )
+
+        let join = JoinTokenResponse(
+            url: "ws://localhost:7880",
+            token: "jwt-noop-sync",
+            channelID: "root",
+            roomName: "mumbo-root",
+            identity: "alice",
+            displayName: "Alice",
+            expiresAt: "2026-12-29T00:00:00Z"
+        )
+        try await transport.connect(using: join)
+
+        var cancellables = Set<AnyCancellable>()
+        var rootInvalidations = 0
+        store.objectWillChange
+            .sink { rootInvalidations += 1 }
+            .store(in: &cancellables)
+
+        // Trigger repeated identical state/media/E2EE sync callbacks.
+        for _ in 0..<5 {
+            transport.onStateChange?()
+            transport.onMediaStateChange?()
+            transport.onE2EEStateChange?(transport.e2eeState)
+        }
+
+        XCTAssertEqual(rootInvalidations, 0, "No-op syncFromTransport/syncMediaFromTransport/syncE2EEFromTransport calls must emit zero MumboSessionStore.objectWillChange events")
+    }
 }

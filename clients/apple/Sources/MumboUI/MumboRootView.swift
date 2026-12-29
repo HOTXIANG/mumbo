@@ -955,7 +955,7 @@ public struct MumboWorkspaceView: View {
                     hiddenChannelIDs: store.hiddenChannelIDs,
                     activeChannelID: store.activeChannelID,
                     selectedChannelID: selectedChannelID,
-                    switchTransition: store.channelSwitchTransition,
+                    channelSwitchStore: store.channelSwitchStore,
                     rootChannelID: rootChannelID,
                     participantsByChannel: store.participantsByChannel,
                     onSelectChannel: { channel in
@@ -1921,29 +1921,18 @@ public struct MumboWorkspaceView: View {
                 let canUseCamera = isJoined && store.channelMediaACL.allowVideo
                 let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
                 let isLiveActive = store.isScreenShareEnabled || store.activeWhipSession != nil
-                if !store.channelSwitchTransition.isIdle {
-                    HStack(spacing: 8) {
-                        ChannelSwitchStatusCapsule(
-                            transition: store.channelSwitchTransition,
-                            onRetry: {
-                                if let targetID = store.channelSwitchTransition.targetChannelID,
-                                   let target = store.channels.first(where: { $0.id == targetID }) {
-                                    Task { await store.joinChannel(target, isUserInitiated: true) }
-                                }
-                            },
-                            onDismiss: {
-                                store.dismissChannelSwitchFailure()
-                            }
-                        )
-                        Spacer()
+                LiveChannelSwitchHeaderOverlay(
+                    switchStore: store.channelSwitchStore,
+                    onRetry: {
+                        if let targetID = store.channelSwitchStore.transition.targetChannelID,
+                           let target = store.channels.first(where: { $0.id == targetID }) {
+                            Task { await store.joinChannel(target, isUserInitiated: true) }
+                        }
+                    },
+                    onDismiss: {
+                        store.dismissChannelSwitchFailure()
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial)
-                    .overlay(alignment: .bottom) {
-                        ChannelSwitchProgressBar(transition: store.channelSwitchTransition)
-                    }
-                }
+                )
                 let splitBadgeLabel: String? = (isJoined ? store.splitStreamState.badgeLabel : nil)
                     ?? store.channelLiveMetaByChannel[channel.id]?.splitBadgeLabel
                 let splitError: String? = isJoined ? store.splitStreamError : nil

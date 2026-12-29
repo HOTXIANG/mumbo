@@ -218,6 +218,13 @@ public final class MumboVoiceCallController {
                 coordinator.update(Self.snapshot(of: store))
             }
             .store(in: &cancellables)
+        store.channelSwitchStore.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak store] _ in
+                guard let store else { return }
+                coordinator.update(Self.snapshot(of: store))
+            }
+            .store(in: &cancellables)
 
         let center = NotificationCenter.default
         center.publisher(for: AVAudioSession.interruptionNotification)

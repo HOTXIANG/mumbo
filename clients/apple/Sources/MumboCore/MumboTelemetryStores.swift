@@ -256,6 +256,28 @@ public final class MumboLatencyStore: ObservableObject {
     }
 }
 
+// MARK: - Leaf-Only Channel Switch Transition Store
+
+/// Isolates in-flight channel switch progress milestones and failure state from
+/// `MumboSessionStore` so switch updates only invalidate leaf overlay, progress bar,
+/// status capsule, and target row views.
+@MainActor
+public final class MumboChannelSwitchStore: ObservableObject {
+    @Published public private(set) var transition: ChannelSwitchTransition = .idle
+
+    public init() {}
+
+    public func update(_ next: ChannelSwitchTransition) {
+        if transition != next {
+            transition = next
+        }
+    }
+
+    public func reset(keepingGeneration: Bool = false) {
+        update(transition.reset(keepingGeneration: keepingGeneration))
+    }
+}
+
 // MARK: - Bounded Deterministic LRU Cache
 
 /// Value-type bounded LRU cache with deterministic hit/miss/eviction counters.
