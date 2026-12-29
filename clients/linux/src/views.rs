@@ -2573,6 +2573,7 @@ struct UiContext {
     live_stage: RefCell<Option<LiveStageWidgets>>,
     go_live_dialog: RefCell<Option<GoLiveDialog>>,
     last_live_fetch_channel: RefCell<Option<String>>,
+    last_history_channel: RefCell<Option<String>>,
     last_sse_epoch: Cell<u64>,
     last_sse_scope_gen: Cell<u64>,
     read_cursor_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
@@ -2582,6 +2583,7 @@ struct UiContext {
     last_history_scope_gen: Cell<u64>,
     last_cursor_refresh_token: RefCell<Option<String>>,
     last_cursor_refresh_channel: RefCell<Option<String>>,
+    last_dm_history_token: RefCell<Option<String>>,
     was_joined: Cell<bool>,
     reader_locale: ReaderLocale,
     avatar_cache: Arc<AvatarCache>,
@@ -3958,6 +3960,7 @@ pub fn build_main_window(app: &adw::Application) {
         live_stage: RefCell::new(None),
         go_live_dialog: RefCell::new(None),
         last_live_fetch_channel: RefCell::new(None),
+        last_history_channel: RefCell::new(None),
         last_sse_epoch: Cell::new(0),
         last_sse_scope_gen: Cell::new(0),
         read_cursor_debounce_source: Rc::new(RefCell::new(None)),
@@ -3967,6 +3970,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_history_scope_gen: Cell::new(0),
         last_cursor_refresh_token: RefCell::new(None),
         last_cursor_refresh_channel: RefCell::new(None),
+        last_dm_history_token: RefCell::new(None),
         was_joined: Cell::new(false),
         reader_locale,
         avatar_cache: Arc::new(AvatarCache::new()),
@@ -4233,6 +4237,8 @@ pub fn build_main_window(app: &adw::Application) {
         ctx_close.widgets.quick_password_entry.set_text("");
         cancel_welcome_probe_timers(&ctx_close);
         cancel_in_channel_health_timer(&ctx_close);
+        cancel_deferred_post_join_refreshes(&ctx_close);
+        cancel_switch_progress_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
@@ -5087,6 +5093,8 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     let app_q = app.clone();
     quit_action.connect_activate(move |_, _| {
         ctx_q.quitting.set(true);
+        cancel_deferred_post_join_refreshes(&ctx_q);
+        cancel_switch_progress_timer(&ctx_q);
         stop_active_sse(&ctx_q.sse_stop);
         cancel_typing_timers(&ctx_q);
         ctx_q.typing_emitter.borrow_mut().on_disconnect();
@@ -6509,6 +6517,8 @@ fn perform_disconnect_from_ui(ctx: &Rc<UiContext>) {
     ctx.welcome_connect_in_flight
         .store(false, Ordering::Release);
     cancel_in_channel_health_timer(ctx);
+    cancel_deferred_post_join_refreshes(ctx);
+    cancel_switch_progress_timer(ctx);
     stop_active_sse(&ctx.sse_stop);
     cancel_typing_timers(ctx);
     ctx.typing_emitter.borrow_mut().on_disconnect();
@@ -9977,6 +9987,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
         sync_sidebar_search_visibility(ctx);
         ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
         cancel_deferred_post_join_refreshes(ctx);
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
@@ -9990,6 +10001,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         rebuild_mention_popover(ctx);
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -10189,8 +10201,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         cancel_editing_message(ctx, false);
         ctx.mention_state.borrow_mut().reset();
         rebuild_mention_popover(ctx);
+        ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -10236,11 +10251,12 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
     restart_sse_if_scope_changed(ctx, epoch, &snapshot);
     cancel_deferred_post_join_if_stale(ctx, current_scope);
-    let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    let live_ch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    let history_ch_changed = snapshot.selected_channel_id != *ctx.last_history_channel.borrow();
     let scope_changed_for_history =
         ctx.last_history_scope_gen.get() != snapshot.session_scope_generation;
     let mut deferred_tasks = Vec::new();
-    if ch_fetch_changed {
+    if live_ch_changed {
         let pending_ch_mismatch = ctx.last_deferred_channel.borrow().as_deref()
             != snapshot.selected_channel_id.as_deref();
         let carry_presence = if pending_ch_mismatch {
@@ -10253,7 +10269,6 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         if pending_ch_mismatch {
             cancel_deferred_post_join_refreshes(ctx);
         }
-        *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
             deferred_tasks.push(DeferredPostJoinTask::LiveStreams { channel_id: ch_id });
         }
@@ -10261,7 +10276,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             deferred_tasks.push(DeferredPostJoinTask::PresenceRefresh);
         }
     }
-    if ch_fetch_changed || scope_changed_for_history {
+    if history_ch_changed || scope_changed_for_history {
+        *ctx.last_history_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         ctx.last_history_scope_gen
             .set(snapshot.session_scope_generation);
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
@@ -10277,18 +10293,17 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     let is_joined_now = join_token_now.is_some();
     let joined_transition = !ctx.was_joined.get() && is_joined_now;
     let token_changed = join_token_now != *ctx.last_cursor_refresh_token.borrow();
+    let dm_token_changed = join_token_now != *ctx.last_dm_history_token.borrow();
     let cursor_ch_changed =
         snapshot.selected_channel_id != *ctx.last_cursor_refresh_channel.borrow();
     ctx.was_joined.set(is_joined_now);
 
-    if is_joined_now
-        && (ch_fetch_changed || cursor_ch_changed || joined_transition || token_changed)
+    if is_joined_now && (joined_transition || dm_token_changed) {
+        *ctx.last_dm_history_token.borrow_mut() = join_token_now;
+        ctx.last_dm_history_peer.borrow_mut().take();
+    }
+    if is_joined_now && (live_ch_changed || cursor_ch_changed || joined_transition || token_changed)
     {
-        if joined_transition || token_changed {
-            ctx.last_dm_history_peer.borrow_mut().take();
-        }
-        *ctx.last_cursor_refresh_token.borrow_mut() = join_token_now;
-        *ctx.last_cursor_refresh_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
             deferred_tasks.push(DeferredPostJoinTask::ReadCursors { channel_id: ch_id });
         }
@@ -10307,6 +10322,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
     } else if !is_joined_now {
         ctx.last_cursor_refresh_token.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
     }
     if !deferred_tasks.is_empty() {
         schedule_deferred_post_join_refreshes(
@@ -11514,8 +11530,16 @@ fn patch_channel_tree_switch_pct_leaf(
 fn start_switch_progress_ticker(ctx: &Rc<UiContext>, generation: u64, initial: f32) {
     let already_same_gen = ctx.switch_ticker_generation.get() == Some(generation);
     let anim_on = animations_enabled();
-    if already_same_gen && (!anim_on || ctx.switch_progress_timer.borrow().is_some()) {
-        return;
+    if already_same_gen {
+        if !anim_on {
+            if let Some(src_id) = ctx.switch_progress_timer.borrow_mut().take() {
+                src_id.remove();
+            }
+            return;
+        }
+        if ctx.switch_progress_timer.borrow().is_some() {
+            return;
+        }
     }
     cancel_switch_progress_timer(ctx);
     ctx.switch_ticker_generation.set(Some(generation));
@@ -16962,14 +16986,18 @@ fn arm_deferred_post_join_timer(ctx: &Rc<UiContext>, delay_ms: u64) {
             return;
         };
         let _ = ctx.deferred_post_join_timer.borrow_mut().take();
-        let current_scope = match ctx.session.lock() {
+        let (current_scope, join_token_now, selected_ch_now) = match ctx.session.lock() {
             Ok(guard) => {
                 if !guard.is_connected() {
                     let _ = ctx.deferred_post_join_queue.borrow_mut().cancel_all();
                     ctx.last_deferred_channel.borrow_mut().take();
                     return;
                 }
-                guard.deferred_post_join_scope()
+                (
+                    guard.deferred_post_join_scope(),
+                    guard.active_join_token().map(str::to_string),
+                    guard.selected_channel_id().map(str::to_string),
+                )
             }
             Err(_) => return,
         };
@@ -16992,12 +17020,19 @@ fn arm_deferred_post_join_timer(ctx: &Rc<UiContext>, delay_ms: u64) {
             return;
         }
         ctx.last_deferred_channel.borrow_mut().take();
+        // Commit refresh-dedup markers only when the deferred batch actually fires
+        // so cancelling a superseded batch never permanently drops pending refreshes.
         for task in ready {
             match task {
                 DeferredPostJoinTask::LiveStreams { channel_id } => {
+                    *ctx.last_live_fetch_channel.borrow_mut() = Some(channel_id.clone());
                     fetch_channel_live_streams_async(&ctx, channel_id, Some(current_scope));
                 }
                 DeferredPostJoinTask::ReadCursors { channel_id } => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                        *ctx.last_cursor_refresh_channel.borrow_mut() = selected_ch_now.clone();
+                    }
                     fetch_channel_read_cursors_async(&ctx, channel_id, Some(current_scope));
                 }
                 DeferredPostJoinTask::DirectConversations => {
@@ -17006,6 +17041,9 @@ fn arm_deferred_post_join_timer(ctx: &Rc<UiContext>, delay_ms: u64) {
                     fetch_direct_conversations_async(&ctx, Some(current_scope));
                 }
                 DeferredPostJoinTask::PresenceRefresh => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                    }
                     fetch_presence_refresh_async(&ctx, current_scope);
                 }
             }
