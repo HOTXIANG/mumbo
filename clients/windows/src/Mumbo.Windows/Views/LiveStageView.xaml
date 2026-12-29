@@ -88,7 +88,7 @@
                 Visibility="Collapsed"
                 CornerRadius="12"
                 Padding="12,7"
-                Background="{ThemeResource NeoGlassCardBrush}"
+                Background="{ThemeResource NeoLiquidGlassOverlayFallbackBrush}"
                 BorderBrush="{ThemeResource NeoLiveRedBrush}"
                 BorderThickness="1">
             <Grid ColumnSpacing="8">
@@ -150,8 +150,8 @@
                 Visibility="Collapsed"
                 CornerRadius="14"
                 Padding="12"
-                Background="{ThemeResource NeoGlassCardBrush}"
-                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                Background="{ThemeResource NeoLiquidGlassOverlayFallbackBrush}"
+                BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
                 BorderThickness="1">
             <StackPanel Spacing="10">
                 <Grid ColumnSpacing="8">
@@ -233,7 +233,7 @@
                 CornerRadius="14"
                 Height="240"
                 Background="#FF141822"
-                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
                 BorderThickness="1">
             <Grid>
                 <!-- Decoded RGBA8888 -> BGRA8 Video Frame Surface -->

@@ -602,10 +602,16 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        bool isActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        bool isActive = args.WindowActivationState is WindowActivationState.CodeActivated
+            or WindowActivationState.PointerActivated;
         bool wasActive = _isWindowActive;
         _isWindowActive = isActive;
         _session.SetForegroundActive(isActive);
+
+        if (wasActive != isActive)
+        {
+            ApplyLiquidGlassChromeState(isActive);
+        }
 
         if (!isActive)
         {
@@ -651,51 +657,82 @@ public sealed partial class MainWindow : Window
         _toolbarGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.StaticChrome,
             theme,
-            animationsEnabled);
+            animationsEnabled,
+            _isWindowActive);
         ToolbarControlPill.Background = _toolbarGlassBrush;
-        ToolbarControlPill.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-            LiquidGlassSurfaceRole.StaticChrome,
-            theme);
         G2CornerClipHelper.ApplyContinuousCornerClip(ToolbarControlPill, 18.0);
 
         _switchCapsuleGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.OnDemandOverlay,
             theme,
-            animationsEnabled);
+            animationsEnabled,
+            _isWindowActive);
         SwitchStatusCapsule.Background = _switchCapsuleGlassBrush;
-        SwitchStatusCapsule.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-            LiquidGlassSurfaceRole.OnDemandOverlay,
-            theme);
         G2CornerClipHelper.ApplyContinuousCornerClip(SwitchStatusCapsule, 12.0);
+
+        ApplyLiquidGlassChromeState(_isWindowActive);
     }
 
     private void ApplyLiquidGlassChromeTheme()
     {
+        ApplyLiquidGlassChromeState(_isWindowActive);
+    }
+
+    private void ApplyLiquidGlassChromeState(bool isWindowActive)
+    {
         ElementTheme theme = RootGrid.ActualTheme;
+        bool isLight = theme == ElementTheme.Light;
         bool animationsEnabled = GetAnimationsEnabled();
+        double chromeOpacity = isWindowActive ? 1.0 : LiquidGlassMaterialPolicy.InactiveChromeOpacity;
 
         if (_toolbarGlassBrush is not null)
         {
             _toolbarGlassBrush.SetTheme(theme);
             _toolbarGlassBrush.SetAnimationsEnabled(animationsEnabled);
+            _toolbarGlassBrush.SetWindowActive(isWindowActive);
             ToolbarControlPill.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
                 LiquidGlassSurfaceRole.StaticChrome,
                 theme,
-                _toolbarGlassBrush.ActiveTier);
+                _toolbarGlassBrush.ActiveTier,
+                isWindowActive);
+            ToolbarControlPill.Opacity = chromeOpacity;
+            ApplyChromeAmbientShadow(ToolbarControlPill, isLight && isWindowActive, elevationZ: 8.0f);
         }
 
         if (_switchCapsuleGlassBrush is not null)
         {
             _switchCapsuleGlassBrush.SetTheme(theme);
             _switchCapsuleGlassBrush.SetAnimationsEnabled(animationsEnabled);
+            _switchCapsuleGlassBrush.SetWindowActive(isWindowActive);
             SwitchStatusCapsule.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
                 LiquidGlassSurfaceRole.OnDemandOverlay,
                 theme,
-                _switchCapsuleGlassBrush.ActiveTier);
+                _switchCapsuleGlassBrush.ActiveTier,
+                isWindowActive);
+            SwitchStatusCapsule.Opacity = chromeOpacity;
+            ApplyChromeAmbientShadow(SwitchStatusCapsule, isLight && isWindowActive, elevationZ: 10.0f);
         }
 
+        WelcomeView.SetWindowActive(isWindowActive);
+        ToastBanner.SetWindowActive(isWindowActive);
         MessagesPane.SetAnimationsEnabled(animationsEnabled);
+        MessagesPane.SetWindowActive(isWindowActive);
         ChannelTreePane.SetAnimationsEnabled(animationsEnabled);
+        ChannelTreePane.SetWindowActive(isWindowActive);
+    }
+
+    private static void ApplyChromeAmbientShadow(Border chrome, bool enabled, float elevationZ)
+    {
+        if (enabled)
+        {
+            chrome.Shadow ??= new ThemeShadow();
+            chrome.Translation = new System.Numerics.Vector3(0.0f, 0.0f, elevationZ);
+        }
+        else
+        {
+            chrome.Shadow = null;
+            chrome.Translation = System.Numerics.Vector3.Zero;
+        }
     }
 
     private bool UpdateCompactLayoutState(double width)

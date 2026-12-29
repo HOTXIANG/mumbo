@@ -35,17 +35,11 @@ public sealed partial class GlassToastBanner : UserControl
     private static readonly TimeSpan DefaultSystemDuration = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan DefaultChatDuration = TimeSpan.FromSeconds(6);
 
-    private static readonly global::Windows.UI.Color ErrorLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x3B, 0x30);
-    private static readonly global::Windows.UI.Color ErrorDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A);
-    private static readonly global::Windows.UI.Color SuccessLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0x34, 0xC7, 0x59);
-    private static readonly global::Windows.UI.Color SuccessDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58);
-    private static readonly global::Windows.UI.Color InfoLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x7A, 0xFF);
-    private static readonly global::Windows.UI.Color InfoDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF);
-
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private readonly LiquidGlassBrush _toastGlassBrush;
     private DispatcherQueueTimer? _dismissTimer;
     private ToastAction _activeAction = ToastAction.None;
+    private bool _isWindowActive = true;
 
     public GlassToastBanner()
     {
@@ -265,18 +259,32 @@ public sealed partial class GlassToastBanner : UserControl
         ApplyVariantVisuals(CurrentKind);
     }
 
+    /// <summary>Updates active vs. inactive window state for toast Liquid Glass chrome.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        ApplyThemeSurface();
+    }
+
     private void ApplyThemeSurface()
     {
         _toastGlassBrush.SetTheme(ActualTheme);
+        _toastGlassBrush.SetWindowActive(_isWindowActive);
         ToastContainer.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
             LiquidGlassSurfaceRole.OnDemandOverlay,
             ActualTheme,
-            _toastGlassBrush.ActiveTier);
+            _toastGlassBrush.ActiveTier,
+            _isWindowActive);
     }
 
     private void ApplyVariantVisuals(ToastKind kind)
     {
-        bool isLight = ActualTheme == ElementTheme.Light;
+        ElementTheme theme = ActualTheme;
 
         if (kind == ToastKind.Chat)
         {
@@ -292,15 +300,15 @@ public sealed partial class GlassToastBanner : UserControl
         {
             case ToastKind.Error:
                 SystemIcon.Glyph = ErrorGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? ErrorLightColor : ErrorDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticRed(theme));
                 break;
             case ToastKind.Success:
                 SystemIcon.Glyph = SuccessGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? SuccessLightColor : SuccessDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticGreen(theme));
                 break;
             default:
                 SystemIcon.Glyph = InfoGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? InfoLightColor : InfoDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme));
                 break;
         }
     }

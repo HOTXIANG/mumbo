@@ -25,7 +25,7 @@ namespace Mumbo.Windows.Theme;
 /// <see cref="SurfaceRole"/> is <see cref="LiquidGlassSurfaceRole.ScrollingRow"/>.
 /// </para>
 /// <para>
-/// Note: Win2D's <c>DisplacementMapEffect</c> is marked <c>[NoComposition]</c> and rejected by
+/// Note: Win2D's displacement-map effect is marked <c>[NoComposition]</c> and rejected by
 /// <c>Compositor.CreateEffectFactory</c>; this brush uses the officially supported Composition effect pipeline
 /// plus gradient specular edge highlights via <see cref="CreateSpecularBorderBrush"/>.
 /// </para>
@@ -43,29 +43,33 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
     private bool _isConnected;
     private LiquidGlassSurfaceRole _surfaceRole;
     private bool _isLightTheme;
+    private bool _isWindowActive = true;
     private bool? _animationsEnabledOverride;
     private bool? _isSoftwareRenderingOverride;
     private LiquidGlassMaterialTier _activeTier = LiquidGlassMaterialTier.SolidTranslucent;
     private LiquidGlassMaterialTokens _activeTokens;
 
     public LiquidGlassBrush()
-        : this(LiquidGlassSurfaceRole.StaticChrome, isLightTheme: false, animationsEnabledOverride: null)
+        : this(LiquidGlassSurfaceRole.StaticChrome, isLightTheme: false, animationsEnabledOverride: null, isWindowActive: true)
     {
     }
 
     public LiquidGlassBrush(
         LiquidGlassSurfaceRole surfaceRole,
         bool isLightTheme = false,
-        bool? animationsEnabledOverride = null)
+        bool? animationsEnabledOverride = null,
+        bool isWindowActive = true)
     {
         _surfaceRole = surfaceRole;
         _isLightTheme = isLightTheme;
+        _isWindowActive = isWindowActive;
         _animationsEnabledOverride = animationsEnabledOverride;
         _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
         _activeTokens = LiquidGlassMaterialPolicy.GetTokens(
             surfaceRole,
             LiquidGlassMaterialTier.SolidTranslucent,
-            isLightTheme);
+            isLightTheme,
+            isWindowActive);
         FallbackColor = ToUiColor(_activeTokens.FallbackColor);
     }
 
@@ -100,6 +104,22 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
             }
 
             _isLightTheme = value;
+            RebuildIfConnected();
+        }
+    }
+
+    /// <summary>Gets or sets whether the host window is currently focused/active (<c>CodeActivated</c> / <c>PointerActivated</c>).</summary>
+    public bool IsWindowActive
+    {
+        get => _isWindowActive;
+        set
+        {
+            if (_isWindowActive == value)
+            {
+                return;
+            }
+
+            _isWindowActive = value;
             RebuildIfConnected();
         }
     }
@@ -144,6 +164,12 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
         IsLightTheme = theme == ElementTheme.Light;
     }
 
+    /// <summary>Updates active vs. inactive window state and refreshes glass tint/specular/saturation cleanly.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        IsWindowActive = isWindowActive;
+    }
+
     /// <summary>Re-evaluates OS capabilities and rebuilds the underlying Composition brush if connected.</summary>
     public void Refresh()
     {
@@ -154,19 +180,21 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
     public static LiquidGlassBrush CreateForChrome(
         LiquidGlassSurfaceRole role,
         ElementTheme theme,
-        bool? animationsEnabled = null) =>
-        new(role, theme == ElementTheme.Light, animationsEnabled);
+        bool? animationsEnabled = null,
+        bool isWindowActive = true) =>
+        new(role, theme == ElementTheme.Light, animationsEnabled, isWindowActive);
 
     /// <summary>Creates a crisp vertical specular highlight border brush matching Apple's 0.75–1.0px glass rim.</summary>
     public static LinearGradientBrush CreateSpecularBorderBrush(
         LiquidGlassSurfaceRole role,
         ElementTheme theme,
-        LiquidGlassMaterialTier? tierOverride = null)
+        LiquidGlassMaterialTier? tierOverride = null,
+        bool isWindowActive = true)
     {
         bool isLight = theme == ElementTheme.Light;
         LiquidGlassMaterialTier tier = tierOverride
-            ?? LiquidGlassMaterialPolicy.ResolveTier(role, ReadEnvironment(animationsEnabledOverride: null));
-        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLight);
+            ?? LiquidGlassMaterialPolicy.ResolveTier(role, ReadEnvironment(animationsEnabledOverride: null, isWindowActive: isWindowActive));
+        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLight, isWindowActive);
         return CreateSpecularBorderBrush(tokens);
     }
 
@@ -198,11 +226,12 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
         return brush;
     }
 
-    /// <summary>Reads live OS transparency, animation, software-rendering, energy-saver, and high-contrast state safely.</summary>
+    /// <summary>Reads live OS transparency, animation, software-rendering, energy-saver, high-contrast, and window focus state safely.</summary>
     public static LiquidGlassEnvironment ReadEnvironment(
         bool? animationsEnabledOverride = null,
         bool? isSoftwareRenderingOverride = null,
-        UISettings? uiSettings = null)
+        UISettings? uiSettings = null,
+        bool isWindowActive = true)
     {
         bool transparencyEnabled = true;
         bool animationsEnabled = animationsEnabledOverride ?? true;
@@ -260,7 +289,8 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
             AnimationsEnabled: animationsEnabled,
             IsSoftwareRendering: isSoftwareRendering,
             IsEnergySaverActive: isEnergySaverActive,
-            IsHighContrast: isHighContrast);
+            IsHighContrast: isHighContrast,
+            IsWindowActive: isWindowActive);
     }
 
     /// <summary>Converts a <see cref="LiquidGlassColor"/> to a WinUI <see cref="UiColor"/>.</summary>
@@ -287,9 +317,9 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
 
     private void RebuildIfConnected()
     {
-        LiquidGlassEnvironment env = ReadEnvironment(_animationsEnabledOverride, _isSoftwareRenderingOverride, _uiSettings);
+        LiquidGlassEnvironment env = ReadEnvironment(_animationsEnabledOverride, _isSoftwareRenderingOverride, _uiSettings, _isWindowActive);
         LiquidGlassMaterialTier tier = LiquidGlassMaterialPolicy.ResolveTier(_surfaceRole, env);
-        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(_surfaceRole, tier, _isLightTheme);
+        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(_surfaceRole, tier, _isLightTheme, _isWindowActive);
         FallbackColor = ToUiColor(tokens.FallbackColor);
 
         if (_isConnected)
@@ -304,9 +334,9 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
 
     private void RebuildCompositionBrush()
     {
-        LiquidGlassEnvironment env = ReadEnvironment(_animationsEnabledOverride, _isSoftwareRenderingOverride, _uiSettings);
+        LiquidGlassEnvironment env = ReadEnvironment(_animationsEnabledOverride, _isSoftwareRenderingOverride, _uiSettings, _isWindowActive);
         LiquidGlassMaterialTier tier = LiquidGlassMaterialPolicy.ResolveTier(_surfaceRole, env);
-        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(_surfaceRole, tier, _isLightTheme);
+        LiquidGlassMaterialTokens tokens = LiquidGlassMaterialPolicy.GetTokens(_surfaceRole, tier, _isLightTheme, _isWindowActive);
         RebuildCompositionBrush(tier, tokens);
     }
 
@@ -345,7 +375,8 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
         LiquidGlassMaterialTokens solidTokens = LiquidGlassMaterialPolicy.GetTokens(
             _surfaceRole,
             LiquidGlassMaterialTier.SolidTranslucent,
-            _isLightTheme);
+            _isLightTheme,
+            _isWindowActive);
         FallbackColor = ToUiColor(solidTokens.FallbackColor);
         try
         {
@@ -391,7 +422,7 @@ public sealed class LiquidGlassBrush : XamlCompositionBrushBase
                 Mode = CanvasComposite.SourceOver,
             };
 
-            if (tier == LiquidGlassMaterialTier.RefractiveGlass)
+            if (tier == LiquidGlassMaterialTier.RefractiveGlass && tokens.IsWindowActive)
             {
                 var saturationEffect = new SaturationEffect
                 {

@@ -196,6 +196,7 @@ public sealed partial class MessagesPane : UserControl
     private TextBlock? _pendingHoverTimestamp;
     private bool _sendButtonShown;
     private bool _animationsEnabled = true;
+    private bool _isWindowActive = true;
     private int _scrollAnchorGeneration;
     private bool _isScrollingToBottom;
     private int _foldedCount;
@@ -432,11 +433,9 @@ public sealed partial class MessagesPane : UserControl
     {
         _isLightTheme = ActualTheme == ElementTheme.Light;
 
-        // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) in both Light & Dark modes.
+        // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) with 0.75px white @ 0.26 specular rim.
         _sendEnabledBg = CreateVibrantBlueGradientBrush();
-        _sendEnabledBorder = _isLightTheme
-            ? BrushFromArgb(0x40, 0xFF, 0xFF, 0xFF)
-            : BrushFromArgb(0x3D, 0xFF, 0xFF, 0xFF);
+        _sendEnabledBorder = BrushFromArgb(0x42, 0xFF, 0xFF, 0xFF);
 
         if (_isLightTheme)
         {
@@ -482,7 +481,7 @@ public sealed partial class MessagesPane : UserControl
             _systemCapsuleBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
             _systemCapsuleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
             _senderPillBg = BrushFromArgb(0xFF, 0x3B, 0x3B, 0x3B);
-            _senderPillBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _senderPillBorder = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
             _avatarBg = BrushFromArgb(0xFF, 0x61, 0x61, 0x61);
             _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
             _mutedTextBrush = BrushFromArgb(0xB3, 0xEB, 0xEB, 0xF5);
@@ -545,19 +544,24 @@ public sealed partial class MessagesPane : UserControl
             _mentionRowSelectedBgBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
         }
 
-        // Static Tier 3 Edit Banner tokens matching docs/ui-reference/message-actions/README.md §2 (zero live blur shaders).
-        _editBannerAccentBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
-        _editHighlightBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
+        // Static Tier 3 Edit Banner tokens matching focused macOS #942 / message-actions/README.md (zero live blur shaders).
+        global::Windows.UI.Color editAccent = NeoMumbleThemeHelper.GetEditAccentColor(
+            _isLightTheme ? ElementTheme.Light : ElementTheme.Dark);
+        _editBannerAccentBrush = NeoMumbleThemeHelper.CreateBrush(editAccent);
+        _editHighlightBrush = NeoMumbleThemeHelper.CreateBrush(editAccent);
         _editBannerBgBrush = _isLightTheme
-            ? BrushFromArgb(0x14, 0xFF, 0x95, 0x00)
-            : BrushFromArgb(0x1F, 0xFF, 0x95, 0x00);
+            ? BrushFromArgb(0xFF, 0xEF, 0xEF, 0xEF)
+            : BrushFromArgb(0xFF, 0x33, 0x33, 0x33);
         _editBannerBorderBrush = _isLightTheme
-            ? BrushFromArgb(0x38, 0xFF, 0x95, 0x00)
-            : BrushFromArgb(0x47, 0xFF, 0x95, 0x00);
+            ? BrushFromArgb(0x1F, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
         EditBannerBorder.Background = _editBannerBgBrush;
         EditBannerBorder.BorderBrush = _editBannerBorderBrush;
         EditBannerAccentBar.Background = _editBannerAccentBrush;
-        EditBannerTitleText.Foreground = _editBannerAccentBrush;
+        // #9A4D00 on #EFEFEF achieves 5.32:1 WCAG AA in Light; #EC9A46 on #333333 achieves 5.58:1 in Dark.
+        EditBannerTitleText.Foreground = _isLightTheme
+            ? BrushFromArgb(0xFF, 0x9A, 0x4D, 0x00)
+            : _editBannerAccentBrush;
         EditBannerPreviewText.Foreground = _mutedTextBrush;
         EditBannerTitleText.Text = LocalizeUi("Editing message", "正在编辑消息");
         string cancelEditLabel = LocalizeUi("Cancel edit", "取消编辑");
@@ -573,16 +577,16 @@ public sealed partial class MessagesPane : UserControl
         G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, ComposerLayoutHelper.FieldCornerRadius);
 
         _composerFlyoutGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
 
         _jumpToLatestGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
         JumpToLatestButton.Background = _jumpToLatestGlassBrush;
         G2CornerClipHelper.ApplyContinuousCornerClip(JumpToLatestButton, 18.0);
         G2CornerClipHelper.ApplyContinuousCornerClip(UnreadCountBadge, 9.0);
 
         _mentionPopoverGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
         MentionAutocompleteBorder.Background = _mentionPopoverGlassBrush;
         G2CornerClipHelper.ApplyContinuousCornerClip(MentionAutocompleteBorder, 14.0);
     }
@@ -590,17 +594,19 @@ public sealed partial class MessagesPane : UserControl
     private void ApplyLiquidGlassChromeTheme()
     {
         ElementTheme theme = _isLightTheme ? ElementTheme.Light : ElementTheme.Dark;
+        double chromeOpacity = _isWindowActive ? 1.0 : LiquidGlassMaterialPolicy.InactiveChromeOpacity;
 
         if (_composerFlyoutGlassBrush is not null)
         {
             _composerFlyoutGlassBrush.SetTheme(theme);
             _composerFlyoutGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _composerFlyoutGlassBrush.SetWindowActive(_isWindowActive);
             var flyoutStyle = new Style(typeof(MenuFlyoutPresenter));
             flyoutStyle.Setters.Add(new Setter(Control.BackgroundProperty, _composerFlyoutGlassBrush));
             flyoutStyle.Setters.Add(new Setter(
                 Control.BorderBrushProperty,
                 NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                    LiquidGlassSurfaceRole.OnDemandOverlay, theme, _composerFlyoutGlassBrush.ActiveTier)));
+                    LiquidGlassSurfaceRole.OnDemandOverlay, theme, _composerFlyoutGlassBrush.ActiveTier, _isWindowActive)));
             flyoutStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
             flyoutStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(12)));
             ComposerPlusFlyout.MenuFlyoutPresenterStyle = flyoutStyle;
@@ -610,17 +616,33 @@ public sealed partial class MessagesPane : UserControl
         {
             _jumpToLatestGlassBrush.SetTheme(theme);
             _jumpToLatestGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _jumpToLatestGlassBrush.SetWindowActive(_isWindowActive);
             JumpToLatestButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _jumpToLatestGlassBrush.ActiveTier);
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _jumpToLatestGlassBrush.ActiveTier, _isWindowActive);
+            JumpToLatestButton.Opacity = chromeOpacity;
         }
 
         if (_mentionPopoverGlassBrush is not null)
         {
             _mentionPopoverGlassBrush.SetTheme(theme);
             _mentionPopoverGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _mentionPopoverGlassBrush.SetWindowActive(_isWindowActive);
             MentionAutocompleteBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _mentionPopoverGlassBrush.ActiveTier);
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _mentionPopoverGlassBrush.ActiveTier, _isWindowActive);
+            MentionAutocompleteBorder.Opacity = chromeOpacity;
         }
+    }
+
+    /// <summary>Updates active vs. inactive window chrome state for floating composer/overlay glass.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        ApplyLiquidGlassChromeTheme();
     }
 
     private static LinearGradientBrush CreateVibrantBlueGradientBrush()

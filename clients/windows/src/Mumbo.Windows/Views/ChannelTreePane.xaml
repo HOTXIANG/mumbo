@@ -7,9 +7,7 @@
     FontFamily="{StaticResource MacFontFamily}">
 
     <UserControl.Resources>
-        <!-- NeoMumble Apple HIG Dark Palette Tokens (ARGB hex, self-contained fallbacks) -->
-        <SolidColorBrush x:Key="TreeSearchBgBrush" Color="#26FFFFFF" />
-        <SolidColorBrush x:Key="TreeSearchBorderBrush" Color="#1FFFFFFF" />
+        <!-- NeoMumble Apple HIG Palette Tokens (search fallbacks sourced from NeoMumbleTokens.xaml) -->
         <SolidColorBrush x:Key="TreeMutedTextBrush" Color="#FF8E8E93" />
     </UserControl.Resources>
 
@@ -53,8 +51,8 @@
                              Padding="32,0,28,0"
                              CornerRadius="16"
                              VerticalContentAlignment="Center"
-                             Background="{StaticResource TreeSearchBgBrush}"
-                             BorderBrush="{StaticResource TreeSearchBorderBrush}"
+                             Background="{ThemeResource NeoLiquidGlassStaticFallbackBrush}"
+                             BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
                              BorderThickness="1"
                              AutomationProperties.Name="Filter channels or users"
                              TextChanged="SearchBox_TextChanged"

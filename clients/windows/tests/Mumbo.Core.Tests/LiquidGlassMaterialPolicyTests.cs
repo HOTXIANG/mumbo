@@ -96,6 +96,168 @@ public sealed class LiquidGlassMaterialPolicyTests
     }
 
     [Fact]
+    public void ResolveTier_InactiveWindow_StepsDownChromeToFrostedAcrylic_AndKeepsScrollingRowSolid()
+    {
+        var inactiveEnv = LiquidGlassEnvironment.FullCapability with { IsWindowActive = false };
+        Assert.Equal(
+            LiquidGlassMaterialTier.FrostedAcrylic,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.StaticChrome, inactiveEnv));
+        Assert.Equal(
+            LiquidGlassMaterialTier.FrostedAcrylic,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.OnDemandOverlay, inactiveEnv));
+        Assert.Equal(
+            LiquidGlassMaterialTier.SolidTranslucent,
+            LiquidGlassMaterialPolicy.ResolveTier(LiquidGlassSurfaceRole.ScrollingRow, inactiveEnv));
+    }
+
+    [Fact]
+    public void GetTokens_ActiveVsInactive_RecalibratedSpecularSaturationTintAndShadow()
+    {
+        foreach (bool isLight in new[] { true, false })
+        {
+            foreach (LiquidGlassSurfaceRole role in new[] { LiquidGlassSurfaceRole.StaticChrome, LiquidGlassSurfaceRole.OnDemandOverlay })
+            {
+                LiquidGlassMaterialTokens active = LiquidGlassMaterialPolicy.GetTokens(
+                    role,
+                    LiquidGlassMaterialTier.RefractiveGlass,
+                    isLight,
+                    isWindowActive: true);
+                LiquidGlassMaterialTokens inactive = LiquidGlassMaterialPolicy.GetTokens(
+                    role,
+                    LiquidGlassMaterialTier.FrostedAcrylic,
+                    isLight,
+                    isWindowActive: false);
+
+                Assert.True(active.IsWindowActive);
+                Assert.False(inactive.IsWindowActive);
+
+                // Inactive chrome drops saturation boost, increases tint floor opacity, dims top specular rim, and suppresses Light drop shadow.
+                Assert.True(active.Saturation > inactive.Saturation);
+                Assert.Equal(LiquidGlassMaterialPolicy.InactiveWindowSaturation, inactive.Saturation);
+                Assert.True(inactive.TintColor.A > active.TintColor.A);
+                Assert.True(active.SpecularTopColor.A > inactive.SpecularTopColor.A);
+                Assert.True(inactive.SpecularTopColor.A > inactive.SpecularBottomColor.A);
+                Assert.Equal(isLight, active.HasAmbientShadow);
+                Assert.False(inactive.HasAmbientShadow);
+            }
+        }
+
+        // Exact recalibrated active specular/hairline values matching #746 / #942 / NeoMumbleTokens.xaml.
+        LiquidGlassMaterialTokens lightStatic = LiquidGlassMaterialPolicy.GetTokens(
+            LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.RefractiveGlass, isLightTheme: true);
+        LiquidGlassMaterialTokens darkStatic = LiquidGlassMaterialPolicy.GetTokens(
+            LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.RefractiveGlass, isLightTheme: false);
+        Assert.Equal("#D9FFFFFF", lightStatic.SpecularTopColor.ToArgbHex());
+        Assert.Equal("#C2FFFFFF", lightStatic.TintColor.ToArgbHex());
+        Assert.Equal("#EBFFFFFF", lightStatic.FallbackColor.ToArgbHex());
+        Assert.Equal("#14000000", lightStatic.BorderColor.ToArgbHex());
+        Assert.Equal("#3DFFFFFF", darkStatic.SpecularTopColor.ToArgbHex());
+        Assert.Equal("#B82C2C2E", darkStatic.TintColor.ToArgbHex());
+        Assert.Equal("#E62C2C30", darkStatic.FallbackColor.ToArgbHex());
+        Assert.Equal("#24FFFFFF", darkStatic.BorderColor.ToArgbHex());
+    }
+
+    [Fact]
+    public void GetTokens_InactiveWindow_MaintainsWcagAaContrastAcrossAllRolesAndTiers()
+    {
+        var lightCanvas = new LiquidGlassColor(0xFF, 0xF5, 0xF5, 0xF7);
+        var darkCanvas = new LiquidGlassColor(0xFF, 0x16, 0x16, 0x18);
+
+        foreach (LiquidGlassSurfaceRole role in Enum.GetValues<LiquidGlassSurfaceRole>())
+        {
+            foreach (LiquidGlassMaterialTier tier in Enum.GetValues<LiquidGlassMaterialTier>())
+            {
+                LiquidGlassMaterialTokens lightInactive = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLightTheme: true, isWindowActive: false);
+                LiquidGlassMaterialTokens darkInactive = LiquidGlassMaterialPolicy.GetTokens(role, tier, isLightTheme: false, isWindowActive: false);
+
+                Assert.False(lightInactive.HasAmbientShadow);
+                Assert.False(darkInactive.HasAmbientShadow);
+                Assert.Equal(LiquidGlassMaterialPolicy.InactiveWindowSaturation, lightInactive.Saturation);
+                Assert.Equal(LiquidGlassMaterialPolicy.InactiveWindowSaturation, darkInactive.Saturation);
+
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(lightInactive.ForegroundColor, lightInactive.TintColor.CompositeOver(lightCanvas)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Inactive Light tint contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(lightInactive.ForegroundColor, lightInactive.FallbackColor) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Inactive Light fallback contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(darkInactive.ForegroundColor, darkInactive.TintColor.CompositeOver(darkCanvas)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Inactive Dark tint contrast failed for {role}/{tier}");
+                Assert.True(
+                    LiquidGlassMaterialPolicy.ComputeContrastRatio(darkInactive.ForegroundColor, darkInactive.FallbackColor) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio,
+                    $"Inactive Dark fallback contrast failed for {role}/{tier}");
+            }
+        }
+    }
+
+    [Fact]
+    public void AuditPaletteTokens_MatchFocusedMacBenchmark_AndPassWcagAaWhereTextIsRendered()
+    {
+        var white = new LiquidGlassColor(0xFF, 0xFF, 0xFF, 0xFF);
+        Assert.Equal("#33000000", LiquidGlassMaterialPolicy.GetModalScrimColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#2B000000", LiquidGlassMaterialPolicy.GetModalScrimColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FFAED3F4", LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: true, isWindowActive: true).ToArgbHex());
+        Assert.Equal("#FF246BA1", LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: false, isWindowActive: true).ToArgbHex());
+        Assert.Equal("#FFA7B6C3", LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: true, isWindowActive: false).ToArgbHex());
+        Assert.Equal("#FF1E3A4F", LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: false, isWindowActive: false).ToArgbHex());
+        Assert.Equal("#FFC4F3FF", LiquidGlassMaterialPolicy.GetActiveRowRimColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#FF48A0E5", LiquidGlassMaterialPolicy.GetActiveRowRimColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FFD70015", LiquidGlassMaterialPolicy.GetUnreadBadgeColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#FFD70015", LiquidGlassMaterialPolicy.GetUnreadBadgeColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FFF32E31", LiquidGlassMaterialPolicy.GetHangupIconColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#FFFF7272", LiquidGlassMaterialPolicy.GetHangupIconColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FF386DB2", LiquidGlassMaterialPolicy.GetReplyAccentColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#FF78CEFA", LiquidGlassMaterialPolicy.GetReplyAccentColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FFEB9641", LiquidGlassMaterialPolicy.GetEditAccentColor(isLightTheme: true).ToArgbHex());
+        Assert.Equal("#FFEC9A46", LiquidGlassMaterialPolicy.GetEditAccentColor(isLightTheme: false).ToArgbHex());
+        Assert.Equal("#FF4B7EF7", LiquidGlassMaterialPolicy.MixerActiveTrackColor.ToArgbHex());
+        Assert.Equal("#3DFFFFFF", LiquidGlassMaterialPolicy.OverPhotoBorderColor.ToArgbHex());
+
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(white, LiquidGlassMaterialPolicy.GetUnreadBadgeColor(isLightTheme: true)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(
+                LiquidGlassMaterialPolicy.GetActiveRowTextColor(isLightTheme: true),
+                LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: true)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(
+                LiquidGlassMaterialPolicy.GetActiveRowTextColor(isLightTheme: false),
+                LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: false)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        // WelcomeView VAD recommended badge and inline ErrorBanner WCAG AA checks (#750 review).
+        var darkCardBg = new LiquidGlassColor(0xFF, 0x3C, 0x3D, 0x3C);
+        var lightCardBg = new LiquidGlassColor(0xFF, 0xFD, 0xFD, 0xFD);
+        var darkVadPillBg = new LiquidGlassColor(0x26, 0x5E, 0x5C, 0xE6).CompositeOver(darkCardBg);
+        var lightVadPillBg = new LiquidGlassColor(0x29, 0x58, 0x56, 0xD6).CompositeOver(lightCardBg);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xC2, 0xC1, 0xFF), darkVadPillBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0x4B, 0x49, 0xC8), lightVadPillBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        var lightErrorBg = new LiquidGlassColor(0x24, 0xFF, 0x3B, 0x30).CompositeOver(new LiquidGlassColor(0xFF, 0xFF, 0xFF, 0xFF));
+        var darkErrorBg = new LiquidGlassColor(0x2E, 0xFF, 0x45, 0x3A).CompositeOver(new LiquidGlassColor(0xFF, 0x1E, 0x1E, 0x1E));
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xB4, 0x00, 0x12), lightErrorBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xFF, 0x69, 0x61), darkErrorBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        // Inactive SolidTranslucent chrome keeps tint alpha >= active SolidTranslucent.
+        foreach (bool isLight in new[] { true, false })
+        {
+            LiquidGlassMaterialTokens activeSolid = LiquidGlassMaterialPolicy.GetTokens(
+                LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.SolidTranslucent, isLight, isWindowActive: true);
+            LiquidGlassMaterialTokens inactiveSolid = LiquidGlassMaterialPolicy.GetTokens(
+                LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.SolidTranslucent, isLight, isWindowActive: false);
+            Assert.True(inactiveSolid.TintColor.A >= activeSolid.TintColor.A);
+        }
+    }
+
+    [Fact]
     public void GetTokens_ScrollingRow_ForcesZeroBlurAndNoAmbientShadow()
     {
         foreach (bool isLight in new[] { true, false })

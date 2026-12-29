@@ -348,19 +348,21 @@ public static class NeoMumbleThemeHelper
     /// </summary>
     public static LiquidGlassMaterialTier GetLiquidGlassTier(
         LiquidGlassSurfaceRole role,
-        bool? animationsEnabledOverride = null) =>
+        bool? animationsEnabledOverride = null,
+        bool isWindowActive = true) =>
         LiquidGlassMaterialPolicy.ResolveTier(
             role,
-            LiquidGlassBrush.ReadEnvironment(animationsEnabledOverride));
+            LiquidGlassBrush.ReadEnvironment(animationsEnabledOverride, isWindowActive: isWindowActive));
 
     /// <summary>
-    /// Returns theme- and tier-aware Liquid Glass material tokens aligned with <c>NeoMumbleTokens.xaml</c>.
+    /// Returns theme-, tier-, and focus-state-aware Liquid Glass material tokens aligned with <c>NeoMumbleTokens.xaml</c>.
     /// </summary>
     public static LiquidGlassMaterialTokens GetLiquidGlassTokens(
         LiquidGlassSurfaceRole role,
         LiquidGlassMaterialTier tier,
-        ElementTheme theme = ElementTheme.Dark) =>
-        LiquidGlassMaterialPolicy.GetTokens(role, tier, theme == ElementTheme.Light);
+        ElementTheme theme = ElementTheme.Dark,
+        bool isWindowActive = true) =>
+        LiquidGlassMaterialPolicy.GetTokens(role, tier, theme == ElementTheme.Light, isWindowActive);
 
     /// <summary>
     /// Creates a subtle top-lit specular border brush matching Apple's 0.75–1.0px glass edge highlight.
@@ -368,6 +370,39 @@ public static class NeoMumbleThemeHelper
     public static LinearGradientBrush CreateLiquidGlassSpecularBorderBrush(
         LiquidGlassSurfaceRole role,
         ElementTheme theme = ElementTheme.Dark,
-        LiquidGlassMaterialTier? tierOverride = null) =>
-        LiquidGlassBrush.CreateSpecularBorderBrush(role, theme, tierOverride);
+        LiquidGlassMaterialTier? tierOverride = null,
+        bool isWindowActive = true) =>
+        LiquidGlassBrush.CreateSpecularBorderBrush(role, theme, tierOverride, isWindowActive);
+
+    /// <summary>Returns the icon-only red hangup glyph color (<c>#F32E31</c> Light / <c>#FF7272</c> Dark).</summary>
+    public static Color GetHangupIconColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetHangupIconColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the modal sheet parent dim scrim color (<c>black @ 0.20</c> Light / <c>0.17</c> Dark).</summary>
+    public static Color GetModalScrimColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetModalScrimColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the hardened WCAG AA unread badge background color (<c>#D70015</c>).</summary>
+    public static Color GetUnreadBadgeColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetUnreadBadgeColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the Reply accent bar color (<c>#386DB2</c> Light / <c>#78CEFA</c> Dark).</summary>
+    public static Color GetReplyAccentColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetReplyAccentColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the Edit accent bar color (<c>#EB9641</c> Light / <c>#EC9A46</c> Dark).</summary>
+    public static Color GetEditAccentColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetEditAccentColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the active sidebar channel row fill color (<c>#AED3F4</c> Light / <c>#246BA1</c> Dark, dimmed when inactive).</summary>
+    public static Color GetActiveRowColor(ElementTheme theme = ElementTheme.Dark, bool isWindowActive = true) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetActiveRowColor(theme == ElementTheme.Light, isWindowActive));
+
+    /// <summary>Returns the active sidebar channel row inner specular rim color.</summary>
+    public static Color GetActiveRowRimColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetActiveRowRimColor(theme == ElementTheme.Light));
+
+    /// <summary>Returns the contrast-safe active joined-channel label color (<c>#00602F</c> Light / <c>#7FFFB8</c> Dark).</summary>
+    public static Color GetActiveRowTextColor(ElementTheme theme = ElementTheme.Dark) =>
+        ToUiColor(LiquidGlassMaterialPolicy.GetActiveRowTextColor(theme == ElementTheme.Light));
 }
