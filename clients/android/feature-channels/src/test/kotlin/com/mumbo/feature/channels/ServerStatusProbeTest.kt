@@ -53,8 +53,8 @@ class ServerStatusProbeTest {
     }
 
     private class FakeStatusApiClient(
-        private val onStatus: suspend () -> PublicStatusResponse,
         private val onHealthz: suspend () -> HealthResponse = { HealthResponse("ok") },
+        private val onStatus: suspend () -> PublicStatusResponse,
     ) : MumboControlPlaneClient {
         var tokenMintCalls = 0
         var listChannelsCalls = 0
