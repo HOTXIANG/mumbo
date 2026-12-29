@@ -1061,7 +1061,7 @@ public struct PreferencesView: View {
                             .textSelection(.enabled)
                     }
                     LabeledContent(l10n("Display Name")) {
-                        Text(identity.displayName)
+                        Text(identity.preferredDisplayLabel)
                     }
                     if let username = identity.username, !username.isEmpty {
                         LabeledContent(l10n("Username")) {

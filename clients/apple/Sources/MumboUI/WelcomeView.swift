@@ -758,10 +758,14 @@ struct WelcomeModalsModifier: ViewModifier {
                         store.showToast("Saved \"\(created.name)\"", type: .success)
                     },
                     onSaveAccountPassword: { password, bookmark in
-                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                        store.saveAccountPasswordWithWarning(
+                            password,
+                            forServerURL: bookmark.baseURLString,
+                            username: bookmark.savedUsername ?? bookmark.identity
+                        )
                     },
                     onDeleteAccountPassword: { bookmark in
-                        try? store.deleteAccountPassword(forServerURL: bookmark.baseURLString)
+                        store.cleanupOrphanedAccountPassword(forServerURL: bookmark.baseURLString)
                     }
                 )
             }
@@ -775,10 +779,14 @@ struct WelcomeModalsModifier: ViewModifier {
                         store.showToast("Updated \"\(updated.name)\"", type: .success)
                     },
                     onSaveAccountPassword: { password, bookmark in
-                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                        store.saveAccountPasswordWithWarning(
+                            password,
+                            forServerURL: bookmark.baseURLString,
+                            username: bookmark.savedUsername ?? bookmark.identity
+                        )
                     },
                     onDeleteAccountPassword: { bookmark in
-                        try? store.deleteAccountPassword(forServerURL: bookmark.baseURLString)
+                        store.cleanupOrphanedAccountPassword(forServerURL: bookmark.baseURLString)
                     }
                 )
             }
@@ -1889,7 +1897,11 @@ private struct WelcomeQuickConnectCard: View {
                     }
                     store.addBookmark(bookmark)
                     if bookmark.authMode == .account, bookmark.rememberPassword, !password.isEmpty {
-                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                        store.saveAccountPasswordWithWarning(
+                            password,
+                            forServerURL: bookmark.baseURLString,
+                            username: bookmark.savedUsername ?? bookmark.identity
+                        )
                     }
                     state.probeModel.probeBookmark(bookmark)
                     store.showToast("Saved \"\(bookmark.name)\" to Favourites", type: .success)
@@ -1903,7 +1915,7 @@ private struct WelcomeQuickConnectCard: View {
                 Button {
                     let bookmark = state.makeQuickBookmark()
                     let password = bookmark.authMode == .account ? state.consumeQuickPassword() : nil
-                    let remember = bookmark.authMode == .account ? state.quickRememberPassword : false
+                    let remember: Bool? = bookmark.authMode == .account ? state.quickRememberPassword : nil
                     if bookmark.authMode == .guest {
                         state.clearQuickPassword()
                     }
@@ -1939,6 +1951,9 @@ private struct WelcomeQuickConnectCard: View {
         }
         .padding(16)
         .modifier(GlassEffectModifier(cornerRadius: 18))
+        .onDisappear {
+            state.clearQuickPassword()
+        }
     }
 }
 
@@ -1986,6 +2001,7 @@ private struct WelcomeAccountPasswordPromptSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         password = ""
+                        rememberPassword = false
                         onCancel()
                     }
                 }
@@ -1998,6 +2014,7 @@ private struct WelcomeAccountPasswordPromptSheet: View {
             }
             .onDisappear {
                 password = ""
+                rememberPassword = false
             }
         }
     }

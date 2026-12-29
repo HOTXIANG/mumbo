@@ -288,7 +288,10 @@ public struct MumboResolvedIdentitySummary: Codable, Equatable, Sendable {
         if trimmed.hasPrefix("@") {
             trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("usr_") else {
+            return nil
+        }
+        return trimmed
     }
 
     public var preferredDisplayLabel: String {

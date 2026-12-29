@@ -1464,6 +1464,213 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
         XCTAssertEqual(conv.resolvedDisplayName, "Member")
     }
 
+    @MainActor
+    func testCrossAccountPasswordOwnerMismatchFailsClosed() async throws {
+        let credStore = MumboInMemoryCredentialStore()
+        let (store, suite) = makeStore(credentialStore: credStore)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        // (a) Quick Connect remembered password for "alice" with NO saved bookmark must NOT be offered to "bob".
+        try store.saveAccountPassword("alice_only_pw", forServerURL: baseURL.absoluteString, username: "alice")
+        XCTAssertTrue(store.hasStoredAuthOrPassword(forServerURL: baseURL.absoluteString, expectedUsername: "alice"))
+        XCTAssertFalse(store.hasStoredAuthOrPassword(forServerURL: baseURL.absoluteString, expectedUsername: "bob"))
+
+        AccountAuthMockURLProtocol.install { request in
+            XCTFail("Must never send Alice's password or join token when connecting as Bob (\(request.url?.path ?? ""))")
+            return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+        }
+
+        let bobBookmark = MumboServerBookmark(
+            name: "Bob",
+            baseURLString: baseURL.absoluteString,
+            identity: "bob",
+            displayName: "Bob",
+            authMode: .account,
+            savedUsername: "bob",
+            rememberPassword: true
+        )
+        await store.connect(to: bobBookmark, autoJoinRoot: true)
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertEqual(store.toast?.type, .error)
+
+        // (b) Stored non-guest session with missing/nil username must NOT match Account bookmark "bob" or trigger single-slot reauth.
+        let nameless = try JSONDecoder().decode(
+            AuthSessionResponse.self,
+            from: authSessionJSON(userID: "usr_unknown", displayName: "Unknown", username: nil, accessToken: "mbs_u", refreshToken: "mbr_u")
+        )
+        try store.saveAuthenticatedSession(nameless, forServerURL: baseURL.absoluteString)
+        XCTAssertFalse(store.hasStoredAuthOrPassword(forServerURL: baseURL.absoluteString, expectedUsername: "bob"))
+        await store.connect(to: bobBookmark, autoJoinRoot: true)
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertEqual(store.toast?.type, .error)
+    }
+
+    @MainActor
+    func testConnectStaleTaskAfterLogoutOrDisconnectDoesNotWriteBack() async throws {
+        for cancelWithLogout in [true, false] {
+            let credStore = MumboInMemoryCredentialStore()
+            let (store, suite) = makeStore(credentialStore: credStore)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            let authEntered = DispatchSemaphore(value: 0)
+            let releaseAuth = DispatchSemaphore(value: 0)
+            AccountAuthMockURLProtocol.reset()
+            AccountAuthMockURLProtocol.install { request in
+                let path = request.url?.path ?? ""
+                if path == "/api/v1/auth/session" {
+                    authEntered.signal()
+                    _ = releaseAuth.wait(timeout: .now() + 5)
+                    return (
+                        self.makeHTTPResponse(for: request),
+                        self.authSessionJSON(
+                            userID: "usr_stale",
+                            displayName: "Stale User",
+                            username: "stale",
+                            accessToken: "mbs_stale",
+                            refreshToken: "mbr_stale"
+                        )
+                    )
+                }
+                if path == "/api/v1/auth/logout" {
+                    return (self.makeHTTPResponse(for: request), Data(#"{"revoked":true}"#.utf8))
+                }
+                return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+            }
+
+            let bookmark = MumboServerBookmark(
+                name: "Race",
+                baseURLString: baseURL.absoluteString,
+                identity: "stale",
+                displayName: "Stale",
+                authMode: .account,
+                savedUsername: "stale",
+                rememberPassword: true
+            )
+            let connectTask = Task { @MainActor in
+                await store.connect(to: bookmark, autoJoinRoot: true, accountPassword: "stale_pw", rememberPassword: true)
+            }
+            let entered = await Task.detached { authEntered.wait(timeout: .now() + 5) == .success }.value
+            XCTAssertTrue(entered)
+
+            if cancelWithLogout {
+                await store.logoutAndClearCredentials()
+            } else {
+                await store.disconnectFromServer()
+            }
+            releaseAuth.signal()
+            await connectTask.value
+
+            XCTAssertNil(try credStore.loadAuthSession(forServerURL: baseURL.absoluteString))
+            XCTAssertNil(try credStore.loadAccountPassword(forServerURL: baseURL.absoluteString))
+            XCTAssertFalse(store.isConnectedToServer)
+            XCTAssertNil(store.resolvedIdentity)
+        }
+    }
+
+    @MainActor
+    func testConnectToServerBHandshakeFailureRestoresServerAAuthContext() async throws {
+        let credStore = MumboInMemoryCredentialStore()
+        let serverA = URL(string: "https://alpha.example.test")!
+        let serverB = URL(string: "https://beta.example.test")!
+        let suite = "com.mumbo.tests.rollback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccountAuthMockURLProtocol.self]
+        let urlSession = URLSession(configuration: config)
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore,
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) },
+            nowProvider: { ISO8601DateFormatter().date(from: "2026-12-28T00:30:00Z")! }
+        )
+
+        AccountAuthMockURLProtocol.install { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if host == "beta.example.test" {
+                return (
+                    self.makeHTTPResponse(for: request, status: 500),
+                    Data(#"{"error":{"code":"internal_error","message":"boom"}}"#.utf8)
+                )
+            }
+            if path == "/api/v1/server" { return (self.makeHTTPResponse(for: request), self.serverInfoJSON()) }
+            if path == "/api/v1/channels" { return (self.makeHTTPResponse(for: request), self.channelsJSON()) }
+            if path == "/api/v1/presence" { return (self.makeHTTPResponse(for: request), Data(#"{"participants":[]}"#.utf8)) }
+            return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+        }
+
+        let alice = try JSONDecoder().decode(
+            AuthSessionResponse.self,
+            from: authSessionJSON(userID: "usr_alice_42", displayName: "Alice", username: "alice", accessToken: "mbs_a", refreshToken: "mbr_a")
+        )
+        let bob = try JSONDecoder().decode(
+            AuthSessionResponse.self,
+            from: authSessionJSON(userID: "usr_bob_99", displayName: "Bob", username: "bob", accessToken: "mbs_b", refreshToken: "mbr_b")
+        )
+        try store.saveAuthenticatedSession(bob, forServerURL: serverB.absoluteString)
+        try store.saveAuthenticatedSession(alice, forServerURL: serverA.absoluteString)
+
+        await store.connect(
+            to: MumboServerBookmark(name: "A", baseURLString: serverA.absoluteString, identity: "alice", displayName: "Alice"),
+            autoJoinRoot: false
+        )
+        XCTAssertEqual(store.effectiveLocalIdentity, "usr_alice_42")
+
+        await store.connect(
+            to: MumboServerBookmark(name: "B", baseURLString: serverB.absoluteString, identity: "bob", displayName: "Bob"),
+            autoJoinRoot: false
+        )
+        XCTAssertEqual(store.activeBookmark?.baseURLString, serverA.absoluteString)
+        XCTAssertEqual(store.resolvedIdentity?.userID, "usr_alice_42")
+        XCTAssertEqual(store.effectiveLocalIdentity, "usr_alice_42")
+    }
+
+    @MainActor
+    func testConnectProactiveRefreshTransientLockPausesReconnect() async throws {
+        let credStore = MumboInMemoryCredentialStore()
+        let (store, suite) = makeStore(
+            credentialStore: credStore,
+            nowProvider: { ISO8601DateFormatter().date(from: "2026-12-28T00:59:30Z")! }
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let initial = try JSONDecoder().decode(
+            AuthSessionResponse.self,
+            from: authSessionJSON(userID: "usr_alice_42", displayName: "Alice", username: "alice", accessToken: "mbs_old", refreshToken: "mbr_old")
+        )
+        try store.saveAuthenticatedSession(initial, forServerURL: baseURL.absoluteString)
+
+        AccountAuthMockURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/auth/refresh" {
+                credStore.simulatedWriteError = .interactionNotAllowed
+                return (
+                    self.makeHTTPResponse(for: request),
+                    self.authSessionJSON(userID: "usr_alice_42", displayName: "Alice", username: "alice", accessToken: "mbs_rot", refreshToken: "mbr_rot")
+                )
+            }
+            if path == "/api/v1/channels/root/token" {
+                XCTFail("Must not mint join token when Keychain write reports transient lock")
+            }
+            if path == "/api/v1/server" { return (self.makeHTTPResponse(for: request), self.serverInfoJSON()) }
+            if path == "/api/v1/channels" { return (self.makeHTTPResponse(for: request), self.channelsJSON()) }
+            if path == "/api/v1/presence" { return (self.makeHTTPResponse(for: request), Data(#"{"participants":[]}"#.utf8)) }
+            return (self.makeHTTPResponse(for: request), Data(#"{}"#.utf8))
+        }
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Locked", baseURLString: baseURL.absoluteString, identity: "alice", displayName: "Alice"),
+            autoJoinRoot: true
+        )
+        XCTAssertTrue(store.isCredentialStoreLocked)
+        XCTAssertFalse(AccountAuthMockURLProtocol.requests().contains { $0.path == "/api/v1/channels/root/token" })
+    }
+
     private static func readStreamBody(_ request: URLRequest) -> Data? {
         guard let stream = request.httpBodyStream else { return nil }
         stream.open()

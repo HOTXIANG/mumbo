@@ -728,7 +728,8 @@ final class SecureCredentialStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let credStore = MumboInMemoryCredentialStore()
         let url = "https://voice.example.com:8443/team"
-        let futureExpiry = "2030-01-01T00:00:00Z"
+        let fixedNow = ISO8601DateFormatter().date(from: "2026-12-28T00:30:00Z")!
+        let futureExpiry = "2026-12-28T01:00:00Z"
         let urlSession = makeMockURLSession { req in
             let path = req.url?.path ?? ""
             let payload: Data
@@ -746,7 +747,8 @@ final class SecureCredentialStoreTests: XCTestCase {
             voiceTransport: MockVoiceTransport(),
             userDefaults: defaults,
             credentialStore: credStore,
-            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) }
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) },
+            nowProvider: { fixedNow }
         )
         let bookmark = MumboServerBookmark(
             name: "Team",
@@ -910,8 +912,95 @@ final class SecureCredentialStoreTests: XCTestCase {
         var rechecked = unchecked
         rechecked.rememberPassword = true
         store.updateBookmark(rechecked)
-        try store.saveAccountPassword("pw2", forServerURL: url)
+        try store.saveAccountPassword("pw2", forServerURL: url, username: "alice")
         store.deleteBookmark(id: rechecked.id)
         XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+    }
+
+    @MainActor
+    func testMultiBookmarkCleanupImportOrphanProtectionAndQuickConnectGuest() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        let url = "https://shared.example.com"
+        let urlSession = makeMockURLSession { req in
+            let path = req.url?.path ?? ""
+            let payload: Data
+            if path.hasSuffix("/api/v1/server") {
+                payload = #"{"name":"Shared","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#.data(using: .utf8)!
+            } else if path.hasSuffix("/api/v1/channels") {
+                payload = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-25T00:00:00Z"}]}"#.data(using: .utf8)!
+            } else if path.hasSuffix("/api/v1/auth/session") {
+                payload = #"{"user":{"user_id":"usr_alice","display_name":"Alice","username":"alice","provider":"local","created_at":"2026-12-25T00:00:00Z","updated_at":"2026-12-25T00:00:00Z","last_seen_at":"2026-12-25T00:00:00Z"},"access_token":"mbs_a","access_expires_at":"2026-12-28T01:00:00Z","refresh_token":"mbr_a","refresh_expires_at":"2027-01-01T00:00:00Z","family_id":"fam_a","auth_method":"local_login"}"#.data(using: .utf8)!
+            } else {
+                payload = #"{"participants":[]}"#.data(using: .utf8)!
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, payload)
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore,
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) },
+            nowProvider: { ISO8601DateFormatter().date(from: "2026-12-28T00:30:00Z")! }
+        )
+        let acctBookmark = MumboServerBookmark(
+            name: "Alice Account",
+            baseURLString: url,
+            identity: "alice",
+            displayName: "Alice",
+            authMode: .account,
+            savedUsername: "alice",
+            rememberPassword: true
+        )
+        let guestBookmark = MumboServerBookmark(
+            name: "Guest Same URL",
+            baseURLString: "\(url)/",
+            identity: "guest-temp",
+            displayName: "Guest Temp",
+            authMode: .guest
+        )
+        store.addBookmark(acctBookmark)
+        store.addBookmark(guestBookmark)
+        try store.saveAccountPassword("alice_pw", forServerURL: url, username: "alice")
+
+        // Reference-counted cleanup preserves .accountPassword while acctBookmark still opts in.
+        store.cleanupOrphanedAccountPassword(forServerURL: guestBookmark.baseURLString)
+        XCTAssertEqual(try credStore.loadAccountPassword(forServerURL: url), "alice_pw")
+
+        // Quick Connect Guest mode (even if rememberPassword: false is passed) must NEVER wipe acctBookmark's password.
+        await store.connect(to: guestBookmark, autoJoinRoot: false, rememberPassword: false)
+        XCTAssertEqual(try credStore.loadAccountPassword(forServerURL: url), "alice_pw")
+        XCTAssertEqual(store.bookmarks.first(where: { $0.id == acctBookmark.id })?.rememberPassword, true)
+
+        // authenticateSession(..., rememberPassword: false) on guestBookmark must also preserve acctBookmark's password.
+        _ = try await store.authenticateSession(
+            request: AuthSessionRequest(mode: "local_login", username: "alice", password: "alice_pw"),
+            rememberPassword: false
+        )
+        XCTAssertEqual(try credStore.loadAccountPassword(forServerURL: url), "alice_pw")
+
+        // Importing replacement JSON (which forces rememberPassword: false) cleans up orphaned .accountPassword.
+        let replaceJSON = """
+        {"schema_version":1,"bookmarks":[{"id":"\(acctBookmark.id.uuidString)","name":"Alice Account","baseURLString":"\(url)","identity":"alice","displayName":"Alice","authMode":"account","savedUsername":"alice","rememberPassword":true}]}
+        """.data(using: .utf8)!
+        _ = try store.importBookmarksJSON(replaceJSON, mergeStrategy: .replace)
+        XCTAssertEqual(store.bookmarks.first(where: { $0.id == acctBookmark.id })?.rememberPassword, false)
+        XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+    }
+
+    func testNormalizedHandleAndLabelRejectUsrPrefixUsername() {
+        XCTAssertNil(MumboResolvedIdentitySummary.resolveHandle(username: "usr_fake", userID: "usr_42"))
+        XCTAssertNil(MumboResolvedIdentitySummary.resolveHandle(username: "@usr_fake", userID: "usr_42"))
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "",
+                username: "usr_fake",
+                userID: "usr_42",
+                isGuest: false
+            ),
+            "Member"
+        )
     }
 }
