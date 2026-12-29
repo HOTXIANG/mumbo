@@ -393,6 +393,9 @@ mod tests {
             event_sequence_applied: 0,
             server_key: String::new(),
             local_identity: Some("alice".to_string()),
+            auth_summary: None,
+            active_join_token_identity: None,
+            direct_message_requires_account: false,
         }
     }
 

@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mumbo_core::{
-    ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
+    ApiErrorEnvelope, AuthLogoutRequest, AuthMeResponse, AuthRefreshRequest, AuthSessionRequest,
+    AuthSessionResponse, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
     JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse,
     PublicStatusResponse, ServerInfo,
 };
@@ -52,6 +53,45 @@ pub struct ServerCapabilities {
     pub server_loopback_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_policy: Option<RetentionPolicyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_local_accounts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_direct_messages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_api_available: Option<bool>,
+}
+
+impl ServerCapabilities {
+    /// Returns the trimmed, lowercased `auth_mode` when present and non-empty.
+    pub fn normalized_auth_mode(&self) -> Option<String> {
+        self.auth_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    /// Returns `true` only when the server explicitly advertises `allow_local_accounts: false`.
+    pub fn are_local_accounts_explicitly_disabled(&self) -> bool {
+        self.allow_local_accounts == Some(false)
+    }
+
+    /// Returns `true` only when the server explicitly advertises `guest_direct_messages: false`.
+    pub fn are_guest_direct_messages_explicitly_disabled(&self) -> bool {
+        self.guest_direct_messages == Some(false)
+    }
+
+    /// Returns `true` when `auth_mode` requires an invite code during local registration.
+    pub fn requires_invite_for_registration(&self) -> bool {
+        self.normalized_auth_mode().as_deref() == Some("invite_only")
+    }
+
+    /// Returns `true` when `auth_mode` requires a server passphrase during local registration.
+    pub fn requires_passphrase_for_registration(&self) -> bool {
+        self.normalized_auth_mode().as_deref() == Some("passphrase")
+    }
 }
 
 /// Request payload for `POST /api/v1/loopback/session`.
@@ -3042,8 +3082,110 @@ impl MumboApiClient {
         let caps = ServerCapabilities {
             server_loopback_enabled: raw.get("server_loopback_enabled").and_then(|v| v.as_bool()),
             retention_policy,
+            auth_mode: raw
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            allow_local_accounts: raw.get("allow_local_accounts").and_then(|v| v.as_bool()),
+            guest_direct_messages: raw.get("guest_direct_messages").and_then(|v| v.as_bool()),
+            admin_api_available: raw.get("admin_api_available").and_then(|v| v.as_bool()),
         };
         Ok((info, caps))
+    }
+
+    /// `POST /api/v1/auth/session` (`Cache-Control: no-store`, redacts submitted secrets).
+    pub fn create_auth_session(
+        &self,
+        request: &AuthSessionRequest,
+    ) -> Result<AuthSessionResponse, ApiError> {
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth session request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/session", self.base_url),
+            headers: vec![
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(
+            &resp,
+            &[
+                request.password.as_deref(),
+                request.passphrase.as_deref(),
+                request.invite_code.as_deref(),
+            ],
+        )
+    }
+
+    /// `POST /api/v1/auth/refresh` (`Cache-Control: no-store`, redacts refresh token).
+    pub fn refresh_auth_session(
+        &self,
+        request: &AuthRefreshRequest,
+    ) -> Result<AuthSessionResponse, ApiError> {
+        if request.refresh_token.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "refresh token must not be empty".to_string(),
+            ));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth refresh request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/refresh", self.base_url),
+            headers: vec![
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(request.refresh_token.as_str()))
+    }
+
+    /// `POST /api/v1/auth/logout` (`Cache-Control: no-store`, header-only Bearer auth).
+    pub fn logout_auth_session(
+        &self,
+        access_token: Option<&str>,
+        request: &AuthLogoutRequest,
+    ) -> Result<(), ApiError> {
+        let mut headers = vec![
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth logout request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/logout", self.base_url),
+            headers,
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        ensure_success_with_secrets(&resp, &[access_token, request.refresh_token.as_deref()])
+    }
+
+    /// `GET /api/v1/auth/me` (`Cache-Control: no-store`, header-only Bearer auth).
+    pub fn auth_me(&self, access_token: &str) -> Result<AuthMeResponse, ApiError> {
+        let auth_header = build_bearer_header(access_token)?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/auth/me", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(access_token.trim()))
     }
 
     /// `POST /api/v1/loopback/session`
@@ -3302,8 +3444,9 @@ impl MumboApiClient {
         &self,
         channel_id: &str,
         request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
     ) -> Result<JoinTokenResponse, ApiError> {
-        self.request_join_token_with_timing(channel_id, request)
+        self.request_join_token_with_timing(channel_id, request, auth_bearer_token)
             .map(|(tok, _)| tok)
     }
 
@@ -3314,8 +3457,9 @@ impl MumboApiClient {
         &self,
         channel_id: &str,
         request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
     ) -> Result<(JoinTokenResponse, TokenServerTiming), ApiError> {
-        self.request_join_token_with_timing_and_routing(channel_id, request)
+        self.request_join_token_with_timing_and_routing(channel_id, request, auth_bearer_token)
             .map(|(tok, _, timing)| (tok, timing))
     }
 
@@ -3325,6 +3469,7 @@ impl MumboApiClient {
         &self,
         channel_id: &str,
         request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
     ) -> Result<(JoinTokenResponse, JoinTokenNodeRouting, TokenServerTiming), ApiError> {
         let trimmed = channel_id.trim();
         if trimmed.is_empty() {
@@ -3332,28 +3477,45 @@ impl MumboApiClient {
                 "channel id must not be empty".to_string(),
             ));
         }
-        if request.identity.trim().is_empty() {
+        let bearer = auth_bearer_token.map(str::trim).filter(|s| !s.is_empty());
+        if bearer.is_none() && request.identity.trim().is_empty() {
             return Err(ApiError::InvalidArgument(
                 "identity must not be empty".to_string(),
             ));
         }
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ];
+        if let Some(tok) = bearer {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
         let encoded = percent_encode_path_segment(trimmed);
         let body = serde_json::to_vec(request)
-            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
-        let resp = self.transport.send(&HttpRequest::new(
-            "POST",
-            format!("{}/api/v1/channels/{encoded}/token", self.base_url),
-            Some(body),
-        ))?;
+            .map_err(|_| ApiError::Json("encode join token request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/token", self.base_url),
+            headers,
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
         let timing = resp
             .header("server-timing")
             .map(parse_server_timing)
             .unwrap_or_default();
-        let raw: serde_json::Value = decode_json_response(&resp)?;
+        let raw: serde_json::Value = decode_json_response_with_secrets(
+            &resp,
+            &[
+                bearer,
+                request.password.as_deref(),
+                request.passphrase.as_deref(),
+            ],
+        )?;
         let token: JoinTokenResponse = serde_json::from_value(raw.clone()).map_err(|err| {
             ApiError::Json(redact_error_message(
                 &format!("decode response: {err}"),
-                None,
+                bearer,
             ))
         })?;
         let routing: JoinTokenNodeRouting = serde_json::from_value::<JoinTokenNodeRouting>(raw)
@@ -4579,6 +4741,31 @@ fn ensure_success_with_secret(resp: &HttpResponse, secret: Option<&str>) -> Resu
     Err(build_http_error_redacted(resp, secret))
 }
 
+fn ensure_success_with_secrets(
+    resp: &HttpResponse,
+    secrets: &[Option<&str>],
+) -> Result<(), ApiError> {
+    if (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    let mut err = build_http_error_redacted(resp, None);
+    if let ApiError::Http {
+        ref mut message, ..
+    } = err
+    {
+        for secret in secrets.iter().flatten() {
+            if !secret.is_empty() {
+                *message = message.replace(secret, "[REDACTED]");
+            }
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() && trimmed != *secret {
+                *message = message.replace(trimmed, "[REDACTED]");
+            }
+        }
+    }
+    Err(err)
+}
+
 fn decode_json_response<T: DeserializeOwned>(resp: &HttpResponse) -> Result<T, ApiError> {
     decode_json_response_with_secret(resp, None)
 }
@@ -4596,21 +4783,7 @@ fn decode_json_response_with_secrets<T: DeserializeOwned>(
     resp: &HttpResponse,
     secrets: &[Option<&str>],
 ) -> Result<T, ApiError> {
-    if !(200..300).contains(&resp.status) {
-        let mut err = build_http_error_redacted(resp, None);
-        if let ApiError::Http {
-            ref mut message, ..
-        } = err
-        {
-            for secret in secrets.iter().flatten() {
-                let trimmed = secret.trim();
-                if !trimmed.is_empty() {
-                    *message = message.replace(trimmed, "[REDACTED]");
-                }
-            }
-        }
-        return Err(err);
-    }
+    ensure_success_with_secrets(resp, secrets)?;
     serde_json::from_slice(&resp.body)
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
@@ -5225,6 +5398,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .unwrap();
         assert_eq!(token.room_name, "mumbo-gen");
@@ -6568,6 +6742,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .expect("token with timing");
         assert_eq!(tok.token, "jwt-top-secret");
@@ -7213,6 +7388,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .expect("split join token");
         assert!(split_routing.stream_split);
@@ -7236,6 +7412,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .expect("legacy join token");
         assert!(!legacy_routing.stream_split);
@@ -7694,5 +7871,185 @@ mod tests {
         done_tx.send(()).unwrap();
         server.join().unwrap();
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn server_capabilities_parse_auth_and_admin_fields_and_default_to_none() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"name":"Legacy","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"Modern","version":"0.2.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1,"auth_mode":"invite_only","allow_local_accounts":false,"guest_direct_messages":false,"admin_api_available":false}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"NullFields","version":"0.2.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1,"auth_mode":null,"allow_local_accounts":"yes","guest_direct_messages":null,"admin_api_available":1}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+
+        let (_, legacy_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(legacy_caps.auth_mode, None);
+        assert_eq!(legacy_caps.allow_local_accounts, None);
+        assert_eq!(legacy_caps.guest_direct_messages, None);
+        assert_eq!(legacy_caps.admin_api_available, None);
+        assert!(!legacy_caps.are_local_accounts_explicitly_disabled());
+        assert!(!legacy_caps.are_guest_direct_messages_explicitly_disabled());
+
+        let (_, modern_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(modern_caps.auth_mode.as_deref(), Some("invite_only"));
+        assert_eq!(modern_caps.allow_local_accounts, Some(false));
+        assert_eq!(modern_caps.guest_direct_messages, Some(false));
+        assert_eq!(modern_caps.admin_api_available, Some(false));
+        assert!(modern_caps.are_local_accounts_explicitly_disabled());
+        assert!(modern_caps.are_guest_direct_messages_explicitly_disabled());
+        assert!(modern_caps.requires_invite_for_registration());
+
+        let (_, null_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(null_caps.auth_mode, None);
+        assert_eq!(null_caps.allow_local_accounts, None);
+        assert_eq!(null_caps.guest_direct_messages, None);
+        assert_eq!(null_caps.admin_api_available, None);
+    }
+
+    #[test]
+    fn auth_endpoints_enforce_no_store_header_bearer_and_secret_redaction() {
+        assert!(!is_idempotent_for_retry("POST"));
+        assert!(is_idempotent_for_retry("GET"));
+
+        let session_body = r#"{"user":{"user_id":"usr_alice","display_name":"Alice","username":"alice","provider":"local","created_at":"2026-12-29T00:00:00Z","updated_at":"2026-12-29T00:00:00Z","last_seen_at":"2026-12-29T00:00:00Z"},"access_token":"mbs_access_1","access_expires_at":"2026-12-29T01:00:00Z","refresh_token":"mbr_refresh_1","refresh_expires_at":"2027-01-28T00:00:00Z","family_id":"fam_1","auth_method":"local_login"}"#;
+        let me_body = r#"{"user":{"user_id":"usr_alice","display_name":"Alice","username":"alice","provider":"local","created_at":"2026-12-29T00:00:00Z","updated_at":"2026-12-29T00:00:00Z","last_seen_at":"2026-12-29T00:00:00Z"},"family_id":"fam_1","access_expires_at":"2026-12-29T01:00:00Z","auth_method":"local_login"}"#;
+        let join_body = r#"{"url":"ws://127.0.0.1:7880","token":"lk-jwt-1","channel_id":"gen","room_name":"mumbo-gen","identity":"usr_alice","display_name":"Alice","expires_at":"2026-12-29T01:00:00Z"}"#;
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(201, session_body),
+            json_response(200, me_body),
+            json_response(200, session_body),
+            json_response(200, join_body),
+            HttpResponse {
+                status: 204,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            json_response(
+                401,
+                r#"{"error":{"code":"invalid_credentials","message":"bad password=pw-secret invite=inv-secret pass=pp-secret"}}"#,
+            ),
+            json_response(
+                401,
+                r#"{"error":{"code":"unauthorized","message":"rejected Bearer mbs_access_err"}}"#,
+            ),
+        ]));
+        let transport: Arc<dyn HttpTransport> = Arc::clone(&mock) as Arc<dyn HttpTransport>;
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport).unwrap();
+
+        let created = client
+            .create_auth_session(&AuthSessionRequest {
+                mode: Some("local_login".to_string()),
+                username: Some("alice".to_string()),
+                password: Some("pw-secret".to_string()),
+                ..AuthSessionRequest::default()
+            })
+            .unwrap();
+        assert_eq!(created.user.user_id, "usr_alice");
+
+        let me = client.auth_me("mbs_access_1").unwrap();
+        assert_eq!(me.user.user_id, "usr_alice");
+
+        let refreshed = client
+            .refresh_auth_session(&AuthRefreshRequest {
+                refresh_token: "mbr_refresh_1".to_string(),
+            })
+            .unwrap();
+        assert_eq!(refreshed.family_id, "fam_1");
+
+        let (join, _, _) = client
+            .request_join_token_with_timing_and_routing(
+                "gen",
+                &JoinTokenRequest {
+                    identity: String::new(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                Some("mbs_access_1"),
+            )
+            .unwrap();
+        assert_eq!(join.identity, "usr_alice");
+
+        client
+            .logout_auth_session(
+                Some("mbs_access_1"),
+                &AuthLogoutRequest {
+                    refresh_token: Some("mbr_refresh_1".to_string()),
+                },
+            )
+            .unwrap();
+
+        let login_err = client
+            .create_auth_session(&AuthSessionRequest {
+                mode: Some("local_register".to_string()),
+                username: Some("alice".to_string()),
+                password: Some("pw-secret".to_string()),
+                invite_code: Some("inv-secret".to_string()),
+                passphrase: Some("pp-secret".to_string()),
+                display_name: None,
+            })
+            .unwrap_err();
+        let login_err_text = login_err.to_string();
+        for secret in ["pw-secret", "inv-secret", "pp-secret"] {
+            assert!(!login_err_text.contains(secret), "leaked {secret}");
+        }
+
+        let join_err = client
+            .request_join_token(
+                "gen",
+                &JoinTokenRequest {
+                    identity: String::new(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                Some("mbs_access_err"),
+            )
+            .unwrap_err();
+        assert!(!join_err.to_string().contains("mbs_access_err"));
+
+        let reqs = mock.recorded();
+        assert_eq!(reqs[0].method, "POST");
+        assert!(reqs[0].url.ends_with("/api/v1/auth/session"));
+        assert!(reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+        assert_eq!(reqs[1].method, "GET");
+        assert!(reqs[1].url.ends_with("/api/v1/auth/me"));
+        assert!(!reqs[1].url.contains("mbs_access_1"));
+        assert!(reqs[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
+        assert_eq!(reqs[2].method, "POST");
+        assert!(reqs[2].url.ends_with("/api/v1/auth/refresh"));
+        assert_eq!(reqs[3].method, "POST");
+        assert!(reqs[3].url.ends_with("/api/v1/channels/gen/token"));
+        assert!(reqs[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
+        assert!(reqs[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+        assert_eq!(reqs[4].method, "POST");
+        assert!(reqs[4].url.ends_with("/api/v1/auth/logout"));
+        assert!(reqs[4]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
     }
 }
