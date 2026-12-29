@@ -109,6 +109,11 @@ public enum LivePhotoCompanionValidationResult: Equatable, Sendable {
     case stripToStill(reason: LivePhotoCompanionStripReason)
 }
 
+public enum LivePhotoCompanionFileSizeCheckResult: Equatable, Sendable {
+    case valid(byteCount: Int)
+    case stripToStill(reason: LivePhotoCompanionStripReason)
+}
+
 public struct LivePhotoCapturePayload: Equatable, Sendable {
     public let stillData: Data
     public let filename: String
@@ -223,6 +228,8 @@ public struct LivePhotoReviewPlaybackGestureState: Equatable, Sendable {
 /// Offline-testable policy helpers for composer camera visibility, VoIP audio isolation,
 /// companion video pre-flight validation, capture finalization, and staged thumbnail badges.
 public enum LivePhotoCameraPolicy {
+    public static let maxCompanionVideoBytes: Int = MumboAttachmentUploadLimits.maxLiveVideoBytes
+
     /// Returns `true` only when a non-nil preview layer and active capture device exist
     /// and either the layer changed or the device changed. Prevents creating an
     /// `AVCaptureDevice.RotationCoordinator` with `previewLayer: nil`.
@@ -293,6 +300,50 @@ public enum LivePhotoCameraPolicy {
         isVoiceCallActive && isLivePhotoEnabled
     }
 
+    /// Pre-checks a companion video file's byte count on disk using `URLResourceValues.fileSize`
+    /// (falling back to `FileManager` attributes) before loading it into memory.
+    /// Fails closed when missing, unreadable, non-regular, empty, or exceeding `maxBytes`.
+    public static func precheckCompanionVideoFileSize(
+        at url: URL,
+        maxBytes: Int = maxCompanionVideoBytes
+    ) -> LivePhotoCompanionFileSizeCheckResult {
+        guard url.isFileURL else {
+            return .stripToStill(reason: .emptyData)
+        }
+        let freshURL = URL(fileURLWithPath: url.path)
+        var resolvedIsRegular: Bool?
+        var resolvedSize: Int64?
+
+        if let resourceValues = try? freshURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) {
+            resolvedIsRegular = resourceValues.isRegularFile
+            if let size = resourceValues.fileSize {
+                resolvedSize = Int64(size)
+            }
+        }
+
+        if resolvedIsRegular == nil || resolvedSize == nil {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: freshURL.path) {
+                if resolvedIsRegular == nil, let fileType = attrs[.type] as? FileAttributeType {
+                    resolvedIsRegular = (fileType == .typeRegular)
+                }
+                if resolvedSize == nil, let sizeNumber = attrs[.size] as? NSNumber {
+                    resolvedSize = sizeNumber.int64Value
+                }
+            }
+        }
+
+        guard resolvedIsRegular != false else {
+            return .stripToStill(reason: .emptyData)
+        }
+        guard let byteCount = resolvedSize, byteCount > 0 else {
+            return .stripToStill(reason: .emptyData)
+        }
+        guard maxBytes > 0, byteCount <= Int64(maxBytes) else {
+            return .stripToStill(reason: .exceedsSizeLimit)
+        }
+        return .valid(byteCount: Int(byteCount))
+    }
+
     /// Pre-flights a Live Photo companion video against upload byte/duration caps and
     /// allowed MIME types. On failure, strips to still-only instead of blocking capture.
     public static func validateCompanionVideo(
@@ -300,7 +351,7 @@ public enum LivePhotoCameraPolicy {
         durationMs: Int?,
         mimeType: String,
         isEffectiveE2EEChannel: Bool = false,
-        maxBytes: Int = MumboAttachmentUploadLimits.maxLiveVideoBytes,
+        maxBytes: Int = maxCompanionVideoBytes,
         maxDurationMs: Int = MumboAttachmentUploadLimits.maxLiveVideoDurationMs
     ) -> LivePhotoCompanionValidationResult {
         if isEffectiveE2EEChannel {
@@ -331,7 +382,7 @@ public enum LivePhotoCameraPolicy {
         durationMs: Int?,
         mimeType: String,
         isEffectiveE2EEChannel: Bool = false,
-        maxBytes: Int = MumboAttachmentUploadLimits.maxLiveVideoBytes,
+        maxBytes: Int = maxCompanionVideoBytes,
         maxDurationMs: Int = MumboAttachmentUploadLimits.maxLiveVideoDurationMs
     ) -> LivePhotoCompanionValidationResult {
         validateCompanionVideo(
@@ -362,6 +413,7 @@ public struct LivePhotoCameraModel: Equatable, Sendable {
     public private(set) var isLivePhotoSupported: Bool
     public let isChannelE2EE: Bool
     public let isDirectMessage: Bool
+    public private(set) var isVoiceCallActive: Bool
     public private(set) var isLivePhotoEnabled: Bool
     public private(set) var isCapturingTailFrames: Bool = false
     public private(set) var keepLivePhoto: Bool = false
@@ -382,6 +434,13 @@ public struct LivePhotoCameraModel: Equatable, Sendable {
         canToggleLivePhoto && isLivePhotoEnabled
     }
 
+    public var showsVoiceCallAudioMutedHint: Bool {
+        LivePhotoCameraPolicy.showsVoiceCallAudioMutedHint(
+            isVoiceCallActive: isVoiceCallActive,
+            isLivePhotoEnabled: phase == .review ? (canKeepLivePhotoInReview && keepLivePhoto) : shouldCaptureLivePhoto
+        )
+    }
+
     public var canKeepLivePhotoInReview: Bool {
         phase == .review
             && !isEffectiveE2EEChannel
@@ -392,12 +451,14 @@ public struct LivePhotoCameraModel: Equatable, Sendable {
         isLivePhotoSupported: Bool = true,
         isChannelE2EE: Bool = false,
         isDirectMessage: Bool = false,
+        isVoiceCallActive: Bool = false,
         initialFlashMode: LivePhotoCameraFlashMode = .auto,
         initialLens: LivePhotoCameraLens = .back
     ) {
         self.isLivePhotoSupported = isLivePhotoSupported
         self.isChannelE2EE = isChannelE2EE
         self.isDirectMessage = isDirectMessage
+        self.isVoiceCallActive = isVoiceCallActive
         self.flashMode = initialFlashMode
         self.lens = initialLens
         self.isLivePhotoEnabled = isLivePhotoSupported && !(isChannelE2EE && !isDirectMessage)
@@ -445,6 +506,10 @@ public struct LivePhotoCameraModel: Equatable, Sendable {
         if !supported || isEffectiveE2EEChannel {
             isLivePhotoEnabled = false
         }
+    }
+
+    public mutating func updateVoiceCallActive(_ active: Bool) {
+        isVoiceCallActive = active
     }
 
     public mutating func cycleFlashMode() {
@@ -829,7 +894,7 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
     let captureSession = AVCaptureSession()
     let tempStore = LivePhotoCaptureTempStore()
 
-    private let isVoiceCallActive: Bool
+    private(set) var isVoiceCallActive: Bool
     private let sessionQueue = DispatchQueue(label: "mumbo.ios.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
     private let pendingRegistry = PendingLivePhotoCaptureRegistry()
@@ -858,7 +923,8 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         self.model = LivePhotoCameraModel(
             isLivePhotoSupported: false,
             isChannelE2EE: isChannelE2EE,
-            isDirectMessage: isDirectMessage
+            isDirectMessage: isDirectMessage,
+            isVoiceCallActive: isVoiceCallActive
         )
         super.init()
         // Never allow AVCaptureSession to reconfigure or duck LiveKit's VoIP audio session.
@@ -882,13 +948,24 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
 
     func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
         activePreviewLayer = layer
-        layer.session = captureSession
-        layer.videoGravity = .resizeAspectFill
+        if layer.session !== captureSession {
+            layer.session = captureSession
+        }
+        if layer.videoGravity != .resizeAspectFill {
+            layer.videoGravity = .resizeAspectFill
+        }
         rebuildRotationCoordinatorIfNeeded()
         if let connection = layer.connection,
            connection.isVideoRotationAngleSupported(previewRotationAngle) {
             connection.videoRotationAngle = previewRotationAngle
         }
+    }
+
+    func updateVoiceCallActive(_ active: Bool) {
+        guard isVoiceCallActive != active || model.isVoiceCallActive != active else { return }
+        isVoiceCallActive = active
+        model.updateVoiceCallActive(active)
+        reconcileAudioInputIfNeeded()
     }
 
     func start() {
@@ -1230,11 +1307,12 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         )
         sessionQueue.async { [weak self] in
             guard let self, self.isSessionConfigured else { return }
+            let needsAttach = shouldAttach && self.audioDeviceInput == nil
+            let needsRemove = !shouldAttach && self.audioDeviceInput != nil
+            guard needsAttach || needsRemove else { return }
             self.captureSession.beginConfiguration()
-            if shouldAttach {
-                if self.audioDeviceInput == nil {
-                    self.attachAudioInputIfAvailableLocked()
-                }
+            if needsAttach {
+                self.attachAudioInputIfAvailableLocked()
             } else if let existing = self.audioDeviceInput {
                 self.captureSession.removeInput(existing)
                 self.audioDeviceInput = nil
@@ -1409,8 +1487,23 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
             let filename = pending.filename
             let isEffectiveE2EE = model.isEffectiveE2EEChannel
             Task { @MainActor [weak self] in
-                let movieData: Data? = await Task.detached(priority: .userInitiated) {
-                    try? Data(contentsOf: movieURL)
+                enum MovieLoadOutcome: Sendable {
+                    case loaded(Data)
+                    case stripped(LivePhotoCompanionStripReason)
+                }
+                let outcome: MovieLoadOutcome = await Task.detached(priority: .userInitiated) {
+                    if isEffectiveE2EE {
+                        return .stripped(.e2eeChannel)
+                    }
+                    switch LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: movieURL) {
+                    case let .stripToStill(reason):
+                        return .stripped(reason)
+                    case .valid:
+                        guard let data = try? Data(contentsOf: movieURL) else {
+                            return .stripped(.emptyData)
+                        }
+                        return .loaded(data)
+                    }
                 }.value
                 guard let self else {
                     LivePhotoCaptureTempStore.removeTemporaryFile(at: movieURL)
@@ -1420,37 +1513,46 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
                     self.tempStore.cleanupCaptureURL(movieURL)
                     return
                 }
-                let validation = movieData.map {
-                    LivePhotoCameraPolicy.validateCompanionVideo(
-                        data: $0,
-                        durationMs: durationMs,
-                        mimeType: "video/quicktime",
-                        isEffectiveE2EEChannel: isEffectiveE2EE
-                    )
-                }
-                if case .accepted = validation, let movieData {
-                    self.model.completeCapture(
-                        stillData: stillData,
-                        filename: filename,
-                        companionVideoData: movieData,
-                        companionVideoMIMEType: "video/quicktime",
-                        companionVideoDurationMs: durationMs,
-                        tempVideoURL: movieURL
-                    )
-                } else {
+                switch outcome {
+                case let .stripped(reason):
                     defer { self.tempStore.cleanupCaptureURL(movieURL) }
-                    let reason: LivePhotoCompanionStripReason
-                    if case let .stripToStill(r) = validation {
-                        reason = r
-                    } else {
-                        reason = .emptyData
-                    }
                     self.model.completeCapture(
                         stillData: stillData,
                         filename: filename,
                         companionVideoData: nil,
                         stripReasonOverride: reason
                     )
+                case let .loaded(movieData):
+                    let validation = LivePhotoCameraPolicy.validateCompanionVideo(
+                        data: movieData,
+                        durationMs: durationMs,
+                        mimeType: "video/quicktime",
+                        isEffectiveE2EEChannel: isEffectiveE2EE
+                    )
+                    if case .accepted = validation {
+                        self.model.completeCapture(
+                            stillData: stillData,
+                            filename: filename,
+                            companionVideoData: movieData,
+                            companionVideoMIMEType: "video/quicktime",
+                            companionVideoDurationMs: durationMs,
+                            tempVideoURL: movieURL
+                        )
+                    } else {
+                        defer { self.tempStore.cleanupCaptureURL(movieURL) }
+                        let reason: LivePhotoCompanionStripReason
+                        if case let .stripToStill(r) = validation {
+                            reason = r
+                        } else {
+                            reason = .emptyData
+                        }
+                        self.model.completeCapture(
+                            stillData: stillData,
+                            filename: filename,
+                            companionVideoData: nil,
+                            stripReasonOverride: reason
+                        )
+                    }
                 }
             }
         }
@@ -1619,11 +1721,15 @@ public struct MobileCameraCaptureView: View {
         }
         .statusBarHidden(true)
         .onAppear {
+            controller.updateVoiceCallActive(isVoiceCallActive)
             controller.start()
         }
         .onDisappear {
             reviewGestureState.reset(playback: &playbackState)
             controller.cancelAndCleanup()
+        }
+        .onChange(of: isVoiceCallActive) { _, newValue in
+            controller.updateVoiceCallActive(newValue)
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
@@ -1638,10 +1744,11 @@ public struct MobileCameraCaptureView: View {
     // MARK: Viewfinder
 
     private var viewfinderContent: some View {
-        GeometryReader { proxy in
+        ZStack {
+            // Keep preview, tap-to-focus gesture, and focus reticle in the same full-screen
+            // coordinate space so safe-area insets never skew reticle placement.
             ZStack {
                 CameraPreviewUIViewRepresentable(controller: controller)
-                    .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture { location in
                         controller.focus(at: location)
@@ -1667,27 +1774,26 @@ public struct MobileCameraCaptureView: View {
                         .allowsHitTesting(false)
                         .transition(reduceMotion ? .opacity : .scale(scale: 1.15).combined(with: .opacity))
                 }
-
-                VStack(spacing: 0) {
-                    viewfinderTopHUD
-                    Spacer()
-                    if let noticeKey = controller.model.lastNoticeKey {
-                        subtleBanner(text: String(localized: String.LocalizationValue(noticeKey)))
-                            .padding(.bottom, 8)
-                    }
-                    if LivePhotoCameraPolicy.showsVoiceCallAudioMutedHint(
-                        isVoiceCallActive: isVoiceCallActive,
-                        isLivePhotoEnabled: controller.model.shouldCaptureLivePhoto
-                    ) {
-                        subtleBanner(text: String(localized: "Audio muted during voice call"))
-                            .padding(.bottom, 10)
-                    }
-                    viewfinderBottomBar
-                        .padding(.bottom, max(20, proxy.safeAreaInsets.bottom + 12))
-                }
-                .padding(.horizontal, horizontalSizeClass == .regular ? 36 : 16)
-                .padding(.top, max(8, proxy.safeAreaInsets.top))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                viewfinderTopHUD
+                Spacer()
+                if let noticeKey = controller.model.lastNoticeKey {
+                    subtleBanner(text: String(localized: String.LocalizationValue(noticeKey)))
+                        .padding(.bottom, 8)
+                }
+                if controller.model.showsVoiceCallAudioMutedHint {
+                    subtleBanner(text: String(localized: "Audio muted during voice call"))
+                        .padding(.bottom, 10)
+                }
+                viewfinderBottomBar
+                    .padding(.bottom, 20)
+            }
+            .padding(.horizontal, horizontalSizeClass == .regular ? 36 : 16)
+            .padding(.top, 8)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.isShowingFocusReticle)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.model.isCapturingTailFrames)
@@ -1820,7 +1926,7 @@ public struct MobileCameraCaptureView: View {
                 if let tempURL = draft?.tempVideoURL, keepLive, playbackState.isPlaying {
                     MumboInlineLiveVideoPlayerView(
                         fileURL: tempURL,
-                        isMuted: playbackState.isMuted,
+                        isMuted: playbackState.isMuted || controller.model.isVoiceCallActive,
                         videoGravity: .resizeAspect,
                         isActive: true
                     )
@@ -1895,10 +2001,7 @@ public struct MobileCameraCaptureView: View {
                             .padding(.bottom, 8)
                     }
 
-                    if LivePhotoCameraPolicy.showsVoiceCallAudioMutedHint(
-                        isVoiceCallActive: isVoiceCallActive,
-                        isLivePhotoEnabled: keepLive
-                    ) {
+                    if controller.model.showsVoiceCallAudioMutedHint {
                         subtleBanner(text: String(localized: "Audio muted during voice call"))
                             .padding(.bottom, 8)
                     } else if keepLive && draft?.tempVideoURL != nil && !playbackState.isPlaying {

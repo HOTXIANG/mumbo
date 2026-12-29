@@ -307,6 +307,24 @@ final class MobileCameraLivePhotoTests: XCTestCase {
             ),
             .stripToStill(reason: .unsupportedMIMEType)
         )
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.validateCompanionVideo(
+                byteCount: 1024,
+                durationMs: 2_000,
+                mimeType: "video/quicktime",
+                isEffectiveE2EEChannel: true
+            ),
+            .stripToStill(reason: .e2eeChannel)
+        )
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.validateCompanionVideo(
+                data: Data([0x00, 0x00, 0x00, 0x18]),
+                durationMs: 1_500,
+                mimeType: "video/quicktime",
+                isEffectiveE2EEChannel: true
+            ),
+            .stripToStill(reason: .e2eeChannel)
+        )
 
         // Invalid companion video falls back gracefully to still-only in model.
         var model = LivePhotoCameraModel(isLivePhotoSupported: true)
@@ -642,5 +660,100 @@ final class MobileCameraLivePhotoTests: XCTestCase {
         gesture.handleLongPressHeld(canPlay: false, playback: &playback, isVoiceCallActive: false, isAudioOutputMuted: false)
         XCTAssertFalse(playback.isPlaying)
         XCTAssertFalse(gesture.didActivateLongPress)
+    }
+
+    func testCompanionVideoFileSizePrecheckHelper() throws {
+        XCTAssertEqual(LivePhotoCameraPolicy.maxCompanionVideoBytes, 15 * 1024 * 1024)
+        XCTAssertEqual(LivePhotoCameraPolicy.maxCompanionVideoBytes, MumboAttachmentUploadLimits.maxLiveVideoBytes)
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("mumbo-cam-size-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        // Non-file URL, missing file, and directory all fail closed to .emptyData.
+        let remoteURL = try XCTUnwrap(URL(string: "https://example.com/clip.mov"))
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: remoteURL), .stripToStill(reason: .emptyData))
+        let missingURL = dir.appendingPathComponent("missing.mov")
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: missingURL), .stripToStill(reason: .emptyData))
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: dir), .stripToStill(reason: .emptyData))
+
+        // Empty (0 byte) file fails closed.
+        let emptyURL = dir.appendingPathComponent("empty.mov")
+        try Data().write(to: emptyURL)
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: emptyURL), .stripToStill(reason: .emptyData))
+
+        // Exact 15 MiB ceiling succeeds (sparse file via truncate avoids 15 MiB RAM allocation).
+        let exactLimit = LivePhotoCameraPolicy.maxCompanionVideoBytes
+        let exactURL = dir.appendingPathComponent("exact.mov")
+        fm.createFile(atPath: exactURL.path, contents: nil)
+        let exactHandle = try FileHandle(forWritingTo: exactURL)
+        try exactHandle.truncate(atOffset: UInt64(exactLimit))
+        try exactHandle.close()
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: exactURL), .valid(byteCount: exactLimit))
+
+        // 15 MiB + 1 byte fails closed to .exceedsSizeLimit.
+        let overURL = dir.appendingPathComponent("over.mov")
+        fm.createFile(atPath: overURL.path, contents: nil)
+        let overHandle = try FileHandle(forWritingTo: overURL)
+        try overHandle.truncate(atOffset: UInt64(exactLimit + 1))
+        try overHandle.close()
+        XCTAssertEqual(LivePhotoCameraPolicy.precheckCompanionVideoFileSize(at: overURL), .stripToStill(reason: .exceedsSizeLimit))
+    }
+
+    func testDynamicVoiceCallActiveTransitions() {
+        var model = LivePhotoCameraModel(isLivePhotoSupported: true, isVoiceCallActive: false)
+        model.resolvePermission(authorized: true, cameraAvailable: true)
+
+        // Initially idle: audio input allowed, muted hint hidden.
+        XCTAssertFalse(model.isVoiceCallActive)
+        XCTAssertTrue(
+            LivePhotoCameraPolicy.shouldAttachAudioInput(
+                isVoiceCallActive: model.isVoiceCallActive,
+                micAuthorized: true,
+                isLivePhotoEnabled: model.shouldCaptureLivePhoto
+            )
+        )
+        XCTAssertFalse(model.showsVoiceCallAudioMutedHint)
+
+        // Transition false -> true: audio input detached, muted hint shown in viewfinder.
+        model.updateVoiceCallActive(true)
+        XCTAssertTrue(model.isVoiceCallActive)
+        XCTAssertFalse(
+            LivePhotoCameraPolicy.shouldAttachAudioInput(
+                isVoiceCallActive: model.isVoiceCallActive,
+                micAuthorized: true,
+                isLivePhotoEnabled: model.shouldCaptureLivePhoto
+            )
+        )
+        XCTAssertTrue(model.showsVoiceCallAudioMutedHint)
+
+        // Review follows keepLivePhoto while voice call is active.
+        model.beginCapture()
+        model.completeCapture(
+            stillData: Data([0xFF, 0xD8]),
+            filename: "voip.heic",
+            companionVideoData: Data([0x00, 0x00, 0x00, 0x18]),
+            companionVideoMIMEType: "video/quicktime",
+            companionVideoDurationMs: 1_500
+        )
+        XCTAssertTrue(model.showsVoiceCallAudioMutedHint)
+        model.toggleKeepLivePhoto()
+        XCTAssertFalse(model.showsVoiceCallAudioMutedHint)
+        model.toggleKeepLivePhoto()
+        XCTAssertTrue(model.showsVoiceCallAudioMutedHint)
+
+        // Transition true -> false: audio input eligible again, muted hint cleared.
+        model.retake()
+        model.updateVoiceCallActive(false)
+        XCTAssertFalse(model.isVoiceCallActive)
+        XCTAssertTrue(
+            LivePhotoCameraPolicy.shouldAttachAudioInput(
+                isVoiceCallActive: model.isVoiceCallActive,
+                micAuthorized: true,
+                isLivePhotoEnabled: model.shouldCaptureLivePhoto
+            )
+        )
+        XCTAssertFalse(model.showsVoiceCallAudioMutedHint)
     }
 }
