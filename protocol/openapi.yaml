@@ -67,6 +67,17 @@ paths:
       responses:
         "200":
           description: Service is healthy
+          headers:
+            Cache-Control:
+              description: Always `no-store` so clients and intermediaries measure fresh live RTT
+              schema:
+                type: string
+                enum: [no-store]
+            X-Content-Type-Options:
+              description: Always `nosniff`
+              schema:
+                type: string
+                enum: [nosniff]
           content:
             application/json:
               schema:
