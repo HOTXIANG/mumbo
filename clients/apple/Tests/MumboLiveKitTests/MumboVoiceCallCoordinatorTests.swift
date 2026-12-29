@@ -296,4 +296,100 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
         audio.setSpeakerPreferred(true)
         XCTAssertEqual(backend.configureCount, 3)
     }
+
+    func testProviderDidResetWithoutDeactivateClearsOwnershipAndResetsNextCall() async {
+        let (coordinator, audio) = makeCoordinator()
+        await join(coordinator, audio)
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertTrue(audio.isAudioRunning)
+        XCTAssertFalse(backend.isAutomatic)
+
+        // CallKit resets the provider without guaranteeing provider(_:didDeactivate:).
+        await coordinator.systemCallServiceDidReset()
+        XCTAssertEqual(app.endCount, 1)
+        XCTAssertFalse(audio.isSystemOwned)
+        XCTAssertTrue(backend.isAutomatic)
+        XCTAssertTrue(backend.isEngineAllowed)
+
+        audio.callDidEnd()
+        coordinator.update(.idle)
+        XCTAssertFalse(audio.isSystemOwned)
+
+        // Next call must wait for CallKit activation instead of reusing a stale flag.
+        audio.callWillStart()
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+
+        coordinator.update(snapshot(name: "Design"))
+        await waitUntil("second connected call") { service.events.filter { $0 == .connected }.count == 2 }
+        coordinator.systemCallAudioDidActivate()
+        XCTAssertTrue(audio.isAudioRunning)
+        XCTAssertTrue(backend.isEngineAllowed)
+    }
+
+    func testProviderDidResetWhileIdleAfterCallEndReleasesDanglingOwnership() async {
+        let (coordinator, audio) = makeCoordinator()
+        await join(coordinator, audio)
+        audio.callDidEnd()
+        coordinator.update(.idle)
+        XCTAssertTrue(audio.isSystemOwned)
+
+        // `didDeactivate` never arrives; reset fires with `call == nil`.
+        await coordinator.systemCallServiceDidReset()
+        XCTAssertEqual(app.endCount, 0)
+        XCTAssertFalse(audio.isSystemOwned)
+        XCTAssertTrue(backend.isAutomatic)
+        XCTAssertTrue(backend.isEngineAllowed)
+
+        audio.callWillStart()
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+    }
+
+    func testLateSystemDidActivateIsIgnoredWhenIdleOrNonSystemOwned() async {
+        let (coordinator, audio) = makeCoordinator()
+        await join(coordinator, audio)
+        audio.callDidEnd()
+        coordinator.update(.idle)
+        coordinator.systemCallAudioDidDeactivate()
+        XCTAssertFalse(audio.isSystemOwned)
+
+        // Late activation while completely idle must be ignored.
+        coordinator.systemCallAudioDidActivate()
+        audio.callWillStart()
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+
+        // Late activation after fallback to app-managed audio must also be ignored.
+        audio.takeOverFromSystem()
+        XCTAssertFalse(audio.isSystemOwned)
+        coordinator.systemCallAudioDidActivate()
+        audio.callDidEnd()
+        coordinator.update(.idle)
+
+        audio.callWillStart()
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+    }
+
+    func testTakeOverFromSystemClearsActivatedFlagForNextCall() async {
+        let (coordinator, audio) = makeCoordinator()
+        await join(coordinator, audio)
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertTrue(audio.isAudioRunning)
+
+        audio.takeOverFromSystem()
+        XCTAssertFalse(audio.isSystemOwned)
+        XCTAssertTrue(backend.isAutomatic)
+        XCTAssertTrue(backend.isEngineAllowed)
+
+        audio.callDidEnd()
+        coordinator.update(.idle)
+        audio.callWillStart()
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+    }
 }

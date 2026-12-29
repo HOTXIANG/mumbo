@@ -271,6 +271,9 @@ extension MumboVoiceCallCoordinator: MumboSystemCallServiceDelegate {
     }
 
     public func systemCallServiceDidReset() async {
+        activationTask?.cancel()
+        activationTask = nil
+        audioSession.systemDidReset()
         guard call != nil else { return }
         call?.isEnding = true
         await actions.endCall()

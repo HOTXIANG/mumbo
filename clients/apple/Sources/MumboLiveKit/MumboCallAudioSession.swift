@@ -76,8 +76,8 @@ public final class MumboCallAudioSession: @unchecked Sendable {
 
     public func systemDidActivate() {
         lock.withLock {
-            state.isSystemActivated = true
             guard state.isInCall, state.isSystemOwned else { return }
+            state.isSystemActivated = true
             applyLocked()
         }
     }
@@ -94,11 +94,21 @@ public final class MumboCallAudioSession: @unchecked Sendable {
         }
     }
 
+    /// Clears CallKit ownership after `providerDidReset` when `didDeactivate` may never arrive.
+    public func systemDidReset() {
+        lock.withLock {
+            state.isSystemActivated = false
+            guard state.isSystemOwned else { return }
+            releaseLocked()
+        }
+    }
+
     /// Hands the current call back to LiveKit when CallKit rejects it or never activates the session.
     public func takeOverFromSystem() {
         lock.withLock {
             guard state.isInCall, state.isSystemOwned else { return }
             state.isSystemOwned = false
+            state.isSystemActivated = false
             applyLocked()
         }
     }
@@ -129,6 +139,7 @@ public final class MumboCallAudioSession: @unchecked Sendable {
     /// Restores LiveKit defaults after a system call, so audio tests outside a call keep working.
     private func releaseLocked() {
         state.isSystemOwned = false
+        state.isSystemActivated = false
         backend.setAutomaticSessionConfiguration(true)
         try? backend.setEngineAllowed(true)
     }
