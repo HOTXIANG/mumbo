@@ -157,20 +157,49 @@ public sealed class ChannelSwitchUxTests
         await session.ConnectAsync(DefaultBookmark());
 
         var seen = new List<(ChannelSwitchPhase Phase, float Progress)>();
+        var nonLeafDuringGlide = new List<string>();
+        bool connectingPhaseNotified = false;
         session.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName != nameof(MumboSessionStore.ChannelSwitchStatus))
+            string? prop = e.PropertyName;
+            if (prop == nameof(MumboSessionStore.ChannelSwitchStatus))
             {
+                lock (seen)
+                {
+                    ChannelSwitchStatus status = session.ChannelSwitchStatus;
+                    seen.Add((status.Phase, status.Progress));
+                    if (status.Phase != ChannelSwitchPhase.ConnectingMedia)
+                    {
+                        connectingPhaseNotified = false;
+                    }
+
+                    if (status.Progress >= 0.80f)
+                    {
+                        glided.TrySetResult();
+                    }
+                }
+
                 return;
             }
 
-            lock (seen)
+            if (prop is nameof(MumboSessionStore.SwitchPhase)
+                or nameof(MumboSessionStore.IsChannelSwitching)
+                or nameof(MumboSessionStore.SwitchingChannelId))
             {
-                ChannelSwitchStatus status = session.ChannelSwitchStatus;
-                seen.Add((status.Phase, status.Progress));
-                if (status.Progress >= 0.70f)
+                lock (seen)
                 {
-                    glided.TrySetResult();
+                    if (prop == nameof(MumboSessionStore.SwitchPhase)
+                        && session.SwitchPhase == ChannelSwitchPhase.ConnectingMedia
+                        && !connectingPhaseNotified)
+                    {
+                        connectingPhaseNotified = true;
+                        return;
+                    }
+
+                    if (connectingPhaseNotified && session.SwitchPhase == ChannelSwitchPhase.ConnectingMedia)
+                    {
+                        nonLeafDuringGlide.Add(prop);
+                    }
                 }
             }
         };
@@ -195,14 +224,17 @@ public sealed class ChannelSwitchUxTests
         Assert.Equal(endPhase, end.Phase);
 
         // No timed step may arrive after the switch has ended.
-        await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval * 3);
+        await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval * 2);
         Assert.Equal(end, session.ChannelSwitchStatus);
 
         lock (seen)
         {
+            Assert.Empty(nonLeafDuringGlide);
+            Assert.InRange(ChannelSwitchPhaseExtensions.ConnectingMilestones.Count, 1, 4);
+            Assert.True(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval >= TimeSpan.FromMilliseconds(200));
             float[] inFlight = seen.Where(s => s.Phase.IsInFlight()).Select(s => s.Progress).ToArray();
             Assert.Equal(inFlight.Order(), inFlight);
-            float[] expected = [0.15f, 0.28f, 0.40f, 0.50f, 0.57f, 0.64f, 0.70f];
+            float[] expected = [0.15f, 0.28f, 0.40f, 0.50f, 0.64f, 0.80f];
             Assert.Equal(expected, inFlight.Distinct().Take(expected.Length));
             Assert.Equal(!connectFails, inFlight.Contains(ChannelSwitchPhaseExtensions.FinalizingProgress));
         }
@@ -776,6 +808,435 @@ public sealed class ChannelSwitchUxTests
         Assert.Equal("mumbo-lobby", transport.ActiveRoomName);
         Assert.Equal(ChannelSwitchPhase.Idle, transport.ChannelSwitchStatus.Phase);
         Assert.NotEqual(ChannelSwitchPhase.Ready, transport.ChannelSwitchStatus.Phase);
+    }
+
+    [Fact]
+    public async Task ProgressOnlyTicks_EmitOnlyLeafChannelSwitchStatus_AndSkipNoOpWrites()
+    {
+        var connectGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new WarmSpyVoiceTransport { OnConnectAsync = () => connectGate.Task };
+        var tokenGate = new TaskCompletionSource<JoinTokenResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var events = new List<string?>();
+
+        var handler = new DelegateHttpMessageHandler(async (request, _) =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path == "/healthz") return JsonOk(new HealthResponse("ok"));
+            if (path == "/api/v1/server") return JsonOk(DefaultServerInfo());
+            if (path == "/api/v1/channels") return JsonOk(new ChannelsResponse(DefaultChannels()));
+            if (path == "/api/v1/presence") return JsonOk(new PresenceResponse([]));
+            if (path == "/api/v1/channels/ch-a/token")
+            {
+                tokenStarted.TrySetResult();
+                return JsonOk(await tokenGate.Task);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var session = CreateSession(handler, transport);
+        await session.ConnectAsync(DefaultBookmark());
+        session.PropertyChanged += (_, e) =>
+        {
+            lock (events)
+            {
+                events.Add(e.PropertyName);
+            }
+        };
+
+        Task join = session.JoinChannelAsync("ch-a");
+        await tokenStarted.Task;
+        lock (events)
+        {
+            // Initial transition emits status + structural switch properties.
+            Assert.Contains(nameof(MumboSessionStore.ChannelSwitchStatus), events);
+            Assert.Contains(nameof(MumboSessionStore.SwitchPhase), events);
+            Assert.Contains(nameof(MumboSessionStore.IsChannelSwitching), events);
+            Assert.Contains(nameof(MumboSessionStore.SwitchingChannelId), events);
+            events.Clear();
+        }
+
+        // Complete token issuance so AdvanceChannelSwitchProgress runs within RequestingToken (0.15 -> 0.28 -> 0.40)
+        // before phase transitions to ConnectingMedia.
+        tokenGate.SetResult(MakeToken("ch-a", "mumbo-lobby", FakeJwtA));
+        await Task.Delay(ChannelSwitchPhaseExtensions.ConnectingMilestoneInterval + TimeSpan.FromMilliseconds(120));
+
+        // Every progress-only event emitted while staying in the same phase MUST be leaf-only.
+        Assert.Equal(SessionPropertyRoute.SwitchTransitionLeafOnly, SessionPropertyRouter.Classify(nameof(MumboSessionStore.ChannelSwitchStatus)));
+        Assert.True(SessionPropertyRouter.IsLeafOnlyProperty(nameof(MumboSessionStore.ChannelSwitchStatus)));
+
+        // AdvanceChannelSwitchProgress no-op checks via reflection to confirm duplicate/sub-1% ticks emit 0 events.
+        System.Reflection.MethodInfo? advanceMethod = typeof(MumboSessionStore).GetMethod(
+            "AdvanceChannelSwitchProgress",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(advanceMethod);
+        ulong gen = session.ChannelSwitchStatus.SwitchGeneration;
+        ChannelSwitchPhase currentPhase = session.SwitchPhase;
+        float currentProgress = session.ChannelSwitchStatus.Progress;
+        lock (events)
+        {
+            events.Clear();
+        }
+
+        Assert.True((bool)advanceMethod!.Invoke(session, [gen, currentPhase, currentProgress])!);
+        Assert.True((bool)advanceMethod.Invoke(session, [gen, currentPhase, currentProgress + 0.001f])!);
+        lock (events)
+        {
+            Assert.Empty(events);
+        }
+
+        // Advancing by >= 1% within the same phase emits ChannelSwitchStatus ONLY (zero SwitchPhase/IsChannelSwitching/SwitchingChannelId/FullUi).
+        float nextStep = Math.Min(0.95f, currentProgress + 0.05f);
+        if (nextStep > currentProgress + 0.01f)
+        {
+            Assert.True((bool)advanceMethod.Invoke(session, [gen, currentPhase, nextStep])!);
+            lock (events)
+            {
+                Assert.Equal([nameof(MumboSessionStore.ChannelSwitchStatus)], events);
+            }
+        }
+
+        connectGate.SetResult();
+        await join;
+    }
+
+    [Fact]
+    public async Task UnchangedSilentRefreshWrites_EmitZeroNotifications()
+    {
+        var transport = new WarmSpyVoiceTransport();
+        var liveResponse = new ChannelLiveResponse(
+            ChannelId: "ch-a",
+            RoomName: "mumbo-lobby",
+            E2eeEnabled: false,
+            WhipAvailable: true,
+            MaxConcurrentStreams: 4,
+            ActiveCount: 1,
+            Streams:
+            [
+                new LiveStream("s1", "ch-a", "mumbo-lobby", "screen_share", "bob", "live", true, true, Title: "Demo"),
+            ]);
+        IReadOnlyList<Channel> channelsWithUnread = DefaultChannels()
+            .Select(c => c.Id == "ch-a" ? c with { UnreadCount = 0 } : c)
+            .ToList();
+        IReadOnlyList<PresenceParticipant> presence =
+        [
+            new("bob", "Bob", "ch-a", "mumbo-lobby", false, "2026-01-01T00:00:00Z"),
+        ];
+
+        var handler = new DelegateHttpMessageHandler((request, _) =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            return Task.FromResult(path switch
+            {
+                "/healthz" => JsonOk(new HealthResponse("ok")),
+                "/api/v1/server" => JsonOk(DefaultServerInfo()),
+                "/api/v1/channels" => JsonOk(new ChannelsResponse(channelsWithUnread)),
+                "/api/v1/presence" => JsonOk(new PresenceResponse(presence)),
+                "/api/v1/channels/ch-a/token" => JsonOk(MakeToken("ch-a", "mumbo-lobby", FakeJwtA)),
+                "/api/v1/channels/ch-a/live" => JsonOk(liveResponse),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            });
+        });
+
+        var releaseDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var session = new MumboSessionStore(
+            transport,
+            bookmarkStore: null,
+            clientFactory: baseUrl => new MumboApiClient(baseUrl, new HttpClient(handler, disposeHandler: false)),
+            postJoinRefreshDelay: TimeSpan.FromMilliseconds(275),
+            postJoinRefreshDelayScheduler: (_, _) => releaseDelay.Task);
+
+        await session.ConnectAsync(DefaultBookmark());
+        await session.RefreshChannelLiveStreamsAsync("ch-a");
+        await session.RefreshChannelsAsync();
+
+        var notifications = new List<string?>();
+        session.PropertyChanged += (_, e) =>
+        {
+            lock (notifications)
+            {
+                notifications.Add(e.PropertyName);
+            }
+        };
+
+        // Re-applying identical live response emits 0 notifications.
+        await session.RefreshChannelLiveStreamsAsync("ch-a");
+        lock (notifications)
+        {
+            Assert.Empty(notifications);
+        }
+
+        // Re-applying identical channels/presence/unread counts via silent refresh emits 0 notifications.
+        System.Reflection.MethodInfo? silentRefresh = typeof(MumboSessionStore).GetMethod(
+            "RefreshChannelsSilentAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(silentRefresh);
+        System.Reflection.FieldInfo? clientField = typeof(MumboSessionStore).GetField(
+            "_apiClient",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        object? client = clientField?.GetValue(session);
+        Assert.NotNull(client);
+
+        releaseDelay.SetResult();
+        await (Task)silentRefresh!.Invoke(session, [client!, 0UL, 0UL, CancellationToken.None])!;
+        lock (notifications)
+        {
+            Assert.DoesNotContain(nameof(MumboSessionStore.Channels), notifications);
+            Assert.DoesNotContain(nameof(MumboSessionStore.ChannelTree), notifications);
+            Assert.DoesNotContain(nameof(MumboSessionStore.FlatChannels), notifications);
+            Assert.DoesNotContain(nameof(MumboSessionStore.ServerParticipants), notifications);
+            Assert.DoesNotContain(nameof(MumboSessionStore.ParticipantsByChannel), notifications);
+            Assert.DoesNotContain("ReadReceipts", notifications);
+            Assert.Empty(notifications);
+        }
+    }
+
+    [Fact]
+    public async Task PostJoinRefreshes_AreDeferredAndExecuteAfterWindow_WhileHistoryStaysImmediate()
+    {
+        var transport = new WarmSpyVoiceTransport();
+        var historyHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channelsPostJoinHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var presencePostJoinHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var livePostJoinHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readCursorsPostJoinHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var directConversationsHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int channelsCalls = 0;
+        int presenceCalls = 0;
+
+        var handler = new DelegateHttpMessageHandler((request, _) =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path == "/healthz") return Task.FromResult(JsonOk(new HealthResponse("ok")));
+            if (path == "/api/v1/server") return Task.FromResult(JsonOk(DefaultServerInfo()));
+            if (path == "/api/v1/channels")
+            {
+                if (Interlocked.Increment(ref channelsCalls) >= 2)
+                {
+                    channelsPostJoinHit.TrySetResult();
+                }
+
+                return Task.FromResult(JsonOk(new ChannelsResponse(DefaultChannels())));
+            }
+
+            if (path == "/api/v1/presence")
+            {
+                if (Interlocked.Increment(ref presenceCalls) >= 2)
+                {
+                    presencePostJoinHit.TrySetResult();
+                }
+
+                return Task.FromResult(JsonOk(new PresenceResponse([])));
+            }
+
+            if (path == "/api/v1/channels/ch-a/token") return Task.FromResult(JsonOk(MakeToken("ch-a", "mumbo-lobby", FakeJwtA)));
+            if (path == "/api/v1/channels/ch-a/messages")
+            {
+                historyHit.TrySetResult();
+                return Task.FromResult(JsonOk(new MessageListResponse([], false)));
+            }
+
+            if (path == "/api/v1/channels/ch-a/live")
+            {
+                livePostJoinHit.TrySetResult();
+                return Task.FromResult(JsonOk(new ChannelLiveResponse("ch-a", "mumbo-lobby", false, true, 4, 0, [])));
+            }
+
+            if (path == "/api/v1/channels/ch-a/read-cursors")
+            {
+                readCursorsPostJoinHit.TrySetResult();
+                return Task.FromResult(JsonOk(new ChannelReadCursorsResponse("ch-a", [], 0)));
+            }
+
+            if (path == "/api/v1/direct-messages")
+            {
+                directConversationsHit.TrySetResult();
+                return Task.FromResult(JsonOk(new DirectConversationListResponse([])));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var releaseDeferral = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedDelays = new List<TimeSpan>();
+        int scheduledCount = 0;
+        var allFourScheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var session = new MumboSessionStore(
+            transport,
+            bookmarkStore: null,
+            clientFactory: baseUrl => new MumboApiClient(baseUrl, new HttpClient(handler, disposeHandler: false)),
+            postJoinRefreshDelayScheduler: (delay, ct) =>
+            {
+                lock (observedDelays)
+                {
+                    observedDelays.Add(delay);
+                    if (++scheduledCount >= 4)
+                    {
+                        allFourScheduled.TrySetResult();
+                    }
+                }
+
+                return releaseDeferral.Task.WaitAsync(ct);
+            });
+
+        await session.ConnectAsync(DefaultBookmark());
+        await session.JoinChannelAsync("ch-a");
+        Task<bool> dmTask = session.SchedulePostJoinDirectConversationsRefreshAsync();
+
+        // Critical active channel history mount executes immediately without waiting for deferral.
+        await historyHit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await allFourScheduled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // None of the non-critical post-join refreshes may execute before the deferral window elapses.
+        Assert.False(channelsPostJoinHit.Task.IsCompleted);
+        Assert.False(presencePostJoinHit.Task.IsCompleted);
+        Assert.False(livePostJoinHit.Task.IsCompleted);
+        Assert.False(readCursorsPostJoinHit.Task.IsCompleted);
+        Assert.False(directConversationsHit.Task.IsCompleted);
+
+        lock (observedDelays)
+        {
+            Assert.All(observedDelays, d => Assert.InRange(d, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(300)));
+        }
+
+        // Release deferral window: all non-critical refreshes execute and complete cleanly.
+        releaseDeferral.SetResult();
+        Assert.True(await dmTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Task.WhenAll(
+            channelsPostJoinHit.Task,
+            presencePostJoinHit.Task,
+            livePostJoinHit.Task,
+            readCursorsPostJoinHit.Task,
+            directConversationsHit.Task).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Theory]
+    [InlineData("supersede")]
+    [InlineData("disconnect")]
+    [InlineData("dispose")]
+    public async Task PostJoinRefreshes_CancelCleanlyBeforeDeferralCompletes(string cancelMode)
+    {
+        var transport = new WarmSpyVoiceTransport();
+        int channelsCalls = 0;
+        int presenceCalls = 0;
+        int liveCalls = 0;
+        int cursorCalls = 0;
+        int dmCalls = 0;
+
+        var handler = new DelegateHttpMessageHandler((request, _) =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path == "/healthz") return Task.FromResult(JsonOk(new HealthResponse("ok")));
+            if (path == "/api/v1/server") return Task.FromResult(JsonOk(DefaultServerInfo()));
+            if (path == "/api/v1/channels")
+            {
+                Interlocked.Increment(ref channelsCalls);
+                return Task.FromResult(JsonOk(new ChannelsResponse(DefaultChannels())));
+            }
+
+            if (path == "/api/v1/presence")
+            {
+                Interlocked.Increment(ref presenceCalls);
+                return Task.FromResult(JsonOk(new PresenceResponse([])));
+            }
+
+            if (path == "/api/v1/channels/ch-a/token") return Task.FromResult(JsonOk(MakeToken("ch-a", "mumbo-lobby", FakeJwtA)));
+            if (path == "/api/v1/channels/ch-b/token") return Task.FromResult(JsonOk(MakeToken("ch-b", "mumbo-studio-b", FakeJwtB)));
+            if (path == "/api/v1/channels/ch-a/live")
+            {
+                Interlocked.Increment(ref liveCalls);
+                return Task.FromResult(JsonOk(new ChannelLiveResponse("ch-a", "mumbo-lobby", false, true, 4, 0, [])));
+            }
+
+            if (path == "/api/v1/channels/ch-a/read-cursors")
+            {
+                Interlocked.Increment(ref cursorCalls);
+                return Task.FromResult(JsonOk(new ChannelReadCursorsResponse("ch-a", [], 0)));
+            }
+
+            if (path == "/api/v1/direct-messages")
+            {
+                Interlocked.Increment(ref dmCalls);
+                return Task.FromResult(JsonOk(new DirectConversationListResponse([])));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var releaseWave1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wave2Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int cancelledCount = 0;
+        int scheduledCount = 0;
+        var allScheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var session = new MumboSessionStore(
+            transport,
+            bookmarkStore: null,
+            clientFactory: baseUrl => new MumboApiClient(baseUrl, new HttpClient(handler, disposeHandler: false)),
+            postJoinRefreshDelayScheduler: async (_, ct) =>
+            {
+                int index = Interlocked.Increment(ref scheduledCount);
+                if (index >= 4)
+                {
+                    allScheduled.TrySetResult();
+                }
+
+                Task gate = index <= 4 ? releaseWave1.Task : wave2Gate.Task;
+                try
+                {
+                    await gate.WaitAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref cancelledCount);
+                    throw;
+                }
+            });
+
+        try
+        {
+            await session.ConnectAsync(DefaultBookmark());
+            int baselineChannels = channelsCalls;
+            int baselinePresence = presenceCalls;
+
+            await session.JoinChannelAsync("ch-a");
+            Task<bool> dmTask = session.SchedulePostJoinDirectConversationsRefreshAsync();
+            await allScheduled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            switch (cancelMode)
+            {
+                case "supersede":
+                    await session.JoinChannelAsync("ch-b");
+                    break;
+                case "disconnect":
+                    await session.DisconnectAsync();
+                    break;
+                case "dispose":
+                    session.Dispose();
+                    break;
+            }
+
+            Assert.False(await dmTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // Release wave 1 gate afterward so any uncancelled ch-a continuation would run immediately.
+            releaseWave1.SetResult();
+            await Task.Delay(50);
+
+            Assert.True(Volatile.Read(ref cancelledCount) >= 4);
+            Assert.Equal(baselineChannels, channelsCalls);
+            Assert.Equal(baselinePresence, presenceCalls);
+            Assert.Equal(0, liveCalls);
+            Assert.Equal(0, cursorCalls);
+            Assert.Equal(0, dmCalls);
+        }
+        finally
+        {
+            session.Dispose();
+            releaseWave1.TrySetResult();
+            wave2Gate.TrySetResult();
+        }
     }
 
     private static MumboSessionStore CreateSession(HttpMessageHandler handler, IVoiceTransport transport)

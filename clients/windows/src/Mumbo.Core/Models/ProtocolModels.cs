@@ -2477,12 +2477,12 @@ public static class ChannelSwitchPhaseExtensions
     /// <summary>Progress shown while the target room is being finalized.</summary>
     public const float FinalizingProgress = 0.96f;
 
-    /// <summary>Delay between two <see cref="ConnectingMilestones"/>.</summary>
-    public static readonly TimeSpan ConnectingMilestoneInterval = TimeSpan.FromMilliseconds(110);
+    /// <summary>Delay between two coarse <see cref="ConnectingMilestones"/>.</summary>
+    public static readonly TimeSpan ConnectingMilestoneInterval = TimeSpan.FromMilliseconds(250);
 
-    /// <summary>Steps shown while media connects so the progress bar glides instead of parking at one value.</summary>
+    /// <summary>Coarse milestones shown while media connects; smooth visual progression is driven by GPU-composited animation.</summary>
     public static IReadOnlyList<float> ConnectingMilestones { get; } =
-        [0.57f, 0.64f, 0.70f, 0.76f, 0.81f, 0.85f, 0.88f, 0.90f, 0.92f, 0.93f];
+        [0.64f, 0.80f, 0.90f];
 
     public static bool IsInFlight(this ChannelSwitchPhase phase) =>
         phase is ChannelSwitchPhase.RequestingToken

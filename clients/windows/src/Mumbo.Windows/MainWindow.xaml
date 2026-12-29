@@ -199,19 +199,24 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Hairline Channel Switch Progress Bar (2.5px, Apple benchmark) -->
-                <ProgressBar x:Name="SwitchProgressBar"
-                             Height="2.5"
-                             MinHeight="2.5"
-                             Minimum="0"
-                             Maximum="100"
-                             Value="0"
-                             CornerRadius="0"
-                             IsIndeterminate="False"
-                             Foreground="{ThemeResource NeoSemanticBlueBrush}"
-                             Background="#29FFFFFF"
-                             Visibility="Collapsed"
-                             AutomationProperties.Name="Channel switch progress" />
+                <!-- Hairline Channel Switch Progress Bar (2.5px, GPU-composited ScaleX, Apple benchmark) -->
+                <Border x:Name="SwitchProgressBar"
+                        Height="2.5"
+                        MinHeight="2.5"
+                        HorizontalAlignment="Stretch"
+                        Background="#29FFFFFF"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="Channel switch progress">
+                    <Border x:Name="SwitchProgressFill"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            Background="{ThemeResource NeoSemanticBlueBrush}"
+                            RenderTransformOrigin="0,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="SwitchProgressScaleTransform" ScaleX="0" />
+                        </Border.RenderTransform>
+                    </Border>
+                </Border>
 
                 <!-- Translucent Channel Switch Phase Status Capsule (Apple benchmark) -->
                 <Grid x:Name="SwitchStatusCapsuleHost"

@@ -370,7 +370,7 @@ public sealed class UiPerformanceTests
     [InlineData("TypingIndicators", SessionPropertyRoute.TypingIndicators, false)]
     [InlineData(nameof(MumboSessionStore.InputDevices), SessionPropertyRoute.AudioDeviceSync, false)]
     [InlineData(nameof(MumboSessionStore.SelectedOutputDeviceId), SessionPropertyRoute.AudioDeviceSync, false)]
-    [InlineData(nameof(MumboSessionStore.ChannelSwitchStatus), SessionPropertyRoute.ChannelSwitchProgress, false)]
+    [InlineData(nameof(MumboSessionStore.ChannelSwitchStatus), SessionPropertyRoute.SwitchTransitionLeafOnly, true)]
     [InlineData(nameof(MumboSessionStore.SwitchPhase), SessionPropertyRoute.FullUi, false)]
     [InlineData(nameof(MumboSessionStore.VoiceState), SessionPropertyRoute.FullUi, false)]
     [InlineData(nameof(MumboSessionStore.IsMuted), SessionPropertyRoute.FullUi, false)]
