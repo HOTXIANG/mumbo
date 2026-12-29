@@ -843,6 +843,15 @@ export class MumboAPIClient {
     return this.request<HealthResponse>("GET", "/healthz", undefined, options);
   }
 
+  async probeHealthz(signal?: AbortSignal): Promise<HealthResponse> {
+    return this.healthz({
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "Cache-Control": "no-store" },
+      ...(signal !== undefined ? { signal } : {}),
+    });
+  }
+
   async getPublicStatus(signal?: AbortSignal): Promise<PublicStatusResponse> {
     const requestOptions: Pick<RequestInit, "cache" | "credentials" | "headers" | "signal"> = {
       cache: "no-store",

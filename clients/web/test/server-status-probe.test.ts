@@ -17,9 +17,12 @@ import type {
 } from "../src/index.ts";
 import {
   MumboWebClientController,
+  PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS,
   PRECONNECT_STATUS_DEBOUNCE_MS,
   PRECONNECT_STATUS_POLL_INTERVAL_MS,
   PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS,
+  SERVER_RTT_POLL_INTERVAL_MS,
+  SERVER_RTT_PROBE_TIMEOUT_MS,
 } from "../src/app/client-controller.ts";
 import {
   formatServerUserCountAriaLabel,
@@ -111,6 +114,7 @@ function makeFakeDocument() {
   const listeners = new Map<string, Set<() => void>>();
   const doc = {
     hidden: false,
+    visibilityState: "visible" as DocumentVisibilityState,
     addEventListener(type: string, listener: () => void) {
       const set = listeners.get(type) ?? new Set<() => void>();
       set.add(listener);
@@ -121,6 +125,14 @@ function makeFakeDocument() {
     },
     setHidden(next: boolean) {
       doc.hidden = next;
+      doc.visibilityState = next ? "hidden" : "visible";
+      for (const listener of listeners.get("visibilitychange") ?? []) {
+        listener();
+      }
+    },
+    setVisibilityState(next: DocumentVisibilityState) {
+      doc.visibilityState = next;
+      doc.hidden = next === "hidden";
       for (const listener of listeners.get("visibilitychange") ?? []) {
         listener();
       }
@@ -417,27 +429,29 @@ test("controller respects 429 backoff without tight retry loops and resets backo
       "initial 429 probe settled",
     );
 
-    assert.equal(requests.length, 1);
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
     assert.equal(controller.getState().preconnectStatus?.rateLimited, true);
     assert.equal(controller.getState().preconnectStatus?.failed, true);
 
-    // Next 30s tick stays inside the 60s default backoff window.
+    // Next 30s tick stays inside the 60s default backoff window (no extra /api/v1/status call).
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS);
-    await nextImmediate();
-    await nextImmediate();
-    assert.equal(requests.length, 1);
+    await waitFor(
+      () => requests.filter((r) => r.url.endsWith("/healthz")).length >= 1,
+      "healthz tick fired during backoff",
+    );
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
 
-    // After backoff expires at t = 60s, automatic polling resumes cleanly.
+    // After backoff expires at t = 60s, automatic /api/v1/status polling resumes cleanly.
     mode = "ok";
     t.mock.timers.tick(PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS - PRECONNECT_STATUS_POLL_INTERVAL_MS);
     await waitFor(
       () =>
-        requests.length === 2 &&
+        requests.filter((r) => r.url.endsWith("/api/v1/status")).length === 2 &&
         controller.getState().preconnectStatus?.probing === false &&
         controller.getState().preconnectStatus?.rateLimited === false,
       "post-backoff probe settled",
     );
-    assert.equal(requests.length, 2);
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 2);
     assert.equal(controller.getState().preconnectStatus?.rateLimited, false);
     assert.equal(controller.getState().preconnectStatus?.failed, false);
     assert.equal(controller.getState().preconnectStatus?.activeUsers, 0);
@@ -500,7 +514,14 @@ test("controller polls every 30s while visible and disconnected, pauses on docum
     if (req.url.endsWith("/api/v1/channels")) return makeJsonResponse({ channels: [] });
     if (req.url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
     if (req.url.endsWith("/api/v1/events")) {
-      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      return new Response(
+        new ReadableStream({
+          start() {
+            // Keep SSE stream open cleanly so reconnect timers do not emit unrelated state updates.
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
     }
     throw new Error(`unexpected URL: ${req.url}`);
   });
@@ -519,16 +540,16 @@ test("controller polls every 30s while visible and disconnected, pauses on docum
     );
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
 
-    // 30s foreground tick triggers periodic refresh while keeping cached data during probing.
+    // 30s foreground tick triggers silent periodic refresh without spinner flicker while keeping cached data.
     holdNext = true;
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS);
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 2);
-    assert.equal(controller.getState().preconnectStatus?.probing, true);
+    assert.equal(controller.getState().preconnectStatus?.probing, false);
     assert.equal(controller.getState().preconnectStatus?.activeUsers, 2);
 
-    // Hiding the document aborts in-flight probe and stops the 30s interval.
+    // Hiding the document aborts in-flight probe and stops both polling loops.
     fakeDoc.setHidden(true);
-    assert.equal(requests[1].signal?.aborted, true);
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status"))[1].signal?.aborted, true);
     t.mock.timers.tick(PRECONNECT_STATUS_POLL_INTERVAL_MS * 3);
     assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 2);
     const hiddenStale = makeTrackedJsonResponse(statusPayload({ active_users: 9, max_users: 8 }));
@@ -621,4 +642,527 @@ test("WelcomeView and theme.css match Apple benchmark without duplicate api.ts o
   assert.match(themeSrc, /\[data-theme="dark"\]\s+\.server-users-pill\.server-users-full\s*\{[^}]*#ff453a/i);
   assert.match(themeSrc, /\.welcome-refresh-btn\s*\{/);
   assert.doesNotMatch(themeSrc, /https?:\/\//i);
+});
+
+test("MumboAPIClient.probeHealthz sends unauthenticated no-store GET /healthz", async () => {
+  const abort = new AbortController();
+  const { fetchImpl, requests } = recordFetch(() => makeJsonResponse({ status: "ok" }));
+  const client = new MumboAPIClient("https://demo.example.org///", fetchImpl);
+
+  const res = await client.probeHealthz(abort.signal);
+  assert.deepEqual(res, { status: "ok" });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "GET");
+  assert.equal(requests[0].url, "https://demo.example.org/healthz");
+  assert.equal(requests[0].cache, "no-store");
+  assert.equal(requests[0].credentials, "omit");
+  assert.equal(requests[0].headers.get("cache-control"), "no-store");
+  assert.equal(requests[0].headers.get("accept"), "application/json");
+  assert.equal(requests[0].headers.get("authorization"), null);
+  assert.equal(requests[0].signal, abort.signal);
+});
+
+test("Welcome Hub runs serial wait-after-complete 1s /healthz ticks preserving cached counts with zero spinner flicker", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const fakeDoc = makeFakeDocument();
+  Object.defineProperty(globalThis, "document", {
+    value: fakeDoc,
+    configurable: true,
+    writable: true,
+  });
+
+  let fakeNow = 10_000;
+  let nextHealthDeltaMs = 0;
+  let lastHealthJsonConsumed: Promise<void> = Promise.resolve();
+  const healthzHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+  let holdHealthz = false;
+  const { fetchImpl, requests } = recordFetch((req) => {
+    if (req.url.endsWith("/api/v1/status")) {
+      return makeJsonResponse(statusPayload({ active_users: 8, max_users: 64 }));
+    }
+    if (req.url.endsWith("/healthz")) {
+      if (holdHealthz) {
+        return new Promise<Response>((resolve) => {
+          healthzHolder.resolve = resolve;
+        });
+      }
+      fakeNow += nextHealthDeltaMs;
+      const tracked = makeTrackedJsonResponse({ status: "ok" });
+      lastHealthJsonConsumed = tracked.jsonConsumed;
+      return tracked.response;
+    }
+    throw new Error(`unexpected URL: ${req.url}`);
+  });
+
+  const { transport } = makeTransport();
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    nowMs: () => fakeNow,
+  });
+  const probingStatesSeen: boolean[] = [];
+  controller.subscribe((s) => {
+    if (s.preconnectStatus) {
+      probingStatesSeen.push(s.preconnectStatus.probing);
+    }
+  });
+
+  try {
+    controller.setServerUrl("https://demo.example.org");
+    controller.startPreconnectStatusPolling();
+    // Duplicate start + non-canonical URL edit must not issue duplicate requests.
+    controller.startPreconnectStatusPolling({ immediate: false });
+    controller.setServerUrl("HTTPS://DEMO.EXAMPLE.ORG:443/");
+
+    await waitFor(
+      () =>
+        controller.getState().preconnectStatus?.probing === false &&
+        controller.getState().preconnectStatus?.activeUsers === 8,
+      "initial status settled",
+    );
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, 0);
+    probingStatesSeen.length = 0;
+
+    // Hold the first 1s /healthz request in flight across multiple seconds: no overlapping request.
+    holdHealthz = true;
+    fakeNow += SERVER_RTT_POLL_INTERVAL_MS;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () => requests.filter((r) => r.url.endsWith("/healthz")).length === 1,
+      "first healthz sent",
+    );
+    const firstHealthReq = requests.filter((r) => r.url.endsWith("/healthz"))[0];
+    assert.equal(firstHealthReq.cache, "no-store");
+    assert.equal(firstHealthReq.credentials, "omit");
+    assert.equal(firstHealthReq.headers.get("cache-control"), "no-store");
+    assert.equal(firstHealthReq.headers.get("authorization"), null);
+
+    // Advance 2s (< 2.5s timeout): still only 1 in-flight /healthz request (wait-after-complete).
+    fakeNow += 2_000;
+    t.mock.timers.tick(2_000);
+    await nextImmediate();
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, 1);
+
+    // Resolve first /healthz after 2012ms latency delta: preserves cached 8/64 and never sets probing: true.
+    fakeNow += 12;
+    healthzHolder.resolve?.(makeJsonResponse({ status: "ok" }));
+    await waitFor(() => controller.getState().preconnectStatus?.rttMs === 2012, "first healthz settled");
+    assert.equal(controller.getState().preconnectStatus?.activeUsers, 8);
+    assert.equal(controller.getState().preconnectStatus?.maxUsers, 64);
+    assert.equal(controller.getState().preconnectStatus?.failed, false);
+    assert.equal(probingStatesSeen.includes(true), false);
+
+    // Next 1s tick fires only AFTER completion (999ms -> no request; +1ms -> 2nd /healthz).
+    holdHealthz = false;
+    nextHealthDeltaMs = 14;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS - 1);
+    await nextImmediate();
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, 1);
+    fakeNow += 1;
+    t.mock.timers.tick(1);
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/healthz")).length === 2 &&
+        controller.getState().preconnectStatus?.rttMs === 14,
+      "second healthz settled",
+    );
+    await lastHealthJsonConsumed;
+    await nextImmediate();
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
+    assert.equal(controller.getState().preconnectStatus?.activeUsers, 8);
+    assert.equal(controller.getState().preconnectStatus?.maxUsers, 64);
+    assert.equal(probingStatesSeen.includes(true), false);
+
+    // Bounded AbortController timeout (2.5s) transitions to Offline and schedules next 1s tick.
+    holdHealthz = true;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () => requests.filter((r) => r.url.endsWith("/healthz")).length === 3,
+      "third healthz sent",
+    );
+    const timedOutReq = requests.filter((r) => r.url.endsWith("/healthz"))[2];
+    assert.equal(timedOutReq.signal?.aborted, false);
+    fakeNow += SERVER_RTT_PROBE_TIMEOUT_MS;
+    t.mock.timers.tick(SERVER_RTT_PROBE_TIMEOUT_MS);
+    await waitFor(
+      () => controller.getState().preconnectStatus?.failed === true,
+      "timeout marks offline",
+    );
+    assert.equal(timedOutReq.signal?.aborted, true);
+    assert.equal(controller.getState().preconnectStatus?.activeUsers, null);
+    assert.equal(controller.getState().preconnectStatus?.maxUsers, null);
+
+    // Explicit manual Refresh shows spinner even when prior failed state exists.
+    holdHealthz = false;
+    const manualPromise = controller.refreshPreconnectStatus({ force: true });
+    assert.equal(controller.getState().preconnectStatus?.probing, true);
+    await manualPromise;
+    assert.equal(controller.getState().preconnectStatus?.probing, false);
+    assert.equal(controller.getState().preconnectStatus?.failed, false);
+  } finally {
+    controller.dispose();
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      Object.defineProperty(globalThis, "document", {
+        value: prevDocument,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+});
+
+test("Welcome Hub offline->online recovery enforces >=5s cooldown and respects 429 backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const fakeDoc = makeFakeDocument();
+  Object.defineProperty(globalThis, "document", {
+    value: fakeDoc,
+    configurable: true,
+    writable: true,
+  });
+
+  let fakeNow = 50_000;
+  let statusBehavior: "ok" | "500" | "429" = "500";
+  let healthzBehavior: "ok" | "500" = "ok";
+  let activeUsers = 3;
+  let lastHealthJsonConsumed: Promise<void> = Promise.resolve();
+  let lastStatusJsonConsumed: Promise<void> = Promise.resolve();
+  const { fetchImpl, requests } = recordFetch((req) => {
+    if (req.url.endsWith("/api/v1/status")) {
+      if (statusBehavior === "500") {
+        const tracked = makeTrackedJsonResponse({ error: { code: "err", message: "down" } }, 500);
+        lastStatusJsonConsumed = tracked.jsonConsumed;
+        return tracked.response;
+      }
+      if (statusBehavior === "429") {
+        const tracked = makeTrackedJsonResponse(
+          { error: { code: "rate_limited", message: "slow" } },
+          429,
+          { "Retry-After": "30" },
+        );
+        lastStatusJsonConsumed = tracked.jsonConsumed;
+        return tracked.response;
+      }
+      const tracked = makeTrackedJsonResponse(
+        statusPayload({ active_users: activeUsers, max_users: 16 }),
+      );
+      lastStatusJsonConsumed = tracked.jsonConsumed;
+      return tracked.response;
+    }
+    if (req.url.endsWith("/healthz")) {
+      if (healthzBehavior === "500") {
+        const tracked = makeTrackedJsonResponse({ error: { code: "err", message: "down" } }, 500);
+        lastHealthJsonConsumed = tracked.jsonConsumed;
+        return tracked.response;
+      }
+      const tracked = makeTrackedJsonResponse({ status: "ok" });
+      lastHealthJsonConsumed = tracked.jsonConsumed;
+      return tracked.response;
+    }
+    throw new Error(`unexpected URL: ${req.url}`);
+  });
+
+  const { transport } = makeTransport();
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    nowMs: () => fakeNow,
+  });
+
+  try {
+    controller.setServerUrl("https://flaky.example.org");
+    controller.startPreconnectStatusPolling();
+    await waitFor(
+      () => controller.getState().preconnectStatus?.failed === true,
+      "initial status failure",
+    );
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 1);
+
+    // 1st recovery at +1s: /healthz succeeds -> triggers silent /api/v1/status refresh immediately.
+    statusBehavior = "ok";
+    activeUsers = 5;
+    fakeNow += SERVER_RTT_POLL_INTERVAL_MS;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/api/v1/status")).length === 2 &&
+        controller.getState().preconnectStatus?.activeUsers === 5,
+      "first recovery status refresh",
+    );
+    await lastHealthJsonConsumed;
+    await lastStatusJsonConsumed;
+    await nextImmediate();
+    assert.equal(controller.getState().preconnectStatus?.probing, false);
+
+    // Flap down at +2s, recover again at +3s (only 2s after last recovery < 5s cooldown): suppressed & deferred.
+    healthzBehavior = "500";
+    fakeNow += SERVER_RTT_POLL_INTERVAL_MS;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(() => controller.getState().preconnectStatus?.failed === true, "flapped down");
+    await lastHealthJsonConsumed;
+    await nextImmediate();
+
+    healthzBehavior = "ok";
+    activeUsers = 9;
+    fakeNow += SERVER_RTT_POLL_INTERVAL_MS;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/healthz")).length === 3 &&
+        controller.getState().preconnectStatus?.failed === false,
+      "recovered inside cooldown",
+    );
+    await lastHealthJsonConsumed;
+    await nextImmediate();
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 2);
+
+    // Advance until 5s cooldown expires (3s more -> total 5s since first recovery): deferred refresh fires.
+    for (let i = 0; i < 3; i += 1) {
+      const targetHealthCount = 4 + i;
+      fakeNow += SERVER_RTT_POLL_INTERVAL_MS;
+      t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+      await waitFor(
+        () => requests.filter((r) => r.url.endsWith("/healthz")).length === targetHealthCount,
+        `health tick ${targetHealthCount}`,
+      );
+      await lastHealthJsonConsumed;
+      await nextImmediate();
+    }
+    assert.ok(PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS >= 5_000);
+    await waitFor(
+      () =>
+        requests.filter((r) => r.url.endsWith("/api/v1/status")).length === 3 &&
+        controller.getState().preconnectStatus?.activeUsers === 9,
+      "deferred recovery status refresh fired after cooldown",
+    );
+
+    // Active 429 backoff blocks recovery /api/v1/status refresh even when /healthz returns 200 OK.
+    statusBehavior = "429";
+    await controller.refreshPreconnectStatus({ force: true });
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 4);
+    assert.equal(controller.getState().preconnectStatus?.rateLimited, true);
+    assert.equal(controller.getState().preconnectStatus?.failed, true);
+
+    fakeNow += PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS + SERVER_RTT_POLL_INTERVAL_MS;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () => requests.filter((r) => r.url.endsWith("/healthz")).length >= 7,
+      "healthz runs during 429 backoff",
+    );
+    assert.equal(requests.filter((r) => r.url.endsWith("/api/v1/status")).length, 4);
+    assert.equal(controller.getState().preconnectStatus?.rateLimited, true);
+    assert.equal(controller.getState().preconnectStatus?.failed, true);
+  } finally {
+    controller.dispose();
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      Object.defineProperty(globalThis, "document", {
+        value: prevDocument,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+});
+
+test("in-channel 1s /healthz RTT updates emit only via subscribeServerRtt with zero top-level notifications, pause on hidden, and guard disconnect/switch", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const fakeDoc = makeFakeDocument();
+  Object.defineProperty(globalThis, "document", {
+    value: fakeDoc,
+    configurable: true,
+    writable: true,
+  });
+
+  let fakeNow = 100_000;
+  let nextHealthDeltaMs = 15;
+  let holdHealthz = false;
+  const heldHealthHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+  const { fetchImpl, requests } = recordFetch((req) => {
+    if (req.url.endsWith("/healthz")) {
+      if (holdHealthz) {
+        return new Promise<Response>((resolve) => {
+          heldHealthHolder.resolve = resolve;
+        });
+      }
+      fakeNow += nextHealthDeltaMs;
+      return makeJsonResponse({ status: "ok" });
+    }
+    if (req.url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Demo",
+        version: "0.1.0",
+        protocol_version: "1",
+        root_channel_id: "root",
+        channel_count: 1,
+      });
+    }
+    if (req.url.endsWith("/api/v1/channels")) return makeJsonResponse({ channels: [] });
+    if (req.url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (req.url.endsWith("/api/v1/events")) {
+      return new Response(
+        new ReadableStream({
+          start() {
+            // Keep SSE stream open cleanly so reconnect timers do not emit unrelated state updates.
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+    if (req.url.endsWith("/api/v1/status")) {
+      return makeJsonResponse(statusPayload({ active_users: 1, max_users: 8 }));
+    }
+    throw new Error(`unexpected URL: ${req.url}`);
+  });
+
+  const { transport } = makeTransport();
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    nowMs: () => fakeNow,
+  });
+
+  try {
+    assert.equal(await controller.connectToServer("https://one.example.org"), true);
+    assert.equal(controller.getState().serverRttMs, 15);
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, 1);
+    for (const toast of controller.getState().toasts) {
+      controller.dismissToast(toast.id);
+    }
+    await waitFor(
+      () => controller.getState().eventStreamState === "open",
+      "initial SSE stream open",
+    );
+
+    let topLevelUpdates = 0;
+    const rttUpdates: Array<number | null> = [];
+    let prevTopState = controller.getState();
+    const unsubTop = controller.subscribe((nextState) => {
+      if (nextState !== prevTopState) {
+        topLevelUpdates += 1;
+        prevTopState = nextState;
+      }
+    });
+    const unsubRtt = controller.subscribeServerRtt((rtt) => {
+      rttUpdates.push(rtt);
+    });
+    const baseTop = topLevelUpdates;
+    rttUpdates.length = 0;
+
+    // 1st in-channel tick at +1s (23ms) and 2nd at +2s (41ms) — zero top-level notifications.
+    nextHealthDeltaMs = 23;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(() => controller.getState().serverRttMs === 23, "in-channel rtt 23ms");
+    const pollReq = requests.filter((r) => r.url.endsWith("/healthz"))[1];
+    assert.equal(pollReq.cache, "no-store");
+    assert.equal(pollReq.credentials, "omit");
+    assert.equal(pollReq.headers.get("cache-control"), "no-store");
+    assert.equal(pollReq.headers.get("authorization"), null);
+
+    nextHealthDeltaMs = 41;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(() => controller.getState().serverRttMs === 41, "in-channel rtt 41ms");
+    assert.deepEqual(rttUpdates, [23, 41]);
+    assert.equal(topLevelUpdates - baseTop, 0);
+
+    // Timeout during in-channel poll emits null ONLY via subscribeServerRtt and schedules next tick.
+    holdHealthz = true;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    await waitFor(
+      () => requests.filter((r) => r.url.endsWith("/healthz")).length === 4,
+      "in-channel timeout probe sent",
+    );
+    t.mock.timers.tick(SERVER_RTT_PROBE_TIMEOUT_MS);
+    await waitFor(() => controller.getState().serverRttMs === null, "in-channel timeout clears rtt");
+    assert.deepEqual(rttUpdates, [23, 41, null]);
+    assert.equal(topLevelUpdates - baseTop, 0);
+    holdHealthz = false;
+
+    // Pause immediately when tab becomes hidden (visibilityState="hidden"), resume immediately when visible.
+    fakeDoc.setVisibilityState("hidden");
+    const hiddenHealthCount = requests.filter((r) => r.url.endsWith("/healthz")).length;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS * 5);
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, hiddenHealthCount);
+
+    nextHealthDeltaMs = 19;
+    fakeDoc.setVisibilityState("visible");
+    await waitFor(() => controller.getState().serverRttMs === 19, "resume visible rtt 19ms");
+    assert.equal(requests.filter((r) => r.url.endsWith("/healthz")).length, hiddenHealthCount + 1);
+    assert.equal(topLevelUpdates - baseTop, 0);
+
+    // Generation guard on server switch: stale in-flight /healthz is aborted and ignored.
+    holdHealthz = true;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    const staleReqCount = requests.filter((r) => r.url.endsWith("/healthz")).length;
+    const staleReq = requests.filter((r) => r.url.endsWith("/healthz"))[staleReqCount - 1];
+    assert.equal(staleReq.signal?.aborted, false);
+    const staleResolve = heldHealthHolder.resolve;
+    holdHealthz = false;
+    nextHealthDeltaMs = 11;
+    assert.equal(await controller.connectToServer("https://two.example.org"), true);
+    assert.equal(staleReq.signal?.aborted, true);
+    assert.equal(controller.getState().serverRttMs, 11);
+
+    const staleSwitchResp = makeTrackedJsonResponse({ status: "ok" });
+    staleResolve?.(staleSwitchResp.response);
+    await staleSwitchResp.jsonConsumed;
+    await nextImmediate();
+    assert.equal(controller.getState().serverRttMs, 11);
+
+    // Generation guard on disconnectServer: stops loop and clears RTT.
+    holdHealthz = true;
+    t.mock.timers.tick(SERVER_RTT_POLL_INTERVAL_MS);
+    const preDisconnectHealthCount = requests.filter((r) => r.url.endsWith("/healthz")).length;
+    const preDisconnectReq = requests.filter((r) => r.url.endsWith("/healthz"))[preDisconnectHealthCount - 1];
+    const preDisconnectResolve = heldHealthHolder.resolve;
+    await controller.disconnectServer();
+    assert.equal(preDisconnectReq.signal?.aborted, true);
+    assert.equal(controller.getState().serverRttMs, null);
+    const staleDisconnectResp = makeTrackedJsonResponse({ status: "ok" });
+    preDisconnectResolve?.(staleDisconnectResp.response);
+    await staleDisconnectResp.jsonConsumed;
+    await nextImmediate();
+    assert.equal(controller.getState().serverRttMs, null);
+
+    unsubTop();
+    unsubRtt();
+  } finally {
+    controller.dispose();
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      Object.defineProperty(globalThis, "document", {
+        value: prevDocument,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+});
+
+test("App, WelcomeView, and PreferencesModal isolate 1 Hz RTT updates without CDN URLs", () => {
+  const appSrc = readFileSync(join(WEB_ROOT, "src/app/App.tsx"), "utf8");
+  assert.match(appSrc, /function ServerRttBadge\(/);
+  assert.match(appSrc, /<ServerRttBadge\s+subscribeServerRtt=\{handleSubscribeServerRtt\}\s+initialRttMs=\{state\.serverRttMs\}/);
+  assert.match(appSrc, /subscribeServerRtt=\{handleSubscribeServerRtt\}/);
+  assert.equal(/https?:\/\//i.test(appSrc), false, "App.tsx must remain zero-CDN");
+
+  const prefsSrc = readFileSync(join(WEB_ROOT, "src/app/PreferencesModal.tsx"), "utf8");
+  assert.match(prefsSrc, /function LiveControlRttValue\(/);
+  assert.match(prefsSrc, /subscribeServerRtt\?: \(listener: \(rttMs: number \| null\) => void\) => \(\) => void;/);
+  assert.equal(/https?:\/\//i.test(prefsSrc), false, "PreferencesModal.tsx must remain zero-CDN");
+
+  const welcomeSrc = readFileSync(join(WEB_ROOT, "src/app/WelcomeView.tsx"), "utf8");
+  assert.match(welcomeSrc, /statusLayoutKey/);
+  assert.match(welcomeSrc, /showInitialChecking/);
+  assert.doesNotMatch(welcomeSrc, /deps:\s*\[[^\]]*state\.preconnectStatus/);
 });

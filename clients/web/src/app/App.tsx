@@ -151,6 +151,28 @@ function LiquidGlassSvgDefs() {
   );
 }
 
+interface ServerRttBadgeProps {
+  subscribeServerRtt: (listener: (rttMs: number | null) => void) => () => void;
+  initialRttMs: number | null;
+}
+
+function ServerRttBadge({ subscribeServerRtt, initialRttMs }: ServerRttBadgeProps) {
+  const [rttMs, setRttMs] = useState<number | null>(initialRttMs);
+
+  useEffect(() => subscribeServerRtt(setRttMs), [subscribeServerRtt]);
+
+  const rttTone = classifyLatencyTone(rttMs);
+  return (
+    <span
+      class={`rtt-dot ${rttTone}`}
+      title="Control-plane HTTP RTT"
+      aria-label={rttMs !== null ? `Server latency ${rttMs} ms` : "Server latency unavailable"}
+    >
+      {rttMs !== null ? `${rttMs} ms` : "—"}
+    </span>
+  );
+}
+
 export function App({ controller, onRefreshQoS }: AppProps) {
   const [state, setState] = useState<WebAppViewState>(() => controller.getState());
   const [liquidGlassCapability, setLiquidGlassCapability] = useState<LiquidGlassCapability>(
@@ -537,6 +559,11 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       controller.subscribeSpeakingState(listener),
     [controller],
   );
+  const handleSubscribeServerRtt = useCallback(
+    (listener: (rttMs: number | null) => void) =>
+      controller.subscribeServerRtt(listener),
+    [controller],
+  );
 
   const handleCopyInvite = async () => {
     const url = controller.buildCurrentInviteUrl();
@@ -635,7 +662,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     );
   }
 
-  const rttTone = classifyLatencyTone(state.serverRttMs);
   const inVoice = state.connectionState.status === "connected";
   const joinedChannel = state.joinedChannelId
     ? (state.channels.find((c) => c.id === state.joinedChannelId) ?? null)
@@ -666,9 +692,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       >
         <div class="toolbar-left">
           <span class="toolbar-title">{state.serverInfo?.name ?? "Mumbo Server"}</span>
-          <span class={`rtt-dot ${rttTone}`} title="Control-plane HTTP RTT">
-            {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
-          </span>
+          <ServerRttBadge
+            subscribeServerRtt={handleSubscribeServerRtt}
+            initialRttMs={state.serverRttMs}
+          />
         </div>
 
         <div class="toolbar-right">
@@ -1059,6 +1086,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           state={state}
           getLocalMicPreviewState={handleGetLocalMicPreviewState}
           subscribeLocalMicPreview={handleSubscribeLocalMicPreview}
+          subscribeServerRtt={handleSubscribeServerRtt}
           serverLoopbackDisabledReason={controller.getServerLoopbackDisabledReason()}
           onSelectTab={(tab) => controller.setPreferencesTab(tab)}
           onThemeChange={(theme) => controller.setTheme(theme)}

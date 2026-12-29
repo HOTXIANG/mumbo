@@ -40,12 +40,6 @@ export function WelcomeView({
   onRefreshStatus,
   onConnect,
 }: WelcomeViewProps) {
-  const sidebarRef = useRef<HTMLElement | null>(null);
-  const { edges: sidebarEdges } = useScrollEdges(sidebarRef, {
-    hasContent: true,
-    deps: [state.inviteChannelId, state.serverError, state.preconnectStatus],
-  });
-
   const normalizedUrl = normalizePreconnectServerUrl(state.serverUrl);
   const status =
     state.preconnectStatus && normalizedUrl && state.preconnectStatus.url === normalizedUrl
@@ -62,6 +56,17 @@ export function WelcomeView({
   const isFull =
     status && !status.failed ? isServerCapacityFull(status.activeUsers, status.maxUsers) : false;
   const rttTone = status && !status.failed ? classifyLatencyTone(status.rttMs) : "unknown";
+  const hasStatusRtt = status?.rttMs !== null && status?.rttMs !== undefined;
+  const showInitialChecking = Boolean(status?.probing && !status?.failed && !hasStatusRtt);
+  const statusLayoutKey = status
+    ? `${status.failed ? (status.rateLimited ? "rl" : "fail") : hasStatusRtt ? "rtt" : showInitialChecking ? "chk" : "idle"}:${userCountLabel ?? ""}`
+    : "none";
+
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const { edges: sidebarEdges } = useScrollEdges(sidebarRef, {
+    hasContent: true,
+    deps: [state.inviteChannelId, state.serverError, statusLayoutKey],
+  });
 
   const handleSubmit = (event: Event) => {
     event.preventDefault();
@@ -142,9 +147,9 @@ export function WelcomeView({
                 >
                   {status.rateLimited ? "Rate limited" : "Offline"}
                 </span>
-              ) : status?.rttMs !== null && status?.rttMs !== undefined ? (
+              ) : hasStatusRtt ? (
                 <span class={`rtt-dot ${rttTone}`}>{status.rttMs} ms</span>
-              ) : status?.probing ? (
+              ) : showInitialChecking ? (
                 <span class="welcome-status-text">Checking…</span>
               ) : null}
             </div>

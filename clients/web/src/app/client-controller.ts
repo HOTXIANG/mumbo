@@ -183,6 +183,11 @@ export interface MumboWebClientControllerOptions {
   attachmentCacheMaxEntries?: number;
   maxConcurrentEagerDownloads?: number;
   readCursorDebounceMs?: number;
+  serverRttPollIntervalMs?: number;
+  preconnectStatusPollIntervalMs?: number;
+  probeTimeoutMs?: number;
+  preconnectRecoveryCooldownMs?: number;
+  nowMs?: () => number;
   updateFetchImpl?: typeof fetch;
   currentWebVersion?: string;
   reloadPage?: () => void;
@@ -234,6 +239,18 @@ export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
 export const PRECONNECT_STATUS_DEBOUNCE_MS = 350;
 export const PRECONNECT_STATUS_POLL_INTERVAL_MS = 30_000;
 export const PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS = 60_000;
+export const SERVER_RTT_POLL_INTERVAL_MS = 1_000;
+export const SERVER_RTT_PROBE_TIMEOUT_MS = 2_500;
+export const PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS = 5_000;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  );
+}
 
 export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
@@ -250,6 +267,13 @@ export class MumboWebClientController {
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
   private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
+  private readonly serverRttListeners = new Set<(rttMs: number | null) => void>();
+  private readonly serverRttPollIntervalMs: number;
+  private readonly preconnectStatusPollIntervalMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly preconnectRecoveryCooldownMs: number;
+  private readonly nowMs: () => number;
+  private readonly rttNowMs: () => number;
   private lastEmittedSpeakingState: SpeakingStateSnapshot = {
     activeSpeakerIds: [],
     isLocalSpeaking: false,
@@ -350,13 +374,27 @@ export class MumboWebClientController {
   private updateCheckAbort: AbortController | null = null;
   private updateCheckGen = 0;
   private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectPollingActive = false;
   private preconnectProbeGen = 0;
+  private preconnectHealthProbeGen = 0;
+  private preconnectStatusLoopGen = 0;
+  private preconnectHealthLoopGen = 0;
   private preconnectDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private preconnectIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private preconnectStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectHealthTimer: ReturnType<typeof setTimeout> | null = null;
   private preconnectAbort: AbortController | null = null;
+  private preconnectHealthAbort: AbortController | null = null;
+  private preconnectInflightStatusUrl: string | null = null;
+  private preconnectInflightHealthUrl: string | null = null;
   private preconnectLastAttemptAtMs: number | null = null;
   private preconnectBackoffUrl: string | null = null;
   private preconnectBackoffUntilMs = 0;
+  private readonly preconnectRecoveryCooldownByUrl = new Map<string, number>();
+  private readonly preconnectPendingRecoveryUrls = new Set<string>();
+  private serverRttLoopGen = 0;
+  private serverRttTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverRttAbort: AbortController | null = null;
+  private serverRttInflight = false;
   private visibilityChangeHandler?: () => void;
   private readonly typingEmitter: TypingComposerEmitter;
 
@@ -385,6 +423,37 @@ export class MumboWebClientController {
       });
     this.updateNow = options.updateNow ?? (() => new Date());
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
+    this.serverRttPollIntervalMs =
+      typeof options.serverRttPollIntervalMs === "number" &&
+      Number.isFinite(options.serverRttPollIntervalMs) &&
+      options.serverRttPollIntervalMs >= 0
+        ? options.serverRttPollIntervalMs
+        : SERVER_RTT_POLL_INTERVAL_MS;
+    this.preconnectStatusPollIntervalMs =
+      typeof options.preconnectStatusPollIntervalMs === "number" &&
+      Number.isFinite(options.preconnectStatusPollIntervalMs) &&
+      options.preconnectStatusPollIntervalMs >= 0
+        ? options.preconnectStatusPollIntervalMs
+        : PRECONNECT_STATUS_POLL_INTERVAL_MS;
+    this.probeTimeoutMs =
+      typeof options.probeTimeoutMs === "number" &&
+      Number.isFinite(options.probeTimeoutMs) &&
+      options.probeTimeoutMs > 0
+        ? options.probeTimeoutMs
+        : SERVER_RTT_PROBE_TIMEOUT_MS;
+    this.preconnectRecoveryCooldownMs =
+      typeof options.preconnectRecoveryCooldownMs === "number" &&
+      Number.isFinite(options.preconnectRecoveryCooldownMs) &&
+      options.preconnectRecoveryCooldownMs >= 0
+        ? options.preconnectRecoveryCooldownMs
+        : PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.rttNowMs =
+      options.nowMs ??
+      (() =>
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now());
     this.createObjectUrl =
       options.createObjectUrl ??
       ((blob: Blob) => {
@@ -650,6 +719,28 @@ export class MumboWebClientController {
     return () => {
       this.speakingListeners.delete(listener);
     };
+  }
+
+  getServerRttMs(): number | null {
+    return this.state.serverRttMs;
+  }
+
+  subscribeServerRtt(listener: (rttMs: number | null) => void): () => void {
+    this.serverRttListeners.add(listener);
+    listener(this.state.serverRttMs);
+    return () => {
+      this.serverRttListeners.delete(listener);
+    };
+  }
+
+  private emitServerRtt(rttMs: number | null): void {
+    if (Object.is(this.state.serverRttMs, rttMs)) return;
+    // High-frequency 1 Hz RTT tick: update backing state silently without
+    // notifying top-level controller.subscribe listeners.
+    this.state = { ...this.state, serverRttMs: rttMs };
+    for (const listener of this.serverRttListeners) {
+      listener(rttMs);
+    }
   }
 
   get lastJoinTiming(): JoinTimingDiagnostics | null {
@@ -1114,24 +1205,120 @@ export class MumboWebClientController {
       !this.state.serverConnecting &&
       !this.isDocumentHidden() &&
       nextNormalized !== null &&
-      (urlChanged || this.state.preconnectStatus === null)
+      (urlChanged ||
+        (this.state.preconnectStatus === null &&
+          this.preconnectInflightStatusUrl !== nextNormalized &&
+          this.preconnectInflightHealthUrl !== nextNormalized))
     ) {
       this.schedulePreconnectDebounce();
     }
   }
 
   private isDocumentHidden(): boolean {
-    return typeof document !== "undefined" && document.hidden === true;
+    if (typeof document === "undefined") return false;
+    return document.hidden === true || document.visibilityState === "hidden";
+  }
+
+  private canPollPreconnect(): boolean {
+    return (
+      !this.disposed &&
+      !this.state.serverConnected &&
+      !this.state.serverConnecting &&
+      !this.isDocumentHidden()
+    );
+  }
+
+  private canPollServerRtt(): boolean {
+    return (
+      !this.disposed &&
+      this.state.serverConnected &&
+      this.api !== null &&
+      normalizePreconnectServerUrl(this.state.serverUrl) !== null &&
+      !this.isDocumentHidden()
+    );
+  }
+
+  private runTimedProbe<T>(
+    abort: AbortController,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): { promise: Promise<T>; isTimedOut: () => boolean; clear: () => void } {
+    let timedOut = false;
+    let settled = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const onExternalAbort = () => {
+      clear();
+    };
+    const clear = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      abort.signal.removeEventListener("abort", onExternalAbort);
+    };
+    if (!abort.signal.aborted) {
+      abort.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const promise = new Promise<T>((resolve, reject) => {
+      if (!abort.signal.aborted) {
+        timeoutTimer = setTimeout(() => {
+          timeoutTimer = null;
+          if (settled || abort.signal.aborted) return;
+          timedOut = true;
+          abort.abort();
+          const err = new Error(`Probe timed out after ${this.probeTimeoutMs}ms`);
+          err.name = "TimeoutError";
+          reject(err);
+        }, this.probeTimeoutMs);
+      }
+
+      work(abort.signal).then(
+        (value) => {
+          settled = true;
+          clear();
+          resolve(value);
+        },
+        (err) => {
+          settled = true;
+          clear();
+          reject(err);
+        },
+      );
+    });
+    return { promise, isTimedOut: () => timedOut, clear };
+  }
+
+  private clearPreconnectStatusTimer(): void {
+    if (this.preconnectStatusTimer !== null) {
+      clearTimeout(this.preconnectStatusTimer);
+      this.preconnectStatusTimer = null;
+    }
+  }
+
+  private clearPreconnectHealthTimer(): void {
+    if (this.preconnectHealthTimer !== null) {
+      clearTimeout(this.preconnectHealthTimer);
+      this.preconnectHealthTimer = null;
+    }
   }
 
   private cancelPreconnectProbe(): void {
     this.preconnectProbeGen += 1;
+    this.preconnectHealthProbeGen += 1;
+    this.preconnectStatusLoopGen += 1;
+    this.preconnectHealthLoopGen += 1;
     if (this.preconnectDebounceTimer !== null) {
       clearTimeout(this.preconnectDebounceTimer);
       this.preconnectDebounceTimer = null;
     }
+    this.clearPreconnectStatusTimer();
+    this.clearPreconnectHealthTimer();
     this.preconnectAbort?.abort();
     this.preconnectAbort = null;
+    this.preconnectInflightStatusUrl = null;
+    this.preconnectHealthAbort?.abort();
+    this.preconnectHealthAbort = null;
+    this.preconnectInflightHealthUrl = null;
+    this.preconnectPendingRecoveryUrls.clear();
   }
 
   private schedulePreconnectDebounce(): void {
@@ -1140,66 +1327,326 @@ export class MumboWebClientController {
     }
     this.preconnectDebounceTimer = setTimeout(() => {
       this.preconnectDebounceTimer = null;
-      void this.refreshPreconnectStatus();
+      void this.refreshPreconnectStatus({ silent: false });
     }, PRECONNECT_STATUS_DEBOUNCE_MS);
+  }
+
+  private scheduleNextPreconnectStatusTick(loopGen: number, delayMs: number): void {
+    this.clearPreconnectStatusTimer();
+    if (
+      !this.preconnectPollingActive ||
+      loopGen !== this.preconnectStatusLoopGen ||
+      !this.canPollPreconnect()
+    ) {
+      return;
+    }
+    if (normalizePreconnectServerUrl(this.state.serverUrl) === null) {
+      return;
+    }
+    this.preconnectStatusTimer = setTimeout(() => {
+      this.preconnectStatusTimer = null;
+      if (
+        !this.preconnectPollingActive ||
+        loopGen !== this.preconnectStatusLoopGen ||
+        !this.canPollPreconnect()
+      ) {
+        return;
+      }
+      void this.runPreconnectStatusLoopTick(loopGen);
+    }, Math.max(0, delayMs));
+  }
+
+  private async runPreconnectStatusLoopTick(loopGen: number): Promise<void> {
+    try {
+      await this.refreshPreconnectStatus({ silent: true });
+    } finally {
+      if (
+        this.preconnectPollingActive &&
+        loopGen === this.preconnectStatusLoopGen &&
+        this.canPollPreconnect()
+      ) {
+        this.scheduleNextPreconnectStatusTick(loopGen, this.preconnectStatusPollIntervalMs);
+      }
+    }
+  }
+
+  private scheduleNextPreconnectHealthTick(loopGen: number, delayMs: number): void {
+    this.clearPreconnectHealthTimer();
+    if (
+      !this.preconnectPollingActive ||
+      loopGen !== this.preconnectHealthLoopGen ||
+      !this.canPollPreconnect()
+    ) {
+      return;
+    }
+    if (normalizePreconnectServerUrl(this.state.serverUrl) === null) {
+      return;
+    }
+    this.preconnectHealthTimer = setTimeout(() => {
+      this.preconnectHealthTimer = null;
+      if (
+        !this.preconnectPollingActive ||
+        loopGen !== this.preconnectHealthLoopGen ||
+        !this.canPollPreconnect()
+      ) {
+        return;
+      }
+      void this.runPreconnectHealthLoopTick(loopGen);
+    }, Math.max(0, delayMs));
+  }
+
+  private async runPreconnectHealthLoopTick(loopGen: number): Promise<void> {
+    try {
+      await this.probePreconnectHealthzOnce();
+    } finally {
+      if (
+        this.preconnectPollingActive &&
+        loopGen === this.preconnectHealthLoopGen &&
+        this.canPollPreconnect()
+      ) {
+        this.scheduleNextPreconnectHealthTick(loopGen, this.serverRttPollIntervalMs);
+      }
+    }
   }
 
   private handleVisibilityChange(): void {
     if (this.disposed) return;
     if (this.isDocumentHidden()) {
       this.stopPreconnectStatusPolling();
+      this.stopServerRttPolling();
       return;
     }
-    if (this.state.serverConnected || this.state.serverConnecting) {
+    if (this.state.serverConnected) {
+      this.startServerRttPolling({ immediate: true });
+      return;
+    }
+    if (this.state.serverConnecting) {
       return;
     }
     const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    const now = this.nowMs();
+    const elapsedMs =
+      this.preconnectLastAttemptAtMs === null ? Number.POSITIVE_INFINITY : now - this.preconnectLastAttemptAtMs;
     const stale =
-      this.preconnectLastAttemptAtMs === null ||
-      Date.now() - this.preconnectLastAttemptAtMs >= PRECONNECT_STATUS_POLL_INTERVAL_MS ||
+      elapsedMs >= this.preconnectStatusPollIntervalMs ||
       this.state.preconnectStatus === null ||
       this.state.preconnectStatus.url !== normalizedUrl;
-    this.startPreconnectStatusPolling({ immediate: stale });
+    if (stale) {
+      this.startPreconnectStatusPolling({ immediate: true });
+    } else {
+      const remainingStatusMs = Math.max(0, this.preconnectStatusPollIntervalMs - elapsedMs);
+      this.startPreconnectStatusPolling({
+        immediate: false,
+        immediateHealth: true,
+        statusDelayMs: remainingStatusMs,
+      });
+    }
   }
 
-  startPreconnectStatusPolling(options?: { immediate?: boolean }): void {
-    if (
-      this.disposed ||
-      this.state.serverConnected ||
-      this.state.serverConnecting ||
-      this.isDocumentHidden()
-    ) {
+  startPreconnectStatusPolling(options?: {
+    immediate?: boolean;
+    immediateHealth?: boolean;
+    statusDelayMs?: number;
+  }): void {
+    if (!this.canPollPreconnect()) {
       return;
     }
-    if (this.preconnectIntervalTimer === null) {
-      this.preconnectIntervalTimer = setInterval(() => {
-        if (
-          this.disposed ||
-          this.state.serverConnected ||
-          this.state.serverConnecting ||
-          this.isDocumentHidden()
-        ) {
-          this.stopPreconnectStatusPolling();
-          return;
-        }
-        void this.refreshPreconnectStatus();
-      }, PRECONNECT_STATUS_POLL_INTERVAL_MS);
+    const wasActive = this.preconnectPollingActive;
+    this.preconnectPollingActive = true;
+    const immediateStatus = options?.immediate !== false;
+    const immediateHealth = options?.immediateHealth === true;
+    const statusDelayMs = options?.statusDelayMs ?? this.preconnectStatusPollIntervalMs;
+
+    if (
+      !wasActive ||
+      immediateStatus ||
+      (this.preconnectStatusTimer === null && this.preconnectInflightStatusUrl === null)
+    ) {
+      const statusLoopGen = ++this.preconnectStatusLoopGen;
+      if (immediateStatus) {
+        void this.runPreconnectStatusLoopTick(statusLoopGen);
+      } else {
+        this.scheduleNextPreconnectStatusTick(statusLoopGen, statusDelayMs);
+      }
     }
-    if (options?.immediate !== false) {
-      void this.refreshPreconnectStatus();
+    if (
+      !wasActive ||
+      immediateHealth ||
+      (this.preconnectHealthTimer === null && this.preconnectInflightHealthUrl === null)
+    ) {
+      const healthLoopGen = ++this.preconnectHealthLoopGen;
+      if (immediateHealth && !immediateStatus) {
+        void this.runPreconnectHealthLoopTick(healthLoopGen);
+      } else {
+        this.scheduleNextPreconnectHealthTick(healthLoopGen, this.serverRttPollIntervalMs);
+      }
     }
   }
 
   stopPreconnectStatusPolling(): void {
-    if (this.preconnectIntervalTimer !== null) {
-      clearInterval(this.preconnectIntervalTimer);
-      this.preconnectIntervalTimer = null;
-    }
+    this.preconnectPollingActive = false;
     this.cancelPreconnectProbe();
   }
 
-  async refreshPreconnectStatus(options?: { force?: boolean }): Promise<void> {
+  private async probePreconnectHealthzOnce(): Promise<void> {
+    if (!this.canPollPreconnect()) {
+      return;
+    }
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    if (!normalizedUrl) {
+      return;
+    }
+    // Deduplicate canonical URL: skip redundant /healthz when a /healthz or /api/v1/status
+    // request is already in flight for the exact same canonical endpoint.
+    if (
+      this.preconnectInflightHealthUrl === normalizedUrl ||
+      this.preconnectInflightStatusUrl === normalizedUrl
+    ) {
+      return;
+    }
+
+    const gen = ++this.preconnectHealthProbeGen;
+    this.preconnectHealthAbort?.abort();
+    const abort = new AbortController();
+    this.preconnectHealthAbort = abort;
+    this.preconnectInflightHealthUrl = normalizedUrl;
+
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) =>
+      new MumboAPIClient(normalizedUrl, this.fetchImpl).probeHealthz(signal),
+    );
+
+    try {
+      await timed.promise;
+      if (
+        gen !== this.preconnectHealthProbeGen ||
+        abort.signal.aborted ||
+        !this.canPollPreconnect() ||
+        normalizePreconnectServerUrl(this.state.serverUrl) !== normalizedUrl
+      ) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
+      const now = this.nowMs();
+      const prev = this.state.preconnectStatus;
+      const sameUrl = prev !== null && prev.url === normalizedUrl;
+      const wasFailed = sameUrl && prev.failed === true;
+      const keepProbing = sameUrl ? prev.probing : false;
+      const backoffActive =
+        this.preconnectBackoffUrl === normalizedUrl && now < this.preconnectBackoffUntilMs;
+
+      if (backoffActive) {
+        const nextStatus: PreconnectServerStatus = {
+          url: normalizedUrl,
+          rttMs,
+          activeUsers: null,
+          maxUsers: null,
+          probing: keepProbing,
+          failed: true,
+          rateLimited: true,
+        };
+        if (
+          !sameUrl ||
+          prev.rttMs !== nextStatus.rttMs ||
+          prev.activeUsers !== nextStatus.activeUsers ||
+          prev.maxUsers !== nextStatus.maxUsers ||
+          prev.probing !== nextStatus.probing ||
+          prev.failed !== nextStatus.failed ||
+          prev.rateLimited !== nextStatus.rateLimited
+        ) {
+          this.patch({ preconnectStatus: nextStatus });
+        }
+        return;
+      }
+
+      const nextStatus: PreconnectServerStatus = {
+        url: normalizedUrl,
+        rttMs,
+        activeUsers: sameUrl && !prev.failed ? prev.activeUsers : null,
+        maxUsers: sameUrl && !prev.failed ? prev.maxUsers : null,
+        probing: keepProbing,
+        failed: false,
+        rateLimited: false,
+      };
+      if (
+        !sameUrl ||
+        prev.rttMs !== nextStatus.rttMs ||
+        prev.activeUsers !== nextStatus.activeUsers ||
+        prev.maxUsers !== nextStatus.maxUsers ||
+        prev.probing !== nextStatus.probing ||
+        prev.failed !== nextStatus.failed ||
+        prev.rateLimited !== nextStatus.rateLimited
+      ) {
+        this.patch({ preconnectStatus: nextStatus });
+      }
+
+      if (wasFailed || this.preconnectPendingRecoveryUrls.has(normalizedUrl)) {
+        const lastRecoveryAt = this.preconnectRecoveryCooldownByUrl.get(normalizedUrl);
+        if (
+          lastRecoveryAt === undefined ||
+          now - lastRecoveryAt >= this.preconnectRecoveryCooldownMs
+        ) {
+          this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+          this.preconnectRecoveryCooldownByUrl.set(normalizedUrl, now);
+          if (this.preconnectInflightStatusUrl !== normalizedUrl) {
+            void this.refreshPreconnectStatus({ silent: true });
+          }
+        } else {
+          this.preconnectPendingRecoveryUrls.add(normalizedUrl);
+        }
+      }
+    } catch (err) {
+      if (
+        gen !== this.preconnectHealthProbeGen ||
+        !this.canPollPreconnect() ||
+        normalizePreconnectServerUrl(this.state.serverUrl) !== normalizedUrl ||
+        (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))
+      ) {
+        return;
+      }
+      const prev = this.state.preconnectStatus;
+      const sameUrl = prev !== null && prev.url === normalizedUrl;
+      const keepProbing = sameUrl ? prev.probing : false;
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+      const rateLimited =
+        err instanceof MumboAPIError && err.status === 429
+          ? true
+          : this.preconnectBackoffUrl === normalizedUrl &&
+            this.nowMs() < this.preconnectBackoffUntilMs;
+      const nextStatus: PreconnectServerStatus = {
+        url: normalizedUrl,
+        rttMs: null,
+        activeUsers: null,
+        maxUsers: null,
+        probing: keepProbing,
+        failed: true,
+        rateLimited,
+      };
+      if (
+        !sameUrl ||
+        prev.rttMs !== nextStatus.rttMs ||
+        prev.activeUsers !== nextStatus.activeUsers ||
+        prev.maxUsers !== nextStatus.maxUsers ||
+        prev.probing !== nextStatus.probing ||
+        prev.failed !== nextStatus.failed ||
+        prev.rateLimited !== nextStatus.rateLimited
+      ) {
+        this.patch({ preconnectStatus: nextStatus });
+      }
+    } finally {
+      timed.clear();
+      if (this.preconnectHealthAbort === abort) {
+        this.preconnectHealthAbort = null;
+      }
+      if (this.preconnectInflightHealthUrl === normalizedUrl && gen === this.preconnectHealthProbeGen) {
+        this.preconnectInflightHealthUrl = null;
+      }
+    }
+  }
+
+  async refreshPreconnectStatus(options?: { force?: boolean; silent?: boolean }): Promise<void> {
     const force = options?.force === true;
+    const silent = options?.silent === true && !force;
     if (this.disposed || this.state.serverConnected || this.state.serverConnecting) {
       return;
     }
@@ -1216,11 +1663,15 @@ export class MumboWebClientController {
       return;
     }
 
+    const now = this.nowMs();
     if (
       !force &&
       this.preconnectBackoffUrl === normalizedUrl &&
-      Date.now() < this.preconnectBackoffUntilMs
+      now < this.preconnectBackoffUntilMs
     ) {
+      return;
+    }
+    if (!force && this.preconnectInflightStatusUrl === normalizedUrl) {
       return;
     }
 
@@ -1229,15 +1680,28 @@ export class MumboWebClientController {
       this.preconnectDebounceTimer = null;
     }
 
+    if (force) {
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+      this.preconnectHealthProbeGen += 1;
+      this.preconnectHealthAbort?.abort();
+      this.preconnectHealthAbort = null;
+      this.preconnectInflightHealthUrl = null;
+    }
+
     const gen = ++this.preconnectProbeGen;
     this.preconnectAbort?.abort();
     const abort = new AbortController();
     this.preconnectAbort = abort;
-    this.preconnectLastAttemptAtMs = Date.now();
+    this.preconnectInflightStatusUrl = normalizedUrl;
+    this.preconnectLastAttemptAtMs = now;
 
     const prev = this.state.preconnectStatus;
-    const nextProbingStatus: PreconnectServerStatus =
-      prev && prev.url === normalizedUrl
+    const sameUrl = prev !== null && prev.url === normalizedUrl;
+    const hasExistingState = sameUrl && (prev.rttMs !== null || prev.failed === true);
+    const shouldShowSpinner = force || !silent || !hasExistingState;
+
+    if (shouldShowSpinner) {
+      const nextProbingStatus: PreconnectServerStatus = sameUrl
         ? { ...prev, probing: true }
         : {
             url: normalizedUrl,
@@ -1248,12 +1712,15 @@ export class MumboWebClientController {
             failed: false,
             rateLimited: false,
           };
-    this.patch({ preconnectStatus: nextProbingStatus });
+      this.patch({ preconnectStatus: nextProbingStatus });
+    }
 
-    const startMs = performance.now();
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) =>
+      new MumboAPIClient(normalizedUrl, this.fetchImpl).getPublicStatus(signal),
+    );
     try {
-      const client = new MumboAPIClient(normalizedUrl, this.fetchImpl);
-      const status = await client.getPublicStatus(abort.signal);
+      const status = await timed.promise;
       if (
         gen !== this.preconnectProbeGen ||
         abort.signal.aborted ||
@@ -1263,7 +1730,7 @@ export class MumboWebClientController {
       ) {
         return;
       }
-      const rttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
       const activeUsers =
         typeof status.active_users === "number" &&
         Number.isFinite(status.active_users) &&
@@ -1280,6 +1747,7 @@ export class MumboWebClientController {
         this.preconnectBackoffUrl = null;
         this.preconnectBackoffUntilMs = 0;
       }
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
       this.patch({
         preconnectStatus: {
           url: normalizedUrl,
@@ -1294,14 +1762,11 @@ export class MumboWebClientController {
     } catch (err) {
       if (
         gen !== this.preconnectProbeGen ||
-        abort.signal.aborted ||
         this.disposed ||
         this.state.serverConnected ||
-        this.state.serverConnecting
+        this.state.serverConnecting ||
+        (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))
       ) {
-        return;
-      }
-      if (err instanceof Error && err.name === "AbortError") {
         return;
       }
       if (err instanceof MumboAPIError && err.status === 429) {
@@ -1312,7 +1777,7 @@ export class MumboWebClientController {
             ? Math.max(1_000, Math.min(300_000, Math.round(err.retryAfterSeconds * 1_000)))
             : PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS;
         this.preconnectBackoffUrl = normalizedUrl;
-        this.preconnectBackoffUntilMs = Date.now() + retryAfterMs;
+        this.preconnectBackoffUntilMs = this.nowMs() + retryAfterMs;
         this.patch({
           preconnectStatus: {
             url: normalizedUrl,
@@ -1338,8 +1803,136 @@ export class MumboWebClientController {
         },
       });
     } finally {
+      timed.clear();
       if (this.preconnectAbort === abort) {
         this.preconnectAbort = null;
+      }
+      if (this.preconnectInflightStatusUrl === normalizedUrl && gen === this.preconnectProbeGen) {
+        this.preconnectInflightStatusUrl = null;
+      }
+      if (
+        gen === this.preconnectProbeGen &&
+        this.preconnectPollingActive &&
+        this.canPollPreconnect() &&
+        normalizePreconnectServerUrl(this.state.serverUrl) === normalizedUrl
+      ) {
+        this.scheduleNextPreconnectStatusTick(
+          this.preconnectStatusLoopGen,
+          this.preconnectStatusPollIntervalMs,
+        );
+        if (this.preconnectHealthTimer === null && this.preconnectInflightHealthUrl === null) {
+          this.scheduleNextPreconnectHealthTick(
+            this.preconnectHealthLoopGen,
+            this.serverRttPollIntervalMs,
+          );
+        }
+      }
+    }
+  }
+
+  private startServerRttPolling(options?: { immediate?: boolean }): void {
+    this.stopServerRttPolling();
+    if (!this.canPollServerRtt()) {
+      return;
+    }
+    const api = this.api!;
+    const expectedServerUrl = normalizePreconnectServerUrl(this.state.serverUrl)!;
+    const loopGen = ++this.serverRttLoopGen;
+    const scopeGen = this.sessionScopeGeneration;
+    const connectGen = this.serverConnectGen;
+    if (options?.immediate) {
+      void this.runServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    } else {
+      this.scheduleNextServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    }
+  }
+
+  private stopServerRttPolling(): void {
+    this.serverRttLoopGen += 1;
+    if (this.serverRttTimer !== null) {
+      clearTimeout(this.serverRttTimer);
+      this.serverRttTimer = null;
+    }
+    this.serverRttAbort?.abort();
+    this.serverRttAbort = null;
+    this.serverRttInflight = false;
+  }
+
+  private scheduleNextServerRttTick(
+    loopGen: number,
+    scopeGen: number,
+    connectGen: number,
+    expectedServerUrl: string,
+    api: MumboAPIClient,
+  ): void {
+    if (this.serverRttTimer !== null) {
+      clearTimeout(this.serverRttTimer);
+      this.serverRttTimer = null;
+    }
+    if (
+      loopGen !== this.serverRttLoopGen ||
+      scopeGen !== this.sessionScopeGeneration ||
+      connectGen !== this.serverConnectGen ||
+      !this.canPollServerRtt() ||
+      this.api !== api ||
+      normalizePreconnectServerUrl(this.state.serverUrl) !== expectedServerUrl
+    ) {
+      return;
+    }
+    this.serverRttTimer = setTimeout(() => {
+      this.serverRttTimer = null;
+      void this.runServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    }, this.serverRttPollIntervalMs);
+  }
+
+  private async runServerRttTick(
+    loopGen: number,
+    scopeGen: number,
+    connectGen: number,
+    expectedServerUrl: string,
+    api: MumboAPIClient,
+  ): Promise<void> {
+    const isStale = () =>
+      this.disposed ||
+      loopGen !== this.serverRttLoopGen ||
+      scopeGen !== this.sessionScopeGeneration ||
+      connectGen !== this.serverConnectGen ||
+      !this.state.serverConnected ||
+      this.api !== api ||
+      normalizePreconnectServerUrl(this.state.serverUrl) !== expectedServerUrl ||
+      this.isDocumentHidden();
+
+    if (isStale() || this.serverRttInflight) {
+      return;
+    }
+
+    const abort = new AbortController();
+    this.serverRttAbort = abort;
+    this.serverRttInflight = true;
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) => api.probeHealthz(signal));
+    try {
+      await timed.promise;
+      if (isStale() || abort.signal.aborted) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
+      this.emitServerRtt(rttMs);
+    } catch (err) {
+      if (isStale() || (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))) {
+        return;
+      }
+      this.emitServerRtt(null);
+    } finally {
+      timed.clear();
+      if (this.serverRttAbort === abort) {
+        this.serverRttAbort = null;
+      }
+      if (loopGen === this.serverRttLoopGen) {
+        this.serverRttInflight = false;
+        if (!isStale()) {
+          this.scheduleNextServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+        }
       }
     }
   }
@@ -1352,6 +1945,7 @@ export class MumboWebClientController {
     const changed = identity !== this.state.identity;
     if (changed) {
       this.sessionScopeGeneration += 1;
+      this.stopServerRttPolling();
       this.adminBearerToken = null;
       this.clearReadReceiptAndSyncState(true);
       this.clearAttachmentSessionState(true);
@@ -1360,6 +1954,9 @@ export class MumboWebClientController {
         this.stopEventStream();
       }
       this.patch({ identity, serverError: null, canModerateParticipants: false });
+      if (this.state.serverConnected) {
+        this.startServerRttPolling({ immediate: false });
+      }
       return;
     }
     this.patch({ identity, serverError: null });
@@ -1561,6 +2158,7 @@ export class MumboWebClientController {
     }
 
     this.stopPreconnectStatusPolling();
+    this.stopServerRttPolling();
     const gen = ++this.serverConnectGen;
     this.sessionScopeGeneration += 1;
     this.speculativeToken = null;
@@ -1590,13 +2188,13 @@ export class MumboWebClientController {
     });
 
     try {
-      const startMs = performance.now();
+      const startMs = this.rttNowMs();
       const expectedScope = this.sessionScopeGeneration;
       const startEventSeq = this.eventSequenceApplied;
       let serverRttMs = 0;
 
-      const healthzPromise = this.api.healthz().then((res) => {
-        serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const healthzPromise = this.api.probeHealthz().then((res) => {
+        serverRttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
         return res;
       });
       const serverInfoPromise = this.api.getServerInfo().then((info) => {
@@ -1691,6 +2289,7 @@ export class MumboWebClientController {
       }
 
       this.startEventStream(serverUrl, this.activeJoinToken);
+      this.startServerRttPolling({ immediate: false });
       this.pushToast("success", `Connected to ${serverInfo.name}`, `${channels.length} channels`);
 
       // If opened via invite URL with a target channel, auto-select it cleanly.
@@ -2078,6 +2677,7 @@ export class MumboWebClientController {
     this.channelSwitchAbort = null;
     await this.stopLoopback();
     await this.localMicPreview.stopAll();
+    this.stopServerRttPolling();
     this.serverConnectGen += 1;
     this.sessionScopeGeneration += 1;
     this.speculativeToken = null;
@@ -5595,6 +6195,8 @@ export class MumboWebClientController {
       this.visibilityChangeHandler = undefined;
     }
     this.stopPreconnectStatusPolling();
+    this.stopServerRttPolling();
+    this.preconnectRecoveryCooldownByUrl.clear();
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
     if (this.deferredUpdateTimer !== null) {
@@ -5631,6 +6233,7 @@ export class MumboWebClientController {
     this.listeners.clear();
     this.micPreviewListeners.clear();
     this.speakingListeners.clear();
+    this.serverRttListeners.clear();
   }
 
   private pickInitialChannel(channels: readonly Channel[]): string | null {
@@ -6789,6 +7392,12 @@ export class MumboWebClientController {
       this.lastEmittedSpeakingState = nextSpeaking;
       for (const listener of this.speakingListeners) {
         listener(nextSpeaking);
+      }
+    }
+
+    if ("serverRttMs" in partial && !Object.is(prevState.serverRttMs, nextState.serverRttMs)) {
+      for (const listener of this.serverRttListeners) {
+        listener(nextState.serverRttMs);
       }
     }
 
