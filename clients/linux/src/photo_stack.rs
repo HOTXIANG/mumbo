@@ -8,7 +8,9 @@
 //!   `16px` corner radius, and razor-thin `0.75px` inner stroke.
 //! - 2+ images: default fanned Photo Stack (`±3°–6°` alternating rotation via
 //!   `gsk::Transform` inside `gtk::Fixed`, depth shadow, capped at 4 visible
-//!   layers), dark frosted `1 / N` badge, one-click `Stack` ↔ `Grid` toggle,
+//!   layers), dark frosted `1 / N` badge (`rgba(0,0,0,0.42)` capsule /
+//!   `rgba(0,0,0,0.44)` chevrons, `0.75px` `white @ 0.24` specular rim — pure
+//!   CSS, zero `gsk::BlurNode`), one-click `Stack` ↔ `Grid` toggle,
 //!   drag/scroll/`←`/`→`/hover-chevron card cycling, and click or `Space`
 //!   opening `present_gallery` with all sibling IDs and originating widget bounds.
 

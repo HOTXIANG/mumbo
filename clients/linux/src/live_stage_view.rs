@@ -55,12 +55,24 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     padding: 12px;
 }
 .mumbo-dark .mumbo-live-shelf {
-    background-color: rgba(34, 36, 40, 0.86);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(38, 38, 39, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.20);
+}
+.mumbo-dark .mumbo-live-shelf:backdrop {
+    background-color: rgba(34, 34, 36, 0.82);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-live-shelf {
     background-color: rgba(255, 255, 255, 0.86);
     border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-live-shelf:backdrop {
+    background-color: rgba(242, 242, 245, 0.84);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-live-card {
     border-radius: 12px;
@@ -68,11 +80,19 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-live-card {
     background-color: rgba(48, 50, 56, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-dark .mumbo-live-card:backdrop {
+    background-color: rgba(42, 43, 47, 0.88);
+    border-color: rgba(255, 255, 255, 0.07);
 }
 .mumbo-light .mumbo-live-card {
     background-color: rgba(242, 244, 247, 0.94);
-    border: 1px solid rgba(0, 0, 0, 0.07);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-live-card:backdrop {
+    background-color: rgba(235, 237, 240, 0.92);
+    border-color: rgba(0, 0, 0, 0.06);
 }
 .mumbo-live-card-icon {
     min-width: 40px;
@@ -89,14 +109,23 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 .mumbo-live-stage-frame {
     border-radius: 14px;
     background: linear-gradient(180deg, #101827, #172033);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-live-stage-frame:backdrop {
+    border-color: rgba(255, 255, 255, 0.06);
 }
 .mumbo-live-overlay-pill {
     border-radius: 999px;
     background-color: rgba(0, 0, 0, 0.52);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.22);
     color: #ffffff;
     padding: 4px 10px;
+}
+.mumbo-live-overlay-pill:backdrop {
+    background-color: rgba(0, 0, 0, 0.40);
+    border-color: rgba(255, 255, 255, 0.10);
+    box-shadow: none;
 }
 .mumbo-live-overlay-btn {
     min-width: 28px;
@@ -119,6 +148,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, 0.14);
     color: #ffffff;
     padding: 8px 10px;
+}
+.mumbo-live-stats-hud:backdrop {
+    background-color: rgba(0, 0, 0, 0.56);
+    border-color: rgba(255, 255, 255, 0.08);
 }
 .mumbo-live-stats-codec {
     color: #5ac8fa;
@@ -159,9 +192,19 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-golive-segmented {
     background-color: rgba(44, 44, 48, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-dark .mumbo-golive-segmented:backdrop {
+    background-color: rgba(38, 38, 40, 0.86);
+    border-color: rgba(255, 255, 255, 0.06);
 }
 .mumbo-light .mumbo-golive-segmented {
     background-color: rgba(229, 229, 234, 0.92);
+    border: 1px solid rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-golive-segmented:backdrop {
+    background-color: rgba(224, 224, 228, 0.88);
+    border-color: rgba(0, 0, 0, 0.05);
 }
 .mumbo-golive-tab {
     border-radius: 8px;
@@ -174,12 +217,24 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     padding: 12px;
 }
 .mumbo-dark .mumbo-golive-card {
-    background-color: rgba(40, 42, 46, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(46, 47, 47, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.18);
+}
+.mumbo-dark .mumbo-golive-card:backdrop {
+    background-color: rgba(40, 40, 42, 0.90);
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-golive-card {
-    background-color: rgba(242, 244, 247, 0.96);
+    background-color: rgba(240, 240, 240, 0.96);
     border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-golive-card:backdrop {
+    background-color: rgba(235, 235, 238, 0.94);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-golive-e2ee-ok {
     border-radius: 10px;
@@ -189,6 +244,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     color: #30d158;
     font-weight: 600;
     font-size: 12px;
+}
+.mumbo-light .mumbo-golive-e2ee-ok {
+    color: #166534;
+    border-color: rgba(22, 101, 52, 0.28);
 }
 .mumbo-golive-e2ee-warn {
     border-radius: 12px;
@@ -204,6 +263,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     color: #ff6975;
     font-size: 12px;
 }
+.mumbo-light .mumbo-golive-error {
+    color: #b91c1c;
+    border-color: rgba(185, 28, 28, 0.30);
+}
 .mumbo-golive-stop {
     background-color: #eb3845;
     color: #ffffff;
@@ -213,6 +276,9 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     color: #ff9f0a;
     font-size: 11px;
     font-weight: 600;
+}
+.mumbo-light .mumbo-golive-orange-note {
+    color: #9a4b00;
 }
 .mumbo-node-pill {
     border-radius: 999px;
@@ -237,7 +303,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     font-weight: 600;
     background-color: rgba(10, 132, 255, 0.14);
     border: 1px solid rgba(10, 132, 255, 0.28);
-    color: #0a84ff;
+    color: #64b5ff;
+}
+.mumbo-light .mumbo-split-badge {
+    color: #0059b3;
 }
 .mumbo-split-badge-error {
     border-radius: 999px;
@@ -247,6 +316,9 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     background-color: rgba(255, 149, 0, 0.14);
     border: 1px solid rgba(255, 149, 0, 0.28);
     color: #ff9f0a;
+}
+.mumbo-light .mumbo-split-badge-error {
+    color: #9a4b00;
 }
 .mumbo-stream-error-banner {
     border-radius: 12px;
@@ -1352,6 +1424,8 @@ impl GoLiveDialog {
             .default_width(480)
             .default_height(540)
             .build();
+        window.add_css_class("mumbo-glass-dialog");
+        sync_go_live_appearance(&window, parent);
 
         // Header bar area (matching Apple GoLiveSheetView 480x540 layout)
         let header_icon = gtk::Image::from_icon_name("network-wireless-symbolic");
@@ -1878,6 +1952,9 @@ impl GoLiveDialog {
     }
 
     pub(crate) fn present(&self) {
+        if let Some(parent) = self.window.transient_for() {
+            sync_go_live_appearance(&self.window, &parent);
+        }
         self.window.present();
     }
 
@@ -1888,6 +1965,9 @@ impl GoLiveDialog {
         snapshot: &SessionSnapshot,
         session: &Arc<Mutex<MumboSessionState>>,
     ) {
+        if let Some(parent) = self.window.transient_for() {
+            sync_go_live_appearance(&self.window, &parent);
+        }
         self.syncing_state.set(true);
         let ch_id = snapshot
             .active_channel_id
@@ -2015,6 +2095,23 @@ impl GoLiveDialog {
             &self.callbacks,
         );
         self.syncing_state.set(false);
+    }
+}
+
+fn sync_go_live_appearance<W: IsA<gtk::Widget>>(dialog: &adw::Window, parent: &W) {
+    let is_dark = if parent.has_css_class("mumbo-dark") {
+        true
+    } else if parent.has_css_class("mumbo-light") {
+        false
+    } else {
+        adw::StyleManager::default().is_dark()
+    };
+    if is_dark {
+        dialog.remove_css_class("mumbo-light");
+        dialog.add_css_class("mumbo-dark");
+    } else {
+        dialog.remove_css_class("mumbo-dark");
+        dialog.add_css_class("mumbo-light");
     }
 }
 
