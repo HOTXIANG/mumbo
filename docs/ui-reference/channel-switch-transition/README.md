@@ -9,9 +9,10 @@
 ## 1. Authoritative Apple Implementation Entrypoints
 
 - **State Machine & Tokens**: `clients/apple/Sources/MumboCore/ChannelSwitchTransition.swift`
+- **Leaf-Only Switch Store**: `clients/apple/Sources/MumboCore/MumboTelemetryStores.swift` (`MumboChannelSwitchStore`)
 - **Transport Warm-Switch Seam**: `clients/apple/Sources/MumboCore/VoiceTransport.swift`, `clients/apple/Sources/MumboLiveKit/LiveKitVoiceTransport.swift`
 - **Session Orchestration**: `clients/apple/Sources/MumboCore/MumboSessionStore.swift`
-- **UI Components**: `clients/apple/Sources/MumboUI/ChannelSwitchTransitionView.swift`
+- **UI Components & Leaf Observers**: `clients/apple/Sources/MumboUI/ChannelSwitchTransitionView.swift` (`ChannelSwitchProgressBar`, `LiveChannelSwitchProgressBar`, `LiveChannelSwitchStatusCapsule`, `LiveChannelSwitchHeaderOverlay`, `LiveChannelSwitchRowIndicator`)
 - **Sidebar Row Integration**: `clients/apple/Sources/MumboUI/ChannelTreeView.swift`
 - **Voice Header Bar Integration**: `clients/apple/Sources/MumboUI/MumboRootView.swift`
 
@@ -37,11 +38,11 @@
 
 | Component / Token | Value | Notes |
 | --- | --- | --- |
-| `progressBarHeight` | `2.5 pt` | Hairline capsule overlaid along bottom edge of `activeChannelVoiceBar` (`2 pt`–`3 pt` range) |
+| `progressBarHeight` | `2.5 pt` | Hairline capsule overlaid along bottom edge of `activeChannelVoiceBar` (`2 pt`–`3 pt` range), fill rendered via GPU-composited `.scaleEffect(x: progress, y: 1.0, anchor: .leading)` (zero `GeometryReader`, zero animated `.frame(width:)`, zero `.mask()`) |
 | `progressTrackOpacityLight` | `0.10` | `Color.primary` track behind fill in Light mode |
 | `progressTrackOpacityDark` | `0.16` | `Color.primary` track behind fill in Dark mode |
-| `shimmerWidthFraction` | `0.32` | Leading highlight width relative to bar width (`min 24 pt`) |
-| `shimmerPeakOpacity` | `0.55` | White gradient peak inside fill mask (disabled under Reduce Motion) |
+| `shimmerWidthFraction` | `0.32` | Leading gradient highlight span across fill `UnitPoint`s (`0.0` → `1.32`, disabled under Reduce Motion) |
+| `shimmerPeakOpacity` | `0.55` | White gradient peak inside clipped fill capsule (disabled under Reduce Motion) |
 | `capsuleCornerRadius` | `12 pt` (continuous) | Uses `GlassEffectModifier` (Liquid Glass on OS 26+, `.regularMaterial` + `1 pt` `primary@0.08` border fallback) |
 | `capsulePaddingHorizontal` | `10 pt` | Horizontal inset inside `ChannelSwitchStatusCapsule` |
 | `capsulePaddingVertical` | `5 pt` | Vertical inset inside `ChannelSwitchStatusCapsule` |
@@ -64,8 +65,8 @@
 
 | Transition | Standard Motion | `@Environment(\.accessibilityReduceMotion) == true` |
 | --- | --- | --- |
-| Progress fill advance | `.spring(response: 0.28, dampingFraction: 0.86)` | `.easeInOut(duration: 0.16)` deterministic direct fill |
-| Leading shimmer sweep | Linear `1.10 s` repeating left-to-right across fill | **Disabled** (static solid fill) |
+| Progress fill advance | `.spring(response: 0.42, dampingFraction: 0.92)` (`ChannelSwitchVisualTokens`) | `.easeInOut(duration: 0.16)` deterministic direct fill |
+| Leading shimmer sweep | Linear `1.10 s` repeating `UnitPoint` sweep inside clipped GPU-scaled fill | **Disabled** (static solid fill) |
 | Status capsule enter/exit | `.move(edge: .top).combined(with: .opacity)` | `.opacity` only |
 | Row highlight tint | `.easeInOut(duration: 0.16)` | Instant state swap (`nil` animation) |
 | Inline progress ring | Continuous rotation (`0.85 s` linear, `0.72` trim) | **Static** partial arc (`trim: 0...clamp(progress, 0.22, 0.88)`) anchored at `-90°` |
@@ -78,9 +79,9 @@
 stateDiagram-v2
     [*] --> Idle
     Idle --> RequestingToken: Click / Join channel (gen += 1, 0ms optimistic highlight)
-    RequestingToken --> ConnectingMedia: Join token received (progress 0.15 → 0.55)
-    ConnectingMedia --> Finalizing: Warm switchChannel() succeeded (progress 0.55 → 0.90)
-    Finalizing --> Idle: Commit activeChannelID, settle 1.0 → idle, spawn silent presence refresh
+    RequestingToken --> ConnectingMedia: Join token received (progress 0.15 → 0.35 → 0.55, optional 0.78 midpoint)
+    ConnectingMedia --> Finalizing: Warm switchChannel() succeeded (progress → 0.95)
+    Finalizing --> Idle: Commit activeChannelID, settle 1.0 → idle, defer background refresh (~275 ms)
     RequestingToken --> RequestingToken: Superseding click B→C (cancel B, gen += 1, latest-wins)
     ConnectingMedia --> RequestingToken: Superseding click B→C (cancel B, gen += 1, latest-wins)
     Finalizing --> RequestingToken: Superseding click B→C (cancel B, gen += 1, latest-wins)
@@ -93,12 +94,14 @@ stateDiagram-v2
 
 ### Key UX & Safety Rules
 
-1. **0ms Optimistic Feedback**: Clicking a channel immediately sets `channelSwitchTransition` to `.switching(.requestingToken, progress: 0.15)` and highlights the target row before `requestJoinToken` suspends.
-2. **Never Expose Raw `roomName`**: Status capsule, VoiceOver labels, and `MumboConnectionBadge` always display the human-readable channel `name` (e.g., `Studio A`), never raw LiveKit room slugs (`mumbo-studio-a`).
-3. **Latest-Wins Superseding Clicks**: Channel rows remain tappable and `Join Voice` stays enabled for *other* channels during an in-flight switch (disabled only when targeting the exact channel already switching or when coarse `isLoading` is active).
-4. **Continuity on Warm Switch & Failure**: During a warm same-server switch, `activeChannelID` remains on the source channel until the destination connects; transient `.disconnected` callbacks do not clear it, and failures leave the user connected to the source room.
-5. **Security & Redaction**: `failureMessage` and accessibility strings pass through `MumboClientError.redactSecrets` + JWT pattern scrubbing and are capped at `240` characters (single line). Same-server warm switches synchronously zeroize the prior room's E2EE keys before connecting the new room unless a distinct key was staged.
-6. **Non-Blocking Refresh**: Post-connect `refreshChannelsAndPresence(silent: true)` executes in a generation-guarded background task after settling back to `.idle`.
+1. **0ms Optimistic Feedback & Leaf Store Isolation**: Clicking a channel immediately updates `MumboChannelSwitchStore.transition` (exposed via `store.channelSwitchStore` and read-only `store.channelSwitchTransition`) to `.switching(.requestingToken, progress: 0.15)` before `requestJoinToken` suspends. Switch milestones emit **0** `MumboSessionStore.objectWillChange` notifications; only leaf `@ObservedObject` views (`LiveChannelSwitchHeaderOverlay`, `LiveChannelSwitchProgressBar`, `LiveChannelSwitchStatusCapsule`, `LiveChannelSwitchRowIndicator`) and a scroll-safe flat target-row tint re-evaluate.
+2. **Coarse Phase Milestones**: Media handoff replaces the former 10× `110 ms` tick storm with coarse phase milestones (`0.15` → `0.35` on token receipt → `0.55` on media connect → optional single `0.78` midpoint after `250 ms` if still in flight → `0.95` finalizing → `1.0` / `.idle`).
+3. **Never Expose Raw `roomName`**: Status capsule, VoiceOver labels, and `MumboConnectionBadge` always display the human-readable channel `name` (e.g., `Studio A`), never raw LiveKit room slugs (`mumbo-studio-a`).
+4. **Latest-Wins Superseding Clicks**: Channel rows remain tappable and `Join Voice` stays enabled for *other* channels during an in-flight switch (disabled only when targeting the exact channel already switching or when coarse `isLoading` is active).
+5. **Continuity on Warm Switch & Failure**: During a warm same-server switch, `activeChannelID` remains on the source channel until the destination connects; transient `.disconnected` callbacks do not clear it, and failures leave the user connected to the source room.
+6. **Security & Redaction**: `failureMessage` and accessibility strings pass through `MumboClientError.redactSecrets` + JWT pattern scrubbing and are capped at `240` characters (single line). Same-server warm switches synchronously zeroize the prior room's E2EE keys before connecting the new room unless a distinct key was staged.
+7. **Deferred Generation-Guarded Refresh**: Post-connect HTTP refreshes (`refreshChannelsAndPresence(silent: true)`, `refreshChannelLiveStreams`, `refreshChannelReadCursors`, `refreshDirectReadCursor`, `refreshDirectConversations`) wait for `postJoinBackgroundRefreshDelay` (default `275 ms`, configurable `250–300 ms`) so secondary requests never contend with the first post-join render frame or chat history mount. Superseded switches or `disconnectFromServer()` cancel the pending task before any HTTP request is issued.
+8. **Equality-Guarded State Writes**: `performJoinChannel`, `refreshChannelsAndPresence`, `syncE2EEFromTransport`, `syncMediaFromTransport`, and `updateServerParticipants` skip redundant `@Published` assignments when incoming values equal current state.
 
 ---
 

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import MumboCore
@@ -111,6 +112,8 @@ final class ChannelSwitchTransitionTests: XCTestCase {
         channels: [MumboChannel],
         livekitURL: String = "wss://livekit.mumbo.example",
         passwordRequiredChannelIDs: Set<String> = [],
+        postJoinBackgroundRefreshDelay: Duration = .milliseconds(275),
+        keepEventStreamOpen: Bool = false,
         presenceHook: (() -> Void)? = nil
     ) async -> (MumboSessionStore, MumboServerBookmark) {
         let serverInfo = MumboServerInfo(
@@ -170,8 +173,17 @@ final class ChannelSwitchTransitionTests: XCTestCase {
             credentialStore: MumboInMemoryCredentialStore(),
             preferences: MumboPreferencesStore(userDefaults: defaults),
             presencePollInterval: .seconds(3600),
-            eventStreamFactory: { _, _ in AsyncThrowingStream { $0.finish() } },
-            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) }
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    if keepEventStreamOpen {
+                        continuation.onTermination = { _ in }
+                    } else {
+                        continuation.finish()
+                    }
+                }
+            },
+            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) },
+            postJoinBackgroundRefreshDelay: postJoinBackgroundRefreshDelay
         )
         let bookmark = MumboServerBookmark(
             name: "Demo Server",
@@ -834,6 +846,146 @@ final class ChannelSwitchTransitionTests: XCTestCase {
         XCTAssertTrue(requestedPaths.contains("/api/v1/channels/locked/token"))
         XCTAssertTrue(requestedPaths.contains("/api/v1/channels/root/token"))
         XCTAssertFalse(store.toast?.message.contains(secretJWT) ?? false)
+        await store.disconnectFromServer()
+    }
+
+    @MainActor
+    func testCoarseSwitchMilestonesIsolateSessionStoreDuringSlowConnect() async {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let lounge = makeChannel(id: "lounge", name: "Lounge")
+        let transport = MockVoiceTransport()
+        transport.perRoomConnectDelayNs = ["mumbo-lounge": 500_000_000]
+        let (store, _) = await makeStore(
+            transport: transport,
+            channels: [root, lounge],
+            keepEventStreamOpen: true
+        )
+        _ = await store.joinChannel(root)
+
+        var cancellables = Set<AnyCancellable>()
+        var observedTransitions: [ChannelSwitchTransition] = []
+        var rootEmissionsDuringProgressSleep = 0
+        var isMeasuringProgressWindow = false
+        var midpointObservedWhileInFlight = false
+
+        store.channelSwitchStore.$transition
+            .dropFirst()
+            .sink { transition in
+                observedTransitions.append(transition)
+                if isMeasuringProgressWindow && transition.phase == .connectingMedia && transition.progress == 0.78 {
+                    midpointObservedWhileInFlight = true
+                }
+            }
+            .store(in: &cancellables)
+        store.objectWillChange
+            .sink {
+                if isMeasuringProgressWindow {
+                    rootEmissionsDuringProgressSleep += 1
+                }
+            }
+            .store(in: &cancellables)
+
+        transport.onConnectStarted = { roomName in
+            guard roomName == "mumbo-lounge" else { return }
+            isMeasuringProgressWindow = true
+        }
+        let joinTask = Task { await store.joinChannel(lounge) }
+        try? await Task.sleep(for: .milliseconds(380))
+        let rootEmissionsAtMidpoint = rootEmissionsDuringProgressSleep
+        let sawMidpoint = midpointObservedWhileInFlight
+        isMeasuringProgressWindow = false
+        await joinTask.value
+
+        XCTAssertTrue(sawMidpoint, "Expected single coarse 0.78 midpoint milestone during 500 ms media connect")
+        XCTAssertEqual(rootEmissionsAtMidpoint, 0, "connectingMedia progress milestone (0.55 -> 0.78) must emit zero MumboSessionStore.objectWillChange events")
+        let connectingProgresses = observedTransitions
+            .filter { $0.phase == .connectingMedia }
+            .map(\.progress)
+        XCTAssertEqual(connectingProgresses, [0.55, 0.78], "Slow media handoff must emit only coarse milestones (0.55 and 0.78), not a 10-tick storm")
+        XCTAssertTrue(store.channelSwitchTransition.isIdle)
+        await store.disconnectFromServer()
+    }
+
+    @MainActor
+    func testDeferredPostJoinRefreshCancelsOnDisconnectAndSupersededSwitch() async {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let chanB = makeChannel(id: "chan-b", name: "Room B")
+        let chanC = makeChannel(id: "chan-c", name: "Room C")
+        let lock = NSLock()
+        var presenceCount = 0
+        let transport = MockVoiceTransport()
+        let (store, _) = await makeStore(
+            transport: transport,
+            channels: [root, chanB, chanC],
+            postJoinBackgroundRefreshDelay: .milliseconds(250),
+            keepEventStreamOpen: true,
+            presenceHook: {
+                lock.lock()
+                presenceCount += 1
+                lock.unlock()
+            }
+        )
+
+        // Initial connect issued 1 presence request; reset baseline after connect settles.
+        let baselineAfterConnect = lock.withLock { presenceCount }
+
+        // 1. Join B and disconnect before the 250 ms delay expires -> 0 background refreshes.
+        _ = await store.joinChannel(chanB)
+        await store.disconnectFromServer()
+        try? await Task.sleep(for: .milliseconds(320))
+        XCTAssertEqual(
+            lock.withLock { presenceCount },
+            baselineAfterConnect,
+            "disconnectFromServer() before postJoinBackgroundRefreshDelay must cancel deferred refresh before issuing HTTP requests"
+        )
+
+        // 2. Reconnect, join B, then immediately supersede with C before delay expires -> only C's refresh fires.
+        let (store2, _) = await makeStore(
+            transport: MockVoiceTransport(),
+            channels: [root, chanB, chanC],
+            postJoinBackgroundRefreshDelay: .milliseconds(250),
+            keepEventStreamOpen: true,
+            presenceHook: {
+                lock.lock()
+                presenceCount += 1
+                lock.unlock()
+            }
+        )
+        let baseline2 = lock.withLock { presenceCount }
+        _ = await store2.joinChannel(chanB)
+        try? await Task.sleep(for: .milliseconds(40))
+        _ = await store2.joinChannel(chanC)
+        XCTAssertEqual(
+            lock.withLock { presenceCount },
+            baseline2,
+            "Deferred background refresh must not fire immediately during channel switch handoff"
+        )
+        try? await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(
+            lock.withLock { presenceCount },
+            baseline2 + 1,
+            "Superseded switch B->C must cancel B's deferred refresh so only C refreshes once"
+        )
+        await store2.disconnectFromServer()
+    }
+
+    @MainActor
+    func testNoOpRefreshChannelsAndPresenceSkipsRedundantInvalidations() async {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let transport = MockVoiceTransport()
+        let (store, _) = await makeStore(transport: transport, channels: [root])
+
+        // First silent refresh primes hasLoadedInitialPresence and populates identical data.
+        await store.refreshChannelsAndPresence()
+
+        var cancellables = Set<AnyCancellable>()
+        var rootInvalidations = 0
+        store.objectWillChange
+            .sink { rootInvalidations += 1 }
+            .store(in: &cancellables)
+
+        await store.refreshChannelsAndPresence()
+        XCTAssertEqual(rootInvalidations, 0, "Identical channels and presence payload must not emit MumboSessionStore.objectWillChange")
         await store.disconnectFromServer()
     }
 }
