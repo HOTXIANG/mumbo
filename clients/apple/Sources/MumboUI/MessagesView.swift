@@ -21,6 +21,21 @@ enum MessageHoverTimestampPolicy {
     static func showsTimestamp(isHoveringRow: Bool, swipeRevealProgress: CGFloat) -> Bool {
         isHoveringRow && swipeRevealProgress < maxSwipeRevealProgress
     }
+
+    /// Clears active and/or pending hover state when a lazy row leaves the viewport so a
+    /// dwell task cannot reveal a timestamp on a recycled or off-screen row.
+    static func clearOnDisappear(
+        hoveredID: UUID?,
+        pendingID: UUID?,
+        disappearingID: UUID
+    ) -> (hoveredID: UUID?, pendingID: UUID?, cancelTask: Bool) {
+        let cancelTask = (pendingID == disappearingID)
+        return (
+            hoveredID: hoveredID == disappearingID ? nil : hoveredID,
+            pendingID: cancelTask ? nil : pendingID,
+            cancelTask: cancelTask
+        )
+    }
 }
 
 #if os(iOS)
@@ -326,6 +341,7 @@ public struct MessagesView: View {
     @State private var autoFoldTask: Task<Void, Never>?
     @StateObject private var interactionStore = ChatTimelineInteractionStore()
     @State private var hoveredMessageID: UUID?
+    @State private var hoverPendingMessageID: UUID?
     @State private var inspectedMessageID: UUID?
     @State private var hoverDelayTask: Task<Void, Never>?
     @State private var inspectedMentionParticipant: MumboParticipant?
@@ -1082,6 +1098,7 @@ public struct MessagesView: View {
                         cancelAutoFold()
                         hoverDelayTask?.cancel()
                         hoverDelayTask = nil
+                        hoverPendingMessageID = nil
                         hoveredMessageID = nil
                         interactionStore.resetForConversationChange()
                         visibleWindowLimit = MumboChatStyle.autoFoldMessageWindow
@@ -1104,6 +1121,7 @@ public struct MessagesView: View {
                         cancelAutoFold()
                         hoverDelayTask?.cancel()
                         hoverDelayTask = nil
+                        hoverPendingMessageID = nil
                         hoveredMessageID = nil
                         interactionStore.resetForConversationChange()
                         visibleWindowLimit = MumboChatStyle.autoFoldMessageWindow
@@ -1512,6 +1530,7 @@ public struct MessagesView: View {
             emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
+            hoverPendingMessageID = nil
             highlightClearTask?.cancel()
             highlightClearTask = nil
             hoveredMessageID = nil
@@ -2384,25 +2403,43 @@ public struct MessagesView: View {
             hoverDelayTask = nil
             if hovering {
                 let targetID = message.id
+                hoverPendingMessageID = targetID
                 hoverDelayTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: MessageHoverTimestampPolicy.dwellNanoseconds)
                     guard !Task.isCancelled else { return }
+                    if hoverPendingMessageID == targetID {
+                        hoverPendingMessageID = nil
+                    }
+                    hoverDelayTask = nil
                     withAnimation(.easeOut(duration: 0.14)) {
                         hoveredMessageID = targetID
                     }
                 }
-            } else if hoveredMessageID == message.id {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    hoveredMessageID = nil
+            } else {
+                if hoverPendingMessageID == message.id {
+                    hoverPendingMessageID = nil
+                }
+                if hoveredMessageID == message.id {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        hoveredMessageID = nil
+                    }
                 }
             }
         }
         #if os(iOS)
         .onDisappear {
-            // A recycled lazy row never receives the hover-ended event.
-            if hoveredMessageID == message.id {
-                hoveredMessageID = nil
+            // A recycled lazy row never receives the hover-ended event, and may leave during dwell.
+            let next = MessageHoverTimestampPolicy.clearOnDisappear(
+                hoveredID: hoveredMessageID,
+                pendingID: hoverPendingMessageID,
+                disappearingID: message.id
+            )
+            if next.cancelTask {
+                hoverDelayTask?.cancel()
+                hoverDelayTask = nil
             }
+            hoverPendingMessageID = next.pendingID
+            hoveredMessageID = next.hoveredID
         }
         #endif
         .background {

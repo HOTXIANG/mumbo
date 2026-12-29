@@ -1820,6 +1820,11 @@ enum MumboQuickLookTransitionGeometry {
         )
     }
 
+    /// Avoids redrawing the transition image when aspect ratios already match up to float rounding.
+    static func needsCrop(cropSize: CGSize, imageSize: CGSize) -> Bool {
+        abs(cropSize.width - imageSize.width) > 0.5 || abs(cropSize.height - imageSize.height) > 0.5
+    }
+
     /// Prefers the live thumbnail frame. The frame captured on open is the fallback, because
     /// covered rows unregister theirs; it is stale once the window has been resized.
     static func container(
@@ -2112,7 +2117,11 @@ struct NativeQuickLookPresenter: UIViewControllerRepresentable {
 
         private static func cropped(_ image: UIImage, toCardOf cardSize: CGSize) -> UIImage {
             let crop = MumboQuickLookTransitionGeometry.visibleCrop(imageSize: image.size, cardSize: cardSize)
-            guard crop.width >= 1, crop.height >= 1, crop.size != image.size else { return image }
+            guard crop.width >= 1,
+                  crop.height >= 1,
+                  MumboQuickLookTransitionGeometry.needsCrop(cropSize: crop.size, imageSize: image.size) else {
+                return image
+            }
             let format = UIGraphicsImageRendererFormat()
             format.scale = image.scale
             return UIGraphicsImageRenderer(size: crop.size, format: format).image { _ in

@@ -42,6 +42,41 @@ final class AdaptiveWorkspaceParityTests: XCTestCase {
         XCTAssertEqual(MumboAdaptiveWorkspaceLayout.detail(isConnected: false, activePage: .audioMixer), .audioMixer)
     }
 
+    func testDetailToolbarSuppressesWelcomeButtonsOverDisconnectedAudioMixer() {
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: false, isRegularWidth: true, activePage: .channels),
+            .welcome
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: false, isRegularWidth: true, activePage: .audioMixer),
+            .none
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: false, isRegularWidth: false, activePage: .channels),
+            .welcome
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: false, isRegularWidth: false, activePage: .audioMixer),
+            .none
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: true, isRegularWidth: true, activePage: .channels),
+            .audioControls
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: true, isRegularWidth: true, activePage: .audioMixer),
+            .audioControls
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: true, isRegularWidth: false, activePage: .channels),
+            .none
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.detailToolbar(isConnected: true, isRegularWidth: false, activePage: .audioMixer),
+            .none
+        )
+    }
+
     // MARK: - Toolbar pill
 
     func testAudioPillFollowsTheVisibleColumnAndStaysConcentric() {
@@ -67,6 +102,38 @@ final class AdaptiveWorkspaceParityTests: XCTestCase {
         XCTAssertFalse(MessageHoverTimestampPolicy.showsTimestamp(isHoveringRow: false, swipeRevealProgress: 0))
         XCTAssertEqual(MessageHoverTimestampPolicy.dwellNanoseconds, 80_000_000)
         XCTAssertEqual(MessageHoverTimestampPolicy.hoveredBubbleWidthFraction, 0.90)
+    }
+
+    func testHoverTimestampClearsPendingAndActiveStateOnDisappear() {
+        let rowA = UUID()
+        let rowB = UUID()
+
+        let pendingCleared = MessageHoverTimestampPolicy.clearOnDisappear(
+            hoveredID: rowB,
+            pendingID: rowA,
+            disappearingID: rowA
+        )
+        XCTAssertEqual(pendingCleared.hoveredID, rowB)
+        XCTAssertNil(pendingCleared.pendingID)
+        XCTAssertTrue(pendingCleared.cancelTask)
+
+        let activeCleared = MessageHoverTimestampPolicy.clearOnDisappear(
+            hoveredID: rowA,
+            pendingID: rowB,
+            disappearingID: rowA
+        )
+        XCTAssertNil(activeCleared.hoveredID)
+        XCTAssertEqual(activeCleared.pendingID, rowB)
+        XCTAssertFalse(activeCleared.cancelTask)
+
+        let untouched = MessageHoverTimestampPolicy.clearOnDisappear(
+            hoveredID: rowB,
+            pendingID: rowB,
+            disappearingID: rowA
+        )
+        XCTAssertEqual(untouched.hoveredID, rowB)
+        XCTAssertEqual(untouched.pendingID, rowB)
+        XCTAssertFalse(untouched.cancelTask)
     }
 
     // MARK: - Stable row heights
@@ -138,6 +205,18 @@ final class AdaptiveWorkspaceParityTests: XCTestCase {
         XCTAssertEqual(
             MumboQuickLookTransitionGeometry.visibleCrop(imageSize: CGSize(width: 400, height: 200), cardSize: .zero),
             CGRect(x: 0, y: 0, width: 400, height: 200)
+        )
+        XCTAssertFalse(
+            MumboQuickLookTransitionGeometry.needsCrop(
+                cropSize: CGSize(width: 199.9999999, height: 100),
+                imageSize: CGSize(width: 200, height: 100)
+            )
+        )
+        XCTAssertTrue(
+            MumboQuickLookTransitionGeometry.needsCrop(
+                cropSize: CGSize(width: 180, height: 100),
+                imageSize: CGSize(width: 200, height: 100)
+            )
         )
     }
 

@@ -251,6 +251,12 @@ public enum MumboAdaptiveWorkspaceLayout {
         case welcome
     }
 
+    public enum DetailToolbar: Equatable, Sendable {
+        case none
+        case welcome
+        case audioControls
+    }
+
     public static func root(
         isConnected: Bool,
         isRegularWidth: Bool,
@@ -263,6 +269,19 @@ public enum MumboAdaptiveWorkspaceLayout {
     public static func detail(isConnected: Bool, activePage: MumboWorkspacePage) -> Detail {
         if activePage == .audioMixer { return .audioMixer }
         return isConnected ? .conversation : .welcome
+    }
+
+    public static func detailToolbar(
+        isConnected: Bool,
+        isRegularWidth: Bool,
+        activePage: MumboWorkspacePage
+    ) -> DetailToolbar {
+        if !isConnected {
+            return activePage == .audioMixer ? .none : .welcome
+        }
+        return MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .detail
+            ? .audioControls
+            : .none
     }
 }
 
@@ -1206,18 +1225,25 @@ public struct MumboWorkspaceView: View {
                 ) {
                 case .audioMixer:
                     audioMixerPage
+                        .navigationTitle("")
                 case .conversation:
                     detailView
                         .navigationTitle(selectedChannel.map { "# \($0.name)" } ?? "")
                 case .welcome:
                     WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
+                        .navigationTitle("")
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !store.isConnectedToServer {
+                let toolbarMode = MumboAdaptiveWorkspaceLayout.detailToolbar(
+                    isConnected: store.isConnectedToServer,
+                    isRegularWidth: isRegularWidth,
+                    activePage: activePage
+                )
+                if toolbarMode == .welcome {
                     WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
-                } else if MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .detail {
+                } else if toolbarMode == .audioControls {
                     mainToolbarContent
                 }
             }
@@ -1602,14 +1628,12 @@ public struct MumboWorkspaceView: View {
                 .accessibilityLabel("Filter channels or users")
                 #if os(macOS)
                 .onExitCommand {
-                    if store.channelFilterText.isEmpty {
-                        isSearchFocused = false
-                        withAnimation(searchRevealAnimation) {
-                            searchState.dismissIfEmpty()
-                        }
-                    } else {
-                        store.channelFilterText = ""
-                    }
+                    handleSearchEscape()
+                }
+                #else
+                .onKeyPress(.escape) {
+                    handleSearchEscape()
+                    return .handled
                 }
                 #endif
             if !store.channelFilterText.isEmpty {
@@ -1681,6 +1705,17 @@ public struct MumboWorkspaceView: View {
         #else
         Color.clear
         #endif
+    }
+
+    private func handleSearchEscape() {
+        if store.channelFilterText.isEmpty {
+            isSearchFocused = false
+            withAnimation(searchRevealAnimation) {
+                searchState.dismissIfEmpty()
+            }
+        } else {
+            store.channelFilterText = ""
+        }
     }
 
     private func dismissSidebarFocus() {

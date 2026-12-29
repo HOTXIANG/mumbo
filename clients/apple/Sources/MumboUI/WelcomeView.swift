@@ -679,6 +679,10 @@ public struct WelcomeView: View {
 
     private var splitDetail: some View {
         WelcomeDetailContent(store: store, preferences: preferences, state: hubState)
+            #if os(iOS)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 WelcomeDetailToolbarContent(state: hubState, store: store)
             }
