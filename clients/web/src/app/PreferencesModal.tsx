@@ -49,6 +49,7 @@ interface PreferencesModalProps {
   state: WebAppViewState;
   getLocalMicPreviewState?: () => LocalMicPreviewState;
   subscribeLocalMicPreview?: (listener: (preview: LocalMicPreviewState) => void) => () => void;
+  subscribeServerRtt?: (listener: (rttMs: number | null) => void) => () => void;
   serverLoopbackDisabledReason: string | null;
   onSelectTab: (tab: PreferencesTab) => void;
   onThemeChange: (theme: ThemePreference) => void;
@@ -102,10 +103,36 @@ function previewStatusLabel(
   }
 }
 
+function LiveControlRttValue({
+  initialRttMs,
+  subscribeServerRtt,
+}: {
+  initialRttMs: number | null;
+  subscribeServerRtt?: (listener: (rttMs: number | null) => void) => () => void;
+}) {
+  const [liveRttMs, setLiveRttMs] = useState<number | null>(initialRttMs);
+
+  useEffect(() => {
+    if (!subscribeServerRtt) {
+      setLiveRttMs(initialRttMs);
+      return;
+    }
+    return subscribeServerRtt(setLiveRttMs);
+  }, [subscribeServerRtt, initialRttMs]);
+
+  const displayedRttMs = subscribeServerRtt ? liveRttMs : initialRttMs;
+  return (
+    <span class="mono-val">
+      {displayedRttMs !== null ? `${displayedRttMs} ms` : "—"}
+    </span>
+  );
+}
+
 export function PreferencesModal({
   state,
   getLocalMicPreviewState,
   subscribeLocalMicPreview,
+  subscribeServerRtt,
   serverLoopbackDisabledReason,
   onSelectTab,
   onThemeChange,
@@ -379,9 +406,10 @@ export function PreferencesModal({
                 </div>
                 <div class="prefs-kv-row">
                   <span>Control RTT</span>
-                  <span class="mono-val">
-                    {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
-                  </span>
+                  <LiveControlRttValue
+                    initialRttMs={state.serverRttMs}
+                    subscribeServerRtt={subscribeServerRtt}
+                  />
                 </div>
                 {state.serverInfo?.version && (
                   <div class="prefs-kv-row">
