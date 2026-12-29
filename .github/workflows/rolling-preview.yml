@@ -409,10 +409,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install GTK4 and libadwaita development libraries
+      - name: Install clang-21, ALSA, GTK4 and libadwaita development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg libasound2-dev libglib2.0-dev libgtk-4-dev libadwaita-1-dev pkg-config
+          sudo install -m 0755 -d /usr/share/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          sudo chmod a+r /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -445,7 +451,7 @@ jobs:
           test -f core/target/release/libmumbo_voice.so
           mkdir -p dist
           if [[ -f "clients/linux/Cargo.toml" ]]; then
-            cargo build --release --locked --manifest-path clients/linux/Cargo.toml
+            CC=clang-21 CXX=clang++-21 cargo build --release --locked --manifest-path clients/linux/Cargo.toml --features livekit-voice
             mkdir -p dist/mumbo-linux-x64
             cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
             cp core/target/release/libmumbo_voice.so dist/mumbo-linux-x64/

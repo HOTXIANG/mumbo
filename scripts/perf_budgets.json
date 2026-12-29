@@ -51,11 +51,11 @@
       "artifact_name": "mumbo-linux-x64.tar.gz",
       "fallback_artifact_name": "mumbo-core-linux-x64.tar.gz",
       "size": {
-        "compressed_bytes_max": 19922944,
-        "unpacked_bytes_max": 56623104,
-        "baseline_compressed_bytes": 17184525,
-        "baseline_unpacked_bytes": 49222627,
-        "headroom_note": "+15% rounded up to next MiB (19 MiB compressed, 54 MiB unpacked)."
+        "compressed_bytes_max": 32505856,
+        "unpacked_bytes_max": 76546048,
+        "baseline_compressed_bytes": 28061881,
+        "baseline_unpacked_bytes": 66468041,
+        "headroom_note": "+15% rounded up to next MiB (31 MiB compressed, 73 MiB unpacked); raised from 19/54 MiB because mumbo-linux now links the real LiveKit voice backend instead of the mock transport."
       },
       "runtime": {
         "memory_metric": "pss",

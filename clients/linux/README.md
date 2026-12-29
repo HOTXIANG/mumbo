@@ -71,6 +71,8 @@ Enabling `--features livekit-voice` switches `DesktopVoiceAdapter` from the offl
 
 Default builds (`cargo test --no-default-features` and `cargo build` without `livekit-voice`) do **not** pull in `libwebrtc` or audio device libraries.
 
+The rolling preview package is built with this feature, which also enables RNNoise noise suppression. Compiling it needs clang 21 or newer (`CC=clang-21 CXX=clang++-21`).
+
 System prerequisites for Linux builds with `--features livekit-voice`:
 
 - **Audio & TLS/build toolchain (voice-only runtime):**
