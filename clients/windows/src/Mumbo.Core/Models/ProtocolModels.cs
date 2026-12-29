@@ -55,7 +55,39 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("root_channel_id")] string RootChannelId,
     [property: JsonPropertyName("channel_count")] int ChannelCount,
     [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null,
-    [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null);
+    [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null,
+    [property: JsonPropertyName("auth_mode")] string? AuthMode = null,
+    [property: JsonPropertyName("allow_local_accounts")] bool? AllowLocalAccounts = null,
+    [property: JsonPropertyName("guest_direct_messages")] bool? GuestDirectMessages = null,
+    [property: JsonPropertyName("admin_api_available")] bool? AdminApiAvailable = null)
+{
+    [JsonIgnore]
+    public string? NormalizedAuthMode
+    {
+        get
+        {
+            string trimmed = (AuthMode ?? string.Empty).Trim().ToLowerInvariant();
+            return trimmed.Length == 0 ? null : trimmed;
+        }
+    }
+
+    [JsonIgnore]
+    public bool RequiresPassphraseForAccountRegistration =>
+        string.Equals(NormalizedAuthMode, "passphrase", StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public bool RequiresInviteForAccountRegistration =>
+        string.Equals(NormalizedAuthMode, "invite_only", StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public bool AreLocalAccountsExplicitlyDisabled => AllowLocalAccounts == false;
+
+    [JsonIgnore]
+    public bool AreGuestDirectMessagesExplicitlyDisabled => GuestDirectMessages == false;
+
+    [JsonIgnore]
+    public bool IsAdminApiExplicitlyUnavailable => AdminApiAvailable == false;
+}
 
 /// <summary>Channel lock classification matching Apple <c>MumboChannelLockState</c>.</summary>
 public enum ChannelLockState
@@ -2809,11 +2841,20 @@ public enum ToastSeverity
     Error = 3,
 }
 
+/// <summary>Optional action attached to a transient <see cref="ToastMessage"/>.</summary>
+public enum ToastAction
+{
+    None = 0,
+    OpenAccountAuth = 1,
+}
+
 /// <summary>Transient user-facing status message.</summary>
 public sealed record ToastMessage(
     string Title,
     string Message,
-    ToastSeverity Severity);
+    ToastSeverity Severity,
+    ToastAction Action = ToastAction.None,
+    string? ActionLabel = null);
 
 /// <summary>Direction of an audio device matching <c>mumbo-voice</c> <c>AudioDeviceKind</c>.</summary>
 public enum AudioDeviceKind

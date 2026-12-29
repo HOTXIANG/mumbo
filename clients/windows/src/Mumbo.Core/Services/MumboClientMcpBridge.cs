@@ -139,9 +139,9 @@ public sealed class MumboClientMcpBridge : IDisposable
             SelectedChannelId: string.IsNullOrWhiteSpace(store.SelectedChannelId)
                 ? null
                 : store.SelectedChannelId,
-            Identity: string.IsNullOrWhiteSpace(store.ActiveBookmark?.Identity)
+            Identity: string.IsNullOrWhiteSpace(store.EffectiveLocalIdentity)
                 ? null
-                : store.ActiveBookmark.Identity,
+                : store.EffectiveLocalIdentity,
             IsMuted: isMuted,
             IsDeafened: isDeafened,
             TransmitMode: store.TransmitMode == TransmitMode.PushToTalk ? "ptt" : "vad",

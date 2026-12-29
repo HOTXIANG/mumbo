@@ -475,6 +475,49 @@
                                    VerticalAlignment="Center" />
                     </StackPanel>
 
+                    <!-- Static inline Guest DM account-required banner above composer (never on scrolling rows) -->
+                    <Border x:Name="GuestDmBannerBorder"
+                            Visibility="Collapsed"
+                            CornerRadius="12"
+                            Padding="12,8"
+                            BorderThickness="1"
+                            Background="#2493C5FD"
+                            BorderBrush="#5793C5FD">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon x:Name="GuestDmBannerIcon"
+                                      Grid.Column="0"
+                                      Glyph="&#xE7BA;"
+                                      FontSize="16"
+                                      Foreground="#FF93C5FD"
+                                      VerticalAlignment="Center" />
+                            <TextBlock x:Name="GuestDmBannerText"
+                                       Grid.Column="1"
+                                       Text="Direct messages require a signed-in account."
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PanePrimaryTextBrush}" />
+                            <Button x:Name="GuestDmBannerSignInButton"
+                                    Grid.Column="2"
+                                    Content="Sign In"
+                                    Padding="12,4"
+                                    CornerRadius="10"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Background="#FF007AFF"
+                                    Foreground="White"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    Click="GuestDmBannerSignInButton_Click" />
+                        </Grid>
+                    </Border>
+
                     <!-- Static Tier 3 Edit Banner (matches docs/ui-reference/message-actions/README.md §2, zero live blur shaders) -->
                     <Border x:Name="EditBannerBorder"
                             CornerRadius="12"

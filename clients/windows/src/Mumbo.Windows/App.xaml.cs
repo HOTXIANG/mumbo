@@ -24,7 +24,8 @@ public partial class App : Application
             bookmarkStore: new JsonBookmarkStore(),
             audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore(),
             audioDeviceEnumerator: _audioDeviceService,
-            socialListStore: new JsonSocialListStore());
+            socialListStore: new JsonSocialListStore(),
+            authCredentialStore: new WindowsAuthCredentialStore());
     }
 
     private static void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)

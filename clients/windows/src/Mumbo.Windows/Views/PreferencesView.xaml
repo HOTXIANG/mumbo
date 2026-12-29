@@ -455,6 +455,60 @@
                         </Grid>
                     </Border>
 
+                    <!-- Account Session Actions Card (matches Apple PreferencesView Account tab) -->
+                    <Border CornerRadius="12"
+                            Padding="20,14"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="8">
+                            <StackPanel x:Name="AccountVaultLockedNotice"
+                                        Visibility="Collapsed"
+                                        Orientation="Horizontal"
+                                        Spacing="8">
+                                <FontIcon Glyph="&#xE72E;" FontSize="13" Foreground="{ThemeResource PrefOrangeBrush}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="AccountVaultLockedText"
+                                           Text="Waiting for secure storage to unlock before reconnecting."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefOrangeBrush}" />
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="AccountSignInButton"
+                                        CornerRadius="8"
+                                        Padding="14,6"
+                                        Background="{ThemeResource PrefAccentBlueBrush}"
+                                        Foreground="White"
+                                        BorderThickness="0"
+                                        Click="AccountSignInButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE8FA;" FontSize="13" Foreground="White" />
+                                        <TextBlock x:Name="AccountSignInButtonText" Text="Sign In / Create Account" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="AccountSignOutButton"
+                                        Visibility="Collapsed"
+                                        CornerRadius="8"
+                                        Padding="14,6"
+                                        Click="AccountSignOutButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xF3B1;" FontSize="13" Foreground="{ThemeResource PrefRedBrush}" />
+                                        <TextBlock x:Name="AccountSignOutButtonText" Text="Sign Out" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource PrefRedBrush}" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+
+                            <TextBlock x:Name="AccountConnectRequiredText"
+                                       Visibility="Collapsed"
+                                       Text="Connect to a server to sign in or create an account."
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- Social Lists Card (Local-Only: Friends, Ignored, Aliases & Notes) -->
                     <Border x:Name="SocialListsCard"
                             CornerRadius="12"

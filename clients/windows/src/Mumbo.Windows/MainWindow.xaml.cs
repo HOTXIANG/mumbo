@@ -371,6 +371,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.MessageEditSubmitted += MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
+        MessagesPane.AccountSignInRequested += AccountSignInRequested_Handler;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested += MessagesPane_FeedbackRequested;
         MessagesPane.GoLiveRequested += MessagesPane_GoLiveRequested;
@@ -383,6 +384,7 @@ public sealed partial class MainWindow : Window
         _session.AttachmentCache.OriginalDownloadStateChanged += AttachmentCache_OriginalDownloadStateChanged;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
+        ToastBanner.ActionInvoked += ToastBanner_ActionInvoked;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
         FloatingPtt.PttReleased += FloatingPtt_PttReleased;
     }
@@ -427,6 +429,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.MessageEditSubmitted -= MessagesPane_MessageEditSubmitted;
         MessagesPane.DirectMessageRequested -= MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested -= MessagesPane_BackToChannelRequested;
+        MessagesPane.AccountSignInRequested -= AccountSignInRequested_Handler;
         MessagesPane.MentionCandidatesProvider = null;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested -= MessagesPane_FeedbackRequested;
@@ -458,6 +461,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.DisposeTypingEmitter();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
+        ToastBanner.ActionInvoked -= ToastBanner_ActionInvoked;
         FloatingPtt.PttPressed -= FloatingPtt_PttPressed;
         FloatingPtt.PttReleased -= FloatingPtt_PttReleased;
     }
@@ -969,6 +973,8 @@ public sealed partial class MainWindow : Window
         MorePreferencesMenuItem.IsEnabled = true;
         MoreStatsMenuItem.IsEnabled = connected;
         MoreModerationConsoleMenuItem.IsEnabled = connected;
+        MoreModerationConsoleMenuItem.Text = AccountAuthLocalization.TranslateStaticMessage(
+            OperatorAuthPolicy.MenuLabel(_session.ServerInfo));
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
@@ -1035,7 +1041,7 @@ public sealed partial class MainWindow : Window
             ChannelTreePane.UpdateDirectMessages(
                 _session.GetDirectConversationsSnapshot(),
                 _session.FocusedDirectPeerIdentity,
-                _session.ActiveBookmark?.Identity,
+                _session.EffectiveLocalIdentity,
                 BuildMentionCandidates(),
                 onlineIds,
                 ignoredIds,
@@ -1052,6 +1058,7 @@ public sealed partial class MainWindow : Window
         SyncToastBanner();
         SyncMixerParticipants();
         SyncPreferencesSocialLists();
+        SyncPreferencesAccountContext();
     }
 
     private void ApplyWorkspaceSplitLayout()
@@ -1147,8 +1154,21 @@ public sealed partial class MainWindow : Window
         bool deafened = _session.IsDeafened || serverDeafened;
 
         UpdateLatencyLeaf(connected);
+        bool signedIn = _session.IsSignedInToServerAccount;
+        bool vaultLocked = _session.IsCredentialStoreLocked;
+        SidebarAuthStatusIcon.Glyph = vaultLocked
+            ? "\uE72E"
+            : (signedIn ? "\uEA18" : "\uE77B");
+        SidebarAuthStatusIcon.Foreground = vaultLocked
+            ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticOrange(theme))
+            : (signedIn
+                ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
+                : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1)));
+        SidebarSignInButton.Content = AccountAuthLocalization.Get("AuthSignIn");
+        AutomationProperties.SetName(SidebarSignInButton, AccountAuthLocalization.Get("AuthSignIn"));
+        SidebarSignInButton.Visibility = connected && !signedIn ? Visibility.Visible : Visibility.Collapsed;
         ConnectionStatusText.Text = connected && _session.ServerInfo is not null
-            ? $"{_session.ActiveBookmark?.DisplayName} · {_session.ServerInfo.Name}"
+            ? $"{_session.EffectiveLocalDisplayName} · {_session.ServerInfo.Name}"
             : "Disconnected";
 
         var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
@@ -1384,8 +1404,9 @@ public sealed partial class MainWindow : Window
             string backChannel = _session.SelectedChannel?.Name ?? _session.ActiveChannel?.Name ?? "channel";
             bool canSendDm = _session.HasActiveJoinToken;
 
-            MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+            MessagesPane.LocalIdentity = _session.EffectiveLocalIdentity;
             MessagesPane.ActiveChannelId = null;
+            MessagesPane.SetGuestDirectMessageRestricted(_session.IsDirectMessageGuestRestricted);
             MessagesPane.SetDirectConversationHeader(
                 isDirect: true,
                 peerIdentity: peerId,
@@ -1422,7 +1443,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesCount = dmMessages.Count;
                 _lastMessageId = latestDmId;
                 _lastMessagesRevision = dmRevision;
-                MessagesPane.SetMessages(dmMessages, _session.ActiveBookmark?.Identity);
+                MessagesPane.SetMessages(dmMessages, _session.EffectiveLocalIdentity);
             }
             else
             {
@@ -1440,6 +1461,7 @@ public sealed partial class MainWindow : Window
             DecodedImageCache.ClearThumbnails();
         }
 
+        MessagesPane.SetGuestDirectMessageRestricted(false);
         MessagesPane.SetDirectConversationHeader(isDirect: false);
 
         Channel? selected = _session.SelectedChannel;
@@ -1456,7 +1478,7 @@ public sealed partial class MainWindow : Window
                 _lastMessageId = null;
                 _lastMessagesRevision = -1;
                 MessagesPane.ClearPendingAttachments();
-                MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.ActiveBookmark?.Identity);
+                MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.EffectiveLocalIdentity);
             }
 
             UpdateTypingIndicators();
@@ -1468,7 +1490,7 @@ public sealed partial class MainWindow : Window
         bool joinedJustBecameTrue = isJoined && !_wasMessagesJoined;
         _wasMessagesJoined = isJoined;
 
-        MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+        MessagesPane.LocalIdentity = _session.EffectiveLocalIdentity;
         MessagesPane.ActiveChannelId = selected.Id;
         MessagesPane.SetHeader(selected.Name, selected.Description);
         MessagesPane.SetLiveStreamState(
@@ -1515,11 +1537,11 @@ public sealed partial class MainWindow : Window
             _lastMessagesRevision = messagesRevision;
             if (canIncrementalAppend)
             {
-                MessagesPane.AppendMessage(messages[^1], _session.ActiveBookmark?.Identity);
+                MessagesPane.AppendMessage(messages[^1], _session.EffectiveLocalIdentity);
             }
             else
             {
-                MessagesPane.SetMessages(messages, _session.ActiveBookmark?.Identity);
+                MessagesPane.SetMessages(messages, _session.EffectiveLocalIdentity);
             }
         }
         else
@@ -2324,6 +2346,108 @@ public sealed partial class MainWindow : Window
         _preferencesWindow.View.UpdateSocialLists(_session.SocialLists);
     }
 
+    private void SyncPreferencesAccountContext()
+    {
+        if (_preferencesWindow is null || _isClosed)
+        {
+            return;
+        }
+
+        string? selfIdentity = _session.EffectiveLocalIdentity;
+        string? selfDisplayName = _session.EffectiveLocalDisplayName;
+        bool canEditProfile = _session.IsConnected && !string.IsNullOrWhiteSpace(_session.ActiveChannelId) && !string.IsNullOrWhiteSpace(selfIdentity);
+        _preferencesWindow.View.SetProfileContext(
+            selfIdentity,
+            selfDisplayName,
+            canEditProfile,
+            selfIdentity is not null ? _session.GetCachedUserProfile(selfIdentity) : null);
+        _preferencesWindow.View.SetAccountContext(
+            selfIdentity,
+            selfDisplayName,
+            _session.ActiveBookmark?.BaseUrl,
+            _session.IsConnected,
+            _session.IsSignedInToServerAccount,
+            _session.IsCredentialStoreLocked,
+            _session.ResolvedIdentity?.AuthMethod);
+    }
+
+    private async void SidebarSignInButton_Click(object sender, RoutedEventArgs e)
+    {
+        await OpenAccountAuthDialogAsync();
+    }
+
+    private async void AccountSignInRequested_Handler(object? sender, EventArgs e)
+    {
+        await OpenAccountAuthDialogAsync();
+    }
+
+    private async void ToastBanner_ActionInvoked(object? sender, ToastAction action)
+    {
+        if (action == ToastAction.OpenAccountAuth)
+        {
+            await OpenAccountAuthDialogAsync();
+        }
+    }
+
+    private async void PreferencesView_AccountSignOutRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        bool canStayAsGuest = string.Equals(_session.ServerInfo?.NormalizedAuthMode, "optional", StringComparison.Ordinal);
+        var confirmDialog = new ContentDialog
+        {
+            Title = AccountAuthLocalization.Get("AuthSignOutConfirmTitle"),
+            Content = AccountAuthLocalization.Get("AuthSignOutConfirmBody"),
+            PrimaryButtonText = AccountAuthLocalization.Get("AuthSignOut"),
+            CloseButtonText = AccountAuthLocalization.Get("AuthCancel"),
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        if (canStayAsGuest)
+        {
+            confirmDialog.SecondaryButtonText = AccountAuthLocalization.Get("AuthStayConnectedAsGuest");
+        }
+
+        Activate();
+        ContentDialogResult? result = await ShowDialogSafeAsync(confirmDialog);
+        if (result == ContentDialogResult.Primary)
+        {
+            await _session.LogoutAndClearCredentialsAsync(keepConnectedAsGuest: false);
+        }
+        else if (result == ContentDialogResult.Secondary && canStayAsGuest)
+        {
+            await _session.LogoutAndClearCredentialsAsync(keepConnectedAsGuest: true);
+        }
+    }
+
+    private async Task OpenAccountAuthDialogAsync(AccountAuthMode? initialMode = null)
+    {
+        if (_isClosed || _isDialogOpen || !_session.IsConnected || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Activate();
+            var dialog = new AccountAuthDialog(_session, initialMode);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(
+                    ToastKind.Error,
+                    AccountAuthLocalization.Get("AuthDialogTitle"),
+                    AccountAuthLocalization.TranslateStaticMessage(AccountAuthErrorMapper.UserMessage(ex)));
+            }
+        }
+    }
+
     private void SyncMixerParticipants()
     {
         if (_audioMixerWindow is null || _isClosed)
@@ -2603,7 +2727,11 @@ public sealed partial class MainWindow : Window
         try
         {
             var apiClient = new MumboApiClient(baseUrl);
-            var dialog = new ModerationConsoleDialog(apiClient, _session.Channels, _session.ActiveChannelId);
+            var dialog = new ModerationConsoleDialog(
+                apiClient,
+                _session.Channels,
+                _session.ActiveChannelId,
+                _session.ServerInfo);
             await ShowDialogSafeAsync(dialog);
         }
         catch (Exception ex)
@@ -3219,7 +3347,7 @@ public sealed partial class MainWindow : Window
     private void OpenDirectConversationAndHydrate(string peerIdentity)
     {
         string? peer = ReadReceiptPolicy.NonEmptyTrimmed(peerIdentity);
-        string? local = ReadReceiptPolicy.NonEmptyTrimmed(_session.ActiveBookmark?.Identity);
+        string? local = ReadReceiptPolicy.NonEmptyTrimmed(_session.EffectiveLocalIdentity);
         if (peer is null || (local is not null && string.Equals(peer, local, StringComparison.Ordinal)))
         {
             return;
@@ -3459,7 +3587,7 @@ public sealed partial class MainWindow : Window
         FrameworkElement anchorElement,
         ParticipantState? knownParticipant = null)
     {
-        bool isSelf = string.Equals(userId, _session.ActiveBookmark?.Identity, StringComparison.Ordinal);
+        bool isSelf = string.Equals(userId, _session.EffectiveLocalIdentity, StringComparison.Ordinal);
         ParticipantState? participant = knownParticipant ?? FindParticipantByIdentity(userId);
         ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(userId);
         UserProfile? cachedProfile = _session.GetCachedUserProfile(userId);
@@ -3766,7 +3894,8 @@ public sealed partial class MainWindow : Window
                 SelectedOutputId: _session.SelectedOutputDeviceId);
         };
 
-        string? selfIdentity = _session.ActiveBookmark?.Identity;
+        string? selfIdentity = _session.EffectiveLocalIdentity;
+        string? selfDisplayName = _session.EffectiveLocalDisplayName;
         bool canEditProfile = _session.IsConnected && !string.IsNullOrWhiteSpace(_session.ActiveChannelId) && !string.IsNullOrWhiteSpace(selfIdentity);
         view.WindowHandleProvider = () => WindowNative.GetWindowHandle(window);
         view.LoadProfileAsync = (id, ct) => _session.FetchUserProfileAsync(id, forceRefresh: true, ct);
@@ -3776,17 +3905,22 @@ public sealed partial class MainWindow : Window
         view.LoadAvatarAsync = (id, etag, ct) => _session.LoadUserAvatarBytesAsync(id, etag, ct);
         view.SetProfileContext(
             selfIdentity,
-            _session.ActiveBookmark?.DisplayName,
+            selfDisplayName,
             canEditProfile,
             selfIdentity is not null ? _session.GetCachedUserProfile(selfIdentity) : null);
         view.SetAccountContext(
             selfIdentity,
-            _session.ActiveBookmark?.DisplayName,
+            selfDisplayName,
             _session.ActiveBookmark?.BaseUrl,
-            _session.IsConnected);
+            _session.IsConnected,
+            _session.IsSignedInToServerAccount,
+            _session.IsCredentialStoreLocked,
+            _session.ResolvedIdentity?.AuthMethod);
         ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
 
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
+        view.AccountSignInRequested += AccountSignInRequested_Handler;
+        view.AccountSignOutRequested += PreferencesView_AccountSignOutRequested;
         view.SetNotificationPreferences(_notificationPreferences);
         view.NotificationPreferencesChanged += PreferencesView_NotificationPreferencesChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
@@ -3827,6 +3961,8 @@ public sealed partial class MainWindow : Window
             view.RemoveAvatarAsync = null;
             view.LoadAvatarAsync = null;
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
+            view.AccountSignInRequested -= AccountSignInRequested_Handler;
+            view.AccountSignOutRequested -= PreferencesView_AccountSignOutRequested;
             view.NotificationPreferencesChanged -= PreferencesView_NotificationPreferencesChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
             view.OutputDeviceSelected -= PreferencesView_OutputDeviceSelected;

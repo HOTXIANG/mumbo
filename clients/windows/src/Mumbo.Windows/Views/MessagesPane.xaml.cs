@@ -182,6 +182,7 @@ public sealed partial class MessagesPane : UserControl
     private Storyboard? _typingStoryboard;
     private string _channelName = string.Empty;
     private string? _localIdentity;
+    private bool _isGuestDmRestricted;
     private string? _placeholderOverride;
     private bool _isConnected;
     private bool _isAtBottom = true;
@@ -283,6 +284,9 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised when the user picks "Direct Message" from a mention chip or sender header/avatar menu.</summary>
     public event EventHandler<string>? DirectMessageRequested;
+
+    /// <summary>Raised when the user clicks "Sign In" on the Guest DM account-required banner.</summary>
+    public event EventHandler? AccountSignInRequested;
 
     /// <summary>Raised when the user clicks "Back to #&lt;Channel&gt;" inside the dedicated 1:1 DM header.</summary>
     public event EventHandler? BackToChannelRequested;
@@ -772,12 +776,57 @@ public sealed partial class MessagesPane : UserControl
         UpdateComposerState();
     }
 
+    /// <summary>Shows or hides the static Guest DM account-required banner above the composer.</summary>
+    public void SetGuestDirectMessageRestricted(bool restricted)
+    {
+        if (_isGuestDmRestricted == restricted)
+        {
+            UpdateGuestDmBanner();
+            return;
+        }
+
+        _isGuestDmRestricted = restricted;
+        UpdateGuestDmBanner();
+    }
+
+    private void UpdateGuestDmBanner()
+    {
+        bool show = IsDirectConversation && _isGuestDmRestricted;
+        GuestDmBannerBorder.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show)
+        {
+            return;
+        }
+
+        bool isLight = ActualTheme == ElementTheme.Light;
+        global::Windows.UI.Color accent = isLight
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0x1D, 0x4E, 0xD8)  // #1D4ED8
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x93, 0xC5, 0xFD); // #93C5FD
+        byte fillAlpha = isLight ? (byte)0x14 : (byte)0x24;              // 0.08 / 0.14
+        byte borderAlpha = isLight ? (byte)0x3D : (byte)0x57;            // 0.24 / 0.34
+        GuestDmBannerBorder.Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(fillAlpha, accent.R, accent.G, accent.B));
+        GuestDmBannerBorder.BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
+        GuestDmBannerIcon.Foreground = new SolidColorBrush(accent);
+        string message = AccountAuthLocalization.Get("AuthGuestDmBanner");
+        string cta = AccountAuthLocalization.Get("AuthSignIn");
+        GuestDmBannerText.Text = message;
+        GuestDmBannerSignInButton.Content = cta;
+        AutomationProperties.SetName(GuestDmBannerSignInButton, cta);
+        AutomationProperties.SetName(GuestDmBannerBorder, message);
+    }
+
+    private void GuestDmBannerSignInButton_Click(object sender, RoutedEventArgs e)
+    {
+        AccountSignInRequested?.Invoke(this, EventArgs.Empty);
+    }
+
     private void UpdateDirectModeChrome()
     {
         if (!IsDirectConversation || string.IsNullOrEmpty(DirectPeerIdentity))
         {
             DirectMessageHeaderBorder.Visibility = Visibility.Collapsed;
             DirectPrivacyFooter.Visibility = Visibility.Collapsed;
+            UpdateGuestDmBanner();
             return;
         }
 
@@ -795,6 +844,7 @@ public sealed partial class MessagesPane : UserControl
         DirectPrivacyFooterText.Text = $"Direct messages are private between you and {name}. @all is disabled.";
         DirectMessageHeaderBorder.Visibility = Visibility.Visible;
         DirectPrivacyFooter.Visibility = Visibility.Visible;
+        UpdateGuestDmBanner();
     }
 
     private void BackToChannelButton_Click(object sender, RoutedEventArgs e)

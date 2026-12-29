@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Views;
 
@@ -25,6 +26,7 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
     private readonly MumboApiClient _apiClient;
     private readonly IReadOnlyList<Channel> _channels;
     private readonly string? _initialChannelId;
+    private readonly ServerInfo? _serverInfo;
 
     // Transient in-memory operator session (NEVER persisted or logged).
     private string _activeAdminToken = string.Empty;
@@ -63,18 +65,32 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
     public ModerationConsoleDialog(
         MumboApiClient apiClient,
         IReadOnlyList<Channel> channels,
-        string? initialChannelId = null)
+        string? initialChannelId = null,
+        ServerInfo? serverInfo = null)
     {
         _apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
         _channels = channels ?? [];
         _initialChannelId = initialChannelId;
+        _serverInfo = serverInfo;
 
         _isUpdating = true;
         InitializeComponent();
+        ApplyOperatorLocalization();
         InitializeStaticDropdowns();
         UpdateTabSelectionVisuals();
         ApplyAuthStateUi();
         _isUpdating = false;
+    }
+
+    private bool IsAdminApiExplicitlyUnavailable => OperatorAuthPolicy.IsExplicitlyUnavailable(_serverInfo);
+
+    private void ApplyOperatorLocalization()
+    {
+        OperatorAboutHeaderText.Text = AccountAuthLocalization.Get("OperatorAboutHeader");
+        OperatorAboutBodyText.Text = AccountAuthLocalization.Get("OperatorAboutBody");
+        OperatorUnavailableTitleText.Text = AccountAuthLocalization.Get("OperatorUnavailableTitle");
+        OperatorUnavailableBodyText.Text = AccountAuthLocalization.Get("OperatorUnavailableBody");
+        AdminTokenPasswordBox.PlaceholderText = AccountAuthLocalization.Get("OperatorTokenPlaceholder");
     }
 
     private bool IsAuthenticated => _adminSession is not null && _activeAdminToken.Length > 0;
@@ -172,6 +188,14 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
 
     private async void SignInButton_Click(object sender, RoutedEventArgs e)
     {
+        if (IsAdminApiExplicitlyUnavailable)
+        {
+            ClearSensitiveState();
+            ShowError(AccountAuthLocalization.Get("OperatorUnavailableBody"));
+            ApplyAuthStateUi();
+            return;
+        }
+
         string enteredToken = AdminTokenPasswordBox.Password.Trim();
         _isUpdating = true;
         try
@@ -193,7 +217,10 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
         SetBusy(true, "Authenticating operator session…");
         try
         {
-            AdminSessionResponse session = await _apiClient.AdminLoginAsync(enteredToken);
+            OperatorAuthResult result = await OperatorAuthPolicy.AuthenticateOperatorAsync(
+                _apiClient,
+                enteredToken,
+                _serverInfo);
             if (_isClosed)
             {
                 enteredToken = string.Empty;
@@ -201,12 +228,29 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
                 return;
             }
 
-            _activeAdminToken = enteredToken;
-            _csrfToken = session.CsrfToken;
-            _adminSession = session;
-            _role = session.ParsedRole;
-            ApplyAuthStateUi();
-            await LoadActiveTabDataAsync();
+            if (result.Succeeded && result.Session is { } session)
+            {
+                _activeAdminToken = enteredToken;
+                _csrfToken = session.CsrfToken;
+                _adminSession = session;
+                _role = session.ParsedRole;
+                ApplyAuthStateUi();
+                await LoadActiveTabDataAsync();
+            }
+            else
+            {
+                _activeAdminToken = string.Empty;
+                _csrfToken = null;
+                _adminSession = null;
+                _role = AdminRole.Viewer;
+                string message = result.ShortCircuitedUnavailable
+                    ? AccountAuthLocalization.Get("OperatorUnavailableBody")
+                    : (result.ShortCircuitedNotFound
+                        ? AccountAuthLocalization.Get("OperatorNotFoundBody")
+                        : (result.ErrorMessage ?? "Authentication failed."));
+                ShowError(message);
+                ApplyAuthStateUi();
+            }
         }
         catch (Exception ex)
         {
@@ -263,11 +307,19 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
 
     private void ApplyAuthStateUi()
     {
-        bool authed = IsAuthenticated;
-        AuthSignedOutPanel.Visibility = authed ? Visibility.Collapsed : Visibility.Visible;
+        bool unavailable = IsAdminApiExplicitlyUnavailable;
+        bool authed = !unavailable && IsAuthenticated;
+        OperatorUnavailableCard.Visibility = unavailable ? Visibility.Visible : Visibility.Collapsed;
+        AuthSignedOutPanel.Visibility = !unavailable && !authed ? Visibility.Visible : Visibility.Collapsed;
         AuthSignedInPanel.Visibility = authed ? Visibility.Visible : Visibility.Collapsed;
         SignedOutPlaceholder.Visibility = authed ? Visibility.Collapsed : Visibility.Visible;
-        SignInButton.IsEnabled = !authed && !_isBusy && !string.IsNullOrWhiteSpace(AdminTokenPasswordBox.Password);
+        SignedOutPlaceholderTitle.Text = unavailable
+            ? AccountAuthLocalization.Get("OperatorUnavailableTitle")
+            : "Operator Authentication Required";
+        SignedOutPlaceholderBody.Text = unavailable
+            ? AccountAuthLocalization.Get("OperatorUnavailableBody")
+            : "Enter a valid operator bearer token above to view or manage bans, users, roles, and channel ACLs.";
+        SignInButton.IsEnabled = !unavailable && !authed && !_isBusy && !string.IsNullOrWhiteSpace(AdminTokenPasswordBox.Password);
 
         if (authed && _adminSession is not null)
         {
