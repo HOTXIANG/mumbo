@@ -129,18 +129,18 @@ use crate::state::{
     execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
     format_dbfs_percent_label, format_user_count, format_volume_percent, is_stream_not_split_error,
     map_live_api_error, move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
-    participant_move_scope_matches, ping_quality_class, probe_server_url_with_transport,
-    resolve_channel_row_tap, resolve_participant_move_action, selectable_bitrate_tiers_bps,
-    should_show_message_header, system_default_display_label, toggle_channel_collapsed,
-    visible_channel_entries, AppearanceMode, AudioMeterSnapshot, ChannelMessage,
-    ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
+    participant_move_scope_matches, ping_quality_class, probe_health_url_with_transport,
+    probe_server_url_with_transport, resolve_channel_row_tap, resolve_participant_move_action,
+    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
+    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
+    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
     CreateChannelWithNodesRequest, DraggedParticipant, LiveStreamTokenRole, MediaNode,
     MoveScopeGuard, MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState,
     PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
     SidebarSearchState, SwitchStage, SwitchStageSignal, ToastMessage, ToastSeverity,
     TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
-    MAX_VAD_HOLD_MS, SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
-    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    MAX_VAD_HOLD_MS, SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
+    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
@@ -2329,6 +2329,144 @@ struct UiContext {
     welcome_connect_gen: Arc<AtomicU64>,
     server_probe_timer: RefCell<Option<glib::SourceId>>,
     quick_probe_debounce_timer: RefCell<Option<glib::SourceId>>,
+    welcome_health_timer: RefCell<Option<glib::SourceId>>,
+    welcome_health_loop_gen: Cell<u64>,
+    welcome_health_in_flight: Cell<bool>,
+    welcome_status_clusters: RefCell<WelcomeStatusClusterHandles>,
+    in_channel_health_timer: RefCell<Option<glib::SourceId>>,
+    in_channel_health_loop_gen: Cell<u64>,
+    in_channel_health_in_flight: Cell<bool>,
+    in_channel_health_scope: Cell<(u64, u64)>,
+    last_sidebar_subtitle: RefCell<String>,
+}
+
+#[derive(Clone)]
+struct ServerStatusClusterHandles {
+    pill_box: gtk::Box,
+    pill_label: gtk::Label,
+    status_label: gtk::Label,
+    last_signature: Rc<RefCell<String>>,
+}
+
+impl ServerStatusClusterHandles {
+    fn new(container: &gtk::Box) -> Self {
+        while let Some(child) = container.first_child() {
+            container.remove(&child);
+        }
+        let pill_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        pill_box.set_valign(gtk::Align::Center);
+        pill_box.add_css_class("mumbo-server-users-pill");
+        let icon = gtk::Image::from_icon_name("system-users-symbolic");
+        icon.set_pixel_size(10);
+        pill_box.append(&icon);
+        let pill_label = gtk::Label::new(None);
+        pill_label.add_css_class("mumbo-server-users-label");
+        pill_box.append(&pill_label);
+        pill_box.set_visible(false);
+        container.append(&pill_box);
+
+        let status_label = gtk::Label::new(None);
+        status_label.set_valign(gtk::Align::Center);
+        status_label.set_visible(false);
+        container.append(&status_label);
+
+        Self {
+            pill_box,
+            pill_label,
+            status_label,
+            last_signature: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    fn update(
+        &self,
+        probe: Option<&ServerProbeSnapshot>,
+        fallback_ping_ms: Option<u64>,
+        offline_label: &str,
+        now_ms: u64,
+    ) {
+        let (pill_visible, pill_text, pill_full, pill_a11y) = match probe {
+            Some(p) if !p.failed => match p.user_count_label() {
+                Some((text, is_full)) => (
+                    true,
+                    text,
+                    is_full,
+                    p.user_count_accessibility_label().unwrap_or_default(),
+                ),
+                None => (false, String::new(), false, String::new()),
+            },
+            _ => (false, String::new(), false, String::new()),
+        };
+
+        let (status_visible, status_is_offline, status_text, status_class, status_tooltip) =
+            if let Some(p) = probe {
+                if p.failed {
+                    let tip = if p.is_rate_limited_at(now_ms) {
+                        "Rate limited — backing off"
+                    } else {
+                        "Server unreachable"
+                    };
+                    (true, true, offline_label.to_string(), "", tip)
+                } else if let Some(ms) = p.rtt_ms {
+                    (true, false, format!("{ms} ms"), ping_quality_class(ms), "")
+                } else {
+                    (false, false, String::new(), "", "")
+                }
+            } else if let Some(ms) = fallback_ping_ms {
+                (true, false, format!("{ms} ms"), ping_quality_class(ms), "")
+            } else {
+                (false, false, String::new(), "", "")
+            };
+
+        let sig = format!(
+            "{pill_visible}|{pill_text}|{pill_full}|{pill_a11y}|{status_visible}|{status_is_offline}|{status_text}|{status_class}|{status_tooltip}"
+        );
+        if self.last_signature.borrow().as_str() == sig {
+            return;
+        }
+        *self.last_signature.borrow_mut() = sig;
+
+        self.pill_box.set_visible(pill_visible);
+        if pill_visible {
+            self.pill_label.set_text(&pill_text);
+            if pill_full {
+                self.pill_box.add_css_class("mumbo-server-users-full");
+            } else {
+                self.pill_box.remove_css_class("mumbo-server-users-full");
+            }
+            if pill_a11y.is_empty() {
+                self.pill_box.set_tooltip_text(None);
+            } else {
+                self.pill_box
+                    .update_property(&[gtk::accessible::Property::Label(&pill_a11y)]);
+                self.pill_box.set_tooltip_text(Some(&pill_a11y));
+            }
+        }
+
+        self.status_label.set_visible(status_visible);
+        if status_visible {
+            self.status_label.set_text(&status_text);
+            self.status_label.remove_css_class("ping-good");
+            self.status_label.remove_css_class("ping-medium");
+            self.status_label.remove_css_class("ping-bad");
+            self.status_label.remove_css_class("mumbo-server-rtt");
+            self.status_label.remove_css_class("mumbo-server-offline");
+            if status_is_offline {
+                self.status_label.add_css_class("mumbo-server-offline");
+                self.status_label.set_tooltip_text(Some(status_tooltip));
+            } else {
+                self.status_label.add_css_class(status_class);
+                self.status_label.add_css_class("mumbo-server-rtt");
+                self.status_label.set_tooltip_text(None);
+            }
+        }
+    }
+}
+
+struct WelcomeStatusClusterHandles {
+    bookmarks: Vec<(String, ServerStatusClusterHandles)>,
+    recents: Vec<(String, ServerStatusClusterHandles)>,
+    quick_connect: ServerStatusClusterHandles,
 }
 
 #[derive(Clone, Copy)]
@@ -3347,6 +3485,9 @@ pub fn build_main_window(app: &adw::Application) {
         switch_dismiss_button,
     };
 
+    let quick_connect_status_handles =
+        ServerStatusClusterHandles::new(&widgets.quick_connect_status_box);
+
     let ctx = Rc::new(UiContext {
         session,
         tx,
@@ -3446,6 +3587,19 @@ pub fn build_main_window(app: &adw::Application) {
         welcome_connect_gen: Arc::new(AtomicU64::new(0)),
         server_probe_timer: RefCell::new(None),
         quick_probe_debounce_timer: RefCell::new(None),
+        welcome_health_timer: RefCell::new(None),
+        welcome_health_loop_gen: Cell::new(0),
+        welcome_health_in_flight: Cell::new(false),
+        welcome_status_clusters: RefCell::new(WelcomeStatusClusterHandles {
+            bookmarks: Vec::new(),
+            recents: Vec::new(),
+            quick_connect: quick_connect_status_handles,
+        }),
+        in_channel_health_timer: RefCell::new(None),
+        in_channel_health_loop_gen: Cell::new(0),
+        in_channel_health_in_flight: Cell::new(false),
+        in_channel_health_scope: Cell::new((0, 0)),
+        last_sidebar_subtitle: RefCell::new("Disconnected".to_string()),
     });
 
     // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
@@ -3549,8 +3703,14 @@ pub fn build_main_window(app: &adw::Application) {
             if visible {
                 ctx_tray.widgets.window.present();
                 sync_welcome_probe_lifecycle(&ctx_tray);
+                sync_in_channel_health_lifecycle(&ctx_tray);
             } else {
                 cancel_welcome_probe_timers(&ctx_tray);
+                cancel_in_channel_health_timer(&ctx_tray);
+                let _ = ctx_tray
+                    .session
+                    .lock()
+                    .map(|mut guard| guard.invalidate_all_server_probes());
             }
             if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
                 tray.update(&ctx_tray.latest_snapshot.borrow(), visible);
@@ -3560,6 +3720,7 @@ pub fn build_main_window(app: &adw::Application) {
             ctx_tray.widgets.window.set_visible(true);
             ctx_tray.widgets.window.present();
             sync_welcome_probe_lifecycle(&ctx_tray);
+            sync_in_channel_health_lifecycle(&ctx_tray);
             if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
                 tray.update(&ctx_tray.latest_snapshot.borrow(), true);
             }
@@ -3588,9 +3749,11 @@ pub fn build_main_window(app: &adw::Application) {
             .is_some_and(StatusNotifierHost::is_registered);
         if close_to_tray && tray_ready && !ctx_close.quitting.get() {
             cancel_welcome_probe_timers(&ctx_close);
-            if let Ok(mut guard) = ctx_close.session.lock() {
+            cancel_in_channel_health_timer(&ctx_close);
+            let _ = ctx_close.session.lock().map(|mut guard| {
+                guard.invalidate_all_server_probes();
                 let _ = guard.handle_window_focus_lost();
-            }
+            });
             win.set_visible(false);
             if let Some(tray) = ctx_close.tray.borrow().as_ref() {
                 tray.update(&ctx_close.latest_snapshot.borrow(), false);
@@ -3598,6 +3761,7 @@ pub fn build_main_window(app: &adw::Application) {
             return glib::Propagation::Stop;
         }
         cancel_welcome_probe_timers(&ctx_close);
+        cancel_in_channel_health_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
@@ -3610,6 +3774,7 @@ pub fn build_main_window(app: &adw::Application) {
             mw.window.close();
         }
         let (cleanup, whip_cleanup) = if let Ok(mut guard) = ctx_close.session.lock() {
+            guard.invalidate_all_server_probes();
             let whip = guard.wipe_ephemeral_whip_session();
             let whip_client = guard.api_client();
             guard.stop_live_media_and_wipe_whip();
@@ -4047,15 +4212,18 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
     window.add_controller(key_controller);
 
     // Force PTT release on focus loss when operating in WindowFocusFallback mode,
-    // and gate Welcome Hub pre-connect status polling to foreground active state.
+    // and gate Welcome Hub / in-channel 1 s health loops to foreground active state.
     let ctx_focus = Rc::clone(ctx);
     window.connect_is_active_notify(move |win| {
         if win.is_active() {
             sync_welcome_probe_lifecycle(&ctx_focus);
+            sync_in_channel_health_lifecycle(&ctx_focus);
             return;
         }
         cancel_welcome_probe_timers(&ctx_focus);
+        cancel_in_channel_health_timer(&ctx_focus);
         let snapshot = if let Ok(mut state) = ctx_focus.session.lock() {
+            state.invalidate_all_server_probes();
             let _ = state.handle_window_focus_lost();
             Some(state.snapshot())
         } else {
@@ -4063,6 +4231,46 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
         };
         if let Some(snap) = snapshot {
             apply_snapshot(&ctx_focus, snap);
+        }
+    });
+
+    let ctx_wmap = Rc::downgrade(ctx);
+    window.connect_map(move |_| {
+        let Some(ctx) = ctx_wmap.upgrade() else {
+            return;
+        };
+        sync_welcome_probe_lifecycle(&ctx);
+        sync_in_channel_health_lifecycle(&ctx);
+    });
+
+    let ctx_wunmap = Rc::downgrade(ctx);
+    window.connect_unmap(move |_| {
+        let Some(ctx) = ctx_wunmap.upgrade() else {
+            return;
+        };
+        cancel_welcome_probe_timers(&ctx);
+        cancel_in_channel_health_timer(&ctx);
+        let _ = ctx
+            .session
+            .lock()
+            .map(|mut guard| guard.invalidate_all_server_probes());
+    });
+
+    let ctx_wvis = Rc::downgrade(ctx);
+    window.connect_notify_local(Some("visible"), move |win, _| {
+        let Some(ctx) = ctx_wvis.upgrade() else {
+            return;
+        };
+        if win.is_visible() {
+            sync_welcome_probe_lifecycle(&ctx);
+            sync_in_channel_health_lifecycle(&ctx);
+        } else {
+            cancel_welcome_probe_timers(&ctx);
+            cancel_in_channel_health_timer(&ctx);
+            let _ = ctx
+                .session
+                .lock()
+                .map(|mut guard| guard.invalidate_all_server_probes());
         }
     });
 }
@@ -4630,6 +4838,7 @@ fn wire_signals(
     let pop_disc = more_popover.clone();
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
         pop_disc.popdown();
+        cancel_in_channel_health_timer(&ctx_c);
         stop_active_sse(&ctx_c.sse_stop);
         cancel_typing_timers(&ctx_c);
         ctx_c.typing_emitter.borrow_mut().on_disconnect();
@@ -5592,9 +5801,11 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
     let my_connect_gen = connect_gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
     connect_flag.store(true, Ordering::Release);
     cancel_welcome_probe_timers(ctx);
-    if let Ok(mut guard) = ctx.session.lock() {
-        guard.invalidate_all_server_probes();
-    }
+    cancel_in_channel_health_timer(ctx);
+    let _ = ctx
+        .session
+        .lock()
+        .map(|mut guard| guard.invalidate_all_server_probes());
 
     let sse_slot = Arc::clone(&ctx.sse_stop);
     spawn_background_task(ctx, move |session, tx| {
@@ -7458,15 +7669,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         .set_sensitive(snapshot.is_connected);
     ctx.widgets.audio_pill.set_visible(true);
 
-    let subtitle = if let Some(info) = &snapshot.server_info {
-        match snapshot.latency_ms {
-            Some(ms) => format!("{} ({ms} ms)", info.name),
-            None => info.name.clone(),
-        }
-    } else {
-        "Disconnected".to_string()
-    };
-    ctx.widgets.sidebar_title.set_subtitle(&subtitle);
+    let subtitle = format_sidebar_subtitle(
+        snapshot.server_info.as_ref().map(|info| info.name.as_str()),
+        snapshot.latency_ms,
+    );
+    update_sidebar_subtitle_leaf(ctx, &subtitle);
 
     // Sync audio pill icons and semantic colors (Deafen red > Mute orange).
     *ctx.syncing_audio.borrow_mut() = true;
@@ -7614,6 +7821,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
         sync_send_button_visibility(ctx);
         sync_switch_transition_widgets(ctx, &snapshot, anim_on);
+        cancel_in_channel_health_timer(ctx);
         rebuild_favourites(ctx, &snapshot);
         sync_quick_connect_status(ctx, &snapshot);
         sync_welcome_probe_lifecycle(ctx);
@@ -7621,6 +7829,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
 
     cancel_welcome_probe_timers(ctx);
+    sync_in_channel_health_lifecycle(ctx);
     ctx.widgets.sidebar_stack.set_visible_child_name("channels");
     ctx.widgets.content_stack.set_visible_child_name("detail");
 
@@ -7880,6 +8089,22 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
 }
 
+fn format_sidebar_subtitle(server_name: Option<&str>, latency_ms: Option<u64>) -> String {
+    match (server_name, latency_ms) {
+        (Some(name), Some(ms)) => format!("{name} ({ms} ms)"),
+        (Some(name), None) => name.to_string(),
+        (None, _) => "Disconnected".to_string(),
+    }
+}
+
+fn update_sidebar_subtitle_leaf(ctx: &Rc<UiContext>, subtitle: &str) {
+    if ctx.last_sidebar_subtitle.borrow().as_str() == subtitle {
+        return;
+    }
+    *ctx.last_sidebar_subtitle.borrow_mut() = subtitle.to_string();
+    ctx.widgets.sidebar_title.set_subtitle(subtitle);
+}
+
 fn cancel_welcome_probe_timers(ctx: &Rc<UiContext>) {
     let probe_timer = ctx.server_probe_timer.borrow_mut().take();
     if let Some(id) = probe_timer {
@@ -7889,18 +8114,170 @@ fn cancel_welcome_probe_timers(ctx: &Rc<UiContext>) {
     if let Some(id) = debounce_timer {
         id.remove();
     }
+    let health_timer = ctx.welcome_health_timer.borrow_mut().take();
+    if let Some(id) = health_timer {
+        id.remove();
+    }
+    let next_gen = ctx.welcome_health_loop_gen.get().wrapping_add(1).max(1);
+    ctx.welcome_health_loop_gen.set(next_gen);
+    ctx.welcome_health_in_flight.set(false);
+}
+
+fn cancel_in_channel_health_timer(ctx: &Rc<UiContext>) {
+    let timer = ctx.in_channel_health_timer.borrow_mut().take();
+    if let Some(id) = timer {
+        id.remove();
+    }
+    let next_gen = ctx.in_channel_health_loop_gen.get().wrapping_add(1).max(1);
+    ctx.in_channel_health_loop_gen.set(next_gen);
+    ctx.in_channel_health_in_flight.set(false);
+    ctx.in_channel_health_scope.set((0, 0));
+}
+
+fn should_run_in_channel_health_probe(ctx: &Rc<UiContext>) -> bool {
+    if !ctx.latest_snapshot.borrow().is_connected || ctx.quitting.get() {
+        return false;
+    }
+    ctx.widgets.window.is_mapped()
+        && ctx.widgets.window.is_visible()
+        && ctx.widgets.window.is_active()
+}
+
+fn schedule_in_channel_health_tick(ctx: &Rc<UiContext>, loop_gen: u64, epoch: u64, scope_gen: u64) {
+    if ctx.in_channel_health_timer.borrow().is_some()
+        || ctx.in_channel_health_in_flight.get()
+        || ctx.in_channel_health_loop_gen.get() != loop_gen
+        || !should_run_in_channel_health_probe(ctx)
+    {
+        return;
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(
+        Duration::from_secs(SERVER_HEALTH_POLL_INTERVAL_SECS),
+        move || {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            let _ = ctx.in_channel_health_timer.borrow_mut().take();
+            if ctx.in_channel_health_loop_gen.get() != loop_gen
+                || ctx.in_channel_health_scope.get() != (epoch, scope_gen)
+                || !should_run_in_channel_health_probe(&ctx)
+            {
+                return;
+            }
+            start_in_channel_health_probe_cycle(&ctx, loop_gen, epoch, scope_gen);
+        },
+    );
+    *ctx.in_channel_health_timer.borrow_mut() = Some(src_id);
+}
+
+fn start_in_channel_health_probe_cycle(
+    ctx: &Rc<UiContext>,
+    loop_gen: u64,
+    expected_epoch: u64,
+    expected_scope_gen: u64,
+) {
+    let target = ctx.session.lock().ok().and_then(|guard| {
+        if !guard.is_connected()
+            || guard.connection_epoch() != expected_epoch
+            || guard.session_scope_generation() != expected_scope_gen
+        {
+            return None;
+        }
+        let client = guard.api_client()?;
+        Some((client.base_url().to_string(), guard.probe_transport()))
+    });
+    let Some((base_url, transport)) = target else {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    };
+
+    ctx.in_channel_health_in_flight.set(true);
+    let session = Arc::clone(&ctx.session);
+    let ctx_weak = Rc::downgrade(ctx);
+    spawn_to_main(
+        move || {
+            let Ok(rtt_ms) = probe_health_url_with_transport(&base_url, transport) else {
+                return None;
+            };
+            let mut applied = None;
+            let _ = session.lock().map(|mut guard| {
+                if guard.apply_in_channel_latency(expected_epoch, expected_scope_gen, rtt_ms) {
+                    if let Some(info) = guard.server_info() {
+                        applied = Some((info.name.clone(), rtt_ms));
+                    }
+                }
+            });
+            applied
+        },
+        move |maybe_latency| {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            if ctx.in_channel_health_loop_gen.get() != loop_gen {
+                return;
+            }
+            ctx.in_channel_health_in_flight.set(false);
+            if let Some((server_name, rtt_ms)) = maybe_latency {
+                let connected = ctx.latest_snapshot.borrow().is_connected;
+                if connected
+                    && ctx.in_channel_health_scope.get() == (expected_epoch, expected_scope_gen)
+                {
+                    {
+                        let mut snap = ctx.latest_snapshot.borrow_mut();
+                        snap.latency_ms = Some(rtt_ms);
+                    }
+                    let subtitle = format_sidebar_subtitle(Some(&server_name), Some(rtt_ms));
+                    update_sidebar_subtitle_leaf(&ctx, &subtitle);
+                }
+            }
+            if ctx.in_channel_health_loop_gen.get() == loop_gen
+                && ctx.in_channel_health_scope.get() == (expected_epoch, expected_scope_gen)
+                && should_run_in_channel_health_probe(&ctx)
+            {
+                schedule_in_channel_health_tick(&ctx, loop_gen, expected_epoch, expected_scope_gen);
+            }
+        },
+    );
+}
+
+fn sync_in_channel_health_lifecycle(ctx: &Rc<UiContext>) {
+    if !should_run_in_channel_health_probe(ctx) {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    }
+    let scope = ctx.session.lock().ok().and_then(|guard| {
+        if !guard.is_connected() || guard.api_client().is_none() {
+            return None;
+        }
+        Some((guard.connection_epoch(), guard.session_scope_generation()))
+    });
+    let Some((epoch, scope_gen)) = scope else {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    };
+    if ctx.in_channel_health_scope.get() != (epoch, scope_gen) {
+        cancel_in_channel_health_timer(ctx);
+        ctx.in_channel_health_scope.set((epoch, scope_gen));
+    }
+    let loop_gen = ctx.in_channel_health_loop_gen.get();
+    schedule_in_channel_health_tick(ctx, loop_gen, epoch, scope_gen);
 }
 
 fn should_run_welcome_probes(ctx: &Rc<UiContext>) -> bool {
     if ctx.latest_snapshot.borrow().is_connected
         || ctx.welcome_connect_in_flight.load(Ordering::Acquire)
+        || ctx.quitting.get()
     {
         return false;
     }
     if !ctx.welcome_sidebar_mapped.get() || !ctx.widgets.welcome_sidebar.is_mapped() {
         return false;
     }
-    if !ctx.widgets.window.is_visible() || !ctx.widgets.window.is_active() {
+    if !ctx.widgets.window.is_mapped()
+        || !ctx.widgets.window.is_visible()
+        || !ctx.widgets.window.is_active()
+    {
         return false;
     }
     ctx.widgets.sidebar_stack.visible_child_name().as_deref() == Some("welcome")
@@ -7981,33 +8358,191 @@ fn spawn_server_probe_targets(ctx: &Rc<UiContext>, urls: Vec<String>) {
         });
 }
 
+fn schedule_welcome_health_tick(ctx: &Rc<UiContext>, loop_gen: u64) {
+    if ctx.welcome_health_timer.borrow().is_some()
+        || ctx.welcome_health_in_flight.get()
+        || ctx.welcome_health_loop_gen.get() != loop_gen
+        || !should_run_welcome_probes(ctx)
+    {
+        return;
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(
+        Duration::from_secs(SERVER_HEALTH_POLL_INTERVAL_SECS),
+        move || {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            let _ = ctx.welcome_health_timer.borrow_mut().take();
+            if ctx.welcome_health_loop_gen.get() != loop_gen || !should_run_welcome_probes(&ctx) {
+                return;
+            }
+            start_welcome_health_probe_cycle(&ctx, loop_gen);
+        },
+    );
+    *ctx.welcome_health_timer.borrow_mut() = Some(src_id);
+}
+
+fn start_welcome_health_probe_cycle(ctx: &Rc<UiContext>, loop_gen: u64) {
+    let urls = collect_welcome_probe_urls(ctx);
+    if urls.is_empty() {
+        schedule_welcome_health_tick(ctx, loop_gen);
+        return;
+    }
+    let prepared = ctx.session.lock().ok().map(|mut guard| {
+        let targets = guard.prepare_health_probe_targets(urls);
+        let transport = guard.probe_transport();
+        (targets, transport)
+    });
+    let Some((targets, transport)) = prepared else {
+        return;
+    };
+    if targets.is_empty() {
+        schedule_welcome_health_tick(ctx, loop_gen);
+        return;
+    }
+
+    ctx.welcome_health_in_flight.set(true);
+    let session = Arc::clone(&ctx.session);
+    let ctx_weak = Rc::downgrade(ctx);
+    spawn_to_main(
+        move || {
+            let mut results = Vec::with_capacity(targets.len());
+            for chunk in targets.chunks(4) {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunk.len());
+                    for (canonical_url, generation) in chunk {
+                        let url = canonical_url.clone();
+                        let gen = *generation;
+                        let transport_c = Arc::clone(&transport);
+                        handles.push(scope.spawn(move || {
+                            let res = probe_health_url_with_transport(&url, transport_c);
+                            (url, gen, res)
+                        }));
+                    }
+                    for handle in handles {
+                        if let Ok(item) = handle.join() {
+                            results.push(item);
+                        }
+                    }
+                });
+            }
+            let mut updates = Vec::new();
+            let mut recovery_urls = Vec::new();
+            let _ = session.lock().map(|mut guard| {
+                let now_ms = now_epoch_ms().max(0) as u64;
+                for (url, gen, res) in results {
+                    let outcome = guard.apply_health_probe_result(&url, gen, res, now_ms);
+                    if outcome.applied {
+                        let probe_opt = guard.server_probe(&url).cloned();
+                        let fallback_ping = guard.last_ping_ms(&url);
+                        updates.push((url.clone(), probe_opt, fallback_ping));
+                        if outcome.should_refresh_status {
+                            recovery_urls.push(url);
+                        }
+                    }
+                }
+            });
+            (updates, recovery_urls)
+        },
+        move |(updates, recovery_urls)| {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            if ctx.welcome_health_loop_gen.get() != loop_gen {
+                return;
+            }
+            ctx.welcome_health_in_flight.set(false);
+            if !updates.is_empty() {
+                {
+                    let mut snap = ctx.latest_snapshot.borrow_mut();
+                    for (url, probe_opt, fallback_ping) in &updates {
+                        if let Some(probe) = probe_opt {
+                            snap.server_probes.insert(url.clone(), probe.clone());
+                        }
+                        if let Some(ms) = fallback_ping {
+                            snap.last_ping_ms.insert(url.clone(), *ms);
+                        }
+                    }
+                }
+                apply_welcome_health_leaves(&ctx, &updates);
+            }
+            if !recovery_urls.is_empty() && should_run_welcome_probes(&ctx) {
+                spawn_server_probe_targets(&ctx, recovery_urls);
+            }
+            if ctx.welcome_health_loop_gen.get() == loop_gen && should_run_welcome_probes(&ctx) {
+                schedule_welcome_health_tick(&ctx, loop_gen);
+            }
+        },
+    );
+}
+
+fn apply_welcome_health_leaves(
+    ctx: &Rc<UiContext>,
+    updates: &[(String, Option<ServerProbeSnapshot>, Option<u64>)],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let quick_key = normalize_probe_url(ctx.widgets.server_url_entry.text().as_str()).ok();
+    let (bookmark_handles, recent_handles, quick_handle) = {
+        let clusters = ctx.welcome_status_clusters.borrow();
+        (
+            clusters.bookmarks.clone(),
+            clusters.recents.clone(),
+            clusters.quick_connect.clone(),
+        )
+    };
+    for (canonical_url, probe_opt, fallback_ping) in updates {
+        for (key, handle) in &bookmark_handles {
+            if key == canonical_url {
+                handle.update(probe_opt.as_ref(), *fallback_ping, "Offline", now_ms);
+            }
+        }
+        for (key, handle) in &recent_handles {
+            if key == canonical_url {
+                handle.update(probe_opt.as_ref(), *fallback_ping, "Offline", now_ms);
+            }
+        }
+        if quick_key.as_deref() == Some(canonical_url.as_str()) {
+            quick_handle.update(probe_opt.as_ref(), None, "Unreachable", now_ms);
+        }
+    }
+}
+
 fn sync_welcome_probe_lifecycle(ctx: &Rc<UiContext>) {
     if !should_run_welcome_probes(ctx) {
         cancel_welcome_probe_timers(ctx);
         return;
     }
-    if ctx.server_probe_timer.borrow().is_some() {
-        return;
+    let mut started_status_loop = false;
+    if ctx.server_probe_timer.borrow().is_none() {
+        let ctx_weak = Rc::downgrade(ctx);
+        let src_id = glib::timeout_add_local(
+            Duration::from_secs(SERVER_PROBE_REFRESH_INTERVAL_SECS),
+            move || {
+                let Some(ctx) = ctx_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !should_run_welcome_probes(&ctx) {
+                    let _ = ctx.server_probe_timer.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
+                let urls = collect_welcome_probe_urls(&ctx);
+                spawn_server_probe_targets(&ctx, urls);
+                glib::ControlFlow::Continue
+            },
+        );
+        *ctx.server_probe_timer.borrow_mut() = Some(src_id);
+        started_status_loop = true;
     }
-    let ctx_weak = Rc::downgrade(ctx);
-    let src_id = glib::timeout_add_local(
-        Duration::from_secs(SERVER_PROBE_REFRESH_INTERVAL_SECS),
-        move || {
-            let Some(ctx) = ctx_weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if !should_run_welcome_probes(&ctx) {
-                let _ = ctx.server_probe_timer.borrow_mut().take();
-                return glib::ControlFlow::Break;
-            }
-            let urls = collect_welcome_probe_urls(&ctx);
-            spawn_server_probe_targets(&ctx, urls);
-            glib::ControlFlow::Continue
-        },
-    );
-    *ctx.server_probe_timer.borrow_mut() = Some(src_id);
-    let urls = collect_welcome_probe_urls(ctx);
-    spawn_server_probe_targets(ctx, urls);
+    let loop_gen = ctx.welcome_health_loop_gen.get();
+    schedule_welcome_health_tick(ctx, loop_gen);
+    if started_status_loop {
+        let urls = collect_welcome_probe_urls(ctx);
+        spawn_server_probe_targets(ctx, urls);
+    }
 }
 
 fn lookup_server_probe<'a>(
@@ -8026,104 +8561,36 @@ fn lookup_fallback_ping_ms(snapshot: &SessionSnapshot, raw_url: &str) -> Option<
     })
 }
 
-fn build_server_users_pill(snapshot: Option<&ServerProbeSnapshot>) -> Option<gtk::Box> {
-    let probe = snapshot?;
-    if probe.failed {
-        return None;
-    }
-    let (count_text, is_full) = probe.user_count_label()?;
-
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    pill.set_valign(gtk::Align::Center);
-    pill.add_css_class("mumbo-server-users-pill");
-    if is_full {
-        pill.add_css_class("mumbo-server-users-full");
-    }
-
-    let icon = gtk::Image::from_icon_name("system-users-symbolic");
-    icon.set_pixel_size(10);
-    pill.append(&icon);
-
-    let label = gtk::Label::new(Some(&count_text));
-    label.add_css_class("mumbo-server-users-label");
-    pill.append(&label);
-
-    if let Some(a11y_label) = probe.user_count_accessibility_label() {
-        pill.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
-        pill.set_tooltip_text(Some(&a11y_label));
-    }
-
-    Some(pill)
-}
-
-fn populate_server_status_cluster(
-    container: &gtk::Box,
-    probe: Option<&ServerProbeSnapshot>,
-    fallback_ping_ms: Option<u64>,
-    offline_label: &str,
-) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
-
-    if let Some(pill) = build_server_users_pill(probe) {
-        container.append(&pill);
-    }
-
-    if let Some(probe) = probe {
-        if probe.failed {
-            let lbl = gtk::Label::new(Some(offline_label));
-            lbl.add_css_class("mumbo-server-offline");
-            lbl.set_valign(gtk::Align::Center);
-            let now_ms = now_epoch_ms().max(0) as u64;
-            if probe.is_rate_limited_at(now_ms) {
-                lbl.set_tooltip_text(Some("Rate limited — backing off"));
-            } else {
-                lbl.set_tooltip_text(Some("Server unreachable"));
-            }
-            container.append(&lbl);
-        } else if let Some(ms) = probe.rtt_ms {
-            let ping_lbl = gtk::Label::new(Some(&format!("{ms} ms")));
-            ping_lbl.add_css_class(ping_quality_class(ms));
-            ping_lbl.add_css_class("mumbo-server-rtt");
-            ping_lbl.set_valign(gtk::Align::Center);
-            container.append(&ping_lbl);
-        }
-    } else if let Some(ms) = fallback_ping_ms {
-        let ping_lbl = gtk::Label::new(Some(&format!("{ms} ms")));
-        ping_lbl.add_css_class(ping_quality_class(ms));
-        ping_lbl.add_css_class("mumbo-server-rtt");
-        ping_lbl.set_valign(gtk::Align::Center);
-        container.append(&ping_lbl);
-    }
-}
-
 fn sync_quick_connect_status(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let raw_url = ctx.widgets.server_url_entry.text();
     let probe = lookup_server_probe(snapshot, raw_url.as_str());
-    populate_server_status_cluster(
-        &ctx.widgets.quick_connect_status_box,
-        probe,
-        None,
-        "Unreachable",
-    );
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let quick_handle = ctx.welcome_status_clusters.borrow().quick_connect.clone();
+    quick_handle.update(probe, None, "Unreachable", now_ms);
 }
 
 fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let mut bookmark_handles = Vec::with_capacity(snapshot.bookmarks.len());
     while let Some(child) = ctx.widgets.favourites_box.first_child() {
         ctx.widgets.favourites_box.remove(&child);
     }
     for bookmark in &snapshot.bookmarks {
-        let row = build_bookmark_row(
+        let key =
+            normalize_probe_url(&bookmark.base_url).unwrap_or_else(|_| bookmark.base_url.clone());
+        let (row, handles) = build_bookmark_row(
             ctx,
             bookmark,
             lookup_server_probe(snapshot, &bookmark.base_url),
             lookup_fallback_ping_ms(snapshot, &bookmark.base_url),
             true,
+            now_ms,
         );
+        bookmark_handles.push((key, handles));
         ctx.widgets.favourites_box.append(&row);
     }
 
+    let mut recent_handles = Vec::with_capacity(snapshot.recent_bookmarks.len());
     while let Some(child) = ctx.widgets.recent_box.first_child() {
         ctx.widgets.recent_box.remove(&child);
     }
@@ -8131,14 +8598,24 @@ fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .recent_heading
         .set_visible(!snapshot.recent_bookmarks.is_empty());
     for bookmark in &snapshot.recent_bookmarks {
-        let row = build_bookmark_row(
+        let key =
+            normalize_probe_url(&bookmark.base_url).unwrap_or_else(|_| bookmark.base_url.clone());
+        let (row, handles) = build_bookmark_row(
             ctx,
             bookmark,
             lookup_server_probe(snapshot, &bookmark.base_url),
             lookup_fallback_ping_ms(snapshot, &bookmark.base_url),
             false,
+            now_ms,
         );
+        recent_handles.push((key, handles));
         ctx.widgets.recent_box.append(&row);
+    }
+
+    {
+        let mut clusters = ctx.welcome_status_clusters.borrow_mut();
+        clusters.bookmarks = bookmark_handles;
+        clusters.recents = recent_handles;
     }
 }
 
@@ -8148,7 +8625,8 @@ fn build_bookmark_row(
     probe: Option<&ServerProbeSnapshot>,
     fallback_ping_ms: Option<u64>,
     removable: bool,
-) -> gtk::Box {
+    now_ms: u64,
+) -> (gtk::Box, ServerStatusClusterHandles) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("mumbo-fav-row");
 
@@ -8170,7 +8648,8 @@ fn build_bookmark_row(
 
     let status_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     status_cluster.set_valign(gtk::Align::Center);
-    populate_server_status_cluster(&status_cluster, probe, fallback_ping_ms, "Offline");
+    let status_handles = ServerStatusClusterHandles::new(&status_cluster);
+    status_handles.update(probe, fallback_ping_ms, "Offline", now_ms);
     row.append(&status_cluster);
 
     let join_btn = gtk::Button::from_icon_name("go-next-symbolic");
@@ -8200,7 +8679,7 @@ fn build_bookmark_row(
         row.append(&del_btn);
     }
 
-    row
+    (row, status_handles)
 }
 
 /// Glides the switch progress bar through its milestones for one switch generation.

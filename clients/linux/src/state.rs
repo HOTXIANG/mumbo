@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
@@ -30,7 +30,7 @@ use crate::api::{
     DirectConversation, DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse,
     HttpTransport, LiveStream, LiveStreamPreset, MoveChannelParticipantRequest,
     MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
-    ServerProbeError,
+    ServerProbeError, DEFAULT_PROBE_TIMEOUT,
 };
 pub use crate::api::{
     is_e2ee_live_split_forbidden_error, is_stream_not_split_error, ChannelCapabilities,
@@ -1178,9 +1178,32 @@ pub fn format_channel_badges_summary(caps: &ChannelCapabilities) -> String {
 /// Pre-connect auto-refresh cadence matching the Apple Welcome Hub benchmark.
 pub const SERVER_PROBE_REFRESH_INTERVAL_SECS: u64 = 30;
 
+/// Fast RTT keep-alive `GET /healthz` cadence for Welcome Hub and in-channel loops.
+pub const SERVER_HEALTH_POLL_INTERVAL_SECS: u64 = 1;
+
+/// Minimum per-canonical-URL cooldown (ms) before firing a recovery-triggered
+/// `GET /api/v1/status` refresh after an offline -> online transition.
+pub const SERVER_PROBE_RECOVERY_COOLDOWN_MS: u64 = 5_000;
+
+/// Bounded per-tick probe timeout matching [`DEFAULT_PROBE_TIMEOUT`].
+pub const SERVER_PROBE_TIMEOUT: Duration = DEFAULT_PROBE_TIMEOUT;
+
 /// Default client-side cooldown (seconds) when `GET /api/v1/status` returns
 /// HTTP `429` without a valid numeric `Retry-After` header.
 pub const DEFAULT_SERVER_PROBE_BACKOFF_SECS: u64 = 60;
+
+/// Outcome of applying a fast `1 s` `GET /healthz` probe result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthProbeApplyOutcome {
+    /// `true` when the result passed generation validation and updated state.
+    pub applied: bool,
+    /// `true` when the target transitioned from `failed == true` to online.
+    pub recovered: bool,
+    /// `true` when the caller should trigger a targeted `GET /api/v1/status`
+    /// refresh (either on recovery past cooldown, or when a previously deferred
+    /// recovery clears its `>= 5 s` cooldown and no `429` backoff is active).
+    pub should_refresh_status: bool,
+}
 
 /// Pre-connect status probe snapshot for a normalized server base URL.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1366,6 +1389,22 @@ pub fn probe_server_url_with_transport(
     let status = client.get_public_status_with_retry_info()?;
     let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     Ok((status, rtt_ms))
+}
+
+/// Probes an unauthenticated server URL via `GET /healthz` with
+/// `Cache-Control: no-cache`, measuring round-trip time in milliseconds.
+///
+/// Validates and normalizes `base_url` first and never sends auth headers,
+/// cookies, tokens, or touches audio state.
+pub fn probe_health_url_with_transport(
+    base_url: &str,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<u64, ApiError> {
+    let normalized = normalize_probe_url(base_url)?;
+    let client = MumboApiClient::with_transport(&normalized, transport)?;
+    let started = Instant::now();
+    let _ = client.health_no_cache()?;
+    Ok(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
 }
 
 /// Saved Mumbo server connection profile.
@@ -2664,12 +2703,16 @@ impl SessionSnapshot {
 pub struct MumboSessionState {
     voice: Box<dyn VoiceTransport>,
     http_transport: Option<Arc<dyn HttpTransport>>,
+    probe_http_transport: Arc<dyn HttpTransport>,
     api_client: Option<MumboApiClient>,
     bookmarks: Vec<ServerBookmark>,
     recent_bookmarks: Vec<ServerBookmark>,
     last_ping_ms: HashMap<String, u64>,
     server_probes: HashMap<String, ServerProbeSnapshot>,
     server_probe_generations: HashMap<String, u64>,
+    server_health_generations: HashMap<String, u64>,
+    server_probe_recovery_last_ms: HashMap<String, u64>,
+    server_probe_pending_recovery: HashSet<String>,
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
     server_capabilities: ServerCapabilities,
@@ -2774,15 +2817,22 @@ impl MumboSessionState {
         voice: Box<dyn VoiceTransport>,
         http_transport: Option<Arc<dyn HttpTransport>>,
     ) -> Self {
+        let probe_http_transport = http_transport
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::api::StdHttpTransport::new(SERVER_PROBE_TIMEOUT)));
         Self {
             voice,
             http_transport,
+            probe_http_transport,
             api_client: None,
             bookmarks: vec![ServerBookmark::default_local()],
             recent_bookmarks: Vec::new(),
             last_ping_ms: HashMap::new(),
             server_probes: HashMap::new(),
             server_probe_generations: HashMap::new(),
+            server_health_generations: HashMap::new(),
+            server_probe_recovery_last_ms: HashMap::new(),
+            server_probe_pending_recovery: HashSet::new(),
             active_bookmark: None,
             server_info: None,
             server_capabilities: ServerCapabilities::default(),
@@ -5631,6 +5681,15 @@ impl MumboSessionState {
         self.server_probes.get(&key)
     }
 
+    /// Returns the last recorded ping RTT for `base_url` (checking raw and normalized keys).
+    pub fn last_ping_ms(&self, base_url: &str) -> Option<u64> {
+        self.last_ping_ms.get(base_url).copied().or_else(|| {
+            normalize_probe_url(base_url)
+                .ok()
+                .and_then(|norm| self.last_ping_ms.get(&norm).copied())
+        })
+    }
+
     /// Advances and returns the monotonic probe generation for `base_url`.
     pub fn next_probe_generation(&mut self, base_url: &str) -> u64 {
         let key = normalize_probe_url(base_url)
@@ -5640,12 +5699,25 @@ impl MumboSessionState {
         *entry
     }
 
-    /// Invalidates all in-flight pre-connect server probes so late completions
-    /// arriving after connect, unmap, or leave are cleanly discarded.
+    /// Advances and returns the monotonic fast `GET /healthz` generation for `base_url`.
+    pub fn next_health_probe_generation(&mut self, base_url: &str) -> u64 {
+        let key = normalize_probe_url(base_url)
+            .unwrap_or_else(|_| base_url.trim().trim_end_matches('/').to_string());
+        let entry = self.server_health_generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    /// Invalidates all in-flight pre-connect status and health probes so late
+    /// completions arriving after connect, unmap, focus loss, or leave are discarded.
     pub fn invalidate_all_server_probes(&mut self) {
         for gen in self.server_probe_generations.values_mut() {
             *gen = gen.wrapping_add(1).max(1);
         }
+        for gen in self.server_health_generations.values_mut() {
+            *gen = gen.wrapping_add(1).max(1);
+        }
+        self.server_probe_pending_recovery.clear();
     }
 
     /// Normalizes, deduplicates, filters active HTTP `429` backoffs, and allocates
@@ -5677,12 +5749,155 @@ impl MumboSessionState {
         targets
     }
 
-    /// Returns a cloned [`HttpTransport`] for background pre-connect probes.
-    #[cfg(feature = "gui")]
-    pub(crate) fn probe_transport(&self) -> Arc<dyn HttpTransport> {
-        self.http_transport
-            .clone()
-            .unwrap_or_else(|| Arc::new(crate::api::StdHttpTransport::default()))
+    /// Normalizes, deduplicates, and allocates fresh `GET /healthz` generations
+    /// for a batch of candidate server URLs (never skipping HTTP `429` status backoffs).
+    pub fn prepare_health_probe_targets(
+        &mut self,
+        urls: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, u64)> {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for raw in urls {
+            let Ok(canonical) = normalize_probe_url(&raw) else {
+                continue;
+            };
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let gen = self.next_health_probe_generation(&canonical);
+            targets.push((canonical, gen));
+        }
+        targets
+    }
+
+    /// Returns the shared pooled keep-alive [`HttpTransport`] for background
+    /// Welcome Hub and in-channel `/healthz` probes.
+    pub fn probe_transport(&self) -> Arc<dyn HttpTransport> {
+        Arc::clone(&self.probe_http_transport)
+    }
+
+    /// Applies a fast `1 s` `GET /healthz` probe result when `generation` matches.
+    ///
+    /// - On `Ok(rtt_ms)`: updates `rtt_ms = Some(rtt_ms)`, `failed = false`, and
+    ///   `last_ping_ms`, preserving cached `active_users`/`max_users` and any
+    ///   still-active HTTP `429` backoff window. Reports offline -> online recovery
+    ///   and whether the `>= 5 s` per-URL recovery cooldown (and `429` backoff)
+    ///   allows triggering a `GET /api/v1/status` refresh.
+    /// - On `Err(_)`: sets `rtt_ms = None`, clears cached counts, sets `failed = true`,
+    ///   and keeps any still-active HTTP `429` backoff window.
+    pub fn apply_health_probe_result(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<u64, ApiError>,
+        now_ms: u64,
+    ) -> HealthProbeApplyOutcome {
+        let ignored = HealthProbeApplyOutcome {
+            applied: false,
+            recovered: false,
+            should_refresh_status: false,
+        };
+        if generation == 0 {
+            return ignored;
+        }
+        let Ok(key) = normalize_probe_url(base_url) else {
+            return ignored;
+        };
+        if self.server_health_generations.get(&key).copied() != Some(generation) {
+            return ignored;
+        }
+
+        let prev = self.server_probes.get(&key).cloned();
+        let active_rate_limit = prev
+            .as_ref()
+            .and_then(|p| p.rate_limited_until_ms)
+            .filter(|&until| until > now_ms);
+
+        match result {
+            Ok(rtt_ms) => {
+                let was_failed = prev.as_ref().is_some_and(|p| p.failed);
+                let (cached_active, cached_max) = prev
+                    .as_ref()
+                    .map(|p| (p.active_users, p.max_users))
+                    .unwrap_or((None, None));
+                self.server_probes.insert(
+                    key.clone(),
+                    ServerProbeSnapshot {
+                        rtt_ms: Some(rtt_ms),
+                        active_users: cached_active,
+                        max_users: cached_max,
+                        failed: false,
+                        rate_limited_until_ms: active_rate_limit,
+                    },
+                );
+                self.last_ping_ms.insert(key.clone(), rtt_ms);
+
+                let pending = self.server_probe_pending_recovery.contains(&key);
+                let should_attempt_recovery = was_failed || pending;
+                let should_refresh_status = if should_attempt_recovery {
+                    if active_rate_limit.is_some() {
+                        self.server_probe_pending_recovery.remove(&key);
+                        false
+                    } else {
+                        let cooldown_elapsed = self
+                            .server_probe_recovery_last_ms
+                            .get(&key)
+                            .is_none_or(|&last| {
+                                now_ms.saturating_sub(last) >= SERVER_PROBE_RECOVERY_COOLDOWN_MS
+                            });
+                        if cooldown_elapsed {
+                            self.server_probe_pending_recovery.remove(&key);
+                            self.server_probe_recovery_last_ms.insert(key, now_ms);
+                            true
+                        } else {
+                            self.server_probe_pending_recovery.insert(key);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                HealthProbeApplyOutcome {
+                    applied: true,
+                    recovered: was_failed,
+                    should_refresh_status,
+                }
+            }
+            Err(_) => {
+                self.server_probe_pending_recovery.remove(&key);
+                self.server_probes.insert(
+                    key,
+                    ServerProbeSnapshot {
+                        rtt_ms: None,
+                        active_users: None,
+                        max_users: None,
+                        failed: true,
+                        rate_limited_until_ms: active_rate_limit,
+                    },
+                );
+                HealthProbeApplyOutcome {
+                    applied: true,
+                    recovered: false,
+                    should_refresh_status: false,
+                }
+            }
+        }
+    }
+
+    /// Updates only `self.latency_ms` from a background in-channel `GET /healthz`
+    /// probe when connected and both `connection_epoch` and
+    /// `session_scope_generation` match. Never modifies channels, messages,
+    /// `last_ping_ms`, voice state, or auth state.
+    pub fn apply_in_channel_latency(&mut self, epoch: u64, scope_gen: u64, rtt_ms: u64) -> bool {
+        if !self.is_connected
+            || self.connection_epoch != epoch
+            || self.session_scope_generation != scope_gen
+        {
+            return false;
+        }
+        self.latency_ms = Some(rtt_ms);
+        true
     }
 
     /// Applies a pre-connect server probe result if `generation` still matches
@@ -5724,6 +5939,7 @@ impl MumboSessionState {
         if self.server_probe_generations.get(&key).copied() != Some(generation) {
             return false;
         }
+        self.server_probe_pending_recovery.remove(&key);
         match result {
             Ok((status, rtt_ms)) => {
                 self.server_probes.insert(
@@ -13099,6 +13315,448 @@ mod server_status_probe_tests {
         assert!(matches!(
             session.snapshot().voice_state,
             VoiceConnectionState::Disconnected
+        ));
+    }
+
+    #[test]
+    fn health_probe_preserves_cached_counts_clears_on_error_and_records_headers() {
+        struct RecordingTransport {
+            requests: Mutex<Vec<HttpRequest>>,
+            responses: Mutex<VecDeque<Result<HttpResponse, ApiError>>>,
+        }
+
+        impl HttpTransport for RecordingTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                self.requests.lock().unwrap().push(request.clone());
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Err(ApiError::Transport("empty".to_string())))
+            }
+        }
+
+        let http = Arc::new(RecordingTransport {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(
+                vec![
+                    Ok(json_resp(
+                        200,
+                        r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":8,"max_users":64,"allow_anonymous":true,"server_time":"2026-12-29T00:00:00Z"}"#,
+                    )),
+                    Ok(json_resp(200, r#"{"status":"ok"}"#)),
+                ]
+                .into(),
+            ),
+        });
+        let http_ref = Arc::clone(&http);
+        let transport: Arc<dyn HttpTransport> = http.clone();
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+
+        // Seed cached active_users/max_users via /api/v1/status.
+        let status_targets = session
+            .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 1_000);
+        let status_res =
+            probe_server_url_with_transport(&status_targets[0].0, Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &status_targets[0].0,
+            status_targets[0].1,
+            status_res,
+            1_000,
+        ));
+
+        // Deduplicates canonical URLs and rejects invalid ones.
+        let health_targets = session.prepare_health_probe_targets(vec![
+            "HTTP://Demo.Example.ORG:80/".to_string(),
+            "http://demo.example.org/".to_string(),
+            "http://user:pw@secret.example.invalid".to_string(),
+        ]);
+        assert_eq!(health_targets.len(), 1);
+        assert_eq!(health_targets[0].0, "http://demo.example.org");
+
+        // Stale health generation is ignored without clobbering state.
+        let stale_gen = health_targets[0].1;
+        let active_gen = session.next_health_probe_generation(&health_targets[0].0);
+        let _measured =
+            probe_health_url_with_transport(&health_targets[0].0, Arc::clone(&transport))
+                .expect("healthz probe ok");
+        let stale_out =
+            session.apply_health_probe_result(&health_targets[0].0, stale_gen, Ok(42), 2_000);
+        assert!(!stale_out.applied);
+        assert!(!stale_out.recovered);
+        assert!(!stale_out.should_refresh_status);
+
+        // Verify /healthz request headers and shared probe_transport Arc.
+        assert!(Arc::ptr_eq(&session.probe_transport(), &transport));
+        let recorded = http_ref.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].method, "GET");
+        assert_eq!(recorded[1].url, "http://demo.example.org/healthz");
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")));
+        drop(recorded);
+
+        // Matching generation preserves active_users/max_users and updates RTT + last_ping_ms.
+        let ok_out =
+            session.apply_health_probe_result(&health_targets[0].0, active_gen, Ok(9), 2_000);
+        assert_eq!(
+            ok_out,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+        let probe = session.server_probe("http://demo.example.org").unwrap();
+        assert_eq!(probe.rtt_ms, Some(9));
+        assert_eq!(probe.active_users, Some(8));
+        assert_eq!(probe.max_users, Some(64));
+        assert!(!probe.failed);
+        assert_eq!(session.last_ping_ms("http://demo.example.org"), Some(9));
+
+        // Confirmed /healthz failure clears RTT and cached user counts.
+        let err_gen = session.next_health_probe_generation(&health_targets[0].0);
+        let err_out = session.apply_health_probe_result(
+            &health_targets[0].0,
+            err_gen,
+            Err(ApiError::Transport("refused".to_string())),
+            3_000,
+        );
+        assert_eq!(
+            err_out,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+        let failed_probe = session.server_probe("http://demo.example.org").unwrap();
+        assert!(failed_probe.failed);
+        assert_eq!(failed_probe.rtt_ms, None);
+        assert_eq!(failed_probe.active_users, None);
+        assert_eq!(failed_probe.max_users, None);
+    }
+
+    #[test]
+    fn health_probe_verifies_no_cache_and_zero_auth_headers() {
+        struct CaptureTransport(Mutex<Vec<HttpRequest>>);
+        impl HttpTransport for CaptureTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                self.0.lock().unwrap().push(request.clone());
+                Ok(json_resp(200, r#"{"status":"ok"}"#))
+            }
+        }
+        let capture = Arc::new(CaptureTransport(Mutex::new(Vec::new())));
+        let rtt = probe_health_url_with_transport("HTTP://Demo.Example.ORG:80/", capture.clone())
+            .expect("health ok");
+        assert!(rtt < 5_000);
+        let recorded = capture.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[0].url, "http://demo.example.org/healthz");
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")));
+    }
+
+    #[test]
+    fn health_probe_recovery_cooldown_pending_and_429_backoff() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let url = "http://demo.example.org";
+
+        // Start failed (non-429).
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("down".to_string())),
+            10_000,
+        );
+
+        // First offline -> online recovery fires /api/v1/status refresh immediately.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(12), 11_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: true,
+            }
+        );
+
+        // Flap offline then online inside 5 s cooldown: recovery reported, refresh deferred.
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("down".to_string())),
+            12_000,
+        );
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(11), 13_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: false,
+            }
+        );
+
+        // Still inside cooldown at +4.999 s.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(10), 15_999),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+
+        // Once 5 s cooldown elapses, deferred recovery fires once.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(8), 16_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: true,
+            }
+        );
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(8), 17_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+
+        // Separate generation maps: health tick must not invalidate in-flight status probe.
+        let status_gen = session.next_probe_generation(url);
+        let health_gen = session.next_health_probe_generation(url);
+        assert!(
+            session
+                .apply_health_probe_result(url, health_gen, Ok(7), 18_000)
+                .applied
+        );
+        assert!(session.apply_server_probe_result_with_retry_info(
+            url,
+            status_gen,
+            Ok((
+                PublicStatusResponse {
+                    status: "ok".to_string(),
+                    version: "0.1.0".to_string(),
+                    channel_count: 1,
+                    active_users: Some(5),
+                    max_users: Some(32),
+                    allow_anonymous: true,
+                    server_loopback_enabled: None,
+                    server_time: String::new(),
+                },
+                14,
+            )),
+            18_000,
+        ));
+
+        // 429 backoff suppresses status recovery refresh while keeping /healthz alive.
+        let limited_gen = session.next_probe_generation(url);
+        assert!(session.apply_server_probe_result_with_retry_info(
+            url,
+            limited_gen,
+            Err(ServerProbeError {
+                error: ApiError::Http {
+                    status: 429,
+                    code: "rate_limited".to_string(),
+                    message: "slow down".to_string(),
+                },
+                retry_after_secs: Some(30),
+            }),
+            20_000,
+        ));
+        // /healthz target prep still includes 429-backed-off URL; /api/v1/status skips it.
+        assert!(session
+            .prepare_server_probe_targets(vec![url.to_string()], 26_000)
+            .is_empty());
+        let h_targets = session.prepare_health_probe_targets(vec![url.to_string()]);
+        assert_eq!(h_targets.len(), 1);
+        let out_during_429 = session.apply_health_probe_result(url, h_targets[0].1, Ok(7), 26_000);
+        assert_eq!(
+            out_during_429,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: false,
+            }
+        );
+        let during = session.server_probe(url).unwrap();
+        assert!(!during.failed);
+        assert_eq!(during.rtt_ms, Some(7));
+        assert_eq!(during.rate_limited_until_ms, Some(50_000));
+
+        // Failure during 429 preserves active backoff window.
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("flap".to_string())),
+            27_000,
+        );
+        assert_eq!(
+            session.server_probe(url).unwrap().rate_limited_until_ms,
+            Some(50_000)
+        );
+
+        // Once 429 window expires, offline -> online clears backoff and allows status refresh.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(6), 50_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: true,
+            }
+        );
+        assert_eq!(
+            session.server_probe(url).unwrap().rate_limited_until_ms,
+            None
+        );
+
+        // invalidate_all_server_probes invalidates health probes too.
+        let inflight = session.next_health_probe_generation(url);
+        session.invalidate_all_server_probes();
+        assert!(
+            !session
+                .apply_health_probe_result(url, inflight, Ok(1), 51_000)
+                .applied
+        );
+    }
+
+    #[test]
+    fn in_channel_latency_updates_only_latency_ms_and_guards_epoch_and_scope() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert!(!session.apply_in_channel_latency(0, 0, 15));
+        assert_eq!(session.latency_ms(), None);
+
+        let bookmark1 = ServerBookmark {
+            id: "s1".to_string(),
+            name: "Demo One".to_string(),
+            base_url: "http://one.example.org".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        let client1 = MumboApiClient::new(&bookmark1.base_url).unwrap();
+        let info1 = ServerInfo {
+            name: "Demo One".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://one.example.org:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Root".to_string(),
+            description: String::new(),
+            room_name: "mumbo-root".to_string(),
+            position: 0,
+            max_users: 0,
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            temporary: false,
+            has_password: false,
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        session
+            .apply_connected(
+                client1,
+                bookmark1.clone(),
+                info1.clone(),
+                vec![root.clone()],
+                Vec::new(),
+                20,
+            )
+            .unwrap();
+        let epoch1 = session.connection_epoch();
+        let scope1 = session.session_scope_generation();
+        let last_ping_before = session.last_ping_ms(&bookmark1.base_url);
+        let msg_count_before = session.snapshot().messages.len();
+
+        // Wrong epoch or wrong scope_gen is rejected.
+        assert!(!session.apply_in_channel_latency(epoch1 + 1, scope1, 5));
+        assert!(!session.apply_in_channel_latency(epoch1, scope1 + 1, 5));
+        assert_eq!(session.latency_ms(), Some(20));
+
+        // Matching epoch + scope_gen updates ONLY latency_ms.
+        assert!(session.apply_in_channel_latency(epoch1, scope1, 7));
+        assert_eq!(session.latency_ms(), Some(7));
+        assert_eq!(session.last_ping_ms(&bookmark1.base_url), last_ping_before);
+        assert_eq!(session.snapshot().messages.len(), msg_count_before);
+
+        // Server switch bumps epoch and rejects stale in-flight latency.
+        let bookmark2 = ServerBookmark {
+            id: "s2".to_string(),
+            name: "Demo Two".to_string(),
+            base_url: "http://two.example.org".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        let client2 = MumboApiClient::new(&bookmark2.base_url).unwrap();
+        let info2 = ServerInfo {
+            name: "Demo Two".to_string(),
+            ..info1
+        };
+        session
+            .apply_connected(client2, bookmark2, info2, vec![root], Vec::new(), 33)
+            .unwrap();
+        let epoch2 = session.connection_epoch();
+        let scope2 = session.session_scope_generation();
+        assert_ne!(epoch1, epoch2);
+        assert!(!session.apply_in_channel_latency(epoch1, scope1, 9));
+        assert_eq!(session.latency_ms(), Some(33));
+        assert!(session.apply_in_channel_latency(epoch2, scope2, 11));
+        assert_eq!(session.latency_ms(), Some(11));
+
+        // Disconnect clears latency_ms and rejects stale completions.
+        session.disconnect().unwrap();
+        assert_eq!(session.latency_ms(), None);
+        assert!(!session.apply_in_channel_latency(epoch2, scope2, 4));
+    }
+
+    #[test]
+    fn probe_transport_reuses_shared_instance() {
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert!(Arc::ptr_eq(
+            &session.probe_transport(),
+            &session.probe_transport()
         ));
     }
 }
