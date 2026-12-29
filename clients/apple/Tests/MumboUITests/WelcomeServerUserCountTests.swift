@@ -486,6 +486,7 @@ final class WelcomeServerUserCountTests: XCTestCase {
         private var active = 0
         private(set) var maxConcurrent = 0
         private(set) var urls: [URL] = []
+        private(set) var sawCancellation = false
         var delay: Duration = .zero
         var nextRTT = 10
         var shouldFail = false
@@ -497,16 +498,29 @@ final class WelcomeServerUserCountTests: XCTestCase {
         }
 
         func probe(_ url: URL) async throws -> MumboHealthProbeResult {
+            if Task.isCancelled {
+                sawCancellation = true
+                throw CancellationError()
+            }
             active += 1
             if active > maxConcurrent { maxConcurrent = active }
             urls.append(url)
             let wait = delay
             let rtt = nextRTT
             let fail = shouldFail
+            defer { active -= 1 }
             if wait > .zero {
-                try? await Task.sleep(for: wait)
+                do {
+                    try await Task.sleep(for: wait)
+                } catch {
+                    sawCancellation = true
+                    throw error
+                }
             }
-            active -= 1
+            if Task.isCancelled {
+                sawCancellation = true
+                throw CancellationError()
+            }
             if fail {
                 throw URLError(.cannotConnectToHost)
             }
@@ -514,6 +528,44 @@ final class WelcomeServerUserCountTests: XCTestCase {
         }
 
         func count() -> Int { urls.count }
+    }
+
+    private actor HealthProbeGate {
+        private var continuations: [URL: CheckedContinuation<MumboHealthProbeResult, Error>] = [:]
+        private var cancelledURLs: [URL] = []
+        private var enteredCancelledFlag: [URL: Bool] = [:]
+
+        func wait(for url: URL) async throws -> MumboHealthProbeResult {
+            enteredCancelledFlag[url] = Task.isCancelled
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    continuations[url] = continuation
+                }
+            } onCancel: {
+                Task { await self.cancel(url: url) }
+            }
+        }
+
+        func resolve(url: URL, with result: MumboHealthProbeResult) {
+            continuations.removeValue(forKey: url)?.resume(returning: result)
+        }
+
+        func cancel(url: URL) {
+            cancelledURLs.append(url)
+            continuations.removeValue(forKey: url)?.resume(throwing: CancellationError())
+        }
+
+        func hasContinuation(for url: URL) -> Bool {
+            continuations[url] != nil
+        }
+
+        func enteredCancelled(for url: URL) -> Bool? {
+            enteredCancelledFlag[url]
+        }
+
+        func didCancel(_ url: URL) -> Bool {
+            cancelledURLs.contains(url)
+        }
     }
 
     private final class MutableClock: @unchecked Sendable {
@@ -624,9 +676,110 @@ final class WelcomeServerUserCountTests: XCTestCase {
         XCTAssertTrue(updatedQuick)
         XCTAssertEqual(state.quickPublicStatus?.formattedOnlineUsersBadge, "9/64")
         XCTAssertFalse(sawIsPinging)
+        let sawCancel = await healthRecorder.sawCancellation
+        XCTAssertFalse(sawCancel, "Silent /healthz probes must not be cancelled eagerly on creation")
 
         state.surfaceDidDisappear("sidebar")
         XCTAssertEqual(transport.microphoneCaptureActivatedCount, 0)
+    }
+
+    @MainActor
+    func testCancelAllCancelsInFlightHealthProbeAndDiscardsLateResult() async throws {
+        let gate = HealthProbeGate()
+        let url = URL(string: "https://cancel-health.example.org")!
+        let bookmark = MumboServerBookmark(
+            name: "Cancel Health",
+            baseURLString: url.absoluteString,
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let model = FavouriteServerProbeViewModel(
+            healthProbeHandler: { target in
+                try await gate.wait(for: target)
+            }
+        )
+
+        let probeTask = Task {
+            await model.probeHealthzAll(bookmarks: [bookmark])
+        }
+        let entered = await Self.waitUntil { await gate.hasContinuation(for: url) }
+        XCTAssertTrue(entered)
+        let enteredCancelled = await gate.enteredCancelled(for: url)
+        XCTAssertEqual(enteredCancelled, false, "In-flight /healthz probe must start uncancelled")
+
+        model.cancelAll()
+        XCTAssertEqual(model.activeTaskCount(), 0)
+        let cancelled = await Self.waitUntil { await gate.didCancel(url) }
+        XCTAssertTrue(cancelled, "cancelAll() must cancel active /healthz probe")
+        _ = await probeTask.value
+
+        await gate.resolve(url: url, with: MumboHealthProbeResult(rttMs: 99, isReusedConnection: true))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(model.healthResultsByID[bookmark.id])
+        XCTAssertNil(model.resultsByID[bookmark.id])
+        XCTAssertFalse(model.failedIDs.contains(bookmark.id))
+    }
+
+    @MainActor
+    func testStandaloneQuickConnectDeferredRecoveryAfterCooldown() async throws {
+        let clock = MutableClock()
+        let (store, _) = try Self.makeStore()
+        let healthRecorder = HealthConcurrencyRecorder()
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 14, shouldFail: true)
+        let statusRecorder = ProbeCallRecorder()
+
+        let state = WelcomeHubState(
+            quickStatusProbeHandler: { url in
+                await statusRecorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 4, maxUsers: 16), rttMs: 14)
+            },
+            quickHealthProbeHandler: { url in
+                try await healthRecorder.probe(url)
+            },
+            autoRefreshInterval: .seconds(3600),
+            healthPingInterval: .milliseconds(15),
+            recoveryCooldown: .seconds(5),
+            nowProvider: { clock.now() }
+        )
+        state.quickURLString = "https://standalone-quick.example.org"
+        state.surfaceDidAppear("compact", store: store, isSceneActive: true)
+
+        // Initial tick fails -> Quick Connect marked unreachable.
+        let failed = await Self.waitUntil { state.pingFailed }
+        XCTAssertTrue(failed)
+
+        // Recover at t=0 -> fires 1 recovery /api/v1/status and populates quickPublicStatus.
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 16, shouldFail: false)
+        let recovered1 = await Self.waitUntil {
+            !state.pingFailed && state.quickPublicStatus?.formattedOnlineUsersBadge == "4/16"
+        }
+        XCTAssertTrue(recovered1)
+        let count1 = await statusRecorder.count()
+        XCTAssertEqual(count1, 1)
+
+        // Fail and recover again at t=+2s (< 5s cooldown) -> deferred, no duplicate status call.
+        clock.advance(by: .seconds(2))
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 16, shouldFail: true)
+        let failedAgain = await Self.waitUntil { state.pingFailed }
+        XCTAssertTrue(failedAgain)
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 18, shouldFail: false)
+        let healthyAgain = await Self.waitUntil { !state.pingFailed && state.quickLatencyMs == 18 }
+        XCTAssertTrue(healthyAgain)
+        XCTAssertNil(state.quickPublicStatus)
+        try await Task.sleep(for: .milliseconds(40))
+        let countDuringCooldown = await statusRecorder.count()
+        XCTAssertEqual(countDuringCooldown, 1)
+
+        // Advance to t=+5s -> next healthy tick triggers the deferred recovery and restores pill.
+        clock.advance(by: .seconds(3))
+        let recovered2 = await Self.waitUntil {
+            state.quickPublicStatus?.formattedOnlineUsersBadge == "4/16"
+        }
+        XCTAssertTrue(recovered2)
+        let count2 = await statusRecorder.count()
+        XCTAssertEqual(count2, 2)
+
+        state.surfaceDidDisappear("compact")
     }
 
     @MainActor
@@ -688,6 +841,8 @@ final class WelcomeServerUserCountTests: XCTestCase {
         let recovered2 = await Self.waitUntil { await statusRecorder.count() == 2 }
         XCTAssertTrue(recovered2)
         XCTAssertEqual(model.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge, "5/20")
+        let sawCancel = await healthRecorder.sawCancellation
+        XCTAssertFalse(sawCancel)
     }
 
     @MainActor
@@ -727,6 +882,8 @@ final class WelcomeServerUserCountTests: XCTestCase {
         XCTAssertTrue(ticked)
         XCTAssertEqual(model.resultsByID[bookmark.id]?.rttMs, 17)
         XCTAssertEqual(model.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge, "3/12")
+        let sawCancel = await healthRecorder.sawCancellation
+        XCTAssertFalse(sawCancel)
 
         model.stopPeriodicProbing()
         XCTAssertFalse(model.isHealthPingActive)

@@ -43,7 +43,7 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
     private struct InFlightProbe {
         let endpointKey: String
         let isHealthProbe: Bool
-        let task: Task<Void, Never>
+        let cancel: () -> Void
         var subscribers: Set<ProbeTargetKey>
     }
 
@@ -340,13 +340,10 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
                     return .failure(error)
                 }
             }
-            let cancelWrapper = Task<Void, Never> {
-                workTask.cancel()
-            }
             inFlightByToken[token] = InFlightProbe(
                 endpointKey: canonical,
                 isHealthProbe: true,
-                task: cancelWrapper,
+                cancel: { workTask.cancel() },
                 subscribers: subscribers
             )
             for (target, _) in members {
@@ -516,11 +513,11 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
 
     public func cancelAll() {
         stopPeriodicProbing()
-        let tasks = inFlightByToken.values.map(\.task)
+        let cancels = inFlightByToken.values.map(\.cancel)
         inFlightByToken.removeAll()
         activeTokenByTarget.removeAll()
-        for task in tasks {
-            task.cancel()
+        for cancel in cancels {
+            cancel()
         }
         let knownTargets = Set(endpointByTarget.keys).union(generationByTarget.keys)
         for target in knownTargets {
@@ -683,7 +680,7 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
             inFlightByToken[token] = InFlightProbe(
                 endpointKey: canonical,
                 isHealthProbe: false,
-                task: task,
+                cancel: { task.cancel() },
                 subscribers: subscribers
             )
             for (target, _) in members {
@@ -698,7 +695,7 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
         inFlight.subscribers.remove(target)
         if inFlight.subscribers.isEmpty {
             inFlightByToken.removeValue(forKey: token)
-            inFlight.task.cancel()
+            inFlight.cancel()
         } else {
             inFlightByToken[token] = inFlight
         }
@@ -754,11 +751,21 @@ public final class FavouriteServerProbeViewModel: ObservableObject {
     }
 
     private func removeTargets(_ removed: Set<ProbeTargetKey>) {
+        var removedEndpoints: Set<String> = []
         for target in removed {
             detachTarget(target)
             generationByTarget[target] = (generationByTarget[target] ?? 0) &+ 1
-            endpointByTarget.removeValue(forKey: target)
+            if let endpoint = endpointByTarget.removeValue(forKey: target) {
+                removedEndpoints.insert(endpoint)
+            }
             clearState(for: target)
+        }
+        guard !removedEndpoints.isEmpty else { return }
+        let activeEndpoints = Set(endpointByTarget.values)
+        for endpoint in removedEndpoints where !activeEndpoints.contains(endpoint) {
+            lastRecoveryRefreshByEndpoint.removeValue(forKey: endpoint)
+            pendingRecoveryEndpoints.remove(endpoint)
+            status404Endpoints.remove(endpoint)
         }
     }
 

@@ -1685,7 +1685,7 @@ public final class MumboSessionStore: ObservableObject {
         guard isApplicationActive != isActive else { return }
         isApplicationActive = isActive
         if isActive {
-            if apiClient != nil {
+            if isConnectedToServer && apiClient != nil {
                 startServerLatencyPolling(immediateFirstProbe: true)
             }
             reportLatestReadForFocusedConversationIfEligible()

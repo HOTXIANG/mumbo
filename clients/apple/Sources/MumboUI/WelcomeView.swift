@@ -75,6 +75,7 @@ final class WelcomeHubState: ObservableObject {
 
     private var quickProbeTask: Task<Void, Never>?
     private var quickRecoveryTask: Task<Void, Never>?
+    private var pendingQuickRecoveryCanonicalURL: String?
     private var quickProbeGeneration: UInt64 = 0
     private var quickProbeNormalizedURL: String?
 
@@ -286,6 +287,7 @@ final class WelcomeHubState: ObservableObject {
 
     private func clearQuickProbeState() {
         cancelQuickProbe()
+        pendingQuickRecoveryCanonicalURL = nil
         quickLatencyMs = nil
         quickPublicStatus = nil
         pingFailed = false
@@ -420,8 +422,9 @@ final class WelcomeHubState: ObservableObject {
             if pingFailed {
                 pingFailed = false
             }
-            guard wasFailed else { return }
+            guard wasFailed || pendingQuickRecoveryCanonicalURL == canonicalKey else { return }
             if let existingStatus = probeModel.publicStatus(forCanonicalURL: canonicalKey) {
+                pendingQuickRecoveryCanonicalURL = nil
                 quickPublicStatus = existingStatus
                 return
             }
@@ -430,17 +433,21 @@ final class WelcomeHubState: ObservableObject {
                 now: nowProvider(),
                 cooldown: recoveryCooldown
             ) {
+                pendingQuickRecoveryCanonicalURL = nil
                 triggerQuickRecoveryStatusRefresh(
                     url: url,
                     canonicalKey: canonicalKey,
                     generation: expectedGeneration,
                     store: store
                 )
+            } else {
+                pendingQuickRecoveryCanonicalURL = canonicalKey
             }
         case let .failure(error):
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 return
             }
+            pendingQuickRecoveryCanonicalURL = nil
             quickLatencyMs = nil
             quickPublicStatus = nil
             pingFailed = true
@@ -485,6 +492,7 @@ final class WelcomeHubState: ObservableObject {
                           Self.normalizedQuickURLKey(self.quickURLString) == canonicalKey else { return }
                     self.quickRecoveryTask = nil
                     if case .httpError(statusCode: 404, _, _) = apiError {
+                        self.pendingQuickRecoveryCanonicalURL = nil
                         self.quickPublicStatus = nil
                         self.pingFailed = false
                     } else if !self.isPinging {
@@ -515,6 +523,7 @@ final class WelcomeHubState: ObservableObject {
         quickProbeTask = nil
         quickRecoveryTask?.cancel()
         quickRecoveryTask = nil
+        pendingQuickRecoveryCanonicalURL = nil
         let generation = quickProbeGeneration &+ 1
         quickProbeGeneration = generation
 
