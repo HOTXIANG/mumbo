@@ -5,27 +5,33 @@
 //! [`VoiceTransport`].
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use mumbo_core::credentials::InMemoryCredentialStore;
 use mumbo_core::credentials::{
-    CredentialStoreError, IdentityResolutionOutcome, InMemoryCredentialStore,
-    ResolvedIdentityCache, ResolvedIdentitySummary, SecureCredentialStore, StoredAuthSession,
+    preferred_display_label_parts, preferred_handle_parts, CredentialStoreError,
+    IdentityResolutionOutcome, ResolvedIdentityCache, ResolvedIdentitySummary,
+    SecureCredentialStore, StoredAuthSession,
 };
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
 use mumbo_core::{
-    build_channel_tree, flatten_channel_tree, watermark_readers_by_message, AuthMeResponse,
-    AuthSessionResponse, Channel, ChannelNode, ChatMessage, CreateChannelRequest, FlatChannelEntry,
-    JoinTokenRequest, JoinTokenResponse, MessageFormat, MessageScope, PresenceParticipant,
-    PublicStatusResponse, ServerInfo, TypingTracker, TypingUpdatedEvent, TypingUpdatedPayload,
+    build_channel_tree, flatten_channel_tree, normalize_server_url, watermark_readers_by_message,
+    AuthMeResponse, AuthRefreshRequest, AuthSessionRequest, AuthSessionResponse, Channel,
+    ChannelNode, ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest,
+    JoinTokenResponse, MessageFormat, MessageScope, PresenceParticipant, PublicStatusResponse,
+    ServerInfo, TypingTracker, TypingUpdatedEvent, TypingUpdatedPayload,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
     DEFAULT_VAD_LOWER_THRESHOLD_DBFS, DEFAULT_VAD_UPPER_THRESHOLD_DBFS, DEFAULT_VOICE_BITRATE_BPS,
     SUPPORTED_BITRATE_TIERS_BPS,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::api::{
     channel_password_error, is_move_permission_denied, spawn_livekit_prewarm, ApiError,
@@ -45,6 +51,11 @@ pub use crate::api::{
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
     PendingAttachmentItem, PendingAttachmentStatus, MAX_ATTACHMENTS_PER_MESSAGE,
+};
+use crate::auth::{
+    access_token_needs_refresh, credential_save_failure_notice, is_refresh_auth_rejection,
+    map_auth_error, normalized_username, resolve_peer_display_label, BookmarkAuthMode,
+    SESSION_EXPIRED_REAUTH_NOTICE,
 };
 pub use crate::chat_presentation::{
     default_sender_pill_metrics, sender_pill_metrics, SenderPillMetrics,
@@ -1412,14 +1423,21 @@ pub fn probe_health_url_with_transport(
     Ok(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
 }
 
-/// Saved Mumbo server connection profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Saved Mumbo server connection profile (strictly non-secret metadata only;
+/// passwords and tokens live solely inside [`SecureCredentialStore`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerBookmark {
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub identity: String,
     pub display_name: String,
+    #[serde(default)]
+    pub auth_mode: BookmarkAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_username: Option<String>,
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 impl ServerBookmark {
@@ -1435,6 +1453,672 @@ impl ServerBookmark {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: user.clone(),
             display_name: user,
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        }
+    }
+
+    /// Returns the normalized account username when `auth_mode == Account`.
+    pub fn effective_username(&self) -> Option<String> {
+        if self.auth_mode != BookmarkAuthMode::Account {
+            return None;
+        }
+        let raw = self
+            .saved_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.identity.as_str());
+        let norm = normalized_username(raw);
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    /// Returns a human-readable subtitle label without leaking raw `usr_...` IDs.
+    pub fn display_subtitle_identity(&self) -> String {
+        match self.auth_mode {
+            BookmarkAuthMode::Account => {
+                if let Some(username) =
+                    preferred_handle_parts(self.saved_username.as_deref(), Some(&self.identity))
+                {
+                    format!("Account · @{username}")
+                } else {
+                    "Account".to_string()
+                }
+            }
+            BookmarkAuthMode::Guest => {
+                let label = preferred_display_label_parts(
+                    Some(&self.display_name),
+                    None,
+                    Some(&self.identity),
+                    true,
+                );
+                format!("Guest · {label}")
+            }
+        }
+    }
+}
+
+/// Errors returned when validating/importing bookmark JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkImportError {
+    InvalidJson,
+    ForbiddenSecretField(String),
+}
+
+impl std::fmt::Display for BookmarkImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson => f.write_str("invalid bookmark JSON"),
+            Self::ForbiddenSecretField(name) => {
+                write!(
+                    f,
+                    "bookmark JSON contains forbidden secret field \"{name}\""
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BookmarkImportError {}
+
+const FORBIDDEN_BOOKMARK_SECRET_KEYS: &[&str] = &[
+    "password",
+    "account_password",
+    "accountpassword",
+    "refresh_token",
+    "refreshtoken",
+    "access_token",
+    "accesstoken",
+    "passphrase",
+    "server_passphrase",
+    "serverpassphrase",
+    "invite_code",
+    "invitecode",
+    "token",
+    "secret",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BookmarksFileEnvelope {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    bookmarks: Vec<ServerBookmark>,
+    #[serde(default)]
+    account_password_owners: HashMap<String, String>,
+}
+
+/// Returns `$XDG_CONFIG_HOME/mumbo/bookmarks.json` (or `~/.config/mumbo/bookmarks.json`).
+pub fn bookmarks_storage_path() -> PathBuf {
+    crate::updater::mumbo_config_dir().join("bookmarks.json")
+}
+
+fn find_forbidden_secret_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.trim().to_ascii_lowercase();
+                if FORBIDDEN_BOOKMARK_SECRET_KEYS.contains(&lower.as_str()) {
+                    return Some(k.clone());
+                }
+                if let Some(found) = find_forbidden_secret_key(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(find_forbidden_secret_key),
+        _ => None,
+    }
+}
+
+/// Exports strictly non-secret bookmarks JSON, forcing `remember_password: false`
+/// on every entry so exported files never claim or carry saved credentials.
+pub fn export_bookmarks_json(bookmarks: &[ServerBookmark]) -> Result<String, serde_json::Error> {
+    let sanitized: Vec<ServerBookmark> = bookmarks
+        .iter()
+        .map(|bm| {
+            let mut copy = bm.clone();
+            copy.remember_password = false;
+            copy
+        })
+        .collect();
+    serde_json::to_string_pretty(&sanitized)
+}
+
+/// Parses and validates imported bookmark JSON (legacy bare array or envelope),
+/// rejecting any forbidden secret key and resetting `remember_password: false`.
+pub fn import_bookmarks_json(raw: &str) -> Result<Vec<ServerBookmark>, BookmarkImportError> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| BookmarkImportError::InvalidJson)?;
+    if let Some(forbidden) = find_forbidden_secret_key(&value) {
+        return Err(BookmarkImportError::ForbiddenSecretField(forbidden));
+    }
+    let mut bookmarks: Vec<ServerBookmark> = if value.is_array() {
+        serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?
+    } else if value.is_object() {
+        let env: BookmarksFileEnvelope =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        env.bookmarks
+    } else {
+        return Err(BookmarkImportError::InvalidJson);
+    };
+    for bm in &mut bookmarks {
+        bm.remember_password = false;
+    }
+    Ok(bookmarks)
+}
+
+/// Loads persisted bookmarks and non-secret `account_password_owners` metadata.
+/// Accepts both the versioned envelope object and legacy bare JSON arrays.
+pub fn load_bookmarks_from_path(
+    path: &Path,
+) -> Result<(Vec<ServerBookmark>, HashMap<String, String>), BookmarkImportError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((vec![ServerBookmark::default_local()], HashMap::new()));
+        }
+        Err(_) => return Err(BookmarkImportError::InvalidJson),
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| BookmarkImportError::InvalidJson)?;
+    if let Some(forbidden) = find_forbidden_secret_key(&value) {
+        return Err(BookmarkImportError::ForbiddenSecretField(forbidden));
+    }
+    if value.is_array() {
+        let list: Vec<ServerBookmark> =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        return Ok((
+            if list.is_empty() {
+                vec![ServerBookmark::default_local()]
+            } else {
+                list
+            },
+            HashMap::new(),
+        ));
+    }
+    if value.is_object() {
+        let env: BookmarksFileEnvelope =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        let list = if env.bookmarks.is_empty() {
+            vec![ServerBookmark::default_local()]
+        } else {
+            env.bookmarks
+        };
+        let owners = env
+            .account_password_owners
+            .into_iter()
+            .filter_map(|(url, user)| {
+                let canonical = normalize_server_url(&url).ok()?;
+                let norm_user = normalized_username(&user);
+                (!norm_user.is_empty()).then_some((canonical, norm_user))
+            })
+            .collect();
+        return Ok((list, owners));
+    }
+    Err(BookmarkImportError::InvalidJson)
+}
+
+/// Atomically writes strictly non-secret bookmarks and owner metadata with
+/// mode `0700` directory and `0600` file permissions on Unix.
+pub fn save_bookmarks_to_path(
+    path: &Path,
+    bookmarks: &[ServerBookmark],
+    account_password_owners: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let env = BookmarksFileEnvelope {
+        version: 1,
+        bookmarks: bookmarks.to_vec(),
+        account_password_owners: account_password_owners.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&env)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bookmarks.json"),
+        std::process::id(),
+        current_unix_ms()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Password storage instruction emitted by [`prepare_pre_connect_auth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreConnectPasswordAction {
+    None,
+    Save { username: String, password: String },
+    DeleteIfUnreferenced { username: String },
+}
+
+/// Redacted error returned when pre-connect authentication cannot proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreConnectAuthError {
+    PasswordRequired,
+    SessionExpired,
+    AuthFailed(String),
+}
+
+impl std::fmt::Display for PreConnectAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordRequired => f.write_str("Please enter your account password to sign in."),
+            Self::SessionExpired => f.write_str(SESSION_EXPIRED_REAUTH_NOTICE),
+            Self::AuthFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PreConnectAuthError {}
+
+/// Outcome of [`prepare_pre_connect_auth`] applied atomically inside
+/// [`MumboSessionState::apply_connected_with_pre_auth`] only if `connect_generation` is current.
+#[derive(Clone)]
+pub struct PreConnectAuthResult {
+    pub canonical_server_url: String,
+    pub session_to_save: Option<StoredAuthSession>,
+    pub summary: Option<ResolvedIdentitySummary>,
+    pub access_token: Option<String>,
+    pub password_action: PreConnectPasswordAction,
+    pub is_credential_store_locked: bool,
+    pub persistence_warning: Option<String>,
+}
+
+impl std::fmt::Debug for PreConnectAuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreConnectAuthResult")
+            .field("canonical_server_url", &self.canonical_server_url)
+            .field("has_session_to_save", &self.session_to_save.is_some())
+            .field("summary", &self.summary)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "password_action",
+                &match &self.password_action {
+                    PreConnectPasswordAction::None => "none",
+                    PreConnectPasswordAction::Save { .. } => "save(<redacted>)",
+                    PreConnectPasswordAction::DeleteIfUnreferenced { .. } => {
+                        "delete_if_unreferenced"
+                    }
+                },
+            )
+            .field(
+                "is_credential_store_locked",
+                &self.is_credential_store_locked,
+            )
+            .finish()
+    }
+}
+
+fn build_stored_session_from_response(
+    canonical_url: &str,
+    resp: &AuthSessionResponse,
+    existing_roles: Vec<String>,
+) -> StoredAuthSession {
+    StoredAuthSession {
+        canonical_server_url: canonical_url.to_string(),
+        user: resp.user.clone(),
+        refresh_token: resp.refresh_token.clone(),
+        refresh_expires_at: resp.refresh_expires_at.clone(),
+        access_token: Some(resp.access_token.clone()),
+        access_expires_at: Some(resp.access_expires_at.clone()),
+        family_id: resp.family_id.clone(),
+        auth_method: resp.auth_method.clone(),
+        roles: existing_roles,
+        updated_at: resp.user.last_seen_at.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_or_refresh_session(
+    client: &MumboApiClient,
+    canonical_url: &str,
+    stored: StoredAuthSession,
+    store: &dyn SecureCredentialStore,
+    existing_owner_username: Option<&str>,
+    is_remember_opted_in: bool,
+    now_ms: i64,
+) -> Result<PreConnectAuthResult, PreConnectAuthError> {
+    if !access_token_needs_refresh(
+        stored.access_token.as_deref(),
+        stored.access_expires_at.as_deref(),
+        now_ms,
+    ) {
+        let access_token = stored.access_token.clone().filter(|t| !t.trim().is_empty());
+        let summary = stored.redacted_summary(true, false);
+        return Ok(PreConnectAuthResult {
+            canonical_server_url: canonical_url.to_string(),
+            session_to_save: None,
+            summary: Some(summary),
+            access_token,
+            password_action: PreConnectPasswordAction::None,
+            is_credential_store_locked: false,
+            persistence_warning: None,
+        });
+    }
+
+    match client.refresh_auth_session(&AuthRefreshRequest {
+        refresh_token: stored.refresh_token.clone(),
+    }) {
+        Ok(refreshed) => {
+            let rotated =
+                build_stored_session_from_response(canonical_url, &refreshed, stored.roles);
+            let summary = rotated.redacted_summary(true, false);
+            Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url.to_string(),
+                session_to_save: Some(rotated),
+                summary: Some(summary),
+                access_token: Some(refreshed.access_token),
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            })
+        }
+        Err(err) if is_refresh_auth_rejection(&err) => {
+            // Strictly fail closed: only re-auth with remembered password when
+            // opted in AND the stored owner matches this session's username.
+            let session_user = stored
+                .user
+                .username
+                .as_deref()
+                .map(normalized_username)
+                .filter(|u| !u.is_empty());
+            let owner = existing_owner_username
+                .map(normalized_username)
+                .filter(|u| !u.is_empty());
+            if is_remember_opted_in && session_user.is_some() && owner == session_user {
+                let username = session_user.unwrap_or_default();
+                match store.load_account_password(canonical_url) {
+                    Ok(Some(pw)) if !pw.is_empty() => {
+                        let req = AuthSessionRequest {
+                            mode: Some("local_login".to_string()),
+                            display_name: None,
+                            passphrase: None,
+                            invite_code: None,
+                            username: Some(username),
+                            password: Some(pw),
+                        };
+                        match client.create_auth_session(&req) {
+                            Ok(reauthed) => {
+                                let new_stored = build_stored_session_from_response(
+                                    canonical_url,
+                                    &reauthed,
+                                    stored.roles,
+                                );
+                                let summary = new_stored.redacted_summary(true, false);
+                                Ok(PreConnectAuthResult {
+                                    canonical_server_url: canonical_url.to_string(),
+                                    session_to_save: Some(new_stored),
+                                    summary: Some(summary),
+                                    access_token: Some(reauthed.access_token),
+                                    password_action: PreConnectPasswordAction::None,
+                                    is_credential_store_locked: false,
+                                    persistence_warning: None,
+                                })
+                            }
+                            Err(reauth_err) => {
+                                Err(PreConnectAuthError::AuthFailed(map_auth_error(&reauth_err)))
+                            }
+                        }
+                    }
+                    Err(store_err) if store_err.is_transient_lock() => Ok(PreConnectAuthResult {
+                        canonical_server_url: canonical_url.to_string(),
+                        session_to_save: None,
+                        summary: Some(stored.redacted_summary(true, true)),
+                        access_token: None,
+                        password_action: PreConnectPasswordAction::None,
+                        is_credential_store_locked: true,
+                        persistence_warning: None,
+                    }),
+                    _ => Err(PreConnectAuthError::SessionExpired),
+                }
+            } else {
+                Err(PreConnectAuthError::SessionExpired)
+            }
+        }
+        Err(_) => {
+            // Preserve cached identity on transient network/5xx failures (no Guest downgrade).
+            Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url.to_string(),
+                session_to_save: None,
+                summary: Some(stored.redacted_summary(true, false)),
+                access_token: stored.access_token.clone().filter(|t| !t.trim().is_empty()),
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            })
+        }
+    }
+}
+
+/// Runs pre-connect authentication, session restoration, proactive `<= 60 s`
+/// access-token refresh, and owner-bound remembered-password `local_login`
+/// fallback BEFORE any join token is minted (zero Guest flash, zero double-join).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_pre_connect_auth(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    explicit_password: Option<&str>,
+    remember_password_override: Option<bool>,
+    store: &dyn SecureCredentialStore,
+    existing_owner_username: Option<&str>,
+    is_remember_opted_in: bool,
+    now_ms: i64,
+) -> Result<PreConnectAuthResult, PreConnectAuthError> {
+    let canonical_url = normalize_server_url(&bookmark.base_url)
+        .unwrap_or_else(|_| normalize_server_key(&bookmark.base_url));
+    let owner = existing_owner_username
+        .map(normalized_username)
+        .filter(|u| !u.is_empty());
+
+    if bookmark.auth_mode == BookmarkAuthMode::Account {
+        let target_username = bookmark.effective_username();
+        if let Some(pw) = explicit_password.filter(|s| !s.is_empty()) {
+            let Some(username) = target_username else {
+                return Err(PreConnectAuthError::AuthFailed(
+                    "Please enter your username.".to_string(),
+                ));
+            };
+            let display_name = {
+                let d = bookmark.display_name.trim();
+                (!d.is_empty() && !d.starts_with("usr_") && d != username).then_some(d.to_string())
+            };
+            let req = AuthSessionRequest {
+                mode: Some("local_login".to_string()),
+                display_name,
+                passphrase: None,
+                invite_code: None,
+                username: Some(username.clone()),
+                password: Some(pw.to_string()),
+            };
+            let resp = client
+                .create_auth_session(&req)
+                .map_err(|err| PreConnectAuthError::AuthFailed(map_auth_error(&err)))?;
+            let stored = build_stored_session_from_response(&canonical_url, &resp, Vec::new());
+            let summary = stored.redacted_summary(true, false);
+            let password_action = match remember_password_override {
+                Some(true) => PreConnectPasswordAction::Save {
+                    username,
+                    password: pw.to_string(),
+                },
+                Some(false) => PreConnectPasswordAction::DeleteIfUnreferenced { username },
+                None if bookmark.remember_password => PreConnectPasswordAction::Save {
+                    username,
+                    password: pw.to_string(),
+                },
+                None => PreConnectPasswordAction::None,
+            };
+            return Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: Some(stored),
+                summary: Some(summary),
+                access_token: Some(resp.access_token),
+                password_action,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            });
+        }
+
+        // Saved Account bookmark without explicit password: check stored session matching username.
+        let stored_res = store.load_auth_session(&canonical_url);
+        match stored_res {
+            Err(err) if err.is_transient_lock() => {
+                return Ok(PreConnectAuthResult {
+                    canonical_server_url: canonical_url,
+                    session_to_save: None,
+                    summary: None,
+                    access_token: None,
+                    password_action: PreConnectPasswordAction::None,
+                    is_credential_store_locked: true,
+                    persistence_warning: None,
+                });
+            }
+            Ok(Some(stored))
+                if !stored
+                    .user
+                    .provider
+                    .eq(&mumbo_core::AuthIdentityProvider::Guest) =>
+            {
+                let stored_user = stored
+                    .user
+                    .username
+                    .as_deref()
+                    .map(normalized_username)
+                    .filter(|u| !u.is_empty());
+                if target_username.is_some() && stored_user == target_username {
+                    return restore_or_refresh_session(
+                        client,
+                        &canonical_url,
+                        stored,
+                        store,
+                        owner.as_deref(),
+                        is_remember_opted_in,
+                        now_ms,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        // No matching stored session: only reuse remembered password when strictly bound to target_username.
+        let Some(username) = target_username else {
+            return Err(PreConnectAuthError::PasswordRequired);
+        };
+        if !is_remember_opted_in || owner.as_deref() != Some(username.as_str()) {
+            return Err(PreConnectAuthError::PasswordRequired);
+        }
+        match store.load_account_password(&canonical_url) {
+            Err(err) if err.is_transient_lock() => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: true,
+                persistence_warning: None,
+            }),
+            Ok(Some(pw)) if !pw.is_empty() => {
+                let req = AuthSessionRequest {
+                    mode: Some("local_login".to_string()),
+                    display_name: None,
+                    passphrase: None,
+                    invite_code: None,
+                    username: Some(username),
+                    password: Some(pw),
+                };
+                let resp = client
+                    .create_auth_session(&req)
+                    .map_err(|err| PreConnectAuthError::AuthFailed(map_auth_error(&err)))?;
+                let stored = build_stored_session_from_response(&canonical_url, &resp, Vec::new());
+                let summary = stored.redacted_summary(true, false);
+                Ok(PreConnectAuthResult {
+                    canonical_server_url: canonical_url,
+                    session_to_save: Some(stored),
+                    summary: Some(summary),
+                    access_token: Some(resp.access_token),
+                    password_action: PreConnectPasswordAction::None,
+                    is_credential_store_locked: false,
+                    persistence_warning: None,
+                })
+            }
+            _ => Err(PreConnectAuthError::PasswordRequired),
+        }
+    } else {
+        // Guest mode: NEVER delete saved account passwords. Restore any existing
+        // stored session for this canonical server URL before joining.
+        match store.load_auth_session(&canonical_url) {
+            Ok(Some(stored)) => restore_or_refresh_session(
+                client,
+                &canonical_url,
+                stored,
+                store,
+                owner.as_deref(),
+                is_remember_opted_in,
+                now_ms,
+            ),
+            Err(err) if err.is_transient_lock() => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: true,
+                persistence_warning: None,
+            }),
+            _ => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            }),
         }
     }
 }
@@ -1801,16 +2485,42 @@ pub fn fetch_connect_bundle(
     bookmark: &ServerBookmark,
     auto_join_channel_id: Option<&str>,
 ) -> Result<ConnectBundle, SessionError> {
+    fetch_connect_bundle_with_auth(client, bookmark, auto_join_channel_id, None, None, None)
+}
+
+/// Concurrent control-plane connect bundle optionally carrying a pre-authenticated
+/// Bearer access token and human-readable display identity so speculative join
+/// never flashes Guest or leaks raw `usr_...` IDs.
+pub fn fetch_connect_bundle_with_auth(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    auto_join_channel_id: Option<&str>,
+    auth_bearer: Option<&str>,
+    auth_identity: Option<&str>,
+    auth_display_name: Option<&str>,
+) -> Result<ConnectBundle, SessionError> {
     let connect_start = Instant::now();
     let auto_join_target = auto_join_channel_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let display_name = if bookmark.display_name.trim().is_empty() {
-        bookmark.identity.clone()
-    } else {
-        bookmark.display_name.clone()
-    };
+    let display_name = auth_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("usr_"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            preferred_display_label_parts(
+                Some(&bookmark.display_name),
+                bookmark.saved_username.as_deref(),
+                Some(&bookmark.identity),
+                bookmark.auth_mode == BookmarkAuthMode::Guest,
+            )
+            .to_string()
+        });
+    let join_identity = auth_identity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bookmark.identity.as_str());
 
     let (health_res, info_res, channels_res, presence, speculative_token) =
         std::thread::scope(|scope| {
@@ -1830,7 +2540,7 @@ pub fn fetch_connect_bundle(
             let channels_handle = scope.spawn(|| client.list_channels_with_metadata(None));
             let presence_handle = scope.spawn(|| client.list_presence().unwrap_or_default());
             let token_handle = auto_join_target.as_deref().map(|target_id| {
-                let identity = bookmark.identity.clone();
+                let identity = join_identity.to_string();
                 let display = display_name.clone();
                 scope.spawn(move || {
                     let start = Instant::now();
@@ -1844,7 +2554,7 @@ pub fn fetch_connect_bundle(
                                 password: None,
                                 passphrase: None,
                             },
-                            None,
+                            auth_bearer,
                         )
                         .map(|(tok, routing, timing)| {
                             (tok, routing, timing, start.elapsed().as_millis() as u64)
@@ -2118,6 +2828,12 @@ pub struct SessionSnapshot {
     pub auth_summary: Option<ResolvedIdentitySummary>,
     pub active_join_token_identity: Option<String>,
     pub direct_message_requires_account: bool,
+    pub credential_store_fallback_notice: Option<String>,
+    pub hydrated_identities: HashMap<String, ResolvedIdentitySummary>,
+    pub hydrated_locked_urls: HashSet<String>,
+    pub remembered_password_urls: HashSet<String>,
+    pub account_password_owners: HashMap<String, String>,
+    pub active_has_remembered_password: bool,
 }
 
 impl SessionSnapshot {
@@ -2799,8 +3515,27 @@ pub struct MumboSessionState {
     active_join_token: Option<String>,
     /// Server-confirmed identity returned alongside `active_join_token`.
     active_join_token_identity: Option<String>,
-    /// Credential storage abstraction (defaults to in-memory; zero plaintext XDG files).
+    /// Credential storage abstraction (Secret Service via `secret-tool`, falling
+    /// back cleanly to in-memory with a non-blocking UI notice).
     credential_store: Arc<dyn SecureCredentialStore>,
+    /// Non-blocking notice surfaced when persistent keyring storage is unavailable.
+    credential_store_fallback_notice: Option<String>,
+    /// Non-secret owner binding (`canonical_url -> normalized_username`) ensuring
+    /// a single-slot remembered password is never used for a different account.
+    account_password_owners: HashMap<String, String>,
+    /// Non-secret set of canonical URLs confirmed to have a saved `account_password`.
+    remembered_password_urls: HashSet<String>,
+    /// Secret-free hydrated identity summaries displayed on Welcome Hub.
+    hydrated_identities: HashMap<String, ResolvedIdentitySummary>,
+    /// Canonical URLs whose startup hydration hit `InteractionNotAllowed`.
+    hydrated_locked_urls: HashSet<String>,
+    /// Optional path to `$XDG_CONFIG_HOME/mumbo/bookmarks.json` (set at GUI startup).
+    bookmarks_path: Option<PathBuf>,
+    /// Monotonic generation bumped on every connect attempt, disconnect, and sign-out
+    /// so stale in-flight connect workers never write back tokens/passwords.
+    connect_generation: u64,
+    /// Injectable unix-ms clock for deterministic token expiry/refresh tests.
+    now_provider: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Session-scoped cache preventing silent Guest downgrade on transient lock.
     resolved_identity_cache: ResolvedIdentityCache,
     /// Strictly secret-free summary of the active server account (or lock-preserved cache).
@@ -2884,6 +3619,7 @@ impl MumboSessionState {
         let probe_http_transport = http_transport
             .clone()
             .unwrap_or_else(|| Arc::new(crate::api::StdHttpTransport::new(SERVER_PROBE_TIMEOUT)));
+        let cred_init = crate::credentials_linux::default_credential_store_init();
         Self {
             voice,
             http_transport,
@@ -2925,7 +3661,15 @@ impl MumboSessionState {
             next_message_id: 1,
             active_join_token: None,
             active_join_token_identity: None,
-            credential_store: Arc::new(InMemoryCredentialStore::new()),
+            credential_store: cred_init.store,
+            credential_store_fallback_notice: cred_init.fallback_notice,
+            account_password_owners: HashMap::new(),
+            remembered_password_urls: HashSet::new(),
+            hydrated_identities: HashMap::new(),
+            hydrated_locked_urls: HashSet::new(),
+            bookmarks_path: None,
+            connect_generation: 0,
+            now_provider: Arc::new(|| current_unix_ms() as i64),
             resolved_identity_cache: ResolvedIdentityCache::new(),
             active_auth_summary: None,
             direct_message_requires_account: false,
@@ -3306,23 +4050,23 @@ impl MumboSessionState {
         }
         let resolved_name = display_name
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.starts_with("usr_"))
             .map(str::to_string)
             .or_else(|| {
                 self.direct_conversations
                     .iter()
                     .find(|c| c.peer_identity == peer)
                     .and_then(|c| c.peer_display_name.clone())
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("usr_"))
             })
             .or_else(|| {
                 self.presence
                     .iter()
                     .find(|p| p.identity == peer)
                     .map(|p| p.display_name.clone())
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("usr_"))
             })
-            .unwrap_or_else(|| peer.to_string());
+            .unwrap_or_else(|| resolve_peer_display_label(None, peer).to_string());
         self.active_direct_target = Some(ActiveDirectTarget {
             identity: peer.to_string(),
             display_name: resolved_name,
@@ -4000,10 +4744,412 @@ impl MumboSessionState {
             .unwrap_or_default()
     }
 
-    /// Replaces the credential storage backend (e.g. for fault-injection tests).
+    /// Replaces the credential storage backend (e.g. for fault-injection tests)
+    /// and clears any prior fallback notice.
     pub fn set_credential_store(&mut self, store: Arc<dyn SecureCredentialStore>) {
         self.credential_store = store;
+        self.credential_store_fallback_notice = None;
         self.auth_generation = self.auth_generation.wrapping_add(1);
+    }
+
+    /// Sets an explicit fallback notice (e.g. in tests simulating missing keyring).
+    pub fn set_credential_store_fallback_notice(&mut self, notice: Option<String>) {
+        self.credential_store_fallback_notice = notice;
+    }
+
+    /// Returns the non-blocking fallback notice when persistent keyring is unavailable.
+    pub fn credential_store_fallback_notice(&self) -> Option<&str> {
+        self.credential_store_fallback_notice.as_deref()
+    }
+
+    /// Configures the on-disk `bookmarks.json` path (non-secret metadata only).
+    pub fn set_bookmarks_path(&mut self, path: Option<PathBuf>) {
+        self.bookmarks_path = path;
+    }
+
+    /// Loads bookmarks and non-secret `account_password_owners` from `bookmarks_path`.
+    pub fn load_bookmarks_from_disk(&mut self) -> Result<(), BookmarkImportError> {
+        let Some(path) = self.bookmarks_path.clone() else {
+            return Ok(());
+        };
+        let (bookmarks, owners) = load_bookmarks_from_path(&path)?;
+        self.bookmarks = bookmarks;
+        self.account_password_owners = owners;
+        Ok(())
+    }
+
+    fn persist_bookmarks_if_configured(&self) {
+        let Some(ref path) = self.bookmarks_path else {
+            return;
+        };
+        if let Err(err) =
+            save_bookmarks_to_path(path, &self.bookmarks, &self.account_password_owners)
+        {
+            eprintln!("mumbo-linux: failed to persist bookmarks metadata: {err}");
+        }
+    }
+
+    /// Overrides the unix-ms clock used for token refresh window checks (tests).
+    pub fn set_now_provider(&mut self, provider: Arc<dyn Fn() -> i64 + Send + Sync>) {
+        self.now_provider = provider;
+    }
+
+    /// Current unix timestamp in milliseconds from the configured clock.
+    pub fn now_unix_ms(&self) -> i64 {
+        (self.now_provider)()
+    }
+
+    /// Advances and returns the monotonic connect attempt generation.
+    pub fn begin_connect_attempt(&mut self) -> u64 {
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        if self.connect_generation == 0 {
+            self.connect_generation = 1;
+        }
+        self.connect_generation
+    }
+
+    /// Returns `true` only when `generation` matches the latest connect attempt
+    /// and has not been invalidated by Disconnect, Sign Out, or a newer Connect.
+    pub fn is_connect_attempt_current(&self, generation: u64) -> bool {
+        generation != 0 && self.connect_generation == generation
+    }
+
+    /// Returns the non-secret owner username bound to `server_url`'s remembered password.
+    pub fn remembered_password_owner(&self, server_url: &str) -> Option<&str> {
+        let canonical = normalize_server_url(server_url).ok()?;
+        self.account_password_owners
+            .get(&canonical)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when `server_url` has a remembered password (and when
+    /// `expected_username` is provided, fails closed unless the stored owner matches).
+    pub fn has_remembered_password_for(
+        &self,
+        server_url: &str,
+        expected_username: Option<&str>,
+    ) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if !self.remembered_password_urls.contains(&canonical) {
+            return false;
+        }
+        let Some(expected) = expected_username else {
+            return true;
+        };
+        let norm_expected = normalized_username(expected);
+        if norm_expected.is_empty() {
+            return false;
+        }
+        self.account_password_owners
+            .get(&canonical)
+            .is_some_and(|owner| normalized_username(owner) == norm_expected)
+    }
+
+    /// Returns `true` when any bookmark (other than `exclude_bookmark_id`) opts into
+    /// remembering the password for `(canonical_url, normalized_username)`.
+    fn has_other_opted_in_bookmark(
+        &self,
+        canonical_url: &str,
+        owner_username: Option<&str>,
+        exclude_bookmark_id: Option<&str>,
+    ) -> bool {
+        let norm_owner = owner_username
+            .map(normalized_username)
+            .filter(|s| !s.is_empty());
+        self.bookmarks.iter().any(|bm| {
+            if exclude_bookmark_id == Some(bm.id.as_str()) {
+                return false;
+            }
+            if bm.auth_mode != BookmarkAuthMode::Account || !bm.remember_password {
+                return false;
+            }
+            let Ok(bm_canonical) = normalize_server_url(&bm.base_url) else {
+                return false;
+            };
+            if bm_canonical != canonical_url {
+                return false;
+            }
+            match norm_owner.as_deref() {
+                Some(owner) => bm.effective_username().as_deref() == Some(owner),
+                None => true,
+            }
+        })
+    }
+
+    /// Returns `true` when `server_url` has either a matching opted-in bookmark
+    /// or a remembered-password owner binding matching `username` (when provided).
+    /// Fails closed when `username` is missing or differs from the stored owner.
+    pub fn is_remember_password_opted_in(&self, server_url: &str, username: Option<&str>) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if self.has_other_opted_in_bookmark(&canonical, username, None) {
+            return true;
+        }
+        match username.map(normalized_username).filter(|s| !s.is_empty()) {
+            Some(norm_user) => self
+                .account_password_owners
+                .get(&canonical)
+                .is_some_and(|owner| normalized_username(owner) == norm_user),
+            None => self.account_password_owners.contains_key(&canonical),
+        }
+    }
+
+    /// Persists or clears the remembered password choice emitted by `AccountAuthSheet`.
+    /// When `remember` is `true`, binds the password to `(canonical_url, normalized_username)`.
+    /// When `remember` is `false` and `explicitly_unchecked` is `true`, clears the saved slot
+    /// and matching bookmark flags for that owner; otherwise performs ref-counted cleanup.
+    pub fn apply_account_auth_password_preference(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+        explicitly_unchecked: bool,
+    ) -> Option<String> {
+        let norm_user = normalized_username(username);
+        if norm_user.is_empty() {
+            return None;
+        }
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return None;
+        };
+        if remember {
+            if password.is_empty() {
+                return None;
+            }
+            if let Err(err) =
+                self.save_remembered_account_password(&canonical, &norm_user, password)
+            {
+                return Some(credential_save_failure_notice(&err));
+            }
+            return None;
+        }
+        if explicitly_unchecked {
+            if self.remembered_password_owner(&canonical) == Some(norm_user.as_str()) {
+                let _ = self.credential_store.delete_account_password(&canonical);
+                self.account_password_owners.remove(&canonical);
+                self.remembered_password_urls.remove(&canonical);
+                for bm in self
+                    .bookmarks
+                    .iter_mut()
+                    .chain(self.recent_bookmarks.iter_mut())
+                {
+                    if normalize_server_url(&bm.base_url).ok().as_deref()
+                        == Some(canonical.as_str())
+                        && bm.effective_username().as_deref() == Some(norm_user.as_str())
+                    {
+                        bm.remember_password = false;
+                    }
+                }
+                self.persist_bookmarks_if_configured();
+            }
+            return None;
+        }
+        let _ = self.delete_account_password_if_unreferenced(&canonical, Some(&norm_user), None);
+        None
+    }
+
+    /// Returns `true` when `server_url` has a cached non-guest session or a bound
+    /// remembered password matching `expected_username` (fails closed on mismatch).
+    pub fn has_stored_auth_or_password_for(
+        &self,
+        server_url: &str,
+        expected_username: Option<&str>,
+    ) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if self.has_remembered_password_for(&canonical, expected_username) {
+            return true;
+        }
+        let Some(summary) = self.hydrated_identities.get(&canonical) else {
+            return false;
+        };
+        if summary.is_guest {
+            return false;
+        }
+        match expected_username {
+            Some(expected) => {
+                let norm = normalized_username(expected);
+                !norm.is_empty()
+                    && summary
+                        .username
+                        .as_deref()
+                        .map(normalized_username)
+                        .is_some_and(|u| u == norm)
+            }
+            None => true,
+        }
+    }
+
+    /// Saves a remembered account password strictly inside `credential_store` and
+    /// records its non-secret `(canonical_url -> normalized_username)` owner binding.
+    pub fn save_remembered_account_password(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let norm_user = normalized_username(username);
+        if norm_user.is_empty() || password.is_empty() {
+            return Ok(());
+        }
+        self.credential_store
+            .save_account_password(&canonical, password)?;
+        self.account_password_owners
+            .insert(canonical.clone(), norm_user);
+        self.remembered_password_urls.insert(canonical);
+        self.persist_bookmarks_if_configured();
+        Ok(())
+    }
+
+    /// Loads a remembered password ONLY if `expected_username` matches the stored owner
+    /// (fails closed when owner metadata is missing or differs).
+    pub fn load_bound_account_password(
+        &self,
+        server_url: &str,
+        expected_username: &str,
+    ) -> Result<Option<String>, CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let norm_expected = normalized_username(expected_username);
+        if norm_expected.is_empty() {
+            return Ok(None);
+        }
+        let owner = self
+            .account_password_owners
+            .get(&canonical)
+            .map(|s| normalized_username(s));
+        if owner.as_deref() != Some(norm_expected.as_str()) {
+            return Ok(None);
+        }
+        self.credential_store.load_account_password(&canonical)
+    }
+
+    /// Deletes the saved `account_password` for `server_url` only if no other
+    /// opted-in bookmark references the same `(canonical_url, owner_username)`.
+    /// When `username` is provided and does not match the stored owner, does NOT
+    /// delete another user's saved password.
+    pub fn delete_account_password_if_unreferenced(
+        &mut self,
+        server_url: &str,
+        username: Option<&str>,
+        exclude_bookmark_id: Option<&str>,
+    ) -> Result<bool, CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let owner = self
+            .account_password_owners
+            .get(&canonical)
+            .map(|s| normalized_username(s))
+            .filter(|s| !s.is_empty());
+        if let Some(req_user) = username.map(normalized_username).filter(|s| !s.is_empty()) {
+            if owner.as_deref() != Some(req_user.as_str()) {
+                return Ok(false);
+            }
+        }
+        if self.has_other_opted_in_bookmark(&canonical, owner.as_deref(), exclude_bookmark_id) {
+            return Ok(false);
+        }
+        self.credential_store.delete_account_password(&canonical)?;
+        self.account_password_owners.remove(&canonical);
+        self.remembered_password_urls.remove(&canonical);
+        self.persist_bookmarks_if_configured();
+        Ok(true)
+    }
+
+    /// Unconditionally clears saved password, owner metadata, and bookmark
+    /// `remember_password` flags for `server_url` (used strictly on explicit Sign Out).
+    fn delete_account_password_unconditional(
+        &mut self,
+        server_url: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        self.credential_store.delete_account_password(&canonical)?;
+        self.account_password_owners.remove(&canonical);
+        self.remembered_password_urls.remove(&canonical);
+        for bm in self
+            .bookmarks
+            .iter_mut()
+            .chain(self.recent_bookmarks.iter_mut())
+        {
+            if normalize_server_url(&bm.base_url).ok().as_deref() == Some(canonical.as_str()) {
+                bm.remember_password = false;
+            }
+        }
+        self.persist_bookmarks_if_configured();
+        Ok(())
+    }
+
+    /// Returns secret-free hydrated identity summaries keyed by canonical server URL.
+    pub fn hydrated_identities(&self) -> &HashMap<String, ResolvedIdentitySummary> {
+        &self.hydrated_identities
+    }
+
+    /// Returns canonical URLs whose startup hydration encountered a locked keyring.
+    pub fn hydrated_locked_urls(&self) -> &HashSet<String> {
+        &self.hydrated_locked_urls
+    }
+
+    /// Passively hydrates secret-free saved identity badges and remembered-password
+    /// presence flags for known bookmark/recent/owner URLs (zero network calls,
+    /// zero mic/audio init, zero auth prompts).
+    pub fn hydrate_saved_identities(&mut self) {
+        let mut urls: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_url = |raw: &str| {
+            if let Ok(canonical) = normalize_server_url(raw) {
+                if seen.insert(canonical.clone()) {
+                    urls.push(canonical);
+                }
+            }
+        };
+        for bm in &self.bookmarks {
+            push_url(&bm.base_url);
+        }
+        for bm in &self.recent_bookmarks {
+            push_url(&bm.base_url);
+        }
+        for url in self.account_password_owners.keys() {
+            push_url(url);
+        }
+
+        for canonical in urls {
+            match self.credential_store.load_auth_session(&canonical) {
+                Ok(Some(session)) => {
+                    let summary = session.redacted_summary(true, false);
+                    self.hydrated_identities.insert(canonical.clone(), summary);
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                Ok(None) => {
+                    self.hydrated_identities.remove(&canonical);
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                Err(err) if err.is_transient_lock() => {
+                    self.hydrated_locked_urls.insert(canonical.clone());
+                }
+                Err(_) => {}
+            }
+            match self.credential_store.has_account_password(&canonical) {
+                Ok(true) => {
+                    self.remembered_password_urls.insert(canonical);
+                }
+                Ok(false) => {
+                    self.remembered_password_urls.remove(&canonical);
+                }
+                Err(err) if err.is_transient_lock() => {
+                    self.hydrated_locked_urls.insert(canonical);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Returns a cloned handle to the configured credential store.
@@ -4090,16 +5236,25 @@ impl MumboSessionState {
     }
 
     /// Returns the authoritative local display name matching [`effective_local_identity`].
+    /// Never leaks raw `usr_...` account IDs when a display name or username is available,
+    /// falling back to `"Member"` for non-guest accounts.
     pub fn effective_local_display_name(&self) -> Option<&str> {
         if let Some(ref summary) = self.active_auth_summary {
-            let name = summary.display_name.trim();
-            if !summary.is_guest && !name.is_empty() {
-                return Some(name);
+            if !summary.is_guest {
+                return Some(summary.preferred_display_label());
             }
         }
         if let Some(bookmark) = self.active_bookmark.as_ref() {
+            if bookmark.auth_mode == BookmarkAuthMode::Account {
+                return Some(preferred_display_label_parts(
+                    Some(&bookmark.display_name),
+                    bookmark.saved_username.as_deref(),
+                    Some(&bookmark.identity),
+                    false,
+                ));
+            }
             let name = bookmark.display_name.trim();
-            if !name.is_empty() {
+            if !name.is_empty() && !name.starts_with("usr_") {
                 return Some(name);
             }
             let id = bookmark.identity.trim();
@@ -4107,16 +5262,26 @@ impl MumboSessionState {
                 return Some(id);
             }
         }
+        if let Some(ref summary) = self.active_auth_summary {
+            return Some(summary.preferred_display_label());
+        }
         self.effective_local_identity()
     }
 
     fn local_sender_identity_and_display_name(&self) -> (String, String) {
         match self.effective_local_identity() {
             Some(id) => {
+                let fallback = if self.is_signed_in_account() || id.starts_with("usr_") {
+                    "Member"
+                } else {
+                    id
+                };
                 let display = self
                     .effective_local_display_name()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(id);
+                    .filter(|s| {
+                        !s.is_empty() && (!self.is_signed_in_account() || !s.starts_with("usr_"))
+                    })
+                    .unwrap_or(fallback);
                 (id.to_string(), display.to_string())
             }
             None => ("local".to_string(), "You".to_string()),
@@ -4213,8 +5378,10 @@ impl MumboSessionState {
         let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
             return Ok(None);
         };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
         let stored = StoredAuthSession {
-            canonical_server_url: base_url,
+            canonical_server_url: canonical_url.clone(),
             user: resp.user.clone(),
             refresh_token: resp.refresh_token.clone(),
             refresh_expires_at: resp.refresh_expires_at.clone(),
@@ -4225,9 +5392,23 @@ impl MumboSessionState {
             roles: Vec::new(),
             updated_at: resp.user.last_seen_at.clone(),
         };
-        self.credential_store.save_auth_session(&stored)?;
-        let summary = stored.redacted_summary(true, false);
+        let (has_stored_creds, is_locked) = match self.credential_store.save_auth_session(&stored) {
+            Ok(()) => (true, false),
+            Err(err) => {
+                self.push_toast(
+                    "Session saved in memory only",
+                    credential_save_failure_notice(&err),
+                    ToastSeverity::Warning,
+                );
+                (false, err.is_transient_lock())
+            }
+        };
+        let summary = stored.redacted_summary(has_stored_creds, is_locked);
         self.resolved_identity_cache.store(summary.clone());
+        if has_stored_creds {
+            self.hydrated_identities
+                .insert(canonical_url, summary.clone());
+        }
         self.active_auth_summary = Some(summary);
         self.direct_message_requires_account = false;
         self.auth_generation = self.auth_generation.wrapping_add(1);
@@ -4252,8 +5433,10 @@ impl MumboSessionState {
         let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
             return Ok(false);
         };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
         let summary = ResolvedIdentitySummary {
-            canonical_server_url: base_url,
+            canonical_server_url: canonical_url.clone(),
             user_id: me.user.user_id.clone(),
             display_name: me.user.display_name.clone(),
             username: me.user.username.clone(),
@@ -4265,10 +5448,17 @@ impl MumboSessionState {
                 .map(|s| s.roles.clone())
                 .unwrap_or_default(),
             is_guest: me.user.provider == mumbo_core::AuthIdentityProvider::Guest,
-            has_stored_credentials: true,
+            has_stored_credentials: self
+                .active_auth_summary
+                .as_ref()
+                .is_none_or(|s| s.has_stored_credentials),
             is_credential_store_locked: false,
         };
         self.resolved_identity_cache.store(summary.clone());
+        if summary.has_stored_credentials {
+            self.hydrated_identities
+                .insert(canonical_url, summary.clone());
+        }
         self.active_auth_summary = Some(summary);
         self.auth_generation = self.auth_generation.wrapping_add(1);
         Ok(true)
@@ -4287,8 +5477,10 @@ impl MumboSessionState {
         let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
             return Ok(false);
         };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
         let stored = StoredAuthSession {
-            canonical_server_url: base_url,
+            canonical_server_url: canonical_url.clone(),
             user: resp.user.clone(),
             refresh_token: resp.refresh_token.clone(),
             refresh_expires_at: resp.refresh_expires_at.clone(),
@@ -4311,6 +5503,8 @@ impl MumboSessionState {
         }
         let summary = stored.redacted_summary(true, false);
         self.resolved_identity_cache.store(summary.clone());
+        self.hydrated_identities
+            .insert(canonical_url, summary.clone());
         self.active_auth_summary = Some(summary);
         self.auth_generation = self.auth_generation.wrapping_add(1);
         Ok(true)
@@ -4362,6 +5556,10 @@ impl MumboSessionState {
         if let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) {
             let _ = self.credential_store.delete_auth_session(&base_url);
             self.resolved_identity_cache.remove(&base_url);
+            if let Ok(canonical) = normalize_server_url(&base_url) {
+                self.hydrated_identities.remove(&canonical);
+                self.hydrated_locked_urls.remove(&canonical);
+            }
         }
         self.active_auth_summary = None;
         self.auth_generation = self.auth_generation.wrapping_add(1);
@@ -4375,14 +5573,20 @@ impl MumboSessionState {
     }
 
     /// Completes explicit user Sign Out when `scope` is still current, wiping stored
-    /// credentials, clearing join tokens/DMs, and disconnecting voice.
+    /// auth session AND saved account password, clearing join tokens/DMs, and disconnecting voice.
     pub fn apply_logout(&mut self, scope: &AuthScopeGuard) -> Result<bool, CredentialStoreError> {
         if !self.is_auth_scope_current(scope) {
             return Ok(false);
         }
+        self.connect_generation = self.connect_generation.wrapping_add(1);
         if let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) {
             self.credential_store.delete_auth_session(&base_url)?;
+            self.delete_account_password_unconditional(&base_url)?;
             self.resolved_identity_cache.remove(&base_url);
+            if let Ok(canonical) = normalize_server_url(&base_url) {
+                self.hydrated_identities.remove(&canonical);
+                self.hydrated_locked_urls.remove(&canonical);
+            }
         }
         self.stop_live_media_and_wipe_whip();
         self.active_node_routing = JoinTokenNodeRouting::default();
@@ -4400,10 +5604,42 @@ impl MumboSessionState {
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
         self.push_toast(
             "Signed out",
-            "Signed out of your account.",
+            "Signed out and cleared saved credentials.",
             ToastSeverity::Info,
         );
         Ok(true)
+    }
+
+    /// Explicit Sign Out for a saved Welcome Hub server (when not currently connected).
+    /// Wipes stored auth session, remembered password, owner metadata, and bookmark flags.
+    pub fn apply_logout_for_server(
+        &mut self,
+        server_url: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.credential_store.delete_auth_session(&canonical)?;
+        self.delete_account_password_unconditional(&canonical)?;
+        self.resolved_identity_cache.remove(&canonical);
+        self.hydrated_identities.remove(&canonical);
+        self.hydrated_locked_urls.remove(&canonical);
+        if self
+            .active_bookmark
+            .as_ref()
+            .and_then(|b| normalize_server_url(&b.base_url).ok())
+            .as_deref()
+            == Some(canonical.as_str())
+        {
+            self.active_auth_summary = None;
+            self.auth_generation = self.auth_generation.wrapping_add(1);
+        }
+        self.push_toast(
+            "Signed out",
+            "Signed out and cleared saved credentials.",
+            ToastSeverity::Info,
+        );
+        Ok(())
     }
 
     /// Clears all channel and DM read-receipt caches and cursor state.
@@ -5814,17 +7050,57 @@ impl MumboSessionState {
     }
 
     pub fn add_or_update_bookmark(&mut self, bookmark: ServerBookmark) {
+        let previous = self.bookmarks.iter().find(|b| b.id == bookmark.id).cloned();
+        let updated_url = normalize_server_url(&bookmark.base_url).ok();
+        let updated_user = bookmark.effective_username();
+        let updated_keeps_remember =
+            bookmark.auth_mode == BookmarkAuthMode::Account && bookmark.remember_password;
+
         if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
             *existing = bookmark;
         } else {
             self.bookmarks.push(bookmark);
         }
+
+        // Ref-counted password cleanup if an opted-in Account bookmark stopped opting in,
+        // changed server URL, changed username, or switched to Guest.
+        if let Some(prev) = previous {
+            if prev.auth_mode == BookmarkAuthMode::Account && prev.remember_password {
+                let prev_url = normalize_server_url(&prev.base_url).ok();
+                let prev_user = prev.effective_username();
+                let still_same_slot =
+                    updated_keeps_remember && prev_url == updated_url && prev_user == updated_user;
+                if !still_same_slot {
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &prev.base_url,
+                        prev_user.as_deref(),
+                        None,
+                    );
+                }
+            }
+        }
+        self.persist_bookmarks_if_configured();
     }
 
     pub fn remove_bookmark(&mut self, bookmark_id: &str) -> bool {
+        let removed = self.bookmarks.iter().find(|b| b.id == bookmark_id).cloned();
         let before = self.bookmarks.len();
         self.bookmarks.retain(|b| b.id != bookmark_id);
-        before != self.bookmarks.len()
+        let did_remove = before != self.bookmarks.len();
+        if did_remove {
+            if let Some(prev) = removed {
+                if prev.auth_mode == BookmarkAuthMode::Account && prev.remember_password {
+                    let prev_user = prev.effective_username();
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &prev.base_url,
+                        prev_user.as_deref(),
+                        None,
+                    );
+                }
+            }
+            self.persist_bookmarks_if_configured();
+        }
+        did_remove
     }
 
     /// Connects to a Mumbo control-plane server and loads its channel tree.
@@ -5846,21 +7122,57 @@ impl MumboSessionState {
         bookmark: ServerBookmark,
         auto_join_channel_id: Option<&str>,
     ) -> Result<bool, SessionError> {
+        let connect_gen = self.begin_connect_attempt();
         let client = self.build_client(&bookmark.base_url)?;
-        let bundle = fetch_connect_bundle(&client, &bookmark, auto_join_channel_id)?;
+        let owner = self
+            .remembered_password_owner(&bookmark.base_url)
+            .map(str::to_string);
+        let is_remembered = self.is_remember_password_opted_in(
+            &bookmark.base_url,
+            bookmark.effective_username().as_deref(),
+        );
+        let pre_auth = prepare_pre_connect_auth(
+            &client,
+            &bookmark,
+            None,
+            None,
+            self.credential_store.as_ref(),
+            owner.as_deref(),
+            is_remembered,
+            self.now_unix_ms(),
+        )
+        .map_err(|err| SessionError::Api(ApiError::Transport(err.to_string())))?;
+        let auth_bearer = pre_auth.access_token.as_deref();
+        let auth_identity = pre_auth.summary.as_ref().map(|s| s.user_id.as_str());
+        let auth_display = pre_auth
+            .summary
+            .as_ref()
+            .map(|s| s.preferred_display_label());
+        let bundle = fetch_connect_bundle_with_auth(
+            &client,
+            &bookmark,
+            auto_join_channel_id,
+            auth_bearer,
+            auth_identity,
+            auth_display,
+        )?;
         let channel_exists = auto_join_channel_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some_and(|target| bundle.channels_meta.channels.iter().any(|c| c.id == target));
 
-        self.apply_connected(
+        if !self.apply_connected_with_pre_auth(
+            connect_gen,
             client,
             bookmark,
             bundle.info,
             bundle.channels_meta.channels,
             bundle.presence,
             bundle.health_rtt_ms,
-        )?;
+            Some(pre_auth),
+        )? {
+            return Ok(false);
+        }
         self.record_connect_timing_ms(bundle.total_connect_ms);
         self.set_server_capabilities(bundle.server_caps);
         self.set_channel_capabilities(bundle.channels_meta.capabilities);
@@ -6434,6 +7746,38 @@ impl MumboSessionState {
         presence: Vec<PresenceParticipant>,
         elapsed_ms: u64,
     ) -> Result<(), SessionError> {
+        let connect_gen = self.begin_connect_attempt();
+        let _ = self.apply_connected_with_pre_auth(
+            connect_gen,
+            client,
+            bookmark,
+            info,
+            channels,
+            presence,
+            elapsed_ms,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Commits a completed control-plane connection and optional [`PreConnectAuthResult`]
+    /// atomically only when `connect_gen` is still current. Stale results return `Ok(false)`
+    /// without mutating credentials, active server context, or identity summaries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_connected_with_pre_auth(
+        &mut self,
+        connect_gen: u64,
+        client: MumboApiClient,
+        bookmark: ServerBookmark,
+        info: ServerInfo,
+        channels: Vec<Channel>,
+        presence: Vec<PresenceParticipant>,
+        elapsed_ms: u64,
+        pre_auth: Option<PreConnectAuthResult>,
+    ) -> Result<bool, SessionError> {
+        if !self.is_connect_attempt_current(connect_gen) {
+            return Ok(false);
+        }
         let root_id = info.root_channel_id.clone();
         let server_name = info.name.clone();
 
@@ -6451,7 +7795,73 @@ impl MumboSessionState {
             .insert(bookmark.base_url.clone(), elapsed_ms);
         self.api_client = Some(client);
         self.active_bookmark = Some(bookmark);
-        self.resolve_stored_auth_for_active_server();
+
+        let mut warning_toast: Option<String> = None;
+        if let Some(auth) = pre_auth {
+            let canonical = auth.canonical_server_url.clone();
+            match auth.password_action {
+                PreConnectPasswordAction::Save { username, password } => {
+                    if let Err(err) =
+                        self.save_remembered_account_password(&canonical, &username, &password)
+                    {
+                        warning_toast = Some(credential_save_failure_notice(&err));
+                    }
+                }
+                PreConnectPasswordAction::DeleteIfUnreferenced { username } => {
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &canonical,
+                        Some(&username),
+                        None,
+                    );
+                }
+                PreConnectPasswordAction::None => {}
+            }
+
+            if let Some(ref stored) = auth.session_to_save {
+                let (has_stored, is_locked) = match self.credential_store.save_auth_session(stored)
+                {
+                    Ok(()) => (true, false),
+                    Err(err) => {
+                        warning_toast = Some(credential_save_failure_notice(&err));
+                        (false, err.is_transient_lock())
+                    }
+                };
+                let summary = stored.redacted_summary(has_stored, is_locked);
+                self.resolved_identity_cache.store(summary.clone());
+                if has_stored {
+                    self.hydrated_identities
+                        .insert(canonical.clone(), summary.clone());
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                self.active_auth_summary = Some(summary);
+            } else if auth.is_credential_store_locked {
+                if let Some(summary) = auth.summary.or_else(|| {
+                    self.resolved_identity_cache
+                        .get(&canonical)
+                        .map(|s| s.with_locked(true))
+                }) {
+                    self.resolved_identity_cache.store(summary.clone());
+                    self.hydrated_locked_urls.insert(canonical);
+                    self.active_auth_summary = Some(summary);
+                } else {
+                    self.resolve_stored_auth_for_active_server();
+                }
+            } else if let Some(summary) = auth.summary {
+                self.resolved_identity_cache.store(summary.clone());
+                self.hydrated_identities
+                    .insert(canonical.clone(), summary.clone());
+                self.hydrated_locked_urls.remove(&canonical);
+                self.active_auth_summary = Some(summary);
+            } else {
+                self.active_auth_summary = None;
+            }
+            if warning_toast.is_none() {
+                warning_toast = auth.persistence_warning;
+            }
+        } else {
+            self.resolve_stored_auth_for_active_server();
+        }
+
         self.server_info = Some(info);
         self.presence = presence;
         self.latency_ms = Some(elapsed_ms);
@@ -6469,12 +7879,16 @@ impl MumboSessionState {
         self.apply_channels(channels);
         self.selected_channel_id = Some(root_id.clone());
         self.append_system_message(&root_id, format!("Connected to {server_name}"));
-        self.push_toast(
-            "Connected",
-            format!("Connected to {server_name} ({elapsed_ms} ms)."),
-            ToastSeverity::Success,
-        );
-        Ok(())
+        if let Some(warn) = warning_toast {
+            self.push_toast("Session saved in memory only", warn, ToastSeverity::Warning);
+        } else {
+            self.push_toast(
+                "Connected",
+                format!("Connected to {server_name} ({elapsed_ms} ms)."),
+                ToastSeverity::Success,
+            );
+        }
+        Ok(true)
     }
 
     /// Commits refreshed channels fetched outside the session lock without
@@ -7684,7 +9098,15 @@ impl MumboSessionState {
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
         self.auth_generation = self.auth_generation.wrapping_add(1);
-        self.active_auth_summary = None;
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        // Preserve hydrated saved identity metadata & stored credentials across Leave Server.
+        if let Some(summary) = self.active_auth_summary.take() {
+            if !summary.is_guest && summary.has_stored_credentials {
+                if let Ok(canonical) = normalize_server_url(&summary.canonical_server_url) {
+                    self.hydrated_identities.insert(canonical, summary);
+                }
+            }
+        }
         self.direct_message_requires_account = false;
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
@@ -8051,6 +9473,21 @@ impl MumboSessionState {
             auth_summary: self.active_auth_summary.clone(),
             active_join_token_identity: self.active_join_token_identity.clone(),
             direct_message_requires_account: self.direct_message_requires_account,
+            credential_store_fallback_notice: self.credential_store_fallback_notice.clone(),
+            hydrated_identities: self.hydrated_identities.clone(),
+            hydrated_locked_urls: self.hydrated_locked_urls.clone(),
+            remembered_password_urls: self.remembered_password_urls.clone(),
+            account_password_owners: self.account_password_owners.clone(),
+            active_has_remembered_password: self
+                .active_bookmark
+                .as_ref()
+                .zip(self.active_auth_summary.as_ref())
+                .is_some_and(|(bm, summary)| {
+                    !summary.is_guest
+                        && summary.username.as_deref().is_some_and(|u| {
+                            self.has_remembered_password_for(&bm.base_url, Some(u))
+                        })
+                }),
         }
     }
 
@@ -8602,6 +10039,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         session.connect(bookmark).expect("connect");
         assert!(session.is_connected());
@@ -8677,6 +10117,9 @@ mod tests {
             base_url: "http://127.0.0.1:8081".to_string(),
             identity: "bob".to_string(),
             display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         });
         assert_eq!(session.bookmarks().len(), 2);
         assert!(session.remove_bookmark("prod"));
@@ -8727,6 +10170,9 @@ mod tests {
                 base_url: "http://127.0.0.1:8081".to_string(),
                 identity: "alice".to_string(),
                 display_name: "Alice".to_string(),
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
             })
             .expect("connect B");
         assert_eq!(session.selected_channel_id(), Some("root-b"));
@@ -9999,6 +11445,9 @@ mod tests {
                 base_url: "http://127.0.0.1:8081".to_string(),
                 identity: "alice".to_string(),
                 display_name: "Alice".to_string(),
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
             })
             .expect("switch server");
         assert!(!session.is_switch_generation_current(gen3));
@@ -10182,6 +11631,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -10436,6 +11888,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -10512,6 +11967,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -11840,6 +13298,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -12009,6 +13470,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -12122,6 +13586,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Studio".to_string(),
@@ -12212,6 +13679,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -12894,6 +14364,9 @@ mod message_edit_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: identity.to_string(),
             display_name: identity.to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         });
         state.is_connected = true;
         state.selected_channel_id = Some("ch-1".to_string());
@@ -14132,6 +15605,9 @@ mod server_status_probe_tests {
             base_url: "http://one.example.org".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let client1 = MumboApiClient::new(&bookmark1.base_url).unwrap();
         let info1 = ServerInfo {
@@ -14193,6 +15669,9 @@ mod server_status_probe_tests {
             base_url: "http://two.example.org".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let client2 = MumboApiClient::new(&bookmark2.base_url).unwrap();
         let info2 = ServerInfo {
@@ -14234,6 +15713,9 @@ mod server_status_probe_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "guest-alice".to_string(),
             display_name: "Guest Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Local".to_string(),
@@ -14362,6 +15844,9 @@ mod server_status_probe_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "guest-bob".to_string(),
             display_name: "Guest Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Local".to_string(),
@@ -14486,5 +15971,836 @@ mod server_status_probe_tests {
             .load_auth_session("http://127.0.0.1:8080")
             .unwrap()
             .is_none());
+    }
+
+    fn test_server_info(name: &str) -> ServerInfo {
+        ServerInfo {
+            name: name.to_string(),
+            version: "0.2.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        }
+    }
+
+    fn test_root_channel() -> Channel {
+        Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        }
+    }
+
+    fn test_auth_response(
+        user_id: &str,
+        username: &str,
+        display_name: &str,
+        access_token: &str,
+        access_expires_at: &str,
+        refresh_token: &str,
+    ) -> AuthSessionResponse {
+        AuthSessionResponse {
+            user: mumbo_core::AuthUser {
+                user_id: user_id.to_string(),
+                display_name: display_name.to_string(),
+                username: Some(username.to_string()),
+                provider: mumbo_core::AuthIdentityProvider::Local,
+                external_identities: Vec::new(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                updated_at: "2026-12-29T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+            access_token: access_token.to_string(),
+            access_expires_at: access_expires_at.to_string(),
+            refresh_token: refresh_token.to_string(),
+            refresh_expires_at: "2027-01-28T00:00:00Z".to_string(),
+            family_id: "fam_test".to_string(),
+            auth_method: "local_login".to_string(),
+        }
+    }
+
+    type RecordedHttpCall = (String, String, Option<String>, Option<String>);
+    type MockHttpHandler = dyn Fn(&crate::api::HttpRequest) -> Result<crate::api::HttpResponse, ApiError>
+        + Send
+        + Sync;
+
+    struct ScriptedAuthTransport {
+        calls: std::sync::Mutex<Vec<RecordedHttpCall>>,
+        handler: Box<MockHttpHandler>,
+    }
+
+    impl crate::api::HttpTransport for ScriptedAuthTransport {
+        fn send(
+            &self,
+            request: &crate::api::HttpRequest,
+        ) -> Result<crate::api::HttpResponse, ApiError> {
+            let auth_hdr = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone());
+            let body_str = request
+                .body
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            self.calls.lock().unwrap().push((
+                request.method.clone(),
+                request.url.clone(),
+                auth_hdr,
+                body_str,
+            ));
+            (self.handler)(request)
+        }
+    }
+
+    #[test]
+    fn disconnect_preserves_creds_while_logout_clears_session_and_password() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let bm = ServerBookmark {
+            id: "acc-1".to_string(),
+            name: "Main".to_string(),
+            base_url: "HTTPS://Voice.Example.COM:443/team/".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        session.add_or_update_bookmark(bm.clone());
+        let client = MumboApiClient::new(&bm.base_url).unwrap();
+        session
+            .apply_connected(
+                client,
+                bm,
+                test_server_info("Main"),
+                vec![test_root_channel()],
+                Vec::new(),
+                8,
+            )
+            .unwrap();
+
+        let scope = session.capture_auth_scope();
+        let resp = test_auth_response(
+            "usr_alice",
+            "alice",
+            "usr_alice",
+            "mbs_1",
+            "2026-12-29T13:00:00Z",
+            "mbr_1",
+        );
+        session.apply_auth_session(&scope, &resp).unwrap();
+        // Display name must prefer username over raw usr_ ID.
+        assert_eq!(session.effective_local_display_name(), Some("alice"));
+        // Canonicalized URL stored in credential store.
+        let stored = store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .expect("canonical stored session");
+        assert_eq!(
+            stored.canonical_server_url,
+            "https://voice.example.com/team"
+        );
+
+        session
+            .save_remembered_account_password(
+                "https://voice.example.com/team",
+                "alice",
+                "pw-secret",
+            )
+            .unwrap();
+
+        // Leave Server / disconnect MUST keep both session and remembered password.
+        session.disconnect().unwrap();
+        assert!(store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("pw-secret")
+        );
+        assert!(session
+            .hydrated_identities()
+            .contains_key("https://voice.example.com/team"));
+
+        // Explicit Sign Out clears BOTH session AND saved password + bookmark remember flag.
+        session
+            .apply_logout_for_server("https://voice.example.com/team")
+            .unwrap();
+        assert!(store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap(),
+            None
+        );
+        assert!(!session.bookmarks()[0].remember_password);
+    }
+
+    #[test]
+    fn multi_bookmark_ref_counted_cleanup_and_owner_binding_fail_closed() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let bm1 = ServerBookmark {
+            id: "bm-1".to_string(),
+            name: "One".to_string(),
+            base_url: "https://voice.example.com/team".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let bm2 = ServerBookmark {
+            id: "bm-2".to_string(),
+            name: "Two".to_string(),
+            base_url: "HTTPS://VOICE.EXAMPLE.COM:443/team/".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice Alt".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let bm_bob = ServerBookmark {
+            id: "bm-bob".to_string(),
+            name: "Bob".to_string(),
+            base_url: "https://voice.example.com/team".to_string(),
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("bob".to_string()),
+            remember_password: true,
+        };
+        session.add_or_update_bookmark(bm1.clone());
+        session.add_or_update_bookmark(bm2.clone());
+        session.add_or_update_bookmark(bm_bob);
+        session
+            .save_remembered_account_password("https://voice.example.com/team", "alice", "alice-pw")
+            .unwrap();
+
+        // Owner binding: alice gets password; bob and empty username fail closed!
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "alice")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "bob")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "")
+                .unwrap(),
+            None
+        );
+
+        // Removing bob's bookmark MUST NOT delete alice's password.
+        assert!(session.remove_bookmark("bm-bob"));
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+
+        // Removing bm-1 while bm-2 still opts in MUST keep alice's password.
+        assert!(session.remove_bookmark("bm-1"));
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+
+        // Unchecking remember_password on the LAST opted-in bookmark (bm-2) deletes immediately.
+        let mut bm2_off = bm2;
+        bm2_off.remember_password = false;
+        session.add_or_update_bookmark(bm2_off);
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap(),
+            None
+        );
+        assert!(session
+            .remembered_password_owner("https://voice.example.com/team")
+            .is_none());
+
+        // Raw password stored without owner metadata MUST fail closed (no cross-account reuse).
+        store
+            .save_account_password("https://voice.example.com/team", "orphan-pw")
+            .unwrap();
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "alice")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn guest_quick_connect_preserves_password_and_connect_gen_blocks_stale_writeback() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let url = "https://a.example.com";
+        session
+            .save_remembered_account_password(url, "alice", "alice-pw")
+            .unwrap();
+
+        // Guest mode prepare_pre_connect_auth MUST NOT delete saved account password.
+        let guest_bm = ServerBookmark {
+            id: "guest-a".to_string(),
+            name: "A".to_string(),
+            base_url: url.to_string(),
+            identity: "visitor".to_string(),
+            display_name: "Visitor".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let client_a = MumboApiClient::new(url).unwrap();
+        let pre = prepare_pre_connect_auth(
+            &client_a,
+            &guest_bm,
+            None,
+            None,
+            store.as_ref(),
+            Some("alice"),
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pre.password_action, PreConnectPasswordAction::None);
+        assert_eq!(
+            store.load_account_password(url).unwrap().as_deref(),
+            Some("alice-pw")
+        );
+
+        // Connect to Server A first.
+        session
+            .apply_connected(
+                client_a.clone(),
+                guest_bm.clone(),
+                test_server_info("Server A"),
+                vec![test_root_channel()],
+                Vec::new(),
+                12,
+            )
+            .unwrap();
+        let gen_b = session.begin_connect_attempt();
+        // Disconnect invalidates gen_b!
+        session.disconnect().unwrap();
+        assert!(!session.is_connect_attempt_current(gen_b));
+
+        let stale_resp = test_auth_response(
+            "usr_b",
+            "bob",
+            "Bob",
+            "mbs_b",
+            "2026-12-29T13:00:00Z",
+            "mbr_b",
+        );
+        let stale_pre = PreConnectAuthResult {
+            canonical_server_url: "https://b.example.com".to_string(),
+            session_to_save: Some(build_stored_session_from_response(
+                "https://b.example.com",
+                &stale_resp,
+                Vec::new(),
+            )),
+            summary: None,
+            access_token: Some("mbs_b".to_string()),
+            password_action: PreConnectPasswordAction::Save {
+                username: "bob".to_string(),
+                password: "bob-pw".to_string(),
+            },
+            is_credential_store_locked: false,
+            persistence_warning: None,
+        };
+        let client_b = MumboApiClient::new("https://b.example.com").unwrap();
+        let committed = session
+            .apply_connected_with_pre_auth(
+                gen_b,
+                client_b,
+                ServerBookmark {
+                    id: "b".to_string(),
+                    name: "B".to_string(),
+                    base_url: "https://b.example.com".to_string(),
+                    identity: "bob".to_string(),
+                    display_name: "Bob".to_string(),
+                    auth_mode: BookmarkAuthMode::Account,
+                    saved_username: Some("bob".to_string()),
+                    remember_password: true,
+                },
+                test_server_info("Server B"),
+                vec![test_root_channel()],
+                Vec::new(),
+                10,
+                Some(stale_pre),
+            )
+            .unwrap();
+        assert!(!committed);
+        assert!(!session.is_connected());
+        assert!(store
+            .load_auth_session("https://b.example.com")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_account_password("https://b.example.com")
+            .unwrap()
+            .is_none());
+
+        // Rollback check: failing pre-connect auth to B keeps A active and intact.
+        session
+            .apply_connected(
+                client_a,
+                guest_bm,
+                test_server_info("Server A"),
+                vec![test_root_channel()],
+                Vec::new(),
+                12,
+            )
+            .unwrap();
+        let failing_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|_| {
+                Ok(crate::api::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: br#"{"error":"invalid_credentials","message":"bad"}"#.to_vec(),
+                })
+            }),
+        });
+        let failing_client =
+            MumboApiClient::with_transport("https://b.example.com", failing_transport).unwrap();
+        let bm_b = ServerBookmark {
+            id: "b".to_string(),
+            name: "B".to_string(),
+            base_url: "https://b.example.com".to_string(),
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("bob".to_string()),
+            remember_password: false,
+        };
+        let err = prepare_pre_connect_auth(
+            &failing_client,
+            &bm_b,
+            Some("wrong-pw"),
+            Some(false),
+            store.as_ref(),
+            None,
+            false,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PreConnectAuthError::AuthFailed(_)));
+        assert!(session.is_connected());
+        assert_eq!(
+            session.server_info().map(|s| s.name.as_str()),
+            Some("Server A")
+        );
+    }
+
+    #[test]
+    fn auto_refresh_and_remembered_password_reauth_fallback() {
+        let now_ms =
+            mumbo_core::channel_switch::parse_rfc3339_millis("2026-12-29T12:00:00Z").unwrap();
+        let store = InMemoryCredentialStore::new();
+        let url = "https://voice.example.com";
+        let near_expiry = test_auth_response(
+            "usr_alice",
+            "alice",
+            "Alice",
+            "mbs_old",
+            "2026-12-29T12:00:45Z", // 45s <= 60s triggers refresh!
+            "mbr_old",
+        );
+        store
+            .save_auth_session(&build_stored_session_from_response(
+                url,
+                &near_expiry,
+                vec!["member".to_string()],
+            ))
+            .unwrap();
+        let bm = ServerBookmark {
+            id: "bm".to_string(),
+            name: "Main".to_string(),
+            base_url: url.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+
+        // Case 1: Refresh succeeds and rotates tokens.
+        let refresh_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                assert!(req.url.ends_with("/api/v1/auth/refresh"));
+                let resp = test_auth_response(
+                    "usr_alice",
+                    "alice",
+                    "Alice",
+                    "mbs_rotated",
+                    "2026-12-29T13:00:00Z",
+                    "mbr_rotated",
+                );
+                Ok(crate::api::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&resp).unwrap(),
+                })
+            }),
+        });
+        let client_ok = MumboApiClient::with_transport(url, refresh_transport).unwrap();
+        let res = prepare_pre_connect_auth(
+            &client_ok,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("alice"),
+            true,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(res.access_token.as_deref(), Some("mbs_rotated"));
+        assert_eq!(
+            res.session_to_save
+                .as_ref()
+                .map(|s| s.refresh_token.as_str()),
+            Some("mbr_rotated")
+        );
+
+        // Case 2: Refresh rejected (401) + mismatched owner MUST fail closed (no cross-account reauth!).
+        store.save_account_password(url, "bob-pw").unwrap();
+        let fail_refresh_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/refresh") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: br#"{"error":"session_revoked","message":"revoked"}"#.to_vec(),
+                    });
+                }
+                panic!("must not call login with mismatched owner!");
+            }),
+        });
+        let client_mismatch = MumboApiClient::with_transport(url, fail_refresh_transport).unwrap();
+        let err_mismatch = prepare_pre_connect_auth(
+            &client_mismatch,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("bob"),
+            true,
+            now_ms,
+        )
+        .unwrap_err();
+        assert_eq!(err_mismatch, PreConnectAuthError::SessionExpired);
+
+        // Case 3: Refresh rejected (401) + matching owner ("alice") transparently calls local_login.
+        store.save_account_password(url, "alice-pw").unwrap();
+        let reauth_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/refresh") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: br#"{"error":"session_revoked","message":"revoked"}"#.to_vec(),
+                    });
+                }
+                assert!(req.url.ends_with("/api/v1/auth/session"));
+                let body = String::from_utf8_lossy(req.body.as_deref().unwrap());
+                assert!(body.contains(r#""mode":"local_login""#));
+                assert!(body.contains(r#""username":"alice""#));
+                assert!(body.contains(r#""password":"alice-pw""#));
+                let resp = test_auth_response(
+                    "usr_alice",
+                    "alice",
+                    "Alice",
+                    "mbs_reauthed",
+                    "2026-12-29T13:00:00Z",
+                    "mbr_reauthed",
+                );
+                Ok(crate::api::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&resp).unwrap(),
+                })
+            }),
+        });
+        let client_reauth = MumboApiClient::with_transport(url, reauth_transport).unwrap();
+        let reauth_res = prepare_pre_connect_auth(
+            &client_reauth,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("alice"),
+            true,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(reauth_res.access_token.as_deref(), Some("mbs_reauthed"));
+    }
+
+    #[test]
+    fn pre_connect_account_login_runs_before_join_token_and_passes_bearer() {
+        let url = "https://voice.example.com";
+        let store = InMemoryCredentialStore::new();
+        let transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/session") {
+                    let resp = test_auth_response(
+                        "usr_alice",
+                        "alice",
+                        "Alice",
+                        "mbs_pre",
+                        "2026-12-29T13:00:00Z",
+                        "mbr_pre",
+                    );
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                if req.url.ends_with("/healthz") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"status":"ok"}"#.to_vec(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/server") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&test_server_info("Main")).unwrap(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/channels") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "channels": [test_root_channel()]
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/presence") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"participants":[]}"#.to_vec(),
+                    });
+                }
+                if req.url.contains("/token") {
+                    let tok = JoinTokenResponse {
+                        url: "ws://127.0.0.1:7880".to_string(),
+                        token: "lk-jwt-authed".to_string(),
+                        channel_id: "root".to_string(),
+                        room_name: "mumbo-root".to_string(),
+                        identity: "usr_alice".to_string(),
+                        display_name: "Alice".to_string(),
+                        audio_profile: None,
+                        audio_preset: None,
+                        allow_screen_share: true,
+                        allow_video: true,
+                        e2ee_enabled: false,
+                        e2ee_mode: "none".to_string(),
+                        expires_at: "2026-12-29T13:00:00Z".to_string(),
+                    };
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&tok).unwrap(),
+                    });
+                }
+                Ok(crate::api::HttpResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: br#"{"error":"not_found"}"#.to_vec(),
+                })
+            }),
+        });
+        let client =
+            MumboApiClient::with_transport(url, Arc::clone(&transport) as Arc<dyn HttpTransport>)
+                .unwrap();
+        let bm = ServerBookmark {
+            id: "bm".to_string(),
+            name: "Main".to_string(),
+            base_url: url.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let pre = prepare_pre_connect_auth(
+            &client,
+            &bm,
+            Some("pw-123"),
+            Some(true),
+            &store,
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pre.access_token.as_deref(), Some("mbs_pre"));
+        assert!(matches!(
+            pre.password_action,
+            PreConnectPasswordAction::Save { .. }
+        ));
+        let _bundle = fetch_connect_bundle_with_auth(
+            &client,
+            &bm,
+            Some("root"),
+            pre.access_token.as_deref(),
+            pre.summary.as_ref().map(|s| s.user_id.as_str()),
+            pre.summary.as_ref().map(|s| s.preferred_display_label()),
+        )
+        .unwrap();
+
+        let calls = transport.calls.lock().unwrap();
+        let login_idx = calls
+            .iter()
+            .position(|(_, u, _, _)| u.ends_with("/api/v1/auth/session"))
+            .expect("login call");
+        let token_idx = calls
+            .iter()
+            .position(|(_, u, _, _)| u.contains("/token"))
+            .expect("token call");
+        assert!(login_idx < token_idx);
+        assert_eq!(calls[token_idx].2.as_deref(), Some("Bearer mbs_pre"));
+        let token_calls = calls
+            .iter()
+            .filter(|(_, u, _, _)| u.contains("/token"))
+            .count();
+        assert_eq!(token_calls, 1);
+    }
+
+    #[test]
+    fn bookmark_json_backward_compat_permissions_and_secret_stripping() {
+        let legacy_json = r#"[
+            {"id":"old-1","name":"Legacy","base_url":"https://legacy.example.com","identity":"pat","display_name":"Pat"}
+        ]"#;
+        let parsed = import_bookmarks_json(legacy_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].auth_mode, BookmarkAuthMode::Guest);
+        assert_eq!(parsed[0].saved_username, None);
+        assert!(!parsed[0].remember_password);
+
+        let account_bm = ServerBookmark {
+            id: "acc-1".to_string(),
+            name: "Account".to_string(),
+            base_url: "https://voice.example.com".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let exported = export_bookmarks_json(std::slice::from_ref(&account_bm)).unwrap();
+        assert!(exported.contains(r#""remember_password": false"#));
+        assert!(!exported.contains("\"password\""));
+
+        let bad_import = r#"[{"id":"x","name":"X","base_url":"https://x.test","identity":"a","display_name":"A","password":"leak"}]"#;
+        assert_eq!(
+            import_bookmarks_json(bad_import),
+            Err(BookmarkImportError::ForbiddenSecretField(
+                "password".to_string()
+            ))
+        );
+        for key in ["accessToken", "refreshToken", "accountPassword"] {
+            let bad = format!(
+                r#"[{{"id":"x","name":"X","base_url":"https://x.test","identity":"a","display_name":"A","{key}":"leak"}}]"#
+            );
+            assert_eq!(
+                import_bookmarks_json(&bad),
+                Err(BookmarkImportError::ForbiddenSecretField(key.to_string()))
+            );
+        }
+        let usr_bm = ServerBookmark {
+            id: "u-1".to_string(),
+            name: "Usr".to_string(),
+            base_url: "https://voice.example.com".to_string(),
+            identity: "usr_abc".to_string(),
+            display_name: "usr_abc".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: None,
+            remember_password: false,
+        };
+        assert_eq!(usr_bm.display_subtitle_identity(), "Account");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mumbo-linux-bookmarks-test-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let path = tmp_dir.join("bookmarks.json");
+        let mut owners = HashMap::new();
+        owners.insert("https://voice.example.com".to_string(), "alice".to_string());
+        save_bookmarks_to_path(&path, &[account_bm], &owners).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+        let (loaded, loaded_owners) = load_bookmarks_from_path(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].remember_password);
+        assert_eq!(
+            loaded_owners
+                .get("https://voice.example.com")
+                .map(String::as_str),
+            Some("alice")
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

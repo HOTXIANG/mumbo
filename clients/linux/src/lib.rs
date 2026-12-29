@@ -10,6 +10,7 @@ pub mod api;
 pub mod attachments;
 pub mod auth;
 pub mod chat_presentation;
+pub mod credentials_linux;
 pub mod emoji_only;
 pub mod hotkey;
 pub mod liquid_glass;

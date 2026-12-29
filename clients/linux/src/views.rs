@@ -46,10 +46,11 @@ use gtk4 as gtk;
 use gtk4::{cairo, gdk, gio, glib};
 use libadwaita as adw;
 use mumbo_core::channel_switch::parse_rfc3339_millis;
+use mumbo_core::credentials::preferred_display_label_parts;
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::{
-    AuthLogoutRequest, AuthRefreshRequest, CreateChannelRequest, JoinTokenRequest, ReadCursor,
-    TypingUpdatedPayload,
+    normalize_server_url, AuthLogoutRequest, AuthRefreshRequest, CreateChannelRequest,
+    JoinTokenRequest, ReadCursor, TypingUpdatedPayload,
 };
 use mumbo_voice::{formatted_dbfs, AudioDeviceKind};
 
@@ -65,10 +66,12 @@ use crate::attachments::{
 };
 use crate::audio_role_view::AudioRoleSettingsSection;
 use crate::auth::{
-    available_modes, can_submit, default_mode, is_terminal_session_auth_error,
-    local_accounts_disabled_notice, make_session_request, map_auth_error,
-    map_direct_message_send_error, should_show_guest_dm_banner, validate_registration_password,
-    validate_username, AccountAuthMode, DIRECT_MESSAGES_REQUIRE_ACCOUNT,
+    available_modes, bookmark_needs_password_prompt, can_submit, credential_save_failure_notice,
+    default_mode, is_terminal_session_auth_error, local_accounts_disabled_notice,
+    make_session_request, map_auth_error, map_direct_message_send_error, normalized_username,
+    resolve_peer_display_label, resolve_peer_handle, should_show_guest_dm_banner,
+    sidebar_footer_visibility, validate_registration_password, validate_username, AccountAuthMode,
+    BookmarkAuthMode, DIRECT_MESSAGES_REQUIRE_ACCOUNT,
 };
 use crate::chat_presentation::{
     chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
@@ -134,21 +137,23 @@ use crate::read_receipts::{
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
-    channel_is_enterable, derive_tray_menu_state, describe_move_error, device_picker_selection,
-    execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
-    format_dbfs_percent_label, format_user_count, format_volume_percent, is_stream_not_split_error,
-    map_live_api_error, move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
-    participant_move_scope_matches, ping_quality_class, probe_health_url_with_transport,
-    probe_server_url_with_transport, resolve_channel_row_tap, resolve_participant_move_action,
-    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
-    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
-    CreateChannelWithNodesRequest, DraggedParticipant, LiveStreamTokenRole, MediaNode,
-    MoveScopeGuard, MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState,
-    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
-    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
-    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
-    MAX_VAD_HOLD_MS, SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
+    bookmarks_storage_path, channel_is_enterable, derive_tray_menu_state, describe_move_error,
+    device_picker_selection, execute_participant_move_with_fallback,
+    fetch_connect_bundle_with_auth, format_bitrate_tier_label, format_dbfs_percent_label,
+    format_user_count, format_volume_percent, is_stream_not_split_error, map_live_api_error,
+    move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
+    participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
+    probe_health_url_with_transport, probe_server_url_with_transport, resolve_channel_row_tap,
+    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
+    system_default_display_label, toggle_channel_collapsed, visible_channel_entries,
+    AppearanceMode, AudioMeterSnapshot, ChannelMessage, ChannelPresentationKind,
+    ChannelRowPresentation, ChannelRowTapAction, CreateChannelWithNodesRequest, DraggedParticipant,
+    LiveStreamTokenRole, MediaNode, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
+    ParticipantSpeakingState, PreConnectAuthError, PreferencesTab, ServerBookmark,
+    ServerProbeSnapshot, SessionError, SessionSnapshot, SidebarSearchState, SwitchStage,
+    SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity, TrayVoiceStatus,
+    UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS,
+    SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
     SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
@@ -1988,6 +1993,25 @@ window.mumbo-gallery-window {
     padding: 2px 10px;
     border-radius: 999px;
 }
+.mumbo-sidebar-leave-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 4px;
+    border-radius: 6px;
+}
+.mumbo-saved-identity-card {
+    border-radius: 12px;
+    padding: 8px 10px;
+    border: 1px solid rgba(120, 120, 128, 0.18);
+}
+.mumbo-light .mumbo-saved-identity-card {
+    background-color: rgba(255, 255, 255, 0.72);
+    border-color: rgba(0, 0, 0, 0.08);
+}
+.mumbo-dark .mumbo-saved-identity-card {
+    background-color: rgba(44, 44, 46, 0.72);
+    border-color: rgba(255, 255, 255, 0.10);
+}
 .mumbo-dm-guest-banner {
     border-radius: 12px;
     padding: 8px 12px;
@@ -2320,6 +2344,9 @@ struct PreferencesWidgets {
     audio_page: adw::PreferencesPage,
     about_page: adw::PreferencesPage,
     account_status_row: adw::ActionRow,
+    account_user_id_row: adw::ActionRow,
+    account_remembered_pw_row: adw::ActionRow,
+    account_storage_row: adw::ActionRow,
     account_sign_in_row: adw::ActionRow,
     account_sign_out_row: adw::ActionRow,
     account_sign_in_btn: gtk::Button,
@@ -2356,10 +2383,20 @@ struct Widgets {
     content_title: adw::WindowTitle,
     content_stack: gtk::Stack,
     welcome_sidebar: gtk::Box,
+    keyring_notice_banner: gtk::Box,
+    keyring_notice_label: gtk::Label,
+    saved_identities_heading: gtk::Label,
+    saved_identities_box: gtk::Box,
     favourites_box: gtk::Box,
     recent_box: gtk::Box,
     recent_heading: gtk::Label,
     quick_connect_status_box: gtk::Box,
+    quick_mode_guest_btn: gtk::ToggleButton,
+    quick_mode_account_btn: gtk::ToggleButton,
+    quick_username_entry: gtk::Entry,
+    quick_password_entry: gtk::PasswordEntry,
+    quick_display_name_entry: gtk::Entry,
+    quick_remember_check: gtk::CheckButton,
     search_revealer: gtk::Revealer,
     search_entry: gtk::SearchEntry,
     channel_tree_box: gtk::Box,
@@ -2382,6 +2419,7 @@ struct Widgets {
     sidebar_identity_icon: gtk::Image,
     sidebar_identity_label: gtk::Label,
     sidebar_sign_in_btn: gtk::Button,
+    sidebar_leave_btn: gtk::Button,
     mention_popover_card: gtk::Box,
     mention_list_box: gtk::Box,
     server_url_entry: gtk::Entry,
@@ -2583,6 +2621,8 @@ struct UiContext {
     prefs_window: RefCell<Option<glib::WeakRef<adw::PreferencesWindow>>>,
     account_auth_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     sign_out_confirm_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    bookmark_editor_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    account_pw_prompt_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     updater_controller: Rc<UpdaterController>,
     welcome_sidebar_mapped: Cell<bool>,
     welcome_connect_in_flight: Arc<AtomicBool>,
@@ -2845,7 +2885,9 @@ pub fn build_main_window(app: &adw::Application) {
     ensure_linux_pre_adm_audio_role_env_once(AudioRole::NonDuckingMedia);
     install_css_provider();
 
-    let initial_session = MumboSessionState::new(default_voice_transport());
+    let mut initial_session = MumboSessionState::new(default_voice_transport());
+    initial_session.set_bookmarks_path(Some(bookmarks_storage_path()));
+    let _ = initial_session.load_bookmarks_from_disk();
     let initial_snapshot = initial_session.snapshot();
     let default_bookmark = initial_session
         .bookmarks()
@@ -2905,14 +2947,63 @@ pub fn build_main_window(app: &adw::Application) {
     quick_connect_header.append(&quick_connect_label);
     quick_connect_header.append(&quick_connect_status_box);
 
+    let keyring_notice_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+    keyring_notice_icon.set_pixel_size(14);
+    let keyring_notice_label = gtk::Label::new(None);
+    keyring_notice_label.set_wrap(true);
+    keyring_notice_label.set_xalign(0.0);
+    keyring_notice_label.set_hexpand(true);
+    let keyring_notice_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    keyring_notice_banner.add_css_class("mumbo-auth-notice");
+    keyring_notice_banner.append(&keyring_notice_icon);
+    keyring_notice_banner.append(&keyring_notice_label);
+    keyring_notice_banner.set_visible(false);
+
+    let saved_identities_heading = gtk::Label::new(Some("Saved Accounts"));
+    saved_identities_heading.add_css_class("heading");
+    saved_identities_heading.set_xalign(0.0);
+    saved_identities_heading.set_visible(false);
+    let saved_identities_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    saved_identities_box.set_visible(false);
+
     let bookmark_name_entry = gtk::Entry::new();
     bookmark_name_entry.set_placeholder_text(Some("Server label (optional)"));
     let server_url_entry = gtk::Entry::new();
     server_url_entry.set_placeholder_text(Some("http://127.0.0.1:8080"));
     server_url_entry.set_text(&default_bookmark.base_url);
+
+    let quick_mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    quick_mode_bar.add_css_class("linked");
+    quick_mode_bar.set_homogeneous(true);
+    quick_mode_bar.update_property(&[gtk::accessible::Property::Label("Connection Mode")]);
+    let quick_mode_guest_btn = gtk::ToggleButton::with_label("Guest");
+    let quick_mode_account_btn = gtk::ToggleButton::with_label("Account");
+    quick_mode_account_btn.set_group(Some(&quick_mode_guest_btn));
+    quick_mode_guest_btn.set_active(true);
+    quick_mode_bar.append(&quick_mode_guest_btn);
+    quick_mode_bar.append(&quick_mode_account_btn);
+
     let identity_entry = gtk::Entry::new();
     identity_entry.set_placeholder_text(Some("Identity (e.g. alice)"));
     identity_entry.set_text(&default_bookmark.identity);
+
+    let quick_username_entry = gtk::Entry::new();
+    quick_username_entry.set_placeholder_text(Some("Username"));
+    quick_username_entry.update_property(&[gtk::accessible::Property::Label("Username")]);
+    quick_username_entry.set_visible(false);
+    let quick_password_entry = gtk::PasswordEntry::new();
+    quick_password_entry.set_show_peek_icon(true);
+    quick_password_entry.set_placeholder_text(Some("Password"));
+    quick_password_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+    quick_password_entry.set_visible(false);
+    let quick_display_name_entry = gtk::Entry::new();
+    quick_display_name_entry.set_placeholder_text(Some("Display Name (Optional)"));
+    quick_display_name_entry
+        .update_property(&[gtk::accessible::Property::Label("Display Name (Optional)")]);
+    quick_display_name_entry.set_visible(false);
+    let quick_remember_check = gtk::CheckButton::with_label("Remember account & password");
+    quick_remember_check.set_active(false);
+    quick_remember_check.set_visible(false);
 
     let save_bookmark_button = gtk::Button::with_label("Save");
     let connect_button = gtk::Button::with_label("Connect");
@@ -2928,7 +3019,12 @@ pub fn build_main_window(app: &adw::Application) {
     connect_card.append(&quick_connect_header);
     connect_card.append(&bookmark_name_entry);
     connect_card.append(&server_url_entry);
+    connect_card.append(&quick_mode_bar);
     connect_card.append(&identity_entry);
+    connect_card.append(&quick_username_entry);
+    connect_card.append(&quick_password_entry);
+    connect_card.append(&quick_display_name_entry);
+    connect_card.append(&quick_remember_check);
     connect_card.append(&connect_btn_row);
     let connect_card_glass = MumboGlassSurface::new(
         &connect_card,
@@ -2949,6 +3045,9 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_sidebar.set_margin_bottom(14);
     welcome_sidebar.append(&welcome_heading);
     welcome_sidebar.append(&welcome_sub);
+    welcome_sidebar.append(&keyring_notice_banner);
+    welcome_sidebar.append(&saved_identities_heading);
+    welcome_sidebar.append(&saved_identities_box);
     welcome_sidebar.append(&fav_header_row);
     welcome_sidebar.append(&favourites_box);
     welcome_sidebar.append(&connect_card_glass);
@@ -3095,11 +3194,19 @@ pub fn build_main_window(app: &adw::Application) {
     sidebar_sign_in_btn.set_valign(gtk::Align::Center);
     sidebar_sign_in_btn.update_property(&[gtk::accessible::Property::Label("Sign In")]);
     sidebar_sign_in_btn.set_visible(false);
+    let sidebar_leave_btn = gtk::Button::from_icon_name("system-log-out-symbolic");
+    sidebar_leave_btn.add_css_class("flat");
+    sidebar_leave_btn.add_css_class("mumbo-sidebar-leave-btn");
+    sidebar_leave_btn.set_valign(gtk::Align::Center);
+    sidebar_leave_btn.set_tooltip_text(Some("Disconnect from Server"));
+    sidebar_leave_btn.update_property(&[gtk::accessible::Property::Label("Leave Server")]);
+    sidebar_leave_btn.set_visible(false);
     let sidebar_identity_footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     sidebar_identity_footer.add_css_class("mumbo-sidebar-identity-footer");
     sidebar_identity_footer.append(&sidebar_identity_icon);
     sidebar_identity_footer.append(&sidebar_identity_label);
     sidebar_identity_footer.append(&sidebar_sign_in_btn);
+    sidebar_identity_footer.append(&sidebar_leave_btn);
 
     let connected_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
     connected_sidebar.append(&search_revealer);
@@ -3713,10 +3820,20 @@ pub fn build_main_window(app: &adw::Application) {
         content_title,
         content_stack,
         welcome_sidebar,
+        keyring_notice_banner,
+        keyring_notice_label,
+        saved_identities_heading,
+        saved_identities_box,
         favourites_box,
         recent_box,
         recent_heading,
         quick_connect_status_box,
+        quick_mode_guest_btn,
+        quick_mode_account_btn,
+        quick_username_entry,
+        quick_password_entry,
+        quick_display_name_entry,
+        quick_remember_check,
         search_revealer: search_revealer.clone(),
         search_entry: search_entry.clone(),
         channel_tree_box,
@@ -3739,6 +3856,7 @@ pub fn build_main_window(app: &adw::Application) {
         sidebar_identity_icon,
         sidebar_identity_label,
         sidebar_sign_in_btn,
+        sidebar_leave_btn,
         mention_popover_card,
         mention_list_box,
         server_url_entry,
@@ -3891,6 +4009,8 @@ pub fn build_main_window(app: &adw::Application) {
         prefs_window: RefCell::new(None),
         account_auth_window: RefCell::new(None),
         sign_out_confirm_window: RefCell::new(None),
+        bookmark_editor_window: RefCell::new(None),
+        account_pw_prompt_window: RefCell::new(None),
         updater_controller: UpdaterController::new(reader_locale),
         welcome_sidebar_mapped: Cell::new(false),
         welcome_connect_in_flight: Arc::new(AtomicBool::new(false)),
@@ -4058,6 +4178,7 @@ pub fn build_main_window(app: &adw::Application) {
             .as_ref()
             .is_some_and(StatusNotifierHost::is_registered);
         if close_to_tray && tray_ready && !ctx_close.quitting.get() {
+            ctx_close.widgets.quick_password_entry.set_text("");
             cancel_welcome_probe_timers(&ctx_close);
             cancel_in_channel_health_timer(&ctx_close);
             let _ = ctx_close.session.lock().map(|mut guard| {
@@ -4070,6 +4191,7 @@ pub fn build_main_window(app: &adw::Application) {
             }
             return glib::Propagation::Stop;
         }
+        ctx_close.widgets.quick_password_entry.set_text("");
         cancel_welcome_probe_timers(&ctx_close);
         cancel_in_channel_health_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
@@ -4147,6 +4269,21 @@ pub fn build_main_window(app: &adw::Application) {
 
     // Initial render.
     apply_snapshot(&ctx, initial_snapshot);
+
+    // Passive startup identity hydration (zero auth prompts, zero network calls, zero mic/audio init).
+    spawn_background_task(&ctx, move |session, tx| {
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                guard.hydrate_saved_identities();
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
 
     // Probe Wayland GlobalShortcuts portal / X11 fallback off the UI thread so startup never blocks.
     spawn_background_task(&ctx, move |session, tx| {
@@ -5113,80 +5250,238 @@ fn wire_signals(
             }
         });
 
-    // Save bookmark button.
+    // Quick Connect Guest / Account mode switch (always clears ephemeral password).
+    let ctx_qm = Rc::clone(ctx);
+    ctx.widgets
+        .quick_mode_guest_btn
+        .connect_toggled(move |btn| {
+            if !btn.is_active() {
+                return;
+            }
+            ctx_qm.widgets.quick_password_entry.set_text("");
+            ctx_qm.widgets.identity_entry.set_visible(true);
+            ctx_qm.widgets.quick_username_entry.set_visible(false);
+            ctx_qm.widgets.quick_password_entry.set_visible(false);
+            ctx_qm.widgets.quick_display_name_entry.set_visible(false);
+            ctx_qm.widgets.quick_remember_check.set_visible(false);
+        });
+    let ctx_qa = Rc::clone(ctx);
+    ctx.widgets
+        .quick_mode_account_btn
+        .connect_toggled(move |btn| {
+            if !btn.is_active() {
+                return;
+            }
+            ctx_qa.widgets.quick_password_entry.set_text("");
+            ctx_qa.widgets.identity_entry.set_visible(false);
+            ctx_qa.widgets.quick_username_entry.set_visible(true);
+            ctx_qa.widgets.quick_password_entry.set_visible(true);
+            ctx_qa.widgets.quick_display_name_entry.set_visible(true);
+            ctx_qa.widgets.quick_remember_check.set_visible(true);
+        });
+    let ctx_qr = Rc::clone(ctx);
+    ctx.widgets
+        .quick_remember_check
+        .connect_toggled(move |chk| {
+            if chk.is_active() || !ctx_qr.widgets.quick_mode_account_btn.is_active() {
+                return;
+            }
+            let base_url = ctx_qr.widgets.server_url_entry.text().trim().to_string();
+            let username = normalized_username(&ctx_qr.widgets.quick_username_entry.text());
+            if base_url.is_empty() || username.is_empty() {
+                return;
+            }
+            if let Ok(mut state) = ctx_qr.session.lock() {
+                let _ =
+                    state.delete_account_password_if_unreferenced(&base_url, Some(&username), None);
+                let snap = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_qr, snap);
+            }
+        });
+
+    // Save bookmark button (never stores secrets in bookmarks.json).
     let ctx_b = Rc::clone(ctx);
     save_bookmark_button.connect_clicked(move |_| {
         let base_url = ctx_b.widgets.server_url_entry.text().trim().to_string();
         if base_url.is_empty() {
             return;
         }
-        let identity = ctx_b.widgets.identity_entry.text().trim().to_string();
-        let display_name = if identity.is_empty() {
-            "linux-user".to_string()
-        } else {
-            identity.clone()
-        };
         let label = ctx_b.widgets.bookmark_name_entry.text().trim().to_string();
         let name = if label.is_empty() {
             base_url.clone()
         } else {
             label
         };
-        let id = format!("{base_url}#{display_name}");
-        let bookmark = ServerBookmark {
-            id,
-            name,
-            base_url,
-            identity: display_name.clone(),
-            display_name,
+        let is_account = ctx_b.widgets.quick_mode_account_btn.is_active();
+        let (bookmark, ephemeral_pw) = if is_account {
+            let username = normalized_username(&ctx_b.widgets.quick_username_entry.text());
+            if username.is_empty() {
+                ctx_b.widgets.toast_banner.show(
+                    "Username required: Enter an account username before saving.",
+                    ToastSeverity::Warning,
+                );
+                return;
+            }
+            let display_raw = ctx_b
+                .widgets
+                .quick_display_name_entry
+                .text()
+                .trim()
+                .to_string();
+            let display_name = if display_raw.is_empty() || display_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                display_raw
+            };
+            let remember = ctx_b.widgets.quick_remember_check.is_active();
+            let pw = ctx_b.widgets.quick_password_entry.text().to_string();
+            ctx_b.widgets.quick_password_entry.set_text("");
+            (
+                ServerBookmark {
+                    id: format!("{base_url}#account:{username}"),
+                    name,
+                    base_url,
+                    identity: username.clone(),
+                    display_name,
+                    auth_mode: BookmarkAuthMode::Account,
+                    saved_username: Some(username),
+                    remember_password: remember,
+                },
+                Some(pw),
+            )
+        } else {
+            let identity = ctx_b.widgets.identity_entry.text().trim().to_string();
+            let display_name = if identity.is_empty() {
+                "linux-user".to_string()
+            } else {
+                identity.clone()
+            };
+            (
+                ServerBookmark {
+                    id: format!("{base_url}#{display_name}"),
+                    name,
+                    base_url,
+                    identity: display_name.clone(),
+                    display_name,
+                    auth_mode: BookmarkAuthMode::Guest,
+                    saved_username: None,
+                    remember_password: false,
+                },
+                None,
+            )
         };
+        let mut pw_warn: Option<String> = None;
         if let Ok(mut state) = ctx_b.session.lock() {
+            let url_for_pw = bookmark.base_url.clone();
+            let user_for_pw = bookmark.effective_username();
+            let remember_for_pw = bookmark.remember_password;
             state.add_or_update_bookmark(bookmark);
+            if let (Some(user), Some(pw)) = (user_for_pw, ephemeral_pw) {
+                if remember_for_pw && !pw.is_empty() {
+                    if let Err(err) =
+                        state.save_remembered_account_password(&url_for_pw, &user, &pw)
+                    {
+                        pw_warn = Some(credential_save_failure_notice(&err));
+                    }
+                }
+            }
             let snapshot = state.snapshot();
             drop(state);
             apply_snapshot(&ctx_b, snapshot);
+            if let Some(msg) = pw_warn {
+                ctx_b
+                    .widgets
+                    .toast_banner
+                    .show(&msg, ToastSeverity::Warning);
+            }
         }
     });
 
-    // Connect button.
+    // Connect button (Account mode authenticates BEFORE joining; Guest never wipes passwords).
     let ctx_c = Rc::clone(ctx);
     connect_button.connect_clicked(move |_| {
         let base_url = ctx_c.widgets.server_url_entry.text().trim().to_string();
-        let identity = ctx_c.widgets.identity_entry.text().trim().to_string();
-        let display_name = if identity.is_empty() {
-            "linux-user".to_string()
-        } else {
-            identity.clone()
-        };
+        if base_url.is_empty() {
+            return;
+        }
         let label = ctx_c.widgets.bookmark_name_entry.text().trim().to_string();
         let name = if label.is_empty() {
             base_url.clone()
         } else {
             label
         };
-        let bookmark = ServerBookmark {
-            id: format!("{base_url}#{display_name}"),
-            name,
-            base_url,
-            identity: display_name.clone(),
-            display_name,
-        };
-        initiate_connect(&ctx_c, bookmark);
+        if ctx_c.widgets.quick_mode_account_btn.is_active() {
+            let username = normalized_username(&ctx_c.widgets.quick_username_entry.text());
+            if username.is_empty() {
+                ctx_c.widgets.toast_banner.show(
+                    "Username required: Enter your account username to sign in.",
+                    ToastSeverity::Warning,
+                );
+                return;
+            }
+            let pw = ctx_c.widgets.quick_password_entry.text().to_string();
+            ctx_c.widgets.quick_password_entry.set_text("");
+            let remember = ctx_c.widgets.quick_remember_check.is_active();
+            let display_raw = ctx_c
+                .widgets
+                .quick_display_name_entry
+                .text()
+                .trim()
+                .to_string();
+            let display_name = if display_raw.is_empty() || display_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                display_raw
+            };
+            let bookmark = ServerBookmark {
+                id: format!("{base_url}#account:{username}"),
+                name,
+                base_url,
+                identity: username.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Account,
+                saved_username: Some(username),
+                remember_password: remember,
+            };
+            initiate_connect_with_auth(
+                &ctx_c,
+                bookmark,
+                (!pw.is_empty()).then_some(pw),
+                Some(remember),
+            );
+        } else {
+            let identity = ctx_c.widgets.identity_entry.text().trim().to_string();
+            let display_name = if identity.is_empty() {
+                "linux-user".to_string()
+            } else {
+                identity.clone()
+            };
+            let bookmark = ServerBookmark {
+                id: format!("{base_url}#{display_name}"),
+                name,
+                base_url,
+                identity: display_name.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
+            };
+            initiate_connect_with_auth(&ctx_c, bookmark, None, None);
+        }
     });
 
-    // Disconnect button.
+    // Disconnect button (overflow menu) and dedicated sidebar Leave Server button
+    // share the exact same non-destructive disconnect path (preserves saved creds).
     let ctx_c = Rc::clone(ctx);
     let pop_disc = more_popover.clone();
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
         pop_disc.popdown();
-        cancel_in_channel_health_timer(&ctx_c);
-        stop_active_sse(&ctx_c.sse_stop);
-        cancel_typing_timers(&ctx_c);
-        ctx_c.typing_emitter.borrow_mut().on_disconnect();
-        ctx_c.attachment_cache.clear_for_disconnect();
-        ctx_c.texture_cache.clear_for_disconnect();
-        clear_corner_tail_cache();
-        spawn_session_task(&ctx_c, |state| state.disconnect());
+        perform_disconnect_from_ui(&ctx_c);
+    });
+    let ctx_lv = Rc::clone(ctx);
+    ctx.widgets.sidebar_leave_btn.connect_clicked(move |_| {
+        perform_disconnect_from_ui(&ctx_lv);
     });
 
     // Refresh button (non-blocking — never resets or blocks an active switch).
@@ -6152,46 +6447,201 @@ fn wire_signals(
     });
 }
 
+fn perform_disconnect_from_ui(ctx: &Rc<UiContext>) {
+    // Immediately invalidate any in-flight connect attempt and reset loading flag.
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
+    cancel_in_channel_health_timer(ctx);
+    stop_active_sse(&ctx.sse_stop);
+    cancel_typing_timers(ctx);
+    ctx.typing_emitter.borrow_mut().on_disconnect();
+    ctx.attachment_cache.clear_for_disconnect();
+    ctx.texture_cache.clear_for_disconnect();
+    clear_corner_tail_cache();
+    spawn_session_task(ctx, |state| state.disconnect());
+}
+
 fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    initiate_connect_with_auth(ctx, bookmark, None, None);
+}
+
+fn initiate_connect_with_auth(
+    ctx: &Rc<UiContext>,
+    bookmark: ServerBookmark,
+    explicit_password: Option<String>,
+    remember_override: Option<bool>,
+) {
+    if explicit_password.is_none() && bookmark.auth_mode == BookmarkAuthMode::Account {
+        let snap = ctx.latest_snapshot.borrow().clone();
+        let canonical = normalize_server_url(&bookmark.base_url).ok();
+        let target_user = bookmark.effective_username();
+        let hydrated_summary = canonical
+            .as_deref()
+            .and_then(|c| snap.hydrated_identities.get(c));
+        let is_locked = canonical
+            .as_deref()
+            .is_some_and(|c| snap.hydrated_locked_urls.contains(c));
+        let has_bound_pw = canonical
+            .as_deref()
+            .zip(target_user.as_deref())
+            .is_some_and(|(c, u)| {
+                let norm_u = normalized_username(u);
+                snap.remembered_password_urls.contains(c)
+                    && snap
+                        .account_password_owners
+                        .get(c)
+                        .is_some_and(|owner| normalized_username(owner) == norm_u)
+            });
+        if bookmark_needs_password_prompt(
+            bookmark.auth_mode,
+            target_user.as_deref(),
+            hydrated_summary,
+            has_bound_pw,
+            is_locked,
+        ) {
+            present_account_password_prompt_dialog(ctx, bookmark);
+            return;
+        }
+    }
+
     let connect_flag = Arc::clone(&ctx.welcome_connect_in_flight);
     let connect_gen_slot = Arc::clone(&ctx.welcome_connect_gen);
     let my_connect_gen = connect_gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
     connect_flag.store(true, Ordering::Release);
     cancel_welcome_probe_timers(ctx);
     cancel_in_channel_health_timer(ctx);
-    let _ = ctx
-        .session
-        .lock()
-        .map(|mut guard| guard.invalidate_all_server_probes());
+
+    let (session_connect_gen, store, existing_owner, is_remembered, now_ms) =
+        match ctx.session.lock() {
+            Ok(mut guard) => {
+                guard.invalidate_all_server_probes();
+                let gen = guard.begin_connect_attempt();
+                let owner = guard
+                    .remembered_password_owner(&bookmark.base_url)
+                    .map(str::to_string);
+                let remembered = bookmark.remember_password
+                    || guard.is_remember_password_opted_in(
+                        &bookmark.base_url,
+                        bookmark.effective_username().as_deref(),
+                    );
+                (
+                    gen,
+                    guard.credential_store(),
+                    owner,
+                    remembered,
+                    guard.now_unix_ms(),
+                )
+            }
+            Err(_) => {
+                if connect_gen_slot.load(Ordering::Acquire) == my_connect_gen {
+                    connect_flag.store(false, Ordering::Release);
+                }
+                return;
+            }
+        };
 
     let sse_slot = Arc::clone(&ctx.sse_stop);
     spawn_background_task(ctx, move |session, tx| {
         let mut connected_sse: Option<(MumboApiClient, u64, u64, Option<String>)> = None;
         let mut should_validate_auth = false;
-        let result = (|| -> Result<(), SessionError> {
-            let client = MumboApiClient::new(&bookmark.base_url)?;
-            let bundle = fetch_connect_bundle(&client, &bookmark, None)?;
+        let mut failed_toast: Option<ToastMessage> = None;
+        let mut aborted_stale = false;
 
+        let result = (|| -> Result<(), SessionError> {
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
+            let client = MumboApiClient::new(&bookmark.base_url)?;
+            // Pre-connect login / restore / <=60s auto-refresh runs BEFORE joining
+            // so Account mode never flashes Guest and never double-joins.
+            let pre_auth = match prepare_pre_connect_auth(
+                &client,
+                &bookmark,
+                explicit_password.as_deref(),
+                remember_override,
+                store.as_ref(),
+                existing_owner.as_deref(),
+                is_remembered,
+                now_ms,
+            ) {
+                Ok(auth) => auth,
+                Err(PreConnectAuthError::PasswordRequired) => {
+                    failed_toast = Some(ToastMessage::plain(
+                        "Sign in required",
+                        "Please enter your account password to sign in.",
+                        ToastSeverity::Warning,
+                    ));
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(SessionError::Api(crate::api::ApiError::Transport(
+                        err.to_string(),
+                    )));
+                }
+            };
+
+            let still_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen
+                && session
+                    .lock()
+                    .map(|g| g.is_connect_attempt_current(session_connect_gen))
+                    .unwrap_or(false);
+            if !still_current {
+                aborted_stale = true;
+                return Ok(());
+            }
+
+            let auth_bearer = pre_auth.access_token.as_deref();
+            let auth_identity = pre_auth.summary.as_ref().map(|s| s.user_id.as_str());
+            let auth_display = pre_auth
+                .summary
+                .as_ref()
+                .map(|s| s.preferred_display_label());
+            let bundle = fetch_connect_bundle_with_auth(
+                &client,
+                &bookmark,
+                None,
+                auth_bearer,
+                auth_identity,
+                auth_display,
+            )?;
+
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
             let mut guard = match session.lock() {
                 Ok(g) => g,
                 Err(_) => return Ok(()),
             };
-            guard.apply_connected(
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
+            let refreshed_or_logged_in = pre_auth.session_to_save.is_some();
+            if !guard.apply_connected_with_pre_auth(
+                session_connect_gen,
                 client.clone(),
                 bookmark,
                 bundle.info,
                 bundle.channels_meta.channels,
                 bundle.presence,
                 bundle.health_rtt_ms,
-            )?;
+                Some(pre_auth),
+            )? {
+                aborted_stale = true;
+                return Ok(());
+            }
             guard.record_connect_timing_ms(bundle.total_connect_ms);
             guard.set_server_capabilities(bundle.server_caps);
             guard.set_channel_capabilities(bundle.channels_meta.capabilities);
             guard.set_channel_node_routing(bundle.channels_meta.node_routing);
             guard.set_channel_move_permissions(bundle.channels_meta.move_permissions);
             guard.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
-            should_validate_auth =
-                guard.is_signed_in_account() && !guard.is_credential_store_locked();
+            should_validate_auth = !refreshed_or_logged_in
+                && guard.is_signed_in_account()
+                && !guard.is_credential_store_locked();
             connected_sse = Some((
                 client,
                 guard.connection_epoch(),
@@ -6200,8 +6650,22 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             ));
             Ok(())
         })();
-        if connect_gen_slot.load(Ordering::Acquire) == my_connect_gen {
+
+        let is_gen_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen;
+        if is_gen_current {
             connect_flag.store(false, Ordering::Release);
+        }
+        if aborted_stale || !is_gen_current {
+            return;
+        }
+        if let Some(toast) = failed_toast {
+            if let Ok(guard) = session.lock() {
+                let _ = tx.send(UiUpdate {
+                    snapshot: guard.snapshot(),
+                    toast: Some(toast),
+                });
+            }
+            return;
         }
         send_result(&session, &tx, result);
         if should_validate_auth {
@@ -6345,6 +6809,20 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         .build();
     account_group.add(&account_status_row);
 
+    let account_user_id_row = adw::ActionRow::builder()
+        .title("User ID")
+        .subtitle("")
+        .build();
+    account_user_id_row.set_visible(false);
+    account_group.add(&account_user_id_row);
+
+    let account_remembered_pw_row = adw::ActionRow::builder()
+        .title("Remembered Password")
+        .subtitle("Not saved")
+        .build();
+    account_remembered_pw_row.set_visible(false);
+    account_group.add(&account_remembered_pw_row);
+
     let account_sign_in_btn = gtk::Button::with_label("Sign In / Create Account");
     account_sign_in_btn.add_css_class("suggested-action");
     account_sign_in_btn.set_valign(gtk::Align::Center);
@@ -6359,12 +6837,12 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     });
     account_group.add(&account_sign_in_row);
 
-    let account_sign_out_btn = gtk::Button::with_label("Sign Out");
+    let account_sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
     account_sign_out_btn.add_css_class("destructive-action");
     account_sign_out_btn.set_valign(gtk::Align::Center);
     let account_sign_out_row = adw::ActionRow::builder()
         .title("Session")
-        .subtitle("Sign out on this server and clear in-memory credentials.")
+        .subtitle("Revoke active session and remove saved credentials and remembered password.")
         .build();
     account_sign_out_row.add_suffix(&account_sign_out_btn);
     account_sign_out_row.set_visible(false);
@@ -6376,7 +6854,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     let account_storage_row = adw::ActionRow::builder()
         .title("Credential Storage")
-        .subtitle("Tokens are held in memory for this session only (no plaintext tokens written to disk).")
+        .subtitle("Credentials are stored in the system keyring (Secret Service). No plaintext tokens are written to disk.")
         .build();
     account_group.add(&account_storage_row);
     account_page.add(&account_group);
@@ -7052,6 +7530,9 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         audio_page: audio_page.clone(),
         about_page: about_page.clone(),
         account_status_row,
+        account_user_id_row,
+        account_remembered_pw_row,
+        account_storage_row,
         account_sign_in_row,
         account_sign_out_row,
         account_sign_in_btn,
@@ -7136,10 +7617,20 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         return;
     };
 
+    if let Some(notice) = snapshot.credential_store_fallback_notice.as_deref() {
+        pw.account_storage_row.set_subtitle(notice);
+    } else {
+        pw.account_storage_row.set_subtitle(
+            "Credentials are stored in the system keyring (Secret Service). No plaintext tokens are written to disk.",
+        );
+    }
+
     if !snapshot.is_connected {
         pw.account_status_row.set_title("Not connected");
         pw.account_status_row
             .set_subtitle("Connect to a server to sign in or create an account.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_visible(false);
         pw.account_sign_in_row.set_visible(true);
         pw.account_sign_in_btn.set_sensitive(false);
         pw.account_sign_out_row.set_visible(false);
@@ -7147,34 +7638,54 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         let name = snapshot
             .auth_summary
             .as_ref()
-            .map(|s| s.display_name.as_str())
-            .filter(|s| !s.is_empty())
-            .or(snapshot.local_identity.as_deref())
+            .map(|s| s.preferred_display_label())
+            .or_else(|| {
+                snapshot
+                    .local_identity
+                    .as_deref()
+                    .filter(|s| !s.starts_with("usr_"))
+            })
             .unwrap_or("Account");
         pw.account_status_row
             .set_title(&format!("{name} (credentials locked)"));
-        pw.account_status_row.set_subtitle(
-            "Unlock secure credential storage to continue without switching to Guest.",
-        );
+        pw.account_status_row
+            .set_subtitle("Unlock system keyring to continue without switching to Guest.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_visible(false);
         pw.account_sign_in_row.set_visible(false);
         pw.account_sign_in_btn.set_sensitive(false);
         pw.account_sign_out_row.set_visible(false);
     } else if let Some(summary) = snapshot.auth_summary.as_ref().filter(|s| !s.is_guest) {
-        let subtitle = match summary.username.as_deref().filter(|u| !u.is_empty()) {
-            Some(username) => format!("Signed in as @{username} ({})", summary.user_id),
-            None => format!("Signed in ({})", summary.user_id),
+        let subtitle = match summary.preferred_handle() {
+            Some(username) => format!("Signed in as @{username}"),
+            None => "Signed in".to_string(),
         };
-        pw.account_status_row.set_title(&summary.display_name);
+        pw.account_status_row
+            .set_title(summary.preferred_display_label());
         pw.account_status_row.set_subtitle(&subtitle);
+        // Technical raw `usr_...` ID appears strictly in this dedicated row.
+        pw.account_user_id_row.set_subtitle(&summary.user_id);
+        pw.account_user_id_row.set_visible(true);
+        pw.account_remembered_pw_row
+            .set_subtitle(if snapshot.active_has_remembered_password {
+                "Saved in system keyring"
+            } else {
+                "Not saved"
+            });
+        pw.account_remembered_pw_row.set_visible(true);
         pw.account_sign_in_row.set_visible(false);
         pw.account_sign_in_btn.set_sensitive(false);
         pw.account_sign_out_row.set_visible(true);
     } else {
-        let guest_id = snapshot.local_identity.as_deref().unwrap_or("guest");
+        let guest_label =
+            preferred_display_label_parts(None, None, snapshot.local_identity.as_deref(), true);
         pw.account_status_row
-            .set_title(&format!("{guest_id} (Guest)"));
+            .set_title(&format!("{guest_label} (Guest)"));
         pw.account_status_row
             .set_subtitle("Not signed in to a server account.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_subtitle("Not saved");
+        pw.account_remembered_pw_row.set_visible(true);
         pw.account_sign_in_row.set_visible(true);
         pw.account_sign_in_btn.set_sensitive(true);
         pw.account_sign_out_row.set_visible(false);
@@ -8009,6 +8520,10 @@ fn validate_authenticated_session_worker(
 }
 
 fn execute_logout_async(ctx: &Rc<UiContext>) {
+    // Immediately invalidate any in-flight connect attempt and reset loading flag.
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
     let (client, scope, stored_res) = match ctx.session.lock() {
         Ok(guard) => {
             let Some(client) = guard.api_client() else {
@@ -8085,6 +8600,133 @@ fn execute_logout_async(ctx: &Rc<UiContext>) {
     });
 }
 
+fn logout_saved_server_async(ctx: &Rc<UiContext>, server_url: String) {
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
+    let store = match ctx.session.lock() {
+        Ok(guard) => guard.credential_store(),
+        Err(_) => return,
+    };
+    spawn_background_task(ctx, move |session, tx| {
+        if let Ok(Some(stored)) = store.load_auth_session(&server_url) {
+            if let Ok(client) = MumboApiClient::new(&server_url) {
+                let _ = client.logout_auth_session(
+                    stored.access_token.as_deref(),
+                    &AuthLogoutRequest {
+                        refresh_token: Some(stored.refresh_token),
+                    },
+                );
+            }
+        }
+        if let Ok(mut guard) = session.lock() {
+            match guard.apply_logout_for_server(&server_url) {
+                Ok(()) => {
+                    let toast = guard.take_latest_toast();
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast,
+                    });
+                }
+                Err(err) => {
+                    let msg = if err.is_transient_lock() {
+                        "System keyring is locked. Unlock it before signing out."
+                    } else {
+                        "Could not clear saved credentials."
+                    };
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: Some(ToastMessage::plain(
+                            "Sign out failed",
+                            msg,
+                            ToastSeverity::Error,
+                        )),
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn confirm_saved_sign_out_dialog(ctx: &Rc<UiContext>, server_url: String) {
+    if let Some(existing) = ctx
+        .sign_out_confirm_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title("Sign Out & Clear Credentials")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.sign_out_confirm_window.borrow_mut() = Some(win.downgrade());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    let title = gtk::Label::new(Some("Log Out & Clear Credentials?"));
+    title.add_css_class("title-4");
+    title.set_xalign(0.0);
+    let desc = gtk::Label::new(Some(
+        "This revokes your active refresh token on the server and removes all stored keyring credentials (including any remembered password) for this server.",
+    ));
+    desc.set_wrap(true);
+    desc.set_xalign(0.0);
+    desc.add_css_class("dim-label");
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
+    sign_out_btn.add_css_class("destructive-action");
+
+    let win_weak_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_weak_confirm = Rc::downgrade(ctx);
+    let win_weak_confirm = win.downgrade();
+    sign_out_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_confirm.upgrade() {
+            w.close();
+        }
+        if let Some(ctx) = ctx_weak_confirm.upgrade() {
+            logout_saved_server_async(&ctx, server_url.clone());
+        }
+    });
+
+    let ctx_weak_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(ctx) = ctx_weak_close.upgrade() {
+            ctx.sign_out_confirm_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    actions.append(&cancel_btn);
+    actions.append(&sign_out_btn);
+    body.append(&title);
+    body.append(&desc);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
+}
+
 fn confirm_sign_out_dialog(ctx: &Rc<UiContext>) {
     if let Some(existing) = ctx
         .sign_out_confirm_window
@@ -8099,9 +8741,9 @@ fn confirm_sign_out_dialog(ctx: &Rc<UiContext>) {
     let win = adw::Window::builder()
         .transient_for(&ctx.widgets.window)
         .modal(true)
-        .default_width(360)
+        .default_width(380)
         .resizable(false)
-        .title("Sign Out")
+        .title("Sign Out & Clear Credentials")
         .build();
     win.add_css_class("mumbo-glass-dialog");
     sync_appearance_class(&win, snapshot.audio_settings.appearance);
@@ -8113,11 +8755,11 @@ fn confirm_sign_out_dialog(ctx: &Rc<UiContext>) {
     body.set_margin_top(20);
     body.set_margin_bottom(20);
 
-    let title = gtk::Label::new(Some("Sign out of your account?"));
+    let title = gtk::Label::new(Some("Log Out & Clear Credentials?"));
     title.add_css_class("title-4");
     title.set_xalign(0.0);
     let desc = gtk::Label::new(Some(
-        "This revokes your active session, clears in-memory credentials, and leaves any active voice channel.",
+        "This revokes your active refresh token on the server and removes all stored keyring credentials (including any remembered password) for this server.",
     ));
     desc.set_wrap(true);
     desc.set_xalign(0.0);
@@ -8126,7 +8768,7 @@ fn confirm_sign_out_dialog(ctx: &Rc<UiContext>) {
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     let cancel_btn = gtk::Button::with_label("Cancel");
-    let sign_out_btn = gtk::Button::with_label("Sign Out");
+    let sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
     sign_out_btn.add_css_class("destructive-action");
 
     let win_weak_cancel = win.downgrade();
@@ -8312,6 +8954,22 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
     passphrase_box.append(&passphrase_entry);
     body.append(&passphrase_box);
 
+    let remember_check = gtk::CheckButton::with_label("Remember account & password");
+    remember_check.set_active(snapshot.active_has_remembered_password);
+    body.append(&remember_check);
+    let initial_remembered_pw = snapshot.active_has_remembered_password;
+    let remember_explicitly_unchecked = Rc::new(Cell::new(false));
+    {
+        let unchecked_flag = Rc::clone(&remember_explicitly_unchecked);
+        remember_check.connect_toggled(move |chk| {
+            if initial_remembered_pw && !chk.is_active() {
+                unchecked_flag.set(true);
+            } else if chk.is_active() {
+                unchecked_flag.set(false);
+            }
+        });
+    }
+
     let hint_label = gtk::Label::new(None);
     hint_label.add_css_class("mumbo-auth-hint");
     hint_label.set_wrap(true);
@@ -8361,6 +9019,7 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
     let dbox_w = display_name_box.downgrade();
     let ibox_w = invite_box.downgrade();
     let ppbox_w = passphrase_box.downgrade();
+    let rem_w = remember_check.downgrade();
     let u_w = username_entry.downgrade();
     let p_w = password_entry.downgrade();
     let i_w = invite_entry.downgrade();
@@ -8399,6 +9058,9 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
         }
         if let Some(w) = ppbox_w.upgrade() {
             w.set_visible(show_pass);
+        }
+        if let Some(r) = rem_w.upgrade() {
+            r.set_visible(mode == AccountAuthMode::LocalLogin);
         }
 
         let u_txt = u_w
@@ -8499,6 +9161,8 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
     let d_sub = display_name_entry.downgrade();
     let i_sub = invite_entry.downgrade();
     let pp_sub = passphrase_entry.downgrade();
+    let rem_sub = remember_check.downgrade();
+    let rem_unchecked_sub = Rc::clone(&remember_explicitly_unchecked);
     let err_sub = error_label.downgrade();
     let status_sub = status_label.downgrade();
     let clear_sub = Rc::clone(&clear_secrets);
@@ -8535,6 +9199,13 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
             return;
         }
         let req = make_session_request(mode, &caps_sub, &u_txt, &p_txt, &d_txt, &i_txt, &pp_txt);
+        let remember_choice =
+            mode == AccountAuthMode::LocalLogin && rem_sub.upgrade().is_some_and(|c| c.is_active());
+        let explicitly_unchecked = mode == AccountAuthMode::LocalLogin && rem_unchecked_sub.get();
+        let login_user_for_pw =
+            (mode == AccountAuthMode::LocalLogin).then(|| normalized_username(&u_txt));
+        let login_pw_for_store =
+            (mode == AccountAuthMode::LocalLogin && remember_choice).then(|| p_txt.clone());
         // Immediately wipe secret entry buffers before leaving the main thread.
         clear_sub();
 
@@ -8603,10 +9274,36 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
                                 return Err(Some(msg.to_string()));
                             }
                         };
+                        let pw_warn = if let Some(ref u) = login_user_for_pw {
+                            if let Some(server_url) =
+                                guard.active_bookmark().map(|b| b.base_url.clone())
+                            {
+                                guard.apply_account_auth_password_preference(
+                                    &server_url,
+                                    u,
+                                    login_pw_for_store.as_deref().unwrap_or(""),
+                                    remember_choice,
+                                    explicitly_unchecked,
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let ps = guard.capture_auth_scope();
+                        let persist_toast = guard.take_latest_toast().or_else(|| {
+                            pw_warn.map(|w| {
+                                ToastMessage::plain(
+                                    "Password saved in memory only",
+                                    w,
+                                    ToastSeverity::Warning,
+                                )
+                            })
+                        });
                         let _ = tx.send(UiUpdate {
                             snapshot: guard.snapshot(),
-                            toast: None,
+                            toast: persist_toast,
                         });
                         (ps, ch)
                     }
@@ -8615,11 +9312,18 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
 
                 if let Some(ch_id) = remint_ch {
                     let tok_start = Instant::now();
+                    let remint_display = preferred_display_label_parts(
+                        Some(&auth_resp.user.display_name),
+                        auth_resp.user.username.as_deref(),
+                        Some(&auth_resp.user.user_id),
+                        auth_resp.user.provider == mumbo_core::AuthIdentityProvider::Guest,
+                    )
+                    .to_string();
                     let remint_res = client.request_join_token_with_timing_and_routing(
                         &ch_id,
                         &JoinTokenRequest {
                             identity: auth_resp.user.user_id.clone(),
-                            display_name: auth_resp.user.display_name.clone(),
+                            display_name: remint_display,
                             metadata: String::new(),
                             password: None,
                             passphrase: None,
@@ -8793,17 +9497,31 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
 }
 
 fn sync_sidebar_identity_footer(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let vis = sidebar_footer_visibility(
+        snapshot.is_connected,
+        snapshot.is_signed_in_account(),
+        snapshot.is_credential_store_locked(),
+    );
+    ctx.widgets
+        .sidebar_leave_btn
+        .set_visible(vis.show_leave_server);
+    ctx.widgets
+        .sidebar_sign_in_btn
+        .set_visible(vis.show_sign_in);
     if !snapshot.is_connected {
-        ctx.widgets.sidebar_sign_in_btn.set_visible(false);
         return;
     }
     if snapshot.is_credential_store_locked() {
         let name = snapshot
             .auth_summary
             .as_ref()
-            .map(|s| s.display_name.as_str())
-            .filter(|s| !s.is_empty())
-            .or(snapshot.local_identity.as_deref())
+            .map(|s| s.preferred_display_label())
+            .or_else(|| {
+                snapshot
+                    .local_identity
+                    .as_deref()
+                    .filter(|s| !s.starts_with("usr_"))
+            })
             .unwrap_or("Account");
         ctx.widgets
             .sidebar_identity_icon
@@ -8811,28 +9529,22 @@ fn sync_sidebar_identity_footer(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot)
         ctx.widgets
             .sidebar_identity_label
             .set_text(&format!("{name} (locked)"));
-        ctx.widgets.sidebar_sign_in_btn.set_visible(false);
     } else if let Some(summary) = snapshot.auth_summary.as_ref().filter(|s| !s.is_guest) {
-        let label = summary
-            .username
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .map(|u| format!("@{u}"))
-            .unwrap_or_else(|| summary.display_name.clone());
         ctx.widgets
             .sidebar_identity_icon
             .set_icon_name(Some("security-high-symbolic"));
-        ctx.widgets.sidebar_identity_label.set_text(&label);
-        ctx.widgets.sidebar_sign_in_btn.set_visible(false);
+        ctx.widgets
+            .sidebar_identity_label
+            .set_text(summary.preferred_display_label());
     } else {
-        let guest = snapshot.local_identity.as_deref().unwrap_or("guest");
+        let guest =
+            preferred_display_label_parts(None, None, snapshot.local_identity.as_deref(), true);
         ctx.widgets
             .sidebar_identity_icon
             .set_icon_name(Some("avatar-default-symbolic"));
         ctx.widgets
             .sidebar_identity_label
             .set_text(&format!("{guest} (Guest)"));
-        ctx.widgets.sidebar_sign_in_btn.set_visible(true);
     }
 }
 
@@ -9250,6 +9962,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         sync_send_button_visibility(ctx);
         sync_switch_transition_widgets(ctx, &snapshot, anim_on);
         cancel_in_channel_health_timer(ctx);
+        sync_keyring_notice_banner(ctx, &snapshot);
+        rebuild_saved_identities(ctx, &snapshot);
         rebuild_favourites(ctx, &snapshot);
         sync_quick_connect_status(ctx, &snapshot);
         sync_welcome_probe_lifecycle(ctx);
@@ -9276,21 +9990,23 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     if let Some(ref dm_target) = snapshot.active_direct_target {
         let is_online = snapshot.is_identity_online(&dm_target.identity);
         let online_text = dm_online_label(is_online, locale);
-        ctx.widgets.content_title.set_title(&dm_target.display_name);
-        ctx.widgets
-            .content_title
-            .set_subtitle(&format!("@{} · {online_text}", dm_target.identity));
+        let resolved_title =
+            resolve_peer_display_label(Some(&dm_target.display_name), &dm_target.identity);
+        let resolved_subtitle = match resolve_peer_handle(&dm_target.identity) {
+            Some(handle) => format!("@{handle} · {online_text}"),
+            None => online_text.to_string(),
+        };
+        ctx.widgets.content_title.set_title(resolved_title);
+        ctx.widgets.content_title.set_subtitle(&resolved_subtitle);
         ctx.widgets
             .message_entry
-            .set_placeholder_text(Some(&format!("Message {}", dm_target.display_name)));
+            .set_placeholder_text(Some(&format!("Message {resolved_title}")));
 
         ctx.widgets.dm_thread_header.set_visible(true);
-        ctx.widgets
-            .dm_thread_header_name
-            .set_text(&dm_target.display_name);
+        ctx.widgets.dm_thread_header_name.set_text(resolved_title);
         ctx.widgets
             .dm_thread_header_sub
-            .set_text(&format!("@{} · {online_text}", dm_target.identity));
+            .set_text(&resolved_subtitle);
         let back_lbl = format!(
             "← {}",
             dm_back_to_channel_label(&snapshot.active_channel_name(), locale)
@@ -9311,7 +10027,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             ctx,
             &snapshot,
             &dm_target.identity,
-            &dm_target.display_name,
+            resolved_title,
             conv_meta.and_then(|c| c.peer_has_avatar),
             conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
             DM_HEADER_AVATAR_SIZE,
@@ -9322,7 +10038,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.dm_privacy_footer.set_visible(true);
         ctx.widgets
             .dm_privacy_footer_label
-            .set_text(&dm_privacy_footer_label(&dm_target.display_name, locale));
+            .set_text(&dm_privacy_footer_label(resolved_title, locale));
         ctx.widgets.composer_plus_badge.set_visible(false);
     } else {
         ctx.widgets.dm_thread_header.set_visible(false);
@@ -10051,6 +10767,515 @@ fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
 }
 
+fn sync_keyring_notice_banner(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    match snapshot.credential_store_fallback_notice.as_deref() {
+        Some(notice) if !notice.trim().is_empty() => {
+            ctx.widgets.keyring_notice_label.set_text(notice);
+            ctx.widgets.keyring_notice_banner.set_visible(true);
+        }
+        _ => {
+            ctx.widgets.keyring_notice_banner.set_visible(false);
+        }
+    }
+}
+
+fn rebuild_saved_identities(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    while let Some(child) = ctx.widgets.saved_identities_box.first_child() {
+        ctx.widgets.saved_identities_box.remove(&child);
+    }
+    let mut entries: Vec<_> = snapshot
+        .hydrated_identities
+        .iter()
+        .filter(|(_, s)| !s.is_guest)
+        .collect();
+    entries.sort_by_key(|(a, _)| *a);
+    let has_entries = !entries.is_empty();
+    ctx.widgets
+        .saved_identities_heading
+        .set_visible(has_entries);
+    ctx.widgets.saved_identities_box.set_visible(has_entries);
+    for (canonical_url, summary) in entries {
+        let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        card.add_css_class("mumbo-saved-identity-card");
+
+        let icon =
+            gtk::Image::from_icon_name(if snapshot.hydrated_locked_urls.contains(canonical_url) {
+                "dialog-password-symbolic"
+            } else {
+                "security-high-symbolic"
+            });
+        icon.set_pixel_size(14);
+        icon.set_valign(gtk::Align::Center);
+        card.append(&icon);
+
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        col.set_hexpand(true);
+        let title = gtk::Label::new(Some(summary.preferred_display_label()));
+        title.add_css_class("heading");
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let sub_text = match summary.preferred_handle() {
+            Some(handle) => format!("@{handle} · {canonical_url}"),
+            None => canonical_url.clone(),
+        };
+        let sub = gtk::Label::new(Some(&sub_text));
+        sub.add_css_class("caption");
+        sub.add_css_class("dim-label");
+        sub.set_xalign(0.0);
+        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        col.append(&title);
+        col.append(&sub);
+        card.append(&col);
+
+        let sign_out_btn = gtk::Button::with_label("Sign Out");
+        sign_out_btn.add_css_class("flat");
+        sign_out_btn.add_css_class("destructive-action");
+        sign_out_btn.set_valign(gtk::Align::Center);
+        sign_out_btn.update_property(&[gtk::accessible::Property::Label(
+            "Log out and clear credentials",
+        )]);
+        let ctx_so = Rc::clone(ctx);
+        let url_so = canonical_url.clone();
+        sign_out_btn.connect_clicked(move |_| {
+            confirm_saved_sign_out_dialog(&ctx_so, url_so.clone());
+        });
+        card.append(&sign_out_btn);
+        ctx.widgets.saved_identities_box.append(&card);
+    }
+}
+
+fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    if let Some(existing) = ctx
+        .bookmark_editor_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(420)
+        .resizable(false)
+        .title("Edit Server Bookmark")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.bookmark_editor_window.borrow_mut() = Some(win.downgrade());
+
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let save_btn = gtk::Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    header.pack_start(&cancel_btn);
+    header.pack_end(&save_btn);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(14);
+    body.set_margin_bottom(18);
+
+    let name_entry = gtk::Entry::new();
+    name_entry.set_placeholder_text(Some("Server label"));
+    name_entry.set_text(&bookmark.name);
+    let url_entry = gtk::Entry::new();
+    url_entry.set_placeholder_text(Some("https://voice.example.com"));
+    url_entry.set_text(&bookmark.base_url);
+
+    let mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mode_bar.add_css_class("linked");
+    mode_bar.set_homogeneous(true);
+    mode_bar.update_property(&[gtk::accessible::Property::Label("Connection Mode")]);
+    let guest_btn = gtk::ToggleButton::with_label("Guest");
+    let account_btn = gtk::ToggleButton::with_label("Account");
+    account_btn.set_group(Some(&guest_btn));
+    if bookmark.auth_mode == BookmarkAuthMode::Account {
+        account_btn.set_active(true);
+    } else {
+        guest_btn.set_active(true);
+    }
+    mode_bar.append(&guest_btn);
+    mode_bar.append(&account_btn);
+
+    let guest_identity_entry = gtk::Entry::new();
+    guest_identity_entry.set_placeholder_text(Some("Guest identity"));
+    guest_identity_entry.set_text(&bookmark.identity);
+
+    let username_entry = gtk::Entry::new();
+    username_entry.set_placeholder_text(Some("Username"));
+    username_entry.set_text(bookmark.saved_username.as_deref().unwrap_or(
+        if bookmark.auth_mode == BookmarkAuthMode::Account {
+            bookmark.identity.as_str()
+        } else {
+            ""
+        },
+    ));
+
+    let has_saved_pw = bookmark.effective_username().is_some_and(|u| {
+        normalize_server_url(&bookmark.base_url)
+            .ok()
+            .is_some_and(|c| {
+                snapshot.remembered_password_urls.contains(&c)
+                    && snapshot
+                        .account_password_owners
+                        .get(&c)
+                        .is_some_and(|o| normalized_username(o) == u)
+            })
+    });
+    let password_entry = gtk::PasswordEntry::new();
+    password_entry.set_show_peek_icon(true);
+    password_entry.set_placeholder_text(Some(if has_saved_pw {
+        "Password (saved in keyring)"
+    } else {
+        "Password"
+    }));
+    password_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+
+    let display_entry = gtk::Entry::new();
+    display_entry.set_placeholder_text(Some("Display Name (Optional)"));
+    if !bookmark.display_name.starts_with("usr_") {
+        display_entry.set_text(&bookmark.display_name);
+    }
+
+    let remember_check = gtk::CheckButton::with_label("Remember account & password");
+    remember_check.set_active(bookmark.remember_password);
+    let hint = gtk::Label::new(Some(
+        "Passwords are stored only in the system keyring when enabled and are never included in bookmarks or exports.",
+    ));
+    hint.add_css_class("mumbo-auth-hint");
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+
+    let guest_w = guest_identity_entry.downgrade();
+    let user_w = username_entry.downgrade();
+    let pw_w = password_entry.downgrade();
+    let disp_w = display_entry.downgrade();
+    let rem_w = remember_check.downgrade();
+    let sync_mode: Rc<dyn Fn(bool)> = Rc::new(move |is_acc| {
+        if let Some(w) = guest_w.upgrade() {
+            w.set_visible(!is_acc);
+        }
+        if let Some(w) = user_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = pw_w.upgrade() {
+            w.set_text("");
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = disp_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = rem_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+    });
+    sync_mode(bookmark.auth_mode == BookmarkAuthMode::Account);
+    let sync_g = Rc::clone(&sync_mode);
+    guest_btn.connect_toggled(move |b| {
+        if b.is_active() {
+            sync_g(false);
+        }
+    });
+    let sync_a = Rc::clone(&sync_mode);
+    account_btn.connect_toggled(move |b| {
+        if b.is_active() {
+            sync_a(true);
+        }
+    });
+
+    // Apply password deletion strictly on Save (never on toggle) so Cancel
+    // never destroys an already-remembered keyring password.
+    let remember_explicitly_unchecked = Rc::new(Cell::new(false));
+    {
+        let initial_remember = bookmark.remember_password;
+        let unchecked_flag = Rc::clone(&remember_explicitly_unchecked);
+        remember_check.connect_toggled(move |chk| {
+            if initial_remember && !chk.is_active() {
+                unchecked_flag.set(true);
+            } else if chk.is_active() {
+                unchecked_flag.set(false);
+            }
+        });
+    }
+
+    let pw_cancel = password_entry.downgrade();
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(p) = pw_cancel.upgrade() {
+            p.set_text("");
+        }
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_save = Rc::downgrade(ctx);
+    let win_save = win.downgrade();
+    let bm_id_save = bookmark.id.clone();
+    let name_save = name_entry.downgrade();
+    let url_save = url_entry.downgrade();
+    let acc_save = account_btn.downgrade();
+    let guest_save = guest_identity_entry.downgrade();
+    let user_save = username_entry.downgrade();
+    let pw_save = password_entry.downgrade();
+    let disp_save = display_entry.downgrade();
+    let rem_save = remember_check.downgrade();
+    let rem_unchecked_save = Rc::clone(&remember_explicitly_unchecked);
+    save_btn.connect_clicked(move |_| {
+        let Some(ctx) = ctx_save.upgrade() else {
+            return;
+        };
+        let base_url = url_save
+            .upgrade()
+            .map(|e| e.text().trim().to_string())
+            .unwrap_or_default();
+        if base_url.is_empty() {
+            return;
+        }
+        let label = name_save
+            .upgrade()
+            .map(|e| e.text().trim().to_string())
+            .unwrap_or_default();
+        let name = if label.is_empty() {
+            base_url.clone()
+        } else {
+            label
+        };
+        let is_account = acc_save.upgrade().is_some_and(|b| b.is_active());
+        let pw = pw_save
+            .upgrade()
+            .map(|e| {
+                let text = e.text().to_string();
+                e.set_text("");
+                text
+            })
+            .unwrap_or_default();
+        let updated = if is_account {
+            let username = user_save
+                .upgrade()
+                .map(|e| normalized_username(&e.text()))
+                .unwrap_or_default();
+            if username.is_empty() {
+                return;
+            }
+            let disp_raw = disp_save
+                .upgrade()
+                .map(|e| e.text().trim().to_string())
+                .unwrap_or_default();
+            let display_name = if disp_raw.is_empty() || disp_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                disp_raw
+            };
+            let remember = rem_save.upgrade().is_some_and(|c| c.is_active());
+            ServerBookmark {
+                id: bm_id_save.clone(),
+                name,
+                base_url,
+                identity: username.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Account,
+                saved_username: Some(username),
+                remember_password: remember,
+            }
+        } else {
+            let id_raw = guest_save
+                .upgrade()
+                .map(|e| e.text().trim().to_string())
+                .unwrap_or_default();
+            let guest_id = if id_raw.is_empty() {
+                "linux-user".to_string()
+            } else {
+                id_raw
+            };
+            ServerBookmark {
+                id: bm_id_save.clone(),
+                name,
+                base_url,
+                identity: guest_id.clone(),
+                display_name: guest_id,
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
+            }
+        };
+        let mut pw_warn: Option<String> = None;
+        let explicitly_unchecked = rem_unchecked_save.get();
+        if let Ok(mut guard) = ctx.session.lock() {
+            let url_pw = updated.base_url.clone();
+            let user_pw = updated.effective_username();
+            let rem_pw = updated.remember_password;
+            guard.add_or_update_bookmark(updated);
+            if let Some(u) = user_pw {
+                if rem_pw && !pw.is_empty() {
+                    if let Err(err) = guard.save_remembered_account_password(&url_pw, &u, &pw) {
+                        pw_warn = Some(credential_save_failure_notice(&err));
+                    }
+                } else if !rem_pw && explicitly_unchecked {
+                    let _ = guard.delete_account_password_if_unreferenced(&url_pw, Some(&u), None);
+                }
+            }
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx, snap);
+            if let Some(msg) = pw_warn {
+                ctx.widgets.toast_banner.show(&msg, ToastSeverity::Warning);
+            }
+        };
+        if let Some(w) = win_save.upgrade() {
+            w.close();
+        }
+    });
+
+    let pw_close = password_entry.downgrade();
+    let ctx_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(p) = pw_close.upgrade() {
+            p.set_text("");
+        }
+        if let Some(ctx) = ctx_close.upgrade() {
+            ctx.bookmark_editor_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    body.append(&name_entry);
+    body.append(&url_entry);
+    body.append(&mode_bar);
+    body.append(&guest_identity_entry);
+    body.append(&username_entry);
+    body.append(&password_entry);
+    body.append(&display_entry);
+    body.append(&remember_check);
+    body.append(&hint);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&body));
+    win.set_content(Some(&toolbar));
+    win.present();
+}
+
+fn present_account_password_prompt_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    if let Some(existing) = ctx
+        .account_pw_prompt_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title("Sign In")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.account_pw_prompt_window.borrow_mut() = Some(win.downgrade());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    let title = gtk::Label::new(Some("Enter your password to sign in to this account."));
+    title.add_css_class("title-4");
+    title.set_wrap(true);
+    title.set_xalign(0.0);
+
+    let user_lbl = gtk::Label::new(Some(&bookmark.display_subtitle_identity()));
+    user_lbl.add_css_class("dim-label");
+    user_lbl.set_xalign(0.0);
+
+    let pw_entry = gtk::PasswordEntry::new();
+    pw_entry.set_show_peek_icon(true);
+    pw_entry.set_placeholder_text(Some("Password"));
+    pw_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+
+    let rem_check = gtk::CheckButton::with_label("Remember account & password");
+    rem_check.set_active(bookmark.remember_password);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let connect_btn = gtk::Button::with_label("Sign In & Connect");
+    connect_btn.add_css_class("suggested-action");
+
+    let pw_cancel = pw_entry.downgrade();
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(p) = pw_cancel.upgrade() {
+            p.set_text("");
+        }
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_go = Rc::downgrade(ctx);
+    let win_go = win.downgrade();
+    let pw_go = pw_entry.downgrade();
+    let rem_go = rem_check.downgrade();
+    let bm_go = bookmark.clone();
+    let submit: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(ctx) = ctx_go.upgrade() else {
+            return;
+        };
+        let pw = pw_go
+            .upgrade()
+            .map(|e| {
+                let text = e.text().to_string();
+                e.set_text("");
+                text
+            })
+            .unwrap_or_default();
+        if pw.is_empty() {
+            return;
+        }
+        let rem = rem_go.upgrade().is_some_and(|c| c.is_active());
+        if let Some(w) = win_go.upgrade() {
+            w.close();
+        }
+        initiate_connect_with_auth(&ctx, bm_go.clone(), Some(pw), Some(rem));
+    });
+    let submit_btn_cb = Rc::clone(&submit);
+    connect_btn.connect_clicked(move |_| submit_btn_cb());
+    let submit_key_cb = Rc::clone(&submit);
+    pw_entry.connect_activate(move |_| submit_key_cb());
+
+    let pw_close = pw_entry.downgrade();
+    let ctx_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(p) = pw_close.upgrade() {
+            p.set_text("");
+        }
+        if let Some(ctx) = ctx_close.upgrade() {
+            ctx.account_pw_prompt_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    actions.append(&cancel_btn);
+    actions.append(&connect_btn);
+    body.append(&title);
+    body.append(&user_lbl);
+    body.append(&pw_entry);
+    body.append(&rem_check);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
+}
+
 fn build_bookmark_row(
     ctx: &Rc<UiContext>,
     bookmark: &ServerBookmark,
@@ -10069,7 +11294,8 @@ fn build_bookmark_row(
     title.set_xalign(0.0);
     let sub = gtk::Label::new(Some(&format!(
         "{} · {}",
-        bookmark.base_url, bookmark.identity
+        bookmark.base_url,
+        bookmark.display_subtitle_identity()
     )));
     sub.add_css_class("mumbo-fav-sub");
     sub.set_xalign(0.0);
@@ -10095,6 +11321,16 @@ fn build_bookmark_row(
     row.append(&join_btn);
 
     if removable {
+        let edit_btn = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit_btn.add_css_class("flat");
+        edit_btn.set_tooltip_text(Some("Edit bookmark"));
+        let ctx_e = Rc::clone(ctx);
+        let bm_e = bookmark.clone();
+        edit_btn.connect_clicked(move |_| {
+            present_bookmark_editor_dialog(&ctx_e, bm_e.clone());
+        });
+        row.append(&edit_btn);
+
         let del_btn = gtk::Button::from_icon_name("edit-delete-symbolic");
         del_btn.add_css_class("flat");
         del_btn.set_tooltip_text(Some("Remove favourite"));
@@ -12494,26 +13730,22 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 .direct_conversations
                 .iter()
                 .find(|c| c.peer_identity == dm_target.identity);
+            let resolved_title =
+                resolve_peer_display_label(Some(&dm_target.display_name), &dm_target.identity);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &dm_target.identity,
-                &dm_target.display_name,
+                resolved_title,
                 conv_meta.and_then(|c| c.peer_has_avatar),
                 conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
                 DM_EMPTY_AVATAR_SIZE,
                 false,
             );
             avatar.set_halign(gtk::Align::Center);
-            let title = gtk::Label::new(Some(&dm_empty_thread_title(
-                &dm_target.display_name,
-                locale,
-            )));
+            let title = gtk::Label::new(Some(&dm_empty_thread_title(resolved_title, locale)));
             title.add_css_class("title-4");
-            let sub = gtk::Label::new(Some(&dm_privacy_footer_label(
-                &dm_target.display_name,
-                locale,
-            )));
+            let sub = gtk::Label::new(Some(&dm_privacy_footer_label(resolved_title, locale)));
             sub.add_css_class("dim-label");
             sub.add_css_class("caption");
             sub.set_wrap(true);
@@ -12986,14 +14218,22 @@ fn build_message_bubble_row(
                         .presence
                         .iter()
                         .find(|p| p.identity == target_id)
-                        .map(|p| p.display_name.clone())
+                        .map(|p| {
+                            resolve_peer_display_label(Some(&p.display_name), target_id).to_string()
+                        })
                         .or_else(|| {
                             snap.direct_conversations
                                 .iter()
                                 .find(|c| c.peer_identity == target_id)
-                                .and_then(|c| c.peer_display_name.clone())
+                                .map(|c| {
+                                    resolve_peer_display_label(
+                                        c.peer_display_name.as_deref(),
+                                        target_id,
+                                    )
+                                    .to_string()
+                                })
                         })
-                        .unwrap_or_else(|| target_id.to_string());
+                        .unwrap_or_else(|| resolve_peer_display_label(None, target_id).to_string());
                     present_user_profile_popover(&ctx_link, &anchor, target_id, &disp);
                 }
                 return glib::Propagation::Stop;
@@ -15927,13 +17167,16 @@ fn populate_reader_inspector_box(
         read_section.append(&empty_row);
     } else {
         for reader in &model.readers {
+            let safe_disp =
+                resolve_peer_display_label(Some(&reader.display_name), &reader.identity);
+            let safe_handle = resolve_peer_handle(&reader.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &reader.identity,
-                &reader.display_name,
+                safe_disp,
                 reader.has_avatar,
                 reader.avatar_etag.as_deref(),
                 INSPECTOR_AVATAR_SIZE,
@@ -15942,18 +17185,20 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&reader.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", reader.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
 
             row.append(&avatar);
             row.append(&text_col);
@@ -15964,9 +17209,11 @@ fn populate_reader_inspector_box(
                 time_lbl.set_valign(gtk::Align::Center);
                 row.append(&time_lbl);
             }
-            let a11y = match time_text {
-                Some(ref hhmm) => format!("{}, @{}, {hhmm}", reader.display_name, reader.identity),
-                None => format!("{}, @{}", reader.display_name, reader.identity),
+            let a11y = match (safe_handle, time_text.as_deref()) {
+                (Some(handle), Some(hhmm)) => format!("{safe_disp}, @{handle}, {hhmm}"),
+                (Some(handle), None) => format!("{safe_disp}, @{handle}"),
+                (None, Some(hhmm)) => format!("{safe_disp}, {hhmm}"),
+                (None, None) => safe_disp.to_string(),
             };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             read_section.append(&row);
@@ -15987,13 +17234,16 @@ fn populate_reader_inspector_box(
         unread_section.append(&unread_header);
 
         for member in &model.unread_participants {
+            let safe_disp =
+                resolve_peer_display_label(Some(&member.display_name), &member.identity);
+            let safe_handle = resolve_peer_handle(&member.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &member.identity,
-                &member.display_name,
+                safe_disp,
                 None,
                 None,
                 INSPECTOR_AVATAR_SIZE,
@@ -16002,21 +17252,26 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&member.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", member.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
             row.append(&avatar);
             row.append(&text_col);
-            let a11y = format!("{}, @{}", member.display_name, member.identity);
+            let a11y = match safe_handle {
+                Some(handle) => format!("{safe_disp}, @{handle}"),
+                None => safe_disp.to_string(),
+            };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             unread_section.append(&row);
         }
@@ -16977,10 +18232,8 @@ fn collect_mention_users(snapshot: &SessionSnapshot) -> Vec<MentionUserInfo> {
             .entry(id.to_string())
             .or_insert_with(|| MentionUserInfo {
                 identity: id.to_string(),
-                display_name: conv
-                    .peer_display_name
-                    .clone()
-                    .unwrap_or_else(|| id.to_string()),
+                display_name: resolve_peer_display_label(conv.peer_display_name.as_deref(), id)
+                    .to_string(),
                 alias: snapshot.social_aliases.get(id).cloned(),
                 is_in_active_channel: false,
                 is_online: false,
@@ -17043,11 +18296,12 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
             hbox.append(&tag);
             row_btn.update_property(&[gtk::accessible::Property::Label("Mention everyone (@all)")]);
         } else {
+            let safe_disp = resolve_peer_display_label(Some(&cand.display_name), &cand.identity);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 &snap,
                 &cand.identity,
-                &cand.display_name,
+                safe_disp,
                 None,
                 None,
                 MENTION_POPOVER_AVATAR_SIZE,
@@ -17055,17 +18309,24 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
             );
             hbox.append(&avatar);
 
-            let name_lbl = gtk::Label::new(Some(&cand.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("heading");
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             hbox.append(&name_lbl);
 
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", cand.identity)));
-            handle_lbl.add_css_class("caption");
-            handle_lbl.add_css_class("dim-label");
-            handle_lbl.set_hexpand(true);
-            handle_lbl.set_xalign(0.0);
-            hbox.append(&handle_lbl);
+            let a11y = if let Some(handle) = resolve_peer_handle(&cand.identity) {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("caption");
+                handle_lbl.add_css_class("dim-label");
+                handle_lbl.set_hexpand(true);
+                handle_lbl.set_xalign(0.0);
+                hbox.append(&handle_lbl);
+                format!("{safe_disp}, @{handle}")
+            } else {
+                name_lbl.set_hexpand(true);
+                name_lbl.set_xalign(0.0);
+                safe_disp.to_string()
+            };
 
             if cand.is_in_active_channel {
                 let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -17073,7 +18334,6 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
                 dot.set_valign(gtk::Align::Center);
                 hbox.append(&dot);
             }
-            let a11y = format!("{}, @{}", cand.display_name, cand.identity);
             row_btn.update_property(&[gtk::accessible::Property::Label(&a11y)]);
         }
 
@@ -17221,12 +18481,8 @@ fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let local_id = snapshot.local_identity.as_deref().unwrap_or("");
 
     for conv in visible_convs {
-        let display_name = conv
-            .peer_display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(conv.peer_identity.as_str());
+        let display_name =
+            resolve_peer_display_label(conv.peer_display_name.as_deref(), &conv.peer_identity);
         let is_online = snapshot.is_identity_online(&conv.peer_identity);
         let is_selected = active_peer == Some(conv.peer_identity.as_str());
         let unread = snapshot
@@ -17386,7 +18642,9 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
                 row_btn.add_css_class("mumbo-dm-row");
                 row_btn.set_size_request(-1, DM_PICKER_ROW_HEIGHT);
                 let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let disp = u.effective_display_name().to_string();
+                let disp =
+                    resolve_peer_display_label(Some(u.effective_display_name()), &u.identity)
+                        .to_string();
                 let avatar = build_dm_avatar_with_presence(
                     &ctx_p,
                     &snap,
@@ -17404,12 +18662,14 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
                 name_lbl.add_css_class("heading");
                 name_lbl.set_xalign(0.0);
                 name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                let handle = gtk::Label::new(Some(&format!("@{}", u.identity)));
-                handle.add_css_class("caption");
-                handle.add_css_class("dim-label");
-                handle.set_xalign(0.0);
                 col.append(&name_lbl);
-                col.append(&handle);
+                if let Some(handle_str) = resolve_peer_handle(&u.identity) {
+                    let handle = gtk::Label::new(Some(&format!("@{handle_str}")));
+                    handle.add_css_class("caption");
+                    handle.add_css_class("dim-label");
+                    handle.set_xalign(0.0);
+                    col.append(&handle);
+                }
                 hbox.append(&col);
                 if u.is_ignored {
                     let pill = gtk::Label::new(Some(dm_ignored_label(locale)));
@@ -17516,21 +18776,24 @@ fn present_user_profile_popover(
     body.add_css_class("mumbo-profile-popover-body");
     body.set_size_request(PROFILE_POPOVER_WIDTH, -1);
 
+    let safe_display = resolve_peer_display_label(Some(display_name), user_id);
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let avatar =
-        build_reader_avatar_widget(ctx, &snap, user_id, display_name, None, None, 48, false);
+        build_reader_avatar_widget(ctx, &snap, user_id, safe_display, None, None, 48, false);
     header.append(&avatar);
     let info_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
     info_col.set_valign(gtk::Align::Center);
-    let name_lbl = gtk::Label::new(Some(display_name));
+    let name_lbl = gtk::Label::new(Some(safe_display));
     name_lbl.add_css_class("title-4");
     name_lbl.set_xalign(0.0);
-    let handle_lbl = gtk::Label::new(Some(&format!("@{user_id}")));
-    handle_lbl.add_css_class("caption");
-    handle_lbl.add_css_class("dim-label");
-    handle_lbl.set_xalign(0.0);
     info_col.append(&name_lbl);
-    info_col.append(&handle_lbl);
+    if let Some(handle_str) = resolve_peer_handle(user_id) {
+        let handle_lbl = gtk::Label::new(Some(&format!("@{handle_str}")));
+        handle_lbl.add_css_class("caption");
+        handle_lbl.add_css_class("dim-label");
+        handle_lbl.set_xalign(0.0);
+        info_col.append(&handle_lbl);
+    }
     header.append(&info_col);
     body.append(&header);
 
