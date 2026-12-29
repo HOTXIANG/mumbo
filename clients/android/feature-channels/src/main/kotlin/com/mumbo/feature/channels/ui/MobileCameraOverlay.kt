@@ -189,7 +189,8 @@ fun MobileCameraOverlay(
     val currentOnConfirmPhoto by rememberUpdatedState(onConfirmPhoto)
 
     val controller = remember(context) {
-        Camera2LivePhotoController(
+        var controllerRef: Camera2LivePhotoController? = null
+        val created = Camera2LivePhotoController(
             context = context,
             callbacks = object : Camera2LivePhotoController.Callbacks {
                 override fun onHardwareProbed(
@@ -249,7 +250,7 @@ fun MobileCameraOverlay(
                     // and clear the old TextureView reference so Retake cleanly re-opens preview.
                     isReviewPlayingLive = false
                     previewTextureView = null
-                    controller.release()
+                    controllerRef?.release()
                     cameraState = stateMachine.onCaptureCompleted(currentCameraState, draft)
                 }
 
@@ -267,6 +268,8 @@ fun MobileCameraOverlay(
                 }
             },
         )
+        controllerRef = created
+        created
     }
 
     // Keep voice-call & mic-permission state synchronized immediately (VoIP zero-interference).
