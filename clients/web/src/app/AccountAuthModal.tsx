@@ -110,6 +110,7 @@ export function AccountAuthModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         if (!submitting) {
           clearSecrets();
           setErrorMessage(null);
@@ -117,8 +118,8 @@ export function AccountAuthModal({
         }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [submitting, onClose]);
 
   const localDisabled = state.serverInfo?.allow_local_accounts === false;

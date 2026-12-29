@@ -2943,10 +2943,14 @@ export class MumboWebClientController {
     }
     const displayName = this.state.displayName.trim() || "Web Guest";
     const authSession = this.getActiveServerScopedAuthSession();
-    const identity =
-      authSession && !this.isGuestAuthSession(authSession)
-        ? authSession.user.user_id
-        : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
+    const isSignedInAccount = Boolean(authSession && !this.isGuestAuthSession(authSession));
+    const joinDisplayName =
+      (isSignedInAccount ? authSession!.user.display_name.trim() : "") ||
+      this.state.displayName.trim() ||
+      (isSignedInAccount ? authSession!.user.user_id : "Web Guest");
+    const identity = isSignedInAccount
+      ? authSession!.user.user_id
+      : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
     const targetChannelName = this.resolveChannelName(targetId);
 
     this.clearChannelSwitchResetTimer();
@@ -2985,7 +2989,7 @@ export class MumboWebClientController {
       })();
       const tokenStartMs = performance.now();
       const tokenPromise = this.raceWithAbort(
-        this.acquireJoinToken(targetId, identity, displayName),
+        this.acquireJoinToken(targetId, identity, joinDisplayName),
         abortController.signal,
       );
       let join: JoinTokenResponse;

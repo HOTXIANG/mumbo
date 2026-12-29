@@ -970,6 +970,102 @@ test("Stale auth/me/refresh responses after disconnect or logout cannot resurrec
   }
 });
 
+test("joinChannel after out-of-channel sign-in preserves account display_name", async () => {
+  const rooms: FakeRoom[] = [];
+  const authRes = makeAuthResponse();
+  let capturedJoinBody: { identity?: string; display_name?: string } | null = null;
+  let capturedJoinAuth: string | null = null;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) return makeJsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages")) {
+      return makeJsonResponse({ messages: [], has_more: false });
+    }
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) return makeJsonResponse({ streams: [] });
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/auth/session")) return makeJsonResponse(authRes);
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      capturedJoinAuth = headers.get("authorization");
+      capturedJoinBody = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        identity?: string;
+        display_name?: string;
+      };
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "alice_join_jwt",
+        channel_id: "ch-1",
+        room_name: "room-lobby",
+        identity: "usr_alice01",
+        display_name: "Alice",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080");
+  controller.setIdentity("guest-1");
+
+  try {
+    await controller.connectToServer();
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+    assert.equal(await controller.joinChannel("ch-1"), true);
+    assert.equal(capturedJoinAuth, `Bearer ${authRes.access_token}`);
+    assert.deepEqual(capturedJoinBody, {
+      identity: "usr_alice01",
+      display_name: "Alice",
+    });
+  } finally {
+    controller.dispose();
+  }
+});
+
 test("AccountAuthModal, CSS, and copy adhere to zero-CDN and secret-clearing rules", () => {
   const modalSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/AccountAuthModal.tsx"), "utf8");
   const cssSrc = fs.readFileSync(path.join(WEB_ROOT, "src/styles/theme.css"), "utf8");
@@ -981,7 +1077,46 @@ test("AccountAuthModal, CSS, and copy adhere to zero-CDN and secret-clearing rul
   assert.equal(modalSrc.includes('type="password"'), true);
   assert.equal(modalSrc.includes('autoComplete="off"'), true);
   assert.equal(modalSrc.includes("clearSecrets()"), true);
+  assert.equal(modalSrc.includes('window.addEventListener("keydown", onKeyDown, true)'), true);
+  assert.equal(modalSrc.includes('window.removeEventListener("keydown", onKeyDown, true)'), true);
+  assert.equal(modalSrc.includes("e.stopImmediatePropagation()"), true);
+  assert.equal(prefsSrc.includes('window.addEventListener("keydown", onKeyDown);'), true);
   assert.equal(WEB_SESSION_MEMORY_NOTICE.toLowerCase().includes("memory"), true);
+
+  // Mirror real DOM CAPTURING_PHASE -> BUBBLING_PHASE order (where keydown targets a child
+  // element, not `window`): AccountAuthModal capture listener fires before PreferencesModal
+  // bubble listener even though PreferencesModal mounted earlier.
+  const win = new EventTarget();
+  let prefsClosed = false;
+  let authClosed = false;
+  let submitting = true;
+  win.addEventListener(
+    "keydown",
+    (e) => {
+      if ((e as Event & { key?: string }).key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (!submitting) authClosed = true;
+      }
+    },
+    true,
+  );
+  win.addEventListener("keydown", (e) => {
+    if ((e as Event & { key?: string }).key === "Escape") prefsClosed = true;
+  });
+  const makeEscEvent = () =>
+    Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+  const escWhileSubmitting = makeEscEvent();
+  win.dispatchEvent(escWhileSubmitting);
+  assert.equal(prefsClosed, false);
+  assert.equal(authClosed, false);
+  assert.equal(escWhileSubmitting.defaultPrevented, true);
+
+  submitting = false;
+  win.dispatchEvent(makeEscEvent());
+  assert.equal(prefsClosed, false);
+  assert.equal(authClosed, true);
 
   assert.equal(prefsSrc.includes("Sign In / Create Account"), true);
   assert.equal(prefsSrc.includes("Sign Out"), true);
