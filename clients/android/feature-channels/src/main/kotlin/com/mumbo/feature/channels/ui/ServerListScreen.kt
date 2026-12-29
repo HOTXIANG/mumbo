@@ -29,20 +29,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -69,23 +74,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mumbo.core.network.AccountAuthValidation
+import com.mumbo.core.network.BookmarkAuthMode
+import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.UpdateChannel
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.LocalInputMonitorState
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.ServerListContentType
 import com.mumbo.feature.channels.ServerStatusProbeSnapshot
 import com.mumbo.feature.channels.TransmitMode
@@ -136,13 +153,28 @@ fun ServerListScreen(
     onRefreshServerStatuses: () -> Unit = {},
     onQuickConnectUrlChanged: (String) -> Unit = {},
     onServerHubForegroundChanged: (Boolean) -> Unit = {},
+    onConnectServerWithAuth: ((bookmark: ServerBookmark, accountPassword: String?, rememberPassword: Boolean?) -> Unit)? = null,
+    onAddServerFull: ((name: String, baseUrl: String, identity: String, displayName: String, authMode: BookmarkAuthMode, savedUsername: String?, rememberPassword: Boolean, accountPassword: String?) -> Unit)? = null,
+    onSignOutServer: ((baseUrl: String) -> Unit)? = null,
+    onSubmitAccountPasswordPrompt: ((password: String, rememberPassword: Boolean) -> Unit)? = null,
+    onDismissAccountPasswordPrompt: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
+    val isChinese = ReadReceiptPolicy.isChineseLocale()
     var showAddDialog by remember { mutableStateOf(false) }
     var showAudioSettings by remember { mutableStateOf(false) }
+    var pendingSignOutUrl by remember { mutableStateOf<String?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestForegroundChanged by rememberUpdatedState(onServerHubForegroundChanged)
+
+    val dispatchConnectWithAuth: (ServerBookmark, String?, Boolean?) -> Unit = { bookmark, password, remember ->
+        if (onConnectServerWithAuth != null) {
+            onConnectServerWithAuth(bookmark, password, remember)
+        } else {
+            onConnectServer(bookmark)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val lifecycle = lifecycleOwner.lifecycle
@@ -197,10 +229,13 @@ fun ServerListScreen(
                     bookmarks = state.bookmarks,
                     recentBookmarks = state.recentBookmarks,
                     serverStatusByUrl = state.serverStatusByUrl,
+                    primarySavedIdentity = state.primarySavedIdentity,
                     selectedSection = section,
+                    isChinese = isChinese,
                     onSelectSection = { section = it },
                     onConnectServer = onConnectServer,
                     onOpenAudioSettings = { showAudioSettings = true },
+                    onRequestSignOutServer = onSignOutServer?.let { { url -> pendingSignOutUrl = url } },
                     modifier = Modifier
                         .width(sidebarWidth)
                         .fillMaxHeight(),
@@ -244,9 +279,12 @@ fun ServerListScreen(
                                 metrics = metrics,
                                 emptyText = "No saved servers yet. Add one, or use Quick Connect.",
                                 onConnectServer = onConnectServer,
+                                onConnectServerWithAuth = dispatchConnectWithAuth,
                                 onRemoveServer = onRemoveServer,
+                                onRequestSignOutServer = onSignOutServer?.let { { url -> pendingSignOutUrl = url } },
                                 includeQuickConnect = false,
                                 onQuickConnectUrlChanged = onQuickConnectUrlChanged,
+                                isChinese = isChinese,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -269,7 +307,8 @@ fun ServerListScreen(
                                 isLoading = state.isLoading,
                                 statusForUrl = state::serverStatusForUrl,
                                 onUrlChanged = onQuickConnectUrlChanged,
-                                onConnectServer = onConnectServer,
+                                onConnectServerWithAuth = dispatchConnectWithAuth,
+                                isChinese = isChinese,
                                 scrollable = true,
                             )
                         }
@@ -317,9 +356,12 @@ fun ServerListScreen(
                     metrics = metrics,
                     emptyText = "No saved servers yet. Tap + to add a Mumbo control plane server.",
                     onConnectServer = onConnectServer,
+                    onConnectServerWithAuth = dispatchConnectWithAuth,
                     onRemoveServer = onRemoveServer,
+                    onRequestSignOutServer = onSignOutServer?.let { { url -> pendingSignOutUrl = url } },
                     includeQuickConnect = true,
                     onQuickConnectUrlChanged = onQuickConnectUrlChanged,
+                    isChinese = isChinese,
                     contentPadding = PaddingValues(
                         horizontal = metrics.paneHorizontalPadding,
                         vertical = 12.dp,
@@ -336,10 +378,83 @@ fun ServerListScreen(
 
     if (showAddDialog) {
         AddServerDialog(
+            isChinese = isChinese,
             onDismiss = { showAddDialog = false },
-            onSave = { name, url, identity, displayName ->
-                onAddServer(name, url, identity, displayName)
+            onSave = { name, url, identity, displayName, authMode, savedUsername, rememberPassword, accountPassword ->
+                if (onAddServerFull != null) {
+                    onAddServerFull(
+                        name,
+                        url,
+                        identity,
+                        displayName,
+                        authMode,
+                        savedUsername,
+                        rememberPassword,
+                        accountPassword,
+                    )
+                } else {
+                    onAddServer(name, url, identity, displayName)
+                }
                 showAddDialog = false
+            },
+        )
+    }
+
+    state.pendingAccountPasswordPrompt?.let { promptBookmark ->
+        AccountPasswordPromptDialog(
+            bookmark = promptBookmark,
+            errorMessage = state.accountPasswordPromptError,
+            isChinese = isChinese,
+            onSubmit = { password, remember ->
+                onSubmitAccountPasswordPrompt?.invoke(password, remember)
+                    ?: dispatchConnectWithAuth(promptBookmark, password, remember)
+            },
+            onDismiss = {
+                onDismissAccountPasswordPrompt?.invoke()
+            },
+        )
+    }
+
+    pendingSignOutUrl?.let { targetUrl ->
+        AlertDialog(
+            onDismissRequest = { pendingSignOutUrl = null },
+            containerColor = palette.secondaryBackground,
+            title = {
+                Text(
+                    text = if (isChinese) "退出登录并清除凭据？" else "Log Out & Clear Credentials?",
+                    color = palette.labelPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isChinese) {
+                        "这将在服务器上吊销当前刷新令牌，并清除此服务器在 Keystore 中保存的所有凭据（包括已记住的密码）。"
+                    } else {
+                        "This revokes your active refresh token on the server and removes all stored Keystore credentials (including any remembered password) for this server."
+                    },
+                    color = palette.labelSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingSignOutUrl = null
+                        onSignOutServer?.invoke(targetUrl)
+                    },
+                ) {
+                    Text(
+                        text = if (isChinese) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                        color = palette.dangerRed,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSignOutUrl = null }) {
+                    Text(
+                        text = if (isChinese) "取消" else "Cancel",
+                        color = palette.labelSecondary,
+                    )
+                }
             },
         )
     }
@@ -428,10 +543,13 @@ private fun WelcomeSidebar(
     bookmarks: List<ServerBookmark>,
     recentBookmarks: List<ServerBookmark>,
     serverStatusByUrl: Map<String, ServerStatusProbeSnapshot>,
+    primarySavedIdentity: SavedIdentitySummary?,
     selectedSection: WelcomeSection,
+    isChinese: Boolean,
     onSelectSection: (WelcomeSection) -> Unit,
     onConnectServer: (ServerBookmark) -> Unit,
     onOpenAudioSettings: () -> Unit,
+    onRequestSignOutServer: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -508,14 +626,104 @@ private fun WelcomeSidebar(
         HorizontalDivider(color = palette.glassBorder)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         ) {
-            Text(
-                text = "Not signed in",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.labelSecondary,
-                modifier = Modifier.weight(1f),
-            )
+            val saved = primarySavedIdentity
+            if (saved != null && saved.isSignedInAccount) {
+                Icon(
+                    imageVector = Icons.Default.Verified,
+                    contentDescription = null,
+                    tint = palette.accentBlue,
+                    modifier = Modifier.size(16.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = saved.preferredDisplayLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = saved.preferredHandle?.let { "@$it" }
+                        ?: if (isChinese) "已登录" else "Registered"
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onRequestSignOutServer != null) {
+                    IconButton(onClick = { onRequestSignOutServer(saved.serverUrl) }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = if (isChinese) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                            tint = palette.dangerRed,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            } else if (saved != null && saved.isCredentialStoreLocked) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = palette.warningOrange,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (isChinese) "会话已锁定" else "Session Locked",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.warningOrange,
+                    modifier = Modifier.weight(1f),
+                )
+            } else if (saved != null && saved.hasRememberedPassword) {
+                Icon(
+                    imageVector = Icons.Default.Key,
+                    contentDescription = null,
+                    tint = palette.activeGreen,
+                    modifier = Modifier.size(16.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = preferredDisplayLabel(
+                            displayName = null,
+                            username = saved.rememberedPasswordUsername,
+                            userId = null,
+                            isGuest = false,
+                        ),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.labelPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (isChinese) "已记住密码" else "Saved in Keystore",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onRequestSignOutServer != null) {
+                    IconButton(onClick = { onRequestSignOutServer(saved.serverUrl) }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = if (isChinese) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                            tint = palette.dangerRed,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = if (isChinese) "未登录" else "Not signed in",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             IconButton(onClick = onOpenAudioSettings) {
                 Icon(
                     imageVector = Icons.Default.Settings,
@@ -673,9 +881,12 @@ private fun ServerCards(
     metrics: NeoMumbleMetrics,
     emptyText: String,
     onConnectServer: (ServerBookmark) -> Unit,
+    onConnectServerWithAuth: (ServerBookmark, String?, Boolean?) -> Unit,
     onRemoveServer: (String) -> Unit,
+    onRequestSignOutServer: ((String) -> Unit)?,
     includeQuickConnect: Boolean,
     onQuickConnectUrlChanged: (String) -> Unit,
+    isChinese: Boolean,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
@@ -715,11 +926,21 @@ private fun ServerCards(
             key = { "bookmark:${it.id}" },
             contentType = { ServerListContentType.BOOKMARK },
         ) { bookmark ->
+            val savedIdentity = state.savedIdentityForUrl(bookmark.baseUrl)
             FavouriteServerCard(
                 bookmark = bookmark,
                 metrics = metrics,
                 statusSnapshot = state.serverStatusForUrl(bookmark.baseUrl),
+                savedIdentity = savedIdentity,
+                isChinese = isChinese,
                 onClick = { onConnectServer(bookmark) },
+                onSignOut = if (onRequestSignOutServer != null &&
+                    (savedIdentity?.isSignedInAccount == true || savedIdentity?.hasRememberedPassword == true)
+                ) {
+                    { onRequestSignOutServer(bookmark.baseUrl) }
+                } else {
+                    null
+                },
                 onDelete = { onRemoveServer(bookmark.id) },
             )
         }
@@ -739,11 +960,21 @@ private fun ServerCards(
                 key = { "recent:${it.id}" },
                 contentType = { ServerListContentType.BOOKMARK },
             ) { recent ->
+                val savedIdentity = state.savedIdentityForUrl(recent.baseUrl)
                 FavouriteServerCard(
                     bookmark = recent,
                     metrics = metrics,
                     statusSnapshot = state.serverStatusForUrl(recent.baseUrl),
+                    savedIdentity = savedIdentity,
+                    isChinese = isChinese,
                     onClick = { onConnectServer(recent) },
+                    onSignOut = if (onRequestSignOutServer != null &&
+                        (savedIdentity?.isSignedInAccount == true || savedIdentity?.hasRememberedPassword == true)
+                    ) {
+                        { onRequestSignOutServer(recent.baseUrl) }
+                    } else {
+                        null
+                    },
                     onDelete = null,
                 )
             }
@@ -764,7 +995,8 @@ private fun ServerCards(
                     isLoading = state.isLoading,
                     statusForUrl = state::serverStatusForUrl,
                     onUrlChanged = onQuickConnectUrlChanged,
-                    onConnectServer = onConnectServer,
+                    onConnectServerWithAuth = onConnectServerWithAuth,
+                    isChinese = isChinese,
                     scrollable = false,
                 )
             }
@@ -777,7 +1009,8 @@ private fun QuickConnectCard(
     isLoading: Boolean,
     statusForUrl: (String) -> ServerStatusProbeSnapshot?,
     onUrlChanged: (String) -> Unit,
-    onConnectServer: (ServerBookmark) -> Unit,
+    onConnectServerWithAuth: (ServerBookmark, String?, Boolean?) -> Unit,
+    isChinese: Boolean,
     scrollable: Boolean,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -785,6 +1018,11 @@ private fun QuickConnectCard(
     val shape = glassRoundedShape(18.dp)
     LaunchedEffect(form.baseUrl) {
         onUrlChanged(form.baseUrl)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            form.clearPassword(resetRemember = true)
+        }
     }
     Surface(
         shape = shape,
@@ -816,9 +1054,26 @@ private fun QuickConnectCard(
                 )
                 ServerStatusPills(snapshot = statusForUrl(form.baseUrl))
             }
-            ServerFormFields(form = form, showLabel = false)
+            ServerFormFields(
+                form = form,
+                showLabel = false,
+                isChinese = isChinese,
+            )
             Button(
-                onClick = { onConnectServer(form.toUnsavedBookmark()) },
+                onClick = {
+                    val bookmark = form.toUnsavedBookmark()
+                    val isAccount = form.authMode == BookmarkAuthMode.ACCOUNT
+                    // Quick Connect Guest mode (or empty-password Account submit without opting in)
+                    // passes null so stored opted-in account passwords are never accidentally wiped.
+                    val pw = if (isAccount) form.password.takeIf { it.isNotEmpty() } else null
+                    val rememberOpt = if (isAccount && (pw != null || form.rememberPassword)) {
+                        form.rememberPassword
+                    } else {
+                        null
+                    }
+                    form.clearPassword(resetRemember = false)
+                    onConnectServerWithAuth(bookmark, pw, rememberOpt)
+                },
                 enabled = form.isValid && !isLoading,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.accentBlue,
@@ -826,7 +1081,13 @@ private fun QuickConnectCard(
                 ),
                 modifier = Modifier.align(Alignment.End),
             ) {
-                Text("Connect")
+                Text(
+                    text = if (form.authMode == BookmarkAuthMode.ACCOUNT) {
+                        if (isChinese) "登录并连接" else "Sign In"
+                    } else {
+                        if (isChinese) "连接" else "Connect"
+                    },
+                )
             }
         }
     }
@@ -967,11 +1228,57 @@ private fun FavouriteServerCard(
     bookmark: ServerBookmark,
     metrics: NeoMumbleMetrics,
     statusSnapshot: ServerStatusProbeSnapshot?,
+    savedIdentity: SavedIdentitySummary?,
+    isChinese: Boolean,
     onClick: () -> Unit,
+    onSignOut: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
     val palette = rememberNeoMumblePalette()
     val shape = glassRoundedShape(metrics.favouriteRowCornerRadius)
+    val identityIcon = when {
+        savedIdentity?.isCredentialStoreLocked == true -> Icons.Default.Lock
+        savedIdentity?.isSignedInAccount == true -> Icons.Default.Verified
+        bookmark.authMode == BookmarkAuthMode.ACCOUNT && savedIdentity?.hasRememberedPasswordFor(bookmark.savedUsername) == true -> Icons.Default.Key
+        else -> Icons.Default.Person
+    }
+    val identityTint = when {
+        savedIdentity?.isCredentialStoreLocked == true -> palette.warningOrange
+        savedIdentity?.isSignedInAccount == true -> palette.accentBlue
+        bookmark.authMode == BookmarkAuthMode.ACCOUNT && savedIdentity?.hasRememberedPasswordFor(bookmark.savedUsername) == true -> palette.activeGreen
+        else -> palette.labelTertiary
+    }
+    val identityLabel = when {
+        savedIdentity?.isCredentialStoreLocked == true -> if (isChinese) "会话已锁定" else "Session Locked"
+        savedIdentity?.isSignedInAccount == true -> {
+            val handle = savedIdentity.preferredHandle?.let { " (@$it)" }.orEmpty()
+            "${savedIdentity.preferredDisplayLabel}$handle"
+        }
+        bookmark.authMode == BookmarkAuthMode.ACCOUNT -> {
+            val label = preferredDisplayLabel(
+                displayName = bookmark.displayName,
+                username = bookmark.savedUsername,
+                userId = bookmark.identity,
+                isGuest = false,
+            )
+            val savedSuffix = if (savedIdentity?.hasRememberedPasswordFor(bookmark.savedUsername) == true) {
+                if (isChinese) " · 已记住密码" else " · Saved in Keystore"
+            } else {
+                ""
+            }
+            "$label$savedSuffix"
+        }
+        else -> {
+            val label = preferredDisplayLabel(
+                displayName = bookmark.displayName,
+                username = null,
+                userId = bookmark.identity,
+                isGuest = true,
+            )
+            val handle = preferredDisplayHandle(username = null, userId = bookmark.identity)
+            if (handle != null && handle != label) "$label ($handle)" else label
+        }
+    }
     Surface(
         shape = shape,
         color = palette.clearGlassSurface,
@@ -1026,15 +1333,15 @@ private fun FavouriteServerCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Person,
+                        imageVector = identityIcon,
                         contentDescription = null,
-                        tint = palette.labelTertiary,
+                        tint = identityTint,
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
-                        text = "${bookmark.displayName} (${bookmark.identity})",
+                        text = identityLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.labelTertiary,
+                        color = if (savedIdentity?.isCredentialStoreLocked == true) palette.warningOrange else palette.labelTertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1049,6 +1356,19 @@ private fun FavouriteServerCard(
             }
             if (metrics.isWideLayout && statusSnapshot != null) {
                 ServerStatusPills(snapshot = statusSnapshot)
+            }
+            if (onSignOut != null) {
+                IconButton(
+                    onClick = onSignOut,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = if (isChinese) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                        tint = palette.dangerRed,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
             if (onDelete != null) {
                 IconButton(
@@ -1075,33 +1395,200 @@ private fun FavouriteServerCard(
 
 @Composable
 private fun AddServerDialog(
+    isChinese: Boolean,
     onDismiss: () -> Unit,
-    onSave: (name: String, baseUrl: String, identity: String, displayName: String) -> Unit,
+    onSave: (
+        name: String,
+        baseUrl: String,
+        identity: String,
+        displayName: String,
+        authMode: BookmarkAuthMode,
+        savedUsername: String?,
+        rememberPassword: Boolean,
+        accountPassword: String?,
+    ) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
     val form = remember { ServerFormState() }
+    DisposableEffect(Unit) {
+        onDispose {
+            form.clearPassword(resetRemember = true)
+        }
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            form.clearPassword(resetRemember = true)
+            onDismiss()
+        },
         containerColor = palette.secondaryBackground,
         titleContentColor = palette.labelPrimary,
-        title = { Text("Add Server") },
+        title = { Text(if (isChinese) "添加服务器" else "Add Server") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ServerFormFields(form = form, showLabel = true)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            ) {
+                ServerFormFields(
+                    form = form,
+                    showLabel = true,
+                    isChinese = isChinese,
+                )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(form.name, form.baseUrl, form.identity, form.displayName) },
-                enabled = form.isValid,
+                onClick = {
+                    val isAccount = form.authMode == BookmarkAuthMode.ACCOUNT
+                    val normalizedUser = if (isAccount) {
+                        AccountAuthValidation.normalizedUsername(form.username).takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                    val rememberOpt = isAccount && form.rememberPassword
+                    val pw = if (rememberOpt) form.password.takeIf { it.isNotEmpty() } else null
+                    form.clearPassword(resetRemember = true)
+                    onSave(
+                        form.name,
+                        form.baseUrl,
+                        if (isAccount) normalizedUser.orEmpty() else form.identity,
+                        form.displayName,
+                        form.authMode,
+                        normalizedUser,
+                        rememberOpt,
+                        pw,
+                    )
+                },
+                enabled = form.isValidForSave,
             ) {
-                Text("Save", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
+                Text(if (isChinese) "保存" else "Save", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.labelSecondary)
+            TextButton(
+                onClick = {
+                    form.clearPassword(resetRemember = true)
+                    onDismiss()
+                },
+            ) {
+                Text(if (isChinese) "取消" else "Cancel", color = palette.labelSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun AccountPasswordPromptDialog(
+    bookmark: ServerBookmark,
+    errorMessage: String?,
+    isChinese: Boolean,
+    onSubmit: (password: String, rememberPassword: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    var password by remember { mutableStateOf("") }
+    var rememberPassword by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            password = ""
+            rememberPassword = false
+        }
+    }
+
+    val label = preferredDisplayLabel(
+        displayName = bookmark.displayName,
+        username = bookmark.savedUsername,
+        userId = bookmark.identity,
+        isGuest = false,
+    )
+
+    AlertDialog(
+        onDismissRequest = {
+            password = ""
+            rememberPassword = false
+            onDismiss()
+        },
+        containerColor = palette.secondaryBackground,
+        titleContentColor = palette.labelPrimary,
+        title = { Text(if (isChinese) "登录 $label" else "Sign In as $label") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (isChinese) {
+                        "请输入密码以登录此账号。"
+                    } else {
+                        "Enter your password to sign in to this account."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelSecondary,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(if (isChinese) "密码" else "Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = glassRoundedShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = palette.accentBlue,
+                        unfocusedBorderColor = palette.glassBorder,
+                        focusedTextColor = palette.labelPrimary,
+                        unfocusedTextColor = palette.labelPrimary,
+                        focusedLabelColor = palette.accentBlue,
+                        unfocusedLabelColor = palette.labelSecondary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { rememberPassword = !rememberPassword },
+                ) {
+                    Checkbox(
+                        checked = rememberPassword,
+                        onCheckedChange = { rememberPassword = it },
+                    )
+                    Text(
+                        text = if (isChinese) "记住账号与密码" else "Remember account & password",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.labelPrimary,
+                    )
+                }
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.dangerRed,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val captured = password
+                    val rem = rememberPassword
+                    password = ""
+                    rememberPassword = false
+                    onSubmit(captured, rem)
+                },
+                enabled = password.isNotEmpty(),
+            ) {
+                Text(if (isChinese) "登录" else "Sign In", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    password = ""
+                    rememberPassword = false
+                    onDismiss()
+                },
+            ) {
+                Text(if (isChinese) "取消" else "Cancel", color = palette.labelSecondary)
             }
         },
     )
@@ -1111,29 +1598,177 @@ private fun AddServerDialog(
 private class ServerFormState {
     var name by mutableStateOf("")
     var baseUrl by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.baseUrl)
+    var authMode by mutableStateOf(BookmarkAuthMode.GUEST)
     var identity by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.identity)
     var displayName by mutableStateOf(ServerBookmark.LOCAL_DEV_DEFAULT.displayName)
+    var username by mutableStateOf("")
+    var password by mutableStateOf("")
+    var rememberPassword by mutableStateOf(false)
 
     val isValid: Boolean
-        get() = baseUrl.isNotBlank() && identity.isNotBlank()
+        get() = when (authMode) {
+            BookmarkAuthMode.GUEST -> baseUrl.isNotBlank() && identity.isNotBlank()
+            BookmarkAuthMode.ACCOUNT ->
+                baseUrl.isNotBlank() && AccountAuthValidation.normalizedUsername(username).isNotEmpty()
+        }
 
-    fun toUnsavedBookmark(): ServerBookmark = ServerBookmark(
-        id = UUID.randomUUID().toString(),
-        name = baseUrl.trim(),
-        baseUrl = baseUrl.trim(),
-        identity = identity.trim(),
-        displayName = displayName.trim().ifEmpty { identity.trim() },
-    )
+    val isValidForSave: Boolean
+        get() = when (authMode) {
+            BookmarkAuthMode.GUEST -> baseUrl.isNotBlank() && identity.isNotBlank()
+            BookmarkAuthMode.ACCOUNT ->
+                baseUrl.isNotBlank() &&
+                    AccountAuthValidation.normalizedUsername(username).isNotEmpty() &&
+                    (!rememberPassword || password.isNotEmpty())
+        }
+
+    fun clearPassword(resetRemember: Boolean = false) {
+        password = ""
+        if (resetRemember) {
+            rememberPassword = false
+        }
+    }
+
+    fun toUnsavedBookmark(): ServerBookmark = if (authMode == BookmarkAuthMode.ACCOUNT) {
+        val cleanUser = AccountAuthValidation.normalizedUsername(username)
+        val cleanDisplay = displayName.trim()
+            .takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+            ?: cleanUser
+        ServerBookmark(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifEmpty { baseUrl.trim() },
+            baseUrl = baseUrl.trim(),
+            identity = cleanUser,
+            displayName = cleanDisplay,
+            authMode = BookmarkAuthMode.ACCOUNT,
+            savedUsername = cleanUser,
+            rememberPassword = rememberPassword,
+        )
+    } else {
+        ServerBookmark(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifEmpty { baseUrl.trim() },
+            baseUrl = baseUrl.trim(),
+            identity = identity.trim(),
+            displayName = displayName.trim().ifEmpty { identity.trim() },
+            authMode = BookmarkAuthMode.GUEST,
+            savedUsername = null,
+            rememberPassword = false,
+        )
+    }
 }
 
 @Composable
-private fun ServerFormFields(form: ServerFormState, showLabel: Boolean) {
+private fun ServerFormFields(
+    form: ServerFormState,
+    showLabel: Boolean,
+    isChinese: Boolean,
+) {
+    val palette = rememberNeoMumblePalette()
     if (showLabel) {
-        ServerFormField("Label", form.name) { form.name = it }
+        ServerFormField(if (isChinese) "名称" else "Label", form.name) { form.name = it }
     }
-    ServerFormField("Control Plane URL", form.baseUrl) { form.baseUrl = it }
-    ServerFormField("Identity", form.identity) { form.identity = it }
-    ServerFormField("Display Name", form.displayName) { form.displayName = it }
+    ServerFormField(if (isChinese) "控制面地址" else "Control Plane URL", form.baseUrl) { form.baseUrl = it }
+
+    // Segmented Guest / Account selector matching Apple's WelcomeQuickConnectCard.
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(glassCapsuleShape())
+            .background(palette.systemGray5)
+            .padding(3.dp)
+            .semantics {
+                contentDescription = if (isChinese) "连接模式" else "Connection Mode"
+            },
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        BookmarkAuthMode.entries.forEach { mode ->
+            val isSelected = form.authMode == mode
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(glassCapsuleShape())
+                    .background(if (isSelected) palette.glassElevated else Color.Transparent)
+                    .clickable {
+                        if (mode != form.authMode) {
+                            form.authMode = mode
+                            form.clearPassword(resetRemember = true)
+                        }
+                    }
+                    .semantics {
+                        role = Role.Tab
+                        selected = isSelected
+                    }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+            ) {
+                Text(
+                    text = when (mode) {
+                        BookmarkAuthMode.GUEST -> if (isChinese) "访客" else "Guest"
+                        BookmarkAuthMode.ACCOUNT -> if (isChinese) "账号" else "Account"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (isSelected) palette.labelPrimary else palette.labelSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+
+    if (form.authMode == BookmarkAuthMode.ACCOUNT) {
+        ServerFormField(if (isChinese) "用户名" else "Username", form.username) { form.username = it }
+        OutlinedTextField(
+            value = form.password,
+            onValueChange = { form.password = it },
+            label = { Text(if (isChinese) "密码" else "Password") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            shape = glassRoundedShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = palette.accentBlue,
+                unfocusedBorderColor = palette.glassBorder,
+                focusedTextColor = palette.labelPrimary,
+                unfocusedTextColor = palette.labelPrimary,
+                focusedLabelColor = palette.accentBlue,
+                unfocusedLabelColor = palette.labelSecondary,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ServerFormField(
+            if (isChinese) "显示名称（可选）" else "Display Name (Optional)",
+            form.displayName,
+        ) { form.displayName = it }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { form.rememberPassword = !form.rememberPassword },
+        ) {
+            Checkbox(
+                checked = form.rememberPassword,
+                onCheckedChange = { form.rememberPassword = it },
+            )
+            Text(
+                text = if (isChinese) "记住账号与密码" else "Remember account & password",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.labelPrimary,
+            )
+        }
+        Text(
+            text = if (isChinese) {
+                "启用后密码仅保存在本机 Android Keystore 中，绝不会写入书签或导出文件。"
+            } else {
+                "Passwords are stored only in Android Keystore (This Device Only) when enabled and are never included in bookmarks or exports."
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.labelTertiary,
+        )
+    } else {
+        ServerFormField(if (isChinese) "标识" else "Identity", form.identity) { form.identity = it }
+        ServerFormField(if (isChinese) "显示名称" else "Display Name", form.displayName) { form.displayName = it }
+    }
 }
 
 @Composable

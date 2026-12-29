@@ -259,8 +259,10 @@ class MainActivity : ComponentActivity() {
                     if (!isConnected) {
                         ServerListScreen(
                             state = state,
-                            onConnectServer = viewModel::connectToServer,
-                            onAddServer = viewModel::addBookmark,
+                            onConnectServer = { bookmark -> viewModel.connectToServer(bookmark) },
+                            onAddServer = { name, baseUrl, identity, displayName ->
+                                viewModel.addBookmark(name, baseUrl, identity, displayName)
+                            },
                             onRemoveServer = viewModel::removeBookmark,
                             onDismissFeedback = viewModel::dismissFeedback,
                             onTransmitModeChange = viewModel::setTransmitMode,
@@ -288,6 +290,17 @@ class MainActivity : ComponentActivity() {
                             onRefreshServerStatuses = { viewModel.refreshServerStatuses(force = true) },
                             onQuickConnectUrlChanged = viewModel::probeQuickConnectUrl,
                             onServerHubForegroundChanged = viewModel::setServerHubForeground,
+                            onConnectServerWithAuth = { bookmark, password, remember ->
+                                viewModel.connectToServer(
+                                    bookmark = bookmark,
+                                    accountPassword = password,
+                                    rememberPassword = remember,
+                                )
+                            },
+                            onAddServerFull = viewModel::addBookmark,
+                            onSignOutServer = viewModel::logoutServerCredentials,
+                            onSubmitAccountPasswordPrompt = viewModel::submitAccountPasswordPrompt,
+                            onDismissAccountPasswordPrompt = viewModel::dismissAccountPasswordPrompt,
                         )
                     } else {
                         ChannelTreeScreen(
@@ -479,7 +492,10 @@ class MainActivity : ComponentActivity() {
                             onOpenAccountAuth = viewModel::openAccountAuthSheet,
                             onDismissAccountAuth = viewModel::dismissAccountAuthSheet,
                             onClearAccountAuthError = viewModel::clearAccountAuthError,
-                            onSubmitAccountAuth = viewModel::authenticateSession,
+                            onSubmitAccountAuth = { request -> viewModel.authenticateSession(request) },
+                            onSubmitAccountAuthWithOptions = { request, remember ->
+                                viewModel.authenticateSession(request, remember)
+                            },
                             onSignOutAccount = { viewModel.logoutAuthSession(keepConnectedAsGuest = false) },
                             onFeedbackAction = viewModel::handleFeedbackAction,
                         )

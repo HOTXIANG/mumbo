@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
@@ -27,10 +28,12 @@ import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -67,6 +70,8 @@ import com.mumbo.core.network.AccountAuthMode
 import com.mumbo.core.network.AccountAuthValidation
 import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.ServerInfo
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.feature.channels.MentionsAndDmPolicy
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.ResolvedAccountSummary
@@ -262,6 +267,52 @@ object AccountAuthSheetLogic {
  * Faithfully replicates `AccountAuthSheet.swift` per `docs/ui-reference/account-auth-and-dm-access/README.md`.
  * Clears all secret fields immediately on submit, mode switch, cancel, and dispose.
  */
+/**
+ * Pure footer policy helper so offline unit tests can assert Guest vs Signed-In
+ * footer actions and zero `usr_` leaks without launching an Android UI runtime.
+ */
+data class AccountIdentityFooterModel(
+    val primaryLabel: String,
+    val secondaryHandle: String?,
+    val showsSignInButton: Boolean,
+    val showsLeaveServerButton: Boolean,
+    val showsDestructiveSignOutButton: Boolean,
+    val leaveServerLabel: String,
+    val signInLabel: String,
+)
+
+object AccountIdentityFooterPolicy {
+    fun resolve(
+        effectiveLocalIdentity: String?,
+        activeAuthAccount: ResolvedAccountSummary?,
+        isAuthSessionLocked: Boolean,
+        isChinese: Boolean,
+    ): AccountIdentityFooterModel {
+        val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount }
+        val primary = when {
+            isAuthSessionLocked -> if (isChinese) "会话已锁定" else "Session Locked"
+            signedIn != null -> signedIn.preferredDisplayLabel
+            else -> if (isChinese) "访客" else "Guest"
+        }
+        val secondary = when {
+            isAuthSessionLocked -> null
+            signedIn != null -> signedIn.preferredHandle?.let { "@$it" }
+            else -> effectiveLocalIdentity?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+        }
+        return AccountIdentityFooterModel(
+            primaryLabel = primary,
+            secondaryHandle = secondary,
+            showsSignInButton = signedIn == null,
+            // Leave / Disconnect Server is ALWAYS visible for both Guests and signed-in accounts.
+            showsLeaveServerButton = true,
+            // Destructive Sign Out & Clear Credentials lives in Preferences/Account & Server List row.
+            showsDestructiveSignOutButton = false,
+            leaveServerLabel = if (isChinese) "离开服务器" else "Leave Server",
+            signInLabel = if (isChinese) "登录" else "Sign In",
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AccountAuthSheet(
@@ -272,6 +323,7 @@ fun AccountAuthSheet(
     isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
     onClearError: () -> Unit = {},
     onSubmit: (AuthSessionRequest) -> Unit,
+    onSubmitWithOptions: ((AuthSessionRequest, rememberPassword: Boolean?) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -288,20 +340,26 @@ fun AccountAuthSheet(
     }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var displayName by remember(defaultDisplayName) { mutableStateOf(defaultDisplayName) }
+    var displayName by remember(defaultDisplayName) {
+        mutableStateOf(defaultDisplayName.takeUnless { it.startsWith("usr_") }.orEmpty())
+    }
     var inviteCode by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
+    var rememberPassword by remember { mutableStateOf(false) }
     var localValidationError by remember { mutableStateOf<String?>(null) }
 
-    fun clearSecrets() {
+    fun clearSecrets(resetRemember: Boolean = false) {
         password = ""
         inviteCode = ""
         passphrase = ""
+        if (resetRemember) {
+            rememberPassword = false
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            clearSecrets()
+            clearSecrets(resetRemember = true)
         }
     }
 
@@ -321,7 +379,7 @@ fun AccountAuthSheet(
     val displayError = errorMessage ?: localValidationError
 
     val handleDismiss = {
-        clearSecrets()
+        clearSecrets(resetRemember = true)
         localValidationError = null
         onClearError()
         onDismiss()
@@ -348,11 +406,16 @@ fun AccountAuthSheet(
                 inviteCode = inviteCode,
                 passphrase = passphrase,
             )
+            val rememberOption = if (activeMode == AccountAuthMode.LOCAL_LOGIN) rememberPassword else null
             // Clear sensitive inputs immediately before invoking async submission.
-            clearSecrets()
+            clearSecrets(resetRemember = false)
             localValidationError = null
             onClearError()
-            onSubmit(request)
+            if (onSubmitWithOptions != null) {
+                onSubmitWithOptions(request, rememberOption)
+            } else {
+                onSubmit(request)
+            }
         }
     }
 
@@ -403,7 +466,7 @@ fun AccountAuthSheet(
                             .clickable(enabled = !isSubmitting) {
                                 if (mode != activeMode) {
                                     selectedMode = mode
-                                    clearSecrets()
+                                    clearSecrets(resetRemember = true)
                                     localValidationError = null
                                     onClearError()
                                 }
@@ -579,6 +642,27 @@ fun AccountAuthSheet(
                             contentDescription = if (isChinese) "显示名称（可选）" else "Display Name (Optional)"
                         },
                 )
+
+                if (activeMode == AccountAuthMode.LOCAL_LOGIN) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isSubmitting) { rememberPassword = !rememberPassword }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Checkbox(
+                            checked = rememberPassword,
+                            onCheckedChange = { rememberPassword = it },
+                            enabled = !isSubmitting,
+                        )
+                        Text(
+                            text = if (isChinese) "记住账号与密码" else "Remember account & password",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.labelPrimary,
+                        )
+                    }
+                }
             }
 
             if (!displayError.isNullOrBlank()) {
@@ -719,6 +803,13 @@ fun GuestDirectMessageBanner(
  * Compact static sidebar/workspace identity footer (Entrypoint 1) replicating Apple's
  * `MumboRootView.sidebarFooter` (`docs/ui-reference/account-auth-and-dm-access/README.md`).
  * Strictly static chrome outside scrolling `LazyColumn` rows — zero blur/refraction shaders.
+ *
+ * - ALWAYS displays a dedicated non-destructive `Leave Server` button for both Guests and
+ *   signed-in accounts (returning to `ServerListScreen` without clearing stored credentials).
+ * - Displays `Sign In` beside `Leave Server` for Guests (never replacing it).
+ * - Keeps destructive `Sign Out & Clear Credentials` out of the footer conflict zone
+ *   (available inside Preferences/Account and the Server List account row).
+ * - Never renders raw internal `usr_...` strings.
  */
 @Composable
 fun AccountIdentityFooter(
@@ -726,13 +817,19 @@ fun AccountIdentityFooter(
     activeAuthAccount: ResolvedAccountSummary?,
     isAuthSessionLocked: Boolean,
     onOpenAccountAuth: () -> Unit,
-    onSignOutAccount: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onSignOutAccount: () -> Unit = {},
+    onBackToServers: () -> Unit = {},
     isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    var showSignOutConfirm by remember { mutableStateOf(false) }
     val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount }
+    val model = AccountIdentityFooterPolicy.resolve(
+        effectiveLocalIdentity = effectiveLocalIdentity,
+        activeAuthAccount = activeAuthAccount,
+        isAuthSessionLocked = isAuthSessionLocked,
+        isChinese = isChinese,
+    )
 
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(color = palette.glassBorder)
@@ -742,7 +839,7 @@ fun AccountIdentityFooter(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -765,21 +862,15 @@ fun AccountIdentityFooter(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = when {
-                            isAuthSessionLocked -> if (isChinese) "会话已锁定" else "Session Locked"
-                            signedIn != null -> signedIn.displayName
-                            else -> if (isChinese) "访客" else "Guest"
-                        },
+                        text = model.primaryLabel,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.labelPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val secondaryId = signedIn?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                        ?: effectiveLocalIdentity.orEmpty()
-                    if (secondaryId.isNotBlank()) {
+                    if (!model.secondaryHandle.isNullOrBlank()) {
                         Text(
-                            text = secondaryId,
+                            text = model.secondaryHandle,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                             color = palette.labelTertiary,
                             maxLines = 1,
@@ -787,20 +878,7 @@ fun AccountIdentityFooter(
                         )
                     }
                 }
-                if (signedIn != null) {
-                    TextButton(
-                        onClick = { showSignOutConfirm = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.heightIn(min = 28.dp),
-                    ) {
-                        Text(
-                            text = if (isChinese) "退出登录" else "Sign Out",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = palette.dangerRed,
-                        )
-                    }
-                } else {
-                    val signInLabel = if (isChinese) "登录" else "Sign In"
+                if (model.showsSignInButton) {
                     Button(
                         onClick = onOpenAccountAuth,
                         colors = ButtonDefaults.buttonColors(
@@ -810,7 +888,7 @@ fun AccountIdentityFooter(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         modifier = Modifier
                             .heightIn(min = 28.dp)
-                            .semantics { contentDescription = signInLabel },
+                            .semantics { contentDescription = model.signInLabel },
                     ) {
                         Icon(
                             imageVector = Icons.Default.Login,
@@ -819,56 +897,27 @@ fun AccountIdentityFooter(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = signInLabel,
+                            text = model.signInLabel,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                }
+                if (model.showsLeaveServerButton) {
+                    IconButton(
+                        onClick = onBackToServers,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .semantics { contentDescription = model.leaveServerLabel },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                            contentDescription = model.leaveServerLabel,
+                            tint = palette.labelSecondary,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
             }
         }
-    }
-
-    if (showSignOutConfirm) {
-        AlertDialog(
-            onDismissRequest = { showSignOutConfirm = false },
-            containerColor = palette.secondaryBackground,
-            title = {
-                Text(
-                    text = if (isChinese) "退出登录？" else "Sign Out?",
-                    color = palette.labelPrimary,
-                )
-            },
-            text = {
-                Text(
-                    text = if (isChinese) {
-                        "将撤销当前会话并清除本机加密保存的登录凭据。"
-                    } else {
-                        "This revokes your active session and clears stored credentials on this device."
-                    },
-                    color = palette.labelSecondary,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showSignOutConfirm = false
-                        onSignOutAccount()
-                    },
-                ) {
-                    Text(
-                        text = if (isChinese) "退出登录" else "Sign Out",
-                        color = palette.dangerRed,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSignOutConfirm = false }) {
-                    Text(
-                        text = if (isChinese) "取消" else "Cancel",
-                        color = palette.labelSecondary,
-                    )
-                }
-            },
-        )
     }
 }

@@ -585,6 +585,7 @@ fun ChannelTreeScreen(
     onDismissAccountAuth: () -> Unit = {},
     onClearAccountAuthError: () -> Unit = {},
     onSubmitAccountAuth: (AuthSessionRequest) -> Unit = {},
+    onSubmitAccountAuthWithOptions: ((AuthSessionRequest, rememberPassword: Boolean?) -> Unit)? = null,
     onSignOutAccount: () -> Unit = {},
     onFeedbackAction: (FeedbackAction) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -853,6 +854,7 @@ fun ChannelTreeScreen(
                         onToggleIgnoreUser = onToggleIgnoreUser,
                         onOpenAccountAuth = onOpenAccountAuth,
                         onSignOutAccount = onSignOutAccount,
+                        onBackToServers = onBack,
                         modifier = Modifier
                             .width(sidebarWidth)
                             .fillMaxHeight(),
@@ -1071,6 +1073,7 @@ fun ChannelTreeScreen(
                                 onToggleIgnoreUser = onToggleIgnoreUser,
                                 onOpenAccountAuth = onOpenAccountAuth,
                                 onSignOutAccount = onSignOutAccount,
+                                onBackToServers = onBack,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -1316,6 +1319,7 @@ fun ChannelTreeScreen(
             },
             activeAuthAccount = state.activeAuthAccount,
             isAuthSessionLocked = state.isAuthSessionLocked,
+            hasRememberedPassword = state.hasMatchingRememberedPassword,
             onOpenAccountAuth = {
                 showAudioSettings = false
                 onOpenAccountAuth()
@@ -1331,11 +1335,12 @@ fun ChannelTreeScreen(
     if (state.isAccountAuthSheetVisible) {
         AccountAuthSheet(
             serverInfo = state.serverInfo,
-            defaultDisplayName = state.effectiveLocalDisplayName.takeUnless { it == "You" }.orEmpty(),
+            defaultDisplayName = state.effectiveLocalDisplayName.takeUnless { it == "You" || it.startsWith("usr_") }.orEmpty(),
             isSubmitting = state.isAuthenticatingAccount,
             errorMessage = state.accountAuthError,
             onClearError = onClearAccountAuthError,
             onSubmit = onSubmitAccountAuth,
+            onSubmitWithOptions = onSubmitAccountAuthWithOptions,
             onDismiss = onDismissAccountAuth,
         )
     }
@@ -1790,7 +1795,7 @@ private fun NeoChannelTopBar(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                text = if (isChineseMenu) "退出登录" else "Sign Out",
+                                text = if (isChineseMenu) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
                                 color = palette.dangerRed,
                             )
                         },
@@ -1932,16 +1937,16 @@ private fun NeoChannelTopBar(
             containerColor = palette.secondaryBackground,
             title = {
                 Text(
-                    text = if (isChineseConfirm) "退出登录？" else "Sign Out?",
+                    text = if (isChineseConfirm) "退出登录并清除凭据？" else "Log Out & Clear Credentials?",
                     color = palette.labelPrimary,
                 )
             },
             text = {
                 Text(
                     text = if (isChineseConfirm) {
-                        "将撤销当前会话并清除本机加密保存的登录凭据。"
+                        "这将在服务器上吊销当前刷新令牌，并清除此服务器在 Keystore 中保存的所有凭据（包括已记住的密码）。"
                     } else {
-                        "This revokes your active session and clears stored credentials on this device."
+                        "This revokes your active refresh token on the server and removes all stored Keystore credentials (including any remembered password) for this server."
                     },
                     color = palette.labelSecondary,
                 )
@@ -1954,7 +1959,7 @@ private fun NeoChannelTopBar(
                     },
                 ) {
                     Text(
-                        text = if (isChineseConfirm) "退出登录" else "Sign Out",
+                        text = if (isChineseConfirm) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
                         color = palette.dangerRed,
                     )
                 }
@@ -1988,6 +1993,7 @@ private fun ChannelListPane(
     onToggleIgnoreUser: ((String) -> Unit)? = null,
     onOpenAccountAuth: () -> Unit = {},
     onSignOutAccount: () -> Unit = {},
+    onBackToServers: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
     collapsedChannelIds: Set<String> = emptySet(),
     onToggleCollapseChannel: (String) -> Unit = {},
@@ -2319,6 +2325,7 @@ private fun ChannelListPane(
             isAuthSessionLocked = state.isAuthSessionLocked,
             onOpenAccountAuth = onOpenAccountAuth,
             onSignOutAccount = onSignOutAccount,
+            onBackToServers = onBackToServers,
         )
     }
 }

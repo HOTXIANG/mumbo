@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -167,6 +169,16 @@ fun MentionAutocompleteOverlay(
                 } else {
                     Color.Transparent
                 }
+                val candidateHandle = preferredDisplayHandle(
+                    username = candidate.alias,
+                    userId = candidate.identity,
+                )
+                val candidateLabel = preferredDisplayLabel(
+                    displayName = candidate.displayName,
+                    username = candidate.alias,
+                    userId = candidate.identity,
+                    isGuest = !candidate.identity.startsWith("usr_"),
+                )
                 val a11yText = if (candidate.isAll) {
                     if (isChinese) "提及所有人（@所有人）" else "Mention everyone (@all)"
                 } else {
@@ -175,7 +187,11 @@ fun MentionAutocompleteOverlay(
                     } else {
                         ""
                     }
-                    "${candidate.displayName}, @${candidate.identity}$presenceHint"
+                    if (candidateHandle != null) {
+                        "$candidateLabel, @$candidateHandle$presenceHint"
+                    } else {
+                        "$candidateLabel$presenceHint"
+                    }
                 }
 
                 Row(
@@ -247,20 +263,22 @@ fun MentionAutocompleteOverlay(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = candidate.displayName,
+                                text = candidateLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.labelPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = "@${candidate.identity}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.labelSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            if (candidateHandle != null) {
+                                Text(
+                                    text = "@$candidateHandle",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.labelSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         if (candidate.isInActiveChannel) {
                             Box(
@@ -462,7 +480,12 @@ fun DirectMessageSection(
                 val selfId = localIdentity?.trim().orEmpty()
                 for (conversation in conversations) {
                     val peerId = conversation.peerIdentity
-                    val peerName = conversation.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: peerId
+                    val peerName = preferredDisplayLabel(
+                        displayName = conversation.peerDisplayName,
+                        username = null,
+                        userId = peerId,
+                        isGuest = !peerId.startsWith("usr_"),
+                    )
                     val isSelected = activeDirectPeer == peerId
                     val isOnline = isPeerOnlineLookup(peerId)
                     val unread = unreadCountLookup(peerId)
@@ -625,8 +648,18 @@ fun DirectMessageHeader(
                     loadAvatar = loadAvatar,
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                    val resolvedPeerName = preferredDisplayLabel(
+                        displayName = peerDisplayName,
+                        username = null,
+                        userId = peerIdentity,
+                        isGuest = !peerIdentity.startsWith("usr_"),
+                    )
+                    val peerHandle = preferredDisplayHandle(
+                        username = null,
+                        userId = peerIdentity,
+                    )
                     Text(
-                        text = peerDisplayName,
+                        text = resolvedPeerName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.labelPrimary,
@@ -634,7 +667,7 @@ fun DirectMessageHeader(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "@$peerIdentity · $statusText",
+                        text = if (peerHandle != null) "@$peerHandle · $statusText" else statusText,
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.labelSecondary,
                         maxLines = 1,
@@ -883,6 +916,21 @@ fun NewDirectMessageSheet(
                         } else {
                             ""
                         }
+                        val personLabel = preferredDisplayLabel(
+                            displayName = person.displayName,
+                            username = null,
+                            userId = person.identity,
+                            isGuest = !person.identity.startsWith("usr_"),
+                        )
+                        val personHandle = preferredDisplayHandle(
+                            username = null,
+                            userId = person.identity,
+                        )
+                        val personA11y = if (personHandle != null) {
+                            "$personLabel, @$personHandle, $statusText$ignoredText"
+                        } else {
+                            "$personLabel, $statusText$ignoredText"
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -893,12 +941,12 @@ fun NewDirectMessageSheet(
                                 .clickable { onSelectPerson(person) }
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                                 .clearAndSetSemantics {
-                                    contentDescription = "${person.displayName}, @${person.identity}, $statusText$ignoredText"
+                                    contentDescription = personA11y
                                 },
                         ) {
                             DirectAvatarWithPresence(
                                 identity = person.identity,
-                                displayName = person.displayName,
+                                displayName = personLabel,
                                 size = DirectMessageTokens.PickerAvatarSize,
                                 isOnline = person.isOnline,
                                 ringColor = palette.secondaryBackground,
@@ -908,20 +956,22 @@ fun NewDirectMessageSheet(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = person.displayName,
+                                    text = personLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.labelPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    text = "@${person.identity}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.labelSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (personHandle != null) {
+                                    Text(
+                                        text = "@$personHandle",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             if (person.isIgnored) {
                                 Surface(

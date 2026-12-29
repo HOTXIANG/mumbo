@@ -4,9 +4,12 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.mumbo.core.network.AccountAuthValidation
 import com.mumbo.core.network.MumboApiClient
+import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.SessionCredentialStore
 import com.mumbo.core.network.SessionCredentialStoreUnavailableException
+import com.mumbo.core.network.StoredAccountPassword
 import com.mumbo.core.network.StoredAuthSession
 import com.mumbo.core.network.canonicalAuthServerUrl
 import kotlinx.serialization.json.Json
@@ -132,24 +135,8 @@ class AndroidKeyStoreSessionCredentialStore(
     @Synchronized
     override fun load(serverUrl: String): StoredAuthSession? {
         val canonicalUrl = canonicalAuthServerUrl(serverUrl) ?: return null
-        if (authDir.exists() && (!authDir.isDirectory || isSymbolicLinkSafe(authDir))) {
-            throw SessionCredentialStoreUnavailableException("Session storage directory is unsafe.")
-        }
-        val target = resolveSessionFileSafely(canonicalUrl)
-        if (!target.exists()) return null
-        if (!target.isFile || isSymbolicLinkSafe(target)) {
-            throw SessionCredentialStoreUnavailableException("Stored session entry is unsafe.")
-        }
-        val length = target.length()
-        if (length <= 0L || length > MAX_ENCRYPTED_BYTES) {
-            throw SessionCredentialStoreUnavailableException("Stored session entry is unreadable.")
-        }
-        val encrypted = try {
-            target.readBytes()
-        } catch (err: Throwable) {
-            throw SessionCredentialStoreUnavailableException("Unable to read stored session.", err)
-        }
-        val plaintext = cipher.decrypt(encrypted)
+        val plaintext = readEncryptedPayload(prefix = SESSION_FILE_PREFIX, canonicalUrl = canonicalUrl)
+            ?: return null
         return try {
             val decoded = json.decodeFromString(StoredAuthSession.serializer(), String(plaintext, Charsets.UTF_8))
             if (canonicalAuthServerUrl(decoded.serverUrl) != canonicalUrl) {
@@ -171,13 +158,107 @@ class AndroidKeyStoreSessionCredentialStore(
             ?: throw IllegalArgumentException("Invalid server URL for credential storage")
         val normalized = session.copy(serverUrl = canonicalUrl)
         val plaintext = json.encodeToString(StoredAuthSession.serializer(), normalized).toByteArray(Charsets.UTF_8)
+        writeEncryptedPayload(prefix = SESSION_FILE_PREFIX, canonicalUrl = canonicalUrl, plaintext = plaintext)
+    }
+
+    @Synchronized
+    override fun clear(serverUrl: String) {
+        deleteEncryptedPayload(prefix = SESSION_FILE_PREFIX, serverUrl = serverUrl)
+    }
+
+    @Synchronized
+    override fun loadPassword(serverUrl: String, expectedUsername: String): String? {
+        val canonicalUrl = canonicalAuthServerUrl(serverUrl) ?: return null
+        val expected = AccountAuthValidation.normalizedUsername(expectedUsername)
+        if (expected.isEmpty()) return null
+        val record = readPasswordRecord(canonicalUrl) ?: return null
+        if (record.normalizedUsername.isEmpty() || record.normalizedUsername != expected) {
+            return null
+        }
+        return record.password.takeIf { it.isNotEmpty() }
+    }
+
+    @Synchronized
+    override fun loadSavedPasswordUsername(serverUrl: String): String? {
+        val canonicalUrl = canonicalAuthServerUrl(serverUrl) ?: return null
+        val record = readPasswordRecord(canonicalUrl) ?: return null
+        return record.normalizedUsername.takeIf { it.isNotEmpty() }
+    }
+
+    @Synchronized
+    override fun savePassword(serverUrl: String, username: String, password: String) {
+        val canonicalUrl = canonicalAuthServerUrl(serverUrl)
+            ?: throw IllegalArgumentException("Invalid server URL for credential storage")
+        val normalizedUser = AccountAuthValidation.normalizedUsername(username)
+        require(normalizedUser.isNotEmpty()) { "Username is required for saved password storage" }
+        require(password.isNotEmpty()) { "Password must not be empty" }
+        val record = StoredAccountPassword(
+            serverUrl = canonicalUrl,
+            username = normalizedUser,
+            password = password,
+        )
+        val plaintext = json.encodeToString(StoredAccountPassword.serializer(), record).toByteArray(Charsets.UTF_8)
+        writeEncryptedPayload(prefix = PASSWORD_FILE_PREFIX, canonicalUrl = canonicalUrl, plaintext = plaintext)
+    }
+
+    @Synchronized
+    override fun clearPassword(serverUrl: String) {
+        deleteEncryptedPayload(prefix = PASSWORD_FILE_PREFIX, serverUrl = serverUrl)
+    }
+
+    @Synchronized
+    override fun loadSavedIdentitySummaries(knownServerUrls: Collection<String>): Map<String, SavedIdentitySummary> =
+        super.loadSavedIdentitySummaries(knownServerUrls)
+
+    override fun toString(): String = "AndroidKeyStoreSessionCredentialStore(data=<redacted>)"
+
+    private fun readPasswordRecord(canonicalUrl: String): StoredAccountPassword? {
+        val plaintext = readEncryptedPayload(prefix = PASSWORD_FILE_PREFIX, canonicalUrl = canonicalUrl)
+            ?: return null
+        return try {
+            val decoded = json.decodeFromString(StoredAccountPassword.serializer(), String(plaintext, Charsets.UTF_8))
+            if (canonicalAuthServerUrl(decoded.serverUrl) != canonicalUrl) {
+                throw SessionCredentialStoreUnavailableException("Stored password scope mismatch.")
+            }
+            decoded
+        } catch (err: SessionCredentialStoreUnavailableException) {
+            throw err
+        } catch (err: Throwable) {
+            throw SessionCredentialStoreUnavailableException("Stored password payload is unreadable.", err)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    private fun readEncryptedPayload(prefix: String, canonicalUrl: String): ByteArray? {
+        if (authDir.exists() && (!authDir.isDirectory || isSymbolicLinkSafe(authDir))) {
+            throw SessionCredentialStoreUnavailableException("Session storage directory is unsafe.")
+        }
+        val target = resolveScopedFileSafely(prefix, canonicalUrl)
+        if (!target.exists()) return null
+        if (!target.isFile || isSymbolicLinkSafe(target)) {
+            throw SessionCredentialStoreUnavailableException("Stored session entry is unsafe.")
+        }
+        val length = target.length()
+        if (length <= 0L || length > MAX_ENCRYPTED_BYTES) {
+            throw SessionCredentialStoreUnavailableException("Stored session entry is unreadable.")
+        }
+        val encrypted = try {
+            target.readBytes()
+        } catch (err: Throwable) {
+            throw SessionCredentialStoreUnavailableException("Unable to read stored session.", err)
+        }
+        return cipher.decrypt(encrypted)
+    }
+
+    private fun writeEncryptedPayload(prefix: String, canonicalUrl: String, plaintext: ByteArray) {
         var tempFile: File? = null
         try {
             if (plaintext.size > MAX_PLAINTEXT_BYTES) {
                 throw SessionCredentialStoreUnavailableException("Session payload exceeds storage limit.")
             }
             ensureDirSafe()
-            val target = resolveSessionFileSafely(canonicalUrl)
+            val target = resolveScopedFileSafely(prefix, canonicalUrl)
             val encrypted = cipher.encrypt(plaintext)
             if (encrypted.size > MAX_ENCRYPTED_BYTES) {
                 throw SessionCredentialStoreUnavailableException("Encrypted session exceeds storage limit.")
@@ -208,19 +289,16 @@ class AndroidKeyStoreSessionCredentialStore(
         }
     }
 
-    @Synchronized
-    override fun clear(serverUrl: String) {
+    private fun deleteEncryptedPayload(prefix: String, serverUrl: String) {
         val canonicalUrl = canonicalAuthServerUrl(serverUrl) ?: return
         runCatching {
-            val target = resolveSessionFileSafely(canonicalUrl)
+            val target = resolveScopedFileSafely(prefix, canonicalUrl)
             if (target.exists() && target.isFile && !isSymbolicLinkSafe(target)) {
                 zeroOverwriteFile(target)
                 target.delete()
             }
         }
     }
-
-    override fun toString(): String = "AndroidKeyStoreSessionCredentialStore(data=<redacted>)"
 
     private fun ensureDirSafe() {
         if (authDir.exists()) {
@@ -238,7 +316,7 @@ class AndroidKeyStoreSessionCredentialStore(
         applyOwnerOnlyPermissions(authDir, isDirectory = true)
     }
 
-    private fun resolveSessionFileSafely(canonicalUrl: String): File {
+    private fun resolveScopedFileSafely(prefix: String, canonicalUrl: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(canonicalUrl.toByteArray(Charsets.UTF_8))
         val hex = buildString(digest.size * 2) {
             for (b in digest) {
@@ -247,7 +325,7 @@ class AndroidKeyStoreSessionCredentialStore(
                 append(HEX_CHARS[value and 0x0F])
             }
         }
-        return resolveChildSafely("session_$hex.enc")
+        return resolveChildSafely("${prefix}${hex}.enc")
     }
 
     private fun resolveChildSafely(name: String): File {
@@ -315,6 +393,8 @@ class AndroidKeyStoreSessionCredentialStore(
 
     companion object {
         const val AUTH_DIR_NAME: String = "auth"
+        private const val SESSION_FILE_PREFIX: String = "session_"
+        private const val PASSWORD_FILE_PREFIX: String = "password_"
         private const val MAX_PLAINTEXT_BYTES: Int = 64 * 1024
         private const val MAX_ENCRYPTED_BYTES: Int = MAX_PLAINTEXT_BYTES + 4096
         private val HEX_CHARS = charArrayOf(
