@@ -9,6 +9,9 @@ import {
 } from "../attachments.ts";
 import type { AttachmentVariant } from "../attachments.ts";
 import {
+  DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+} from "../index.ts";
+import {
   CHAT_AUTO_FOLD_IDLE_DELAY_MS,
   CHAT_AUTO_FOLD_MESSAGE_WINDOW,
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
@@ -29,6 +32,7 @@ import {
   computeWatermarkReadersByMessage,
   createRafCoalescer,
   detectPreferredLocale,
+  effectiveLocalIdentityFromState,
   estimateChatGroupHeight,
   extractActiveMentionQuery,
   extractMentionsFromBody,
@@ -55,6 +59,7 @@ import {
   resolveReaderDisplayName,
   resolveScrollToBottomState,
   shouldScheduleAutoFold,
+  shouldShowGuestDirectMessageBanner,
   messageTokenCache,
   resolveTypingDisplayName,
   tokenizeMessageWithCache,
@@ -130,6 +135,7 @@ import {
   IconRefresh,
   IconSend,
   IconSliders,
+  IconUser,
 } from "./Icons.tsx";
 
 interface ChatPaneProps {
@@ -165,6 +171,7 @@ interface ChatPaneProps {
   ) => Promise<MessageEditResult>;
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onCloseDirectMessage?: () => void;
+  onOpenAccountAuth?: () => void;
   onOpenParticipantAudio?: (participant: PresenceParticipant) => void;
   onUploadImage?: (channelId: string, file: Blob, filename?: string) => void;
   onUploadDirectImage?: (peerIdentity: string, file: Blob, filename?: string) => void;
@@ -967,6 +974,7 @@ export function ChatPane({
   onEditDirectMessage,
   onOpenDirectMessage,
   onCloseDirectMessage,
+  onOpenAccountAuth,
   onOpenParticipantAudio,
   onUploadImage,
   onUploadDirectImage,
@@ -1069,6 +1077,8 @@ export function ChatPane({
   );
 
   const locale = detectPreferredLocale();
+  const selfIdentity = effectiveLocalIdentityFromState(state);
+  const showGuestDmBanner = shouldShowGuestDirectMessageBanner(state);
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
   const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
   const editLabels = useMemo(() => getMessageEditLabels(locale), [locale]);
@@ -1111,7 +1121,7 @@ export function ChatPane({
     () =>
       isDirectMode && activeDirectPeer
         ? (state.directMessagesByPeer[activeDirectPeer] ?? []).filter(
-            (m) => m.senderId === state.identity || !ignoredSet.has(m.senderId),
+            (m) => m.senderId === selfIdentity || !ignoredSet.has(m.senderId),
           )
         : activeChannelId
           ? (state.messagesByChannel[activeChannelId] ?? [])
@@ -1122,7 +1132,7 @@ export function ChatPane({
       activeChannelId,
       state.directMessagesByPeer,
       state.messagesByChannel,
-      state.identity,
+      selfIdentity,
       ignoredSet,
     ],
   );
@@ -1138,8 +1148,8 @@ export function ChatPane({
     [entries, effectiveWindowLimit],
   );
   const groups = useMemo(
-    () => groupChatMessages(visibleEntries, state.identity),
-    [visibleEntries, state.identity],
+    () => groupChatMessages(visibleEntries, selfIdentity),
+    [visibleEntries, selfIdentity],
   );
   const pendingScopeKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : activeChannelId;
   const pendingAttachments = pendingScopeKey
@@ -1160,8 +1170,8 @@ export function ChatPane({
         isUnchangedMessageEdit(editingMessage.originalBody, draft)
       : canSendComposerDraft(draft, pendingAttachments));
   const latestEditableMessage = useMemo(
-    () => resolveLatestEditableMessage(entries, state.identity),
-    [entries, state.identity],
+    () => resolveLatestEditableMessage(entries, selfIdentity),
+    [entries, selfIdentity],
   );
   const hasEditCallback = isDirectMode ? Boolean(onEditDirectMessage) : Boolean(onEditMessage);
   const channelGalleryIds = useMemo(() => collectChannelGalleryAttachmentIds(entries), [entries]);
@@ -1176,7 +1186,7 @@ export function ChatPane({
           (activeChannelId ? (state.typingParticipantsByChannel?.[activeChannelId] ?? []) : []);
         return legacyNames
           .map((name) => name.trim())
-          .filter((name) => name.length > 0 && name !== state.identity)
+          .filter((name) => name.length > 0 && name !== selfIdentity)
           .map((name) => ({
             identity: name,
             displayName: name,
@@ -1189,7 +1199,7 @@ export function ChatPane({
     .filter(
       (entry) =>
         entry.identity.trim().length > 0 &&
-        entry.identity !== state.identity &&
+        entry.identity !== selfIdentity &&
         !ignoredSet.has(entry.identity),
     )
     .map((entry) => ({
@@ -1245,9 +1255,9 @@ export function ChatPane({
         activeChannelId: isDirectMode ? null : activeChannelId,
         historyEntries: entries,
         socialAliases: state.socialAliasesByIdentity,
-        selfIdentity: state.identity,
+        selfIdentity,
       }),
-    [state.participants, isDirectMode, activeChannelId, entries, state.socialAliasesByIdentity, state.identity],
+    [state.participants, isDirectMode, activeChannelId, entries, state.socialAliasesByIdentity, selfIdentity],
   );
   const mentionCandidates = useMemo(
     () =>
@@ -1256,12 +1266,12 @@ export function ChatPane({
             candidates: mentionCandidatePool,
             query: mentionQueryState.query,
             includeAll: !isDirectMode,
-            selfIdentity: state.identity,
+            selfIdentity,
             limit: 24,
             allLabel: mentionLabels.allLabel,
           })
         : [],
-    [mentionQueryState, mentionDismissedAt, mentionCandidatePool, isDirectMode, state.identity, mentionLabels.allLabel],
+    [mentionQueryState, mentionDismissedAt, mentionCandidatePool, isDirectMode, selfIdentity, mentionLabels.allLabel],
   );
   const isMentionPopoverOpen = canCompose && mentionQueryState !== null && mentionCandidates.length > 0;
   const clampedMentionIdx =
@@ -1891,7 +1901,7 @@ export function ChatPane({
     (entry: ChatMessageEntry) => {
       const targetId = isDirectMode ? activeDirectPeer : activeChannelId;
       if (!targetId) return;
-      if (!isMessageEditableByUser(entry, state.identity)) return;
+      if (!isMessageEditableByUser(entry, selfIdentity)) return;
       const canEdit = isDirectMode ? Boolean(onEditDirectMessage) : Boolean(onEditMessage);
       if (!canEdit) return;
       setMsgContextMenu(null);
@@ -1914,7 +1924,7 @@ export function ChatPane({
       isDirectMode,
       activeDirectPeer,
       activeChannelId,
-      state.identity,
+      selfIdentity,
       onEditDirectMessage,
       onEditMessage,
       flashEditTargetMessage,
@@ -2244,8 +2254,8 @@ export function ChatPane({
         if (alias.trim()) map[id] = alias.trim();
       }
     }
-    if (state.identity && state.displayName) {
-      map[state.identity] = state.displayName;
+    if (selfIdentity && (state.accountSummary?.display_name || state.displayName)) {
+      map[selfIdentity] = state.accountSummary?.display_name || state.displayName;
     }
     return map;
   }, [
@@ -2253,7 +2263,8 @@ export function ChatPane({
     state.participants,
     state.directConversations,
     state.socialAliasesByIdentity,
-    state.identity,
+    selfIdentity,
+    state.accountSummary?.display_name,
     state.displayName,
   ]);
   const presenceAvatarUrlByIdentity = useMemo<Record<string, string | undefined>>(() => {
@@ -2272,7 +2283,7 @@ export function ChatPane({
         : computeWatermarkReadersByMessage({
             entries,
             cursors: channelReadCursors,
-            excludingIdentity: state.identity,
+            excludingIdentity: selfIdentity,
             socialAliases: state.socialAliasesByIdentity,
             presenceParticipants: state.participants,
             historySenderNames,
@@ -2281,7 +2292,7 @@ export function ChatPane({
       isDirectMode,
       entries,
       channelReadCursors,
-      state.identity,
+      selfIdentity,
       state.socialAliasesByIdentity,
       state.participants,
       historySenderNames,
@@ -2344,7 +2355,7 @@ export function ChatPane({
     ? (entries.find((e) => e.id === inspectedMessageId) ?? null)
     : null;
   const inspectedDmPeerId = inspectedEntry
-    ? inspectedEntry.senderId === state.identity
+    ? inspectedEntry.senderId === selfIdentity
       ? (inspectedEntry.recipientIdentity ?? "")
       : inspectedEntry.senderId
     : "";
@@ -2358,7 +2369,7 @@ export function ChatPane({
             : null,
         channelParticipants,
         presenceParticipants: state.participants,
-        localIdentity: state.identity,
+        localIdentity: selfIdentity,
         socialAliases: state.socialAliasesByIdentity,
         historySenderNames,
       })
@@ -2464,7 +2475,7 @@ export function ChatPane({
                 group={group}
                 isDirectMode={isDirectMode}
                 activeDirectPeer={activeDirectPeer}
-                selfIdentity={state.identity}
+                selfIdentity={selfIdentity}
                 locale={locale}
                 cacheEpoch={state.attachmentCacheEpoch}
                 retentionSeconds={retentionSeconds}
@@ -2583,6 +2594,24 @@ export function ChatPane({
           <div class="dm-privacy-footer">
             <IconLock size={11} />
             <span>{dmLabels.dmFooterPrivacy(activeDirectPeerName)}</span>
+          </div>
+        )}
+        {showGuestDmBanner && (
+          <div class="dm-guest-banner" role="status" aria-live="polite">
+            <div class="dm-guest-banner-copy">
+              <IconUser size={15} />
+              <span>{DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE}</span>
+            </div>
+            {onOpenAccountAuth && (
+              <button
+                type="button"
+                class="btn-primary dm-guest-banner-btn"
+                onClick={onOpenAccountAuth}
+                aria-label="Sign In"
+              >
+                Sign In
+              </button>
+            )}
           </div>
         )}
 
@@ -3020,7 +3049,7 @@ export function ChatPane({
             ? Math.max(12, profilePopover.anchorRect.top - popH - 8)
             : below;
         const liveUser = state.participants.find((p) => p.identity === profilePopover.identity);
-        const isSelf = profilePopover.identity === state.identity;
+        const isSelf = profilePopover.identity === selfIdentity;
         return (
           <div
             ref={profilePopoverRef}
@@ -3096,7 +3125,7 @@ export function ChatPane({
       {msgContextMenu && (() => {
         const ctxEntry = entries.find((m) => m.id === msgContextMenu.messageId);
         const canEditCtxEntry = Boolean(
-          ctxEntry && isMessageEditableByUser(ctxEntry, state.identity) && hasEditCallback,
+          ctxEntry && isMessageEditableByUser(ctxEntry, selfIdentity) && hasEditCallback,
         );
         const copyAction = ctxEntry
           ? resolveMessageCopyAction({

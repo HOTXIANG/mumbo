@@ -16,12 +16,14 @@ import {
   canMoveParticipant,
   classifyChannelPresentationKind,
   detectPreferredLocale,
+  effectiveLocalIdentityFromState,
   formatAudioProfileBadge,
   formatRelativeDirectTime,
   getActiveLiveStreams,
   getChannelRowPresentation,
   getDirectMessageLabels,
   getMentionLabels,
+  isSignedInToAccount,
   reduceSidebarSearchState,
   resolveChannelRowAction,
   resolveParticipantDragMove,
@@ -58,6 +60,7 @@ import {
   IconPlay,
   IconPlus,
   IconSearch,
+  IconShieldCheck,
   IconSliders,
   IconSpeakerOff,
   IconUser,
@@ -443,6 +446,7 @@ interface ChannelTreePaneProps {
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onToggleDirectSection?: () => void;
   onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
+  onOpenAccountAuth?: () => void;
   getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
   onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
 }
@@ -466,6 +470,7 @@ export function ChannelTreePane({
   onOpenDirectMessage,
   onToggleDirectSection,
   onToggleIgnoreUser,
+  onOpenAccountAuth,
   getCachedUserAvatarUrl,
   onLoadUserAvatarUrl,
 }: ChannelTreePaneProps) {
@@ -722,6 +727,8 @@ export function ChannelTreePane({
   };
 
   const locale = detectPreferredLocale();
+  const selfIdentity = effectiveLocalIdentityFromState(state);
+  const signedInAccount = isSignedInToAccount(state.accountSummary) ? state.accountSummary : null;
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
   const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
   const participantMap = useMemo(
@@ -778,7 +785,7 @@ export function ChannelTreePane({
         avatarUrl?: string;
       }
     >();
-    const selfId = state.identity.trim();
+    const selfId = selfIdentity.trim();
     for (const p of state.participants) {
       const id = p.identity.trim();
       if (!id || id === selfId) continue;
@@ -824,7 +831,7 @@ export function ChannelTreePane({
         if (an !== bn) return an < bn ? -1 : 1;
         return a.identity < b.identity ? -1 : 1;
       });
-  }, [state.identity, state.participants, state.directConversations, ignoredSet, onlineParticipantById, dmPickerQuery]);
+  }, [selfIdentity, state.participants, state.directConversations, ignoredSet, onlineParticipantById, dmPickerQuery]);
 
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
@@ -891,7 +898,7 @@ export function ChannelTreePane({
               sourceChannelId: drag.sourceChannelId,
               targetChannelId: ch.id,
               identity: drag.identity,
-              selfIdentity: state.identity,
+              selfIdentity,
               channels: state.channels,
               canModerateParticipants: state.canModerateParticipants,
             });
@@ -923,7 +930,7 @@ export function ChannelTreePane({
               sourceChannelId: drag.sourceChannelId,
               targetChannelId: ch.id,
               identity: drag.identity,
-              selfIdentity: state.identity,
+              selfIdentity,
               channels: state.channels,
               canModerateParticipants: state.canModerateParticipants,
             });
@@ -935,14 +942,14 @@ export function ChannelTreePane({
         {isExpanded && members.length > 0 && (
           <div class="channel-members">
             {members.map((member) => {
-              const isSelf = member.identity === state.identity;
+              const isSelf = member.identity === selfIdentity;
               const isTalking = isSelf
                 ? activeSpeaking.isLocalSpeaking
                 : speaking.has(member.identity);
               const localMix = state.participantAudio[member.identity];
               const canDragMove = canMoveParticipant({
                 participantIdentity: member.identity,
-                selfIdentity: state.identity,
+                selfIdentity,
                 sourceChannelId: ch.id,
                 channels: state.channels,
                 canModerateParticipants: state.canModerateParticipants,
@@ -1197,7 +1204,7 @@ export function ChannelTreePane({
                       ? dmLabels.imagePreviewFallback
                       : conv.last_message_preview;
                   const previewText =
-                    conv.last_message_sender_identity === state.identity
+                    conv.last_message_sender_identity === selfIdentity
                       ? dmLabels.youPrefix(rawPreview)
                       : rawPreview;
                   const relTime = formatRelativeDirectTime(conv.last_message_at);
@@ -1334,10 +1341,40 @@ export function ChannelTreePane({
       )}
 
       <footer class="channels-footer">
-        <span>
-          {state.participants.length} online · SSE: {state.eventStreamState}
-        </span>
-        {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
+        <div class="channels-footer-account">
+          {signedInAccount ? (
+            <span
+              class="account-badge-signed-in"
+              title={signedInAccount.username ? `@${signedInAccount.username}` : signedInAccount.user_id}
+            >
+              <IconShieldCheck size={12} />
+              <span class="account-footer-name">{signedInAccount.display_name}</span>
+            </span>
+          ) : (
+            <>
+              <span class="account-badge-guest" title={selfIdentity || "Guest"}>
+                <IconUser size={12} />
+                <span class="account-footer-name">{selfIdentity || "Guest"}</span>
+              </span>
+              {onOpenAccountAuth && (
+                <button
+                  type="button"
+                  class="btn-signin-mini"
+                  onClick={onOpenAccountAuth}
+                  aria-label="Sign In"
+                >
+                  Sign In
+                </button>
+              )}
+            </>
+          )}
+        </div>
+        <div class="channels-footer-meta">
+          <span>
+            {state.participants.length} online · SSE: {state.eventStreamState}
+          </span>
+          {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
+        </div>
       </footer>
 
       {contextMenu?.kind === "channel" && (() => {
@@ -1445,11 +1482,11 @@ export function ChannelTreePane({
 
       {contextMenu?.kind === "participant" && (() => {
         const target = contextMenu.participant;
-        const isSelf = target.identity === state.identity;
+        const isSelf = target.identity === selfIdentity;
         const displayName = target.display_name || target.identity;
         const canMoveAny = canMoveParticipant({
           participantIdentity: target.identity,
-          selfIdentity: state.identity,
+          selfIdentity,
           sourceChannelId: target.channel_id,
           channels: state.channels,
           canModerateParticipants: state.canModerateParticipants,

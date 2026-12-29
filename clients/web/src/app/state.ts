@@ -7,7 +7,10 @@
  */
 
 import type {
+  AccountAuthMode,
   Attachment,
+  AuthSessionRequest,
+  AuthUser,
   Channel,
   ChannelMessageDTO,
   ChannelNode,
@@ -32,7 +35,17 @@ import type {
   VideoQoSSnapshot,
   WebConnectionState,
 } from "../index.ts";
-import { redactSecretsFromError, sanitizeLiveStream, validateAttachmentIds } from "../index.ts";
+import {
+  DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+  DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+  normalizeAuthMode,
+  normalizeAuthUsername,
+  redactSecretsFromError,
+  sanitizeLiveStream,
+  validateAttachmentIds,
+  validateAuthRegistrationPassword,
+  validateAuthUsername,
+} from "../index.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
@@ -59,7 +72,257 @@ export type LatencyTone = "good" | "warn" | "bad" | "unknown";
 export type ToastTone = "info" | "success" | "error";
 export type CompactPane = "channels" | "chat";
 export type WorkspacePage = "channels" | "mixer";
-export type PreferencesTab = "general" | "audio" | "about";
+export type PreferencesTab = "general" | "account" | "audio" | "about";
+export type ToastActionKind = "open_account_auth";
+
+/**
+ * Strictly redacted account summary exposed in `WebAppViewState` and UI components.
+ * Volatile auth tokens (`access_token`, `refresh_token`) MUST NEVER be placed here.
+ */
+export interface AccountSummary {
+  user_id: string;
+  display_name: string;
+  username?: string;
+  provider: string;
+  auth_method: string;
+  is_guest: boolean;
+}
+
+export const WEB_SESSION_MEMORY_NOTICE =
+  "Web sessions are kept in memory for this tab only. Reloading the page requires signing in again.";
+
+export function buildAccountSummary(user: AuthUser, authMethod: string): AccountSummary {
+  const normalizedMethod = authMethod.trim().toLowerCase();
+  const normalizedProvider = user.provider.trim().toLowerCase();
+  const trimmedUsername = typeof user.username === "string" ? user.username.trim() : "";
+  return {
+    user_id: user.user_id.trim(),
+    display_name: user.display_name.trim() || trimmedUsername || user.user_id.trim(),
+    ...(trimmedUsername.length > 0 ? { username: trimmedUsername } : {}),
+    provider: normalizedProvider || "guest",
+    auth_method: normalizedMethod || normalizedProvider || "guest",
+    is_guest: normalizedProvider === "guest" || normalizedMethod === "guest",
+  };
+}
+
+export function isSignedInToAccount(
+  accountSummary: Pick<AccountSummary, "user_id" | "is_guest"> | null | undefined,
+): boolean {
+  return Boolean(accountSummary && !accountSummary.is_guest && accountSummary.user_id.trim().length > 0);
+}
+
+export interface EffectiveLocalIdentityInput {
+  activeJoinTokenIdentity?: string | null;
+  accountSummary?: Pick<AccountSummary, "user_id" | "is_guest"> | null;
+  identity?: string | null;
+  hasActiveJoinToken?: boolean;
+}
+
+/**
+ * Authoritative local identity precedence matching Apple `MumboSessionStore.effectiveLocalIdentity`:
+ * 1. Server-confirmed `activeJoinTokenIdentity` (only when bound to an active join token)
+ * 2. Signed-in non-guest `accountSummary.user_id`
+ * 3. Guest fallback `state.identity`
+ */
+export function resolveEffectiveLocalIdentity(input: EffectiveLocalIdentityInput): string {
+  const tokenId =
+    typeof input.activeJoinTokenIdentity === "string"
+      ? input.activeJoinTokenIdentity.trim()
+      : "";
+  if (input.hasActiveJoinToken !== false && tokenId.length > 0) {
+    return tokenId;
+  }
+  const accountId =
+    input.accountSummary && !input.accountSummary.is_guest
+      ? input.accountSummary.user_id.trim()
+      : "";
+  if (accountId.length > 0) {
+    return accountId;
+  }
+  return typeof input.identity === "string" ? input.identity.trim() : "";
+}
+
+export function effectiveLocalIdentityFromState(
+  state: Pick<WebAppViewState, "activeJoinTokenIdentity" | "accountSummary" | "identity">,
+): string {
+  return resolveEffectiveLocalIdentity({
+    activeJoinTokenIdentity: state.activeJoinTokenIdentity,
+    accountSummary: state.accountSummary,
+    identity: state.identity,
+    hasActiveJoinToken: Boolean(state.activeJoinTokenIdentity?.trim()),
+  });
+}
+
+export function getAvailableAccountAuthModes(
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null,
+): AccountAuthMode[] {
+  const mode = normalizeAuthMode(serverInfo);
+  if (serverInfo?.allow_local_accounts === false) {
+    return mode === "passphrase" ? ["passphrase", "invite"] : ["invite", "passphrase"];
+  }
+  return ["local_login", "local_register", "invite", "passphrase"];
+}
+
+export function getDefaultAccountAuthMode(
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null,
+): AccountAuthMode {
+  const available = getAvailableAccountAuthModes(serverInfo);
+  const mode = normalizeAuthMode(serverInfo);
+  if (serverInfo?.allow_local_accounts === false) {
+    return available[0] ?? "invite";
+  }
+  if (mode === "invite_only" && available.includes("invite")) {
+    return "invite";
+  }
+  if (mode === "passphrase" && available.includes("passphrase")) {
+    return "passphrase";
+  }
+  return available[0] ?? "local_login";
+}
+
+export function getAccountAuthModeTitle(mode: AccountAuthMode): string {
+  switch (mode) {
+    case "local_login":
+      return "Sign In";
+    case "local_register":
+      return "Create Account";
+    case "invite":
+      return "Invite Code";
+    case "passphrase":
+      return "Passphrase";
+  }
+}
+
+export function getAccountAuthSubmitTitle(mode: AccountAuthMode): string {
+  switch (mode) {
+    case "local_login":
+      return "Sign In";
+    case "local_register":
+      return "Create Account";
+    case "invite":
+      return "Redeem Invite";
+    case "passphrase":
+      return "Continue";
+  }
+}
+
+export function requiresInviteOnRegister(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): boolean {
+  return normalizeAuthMode(serverInfo) === "invite_only";
+}
+
+export function requiresPassphraseOnRegister(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): boolean {
+  return normalizeAuthMode(serverInfo) === "passphrase";
+}
+
+export function getLocalAccountsDisabledNotice(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): string {
+  switch (normalizeAuthMode(serverInfo)) {
+    case "invite_only":
+      return "Local accounts are disabled on this server. Redeem an invite code to sign in.";
+    case "passphrase":
+      return "Local accounts are disabled on this server. Enter the server passphrase to sign in.";
+    default:
+      return "Local accounts are disabled on this server. Use an invite code or server passphrase instead.";
+  }
+}
+
+export interface AccountAuthFormInput {
+  mode: AccountAuthMode;
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null;
+  username: string;
+  password: string;
+  displayName: string;
+  inviteCode: string;
+  passphrase: string;
+}
+
+export function canSubmitAccountAuthForm(input: AccountAuthFormInput): boolean {
+  const cleanInvite = input.inviteCode.trim();
+  const cleanPassphrase = input.passphrase.trim();
+  const localDisabled = input.serverInfo?.allow_local_accounts === false;
+  switch (input.mode) {
+    case "local_login":
+      if (localDisabled) return false;
+      return normalizeAuthUsername(input.username).length > 0 && input.password.length > 0;
+    case "local_register":
+      if (localDisabled) return false;
+      if (validateAuthUsername(input.username) !== null) return false;
+      if (validateAuthRegistrationPassword(input.password) !== null) return false;
+      if (requiresInviteOnRegister(input.serverInfo) && !cleanInvite) return false;
+      if (requiresPassphraseOnRegister(input.serverInfo) && !cleanPassphrase) return false;
+      return true;
+    case "invite":
+      return cleanInvite.length > 0;
+    case "passphrase":
+      return cleanPassphrase.length > 0;
+  }
+}
+
+export function buildAccountAuthRequest(input: AccountAuthFormInput): AuthSessionRequest {
+  const cleanDisplayName = input.displayName.trim();
+  const cleanUsername = normalizeAuthUsername(input.username);
+  const cleanInvite = input.inviteCode.trim();
+  const cleanPassphrase = input.passphrase.trim();
+  const optionalDisplay = cleanDisplayName.length > 0 ? { display_name: cleanDisplayName } : {};
+
+  switch (input.mode) {
+    case "local_login":
+      return {
+        mode: "local_login",
+        username: cleanUsername,
+        password: input.password,
+        ...optionalDisplay,
+      };
+    case "local_register":
+      return {
+        mode: "local_register",
+        username: cleanUsername,
+        password: input.password,
+        ...(requiresInviteOnRegister(input.serverInfo) && cleanInvite ? { invite_code: cleanInvite } : {}),
+        ...(requiresPassphraseOnRegister(input.serverInfo) && cleanPassphrase
+          ? { passphrase: cleanPassphrase }
+          : {}),
+        ...optionalDisplay,
+      };
+    case "invite":
+      return {
+        mode: "invite",
+        invite_code: cleanInvite,
+        ...optionalDisplay,
+      };
+    case "passphrase":
+      return {
+        mode: "passphrase",
+        passphrase: cleanPassphrase,
+        ...optionalDisplay,
+      };
+  }
+}
+
+export function shouldShowGuestDirectMessageBanner(
+  state: Pick<
+    WebAppViewState,
+    "activeDirectPeer" | "accountSummary" | "serverInfo" | "directMessageRequiresAccount" | "directMessagesByPeer"
+  >,
+): boolean {
+  const peer = state.activeDirectPeer?.trim() ?? "";
+  if (!peer) return false;
+  if (isSignedInToAccount(state.accountSummary)) return false;
+  if (state.serverInfo?.guest_direct_messages === false) return true;
+  if (state.directMessageRequiresAccount) return true;
+  const thread = state.directMessagesByPeer[peer] ?? [];
+  return thread.some(
+    (entry) =>
+      entry.status === "failed" &&
+      (entry.errorMessage === DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON ||
+        entry.errorMessage === DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE),
+  );
+}
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
@@ -320,6 +583,8 @@ export interface ToastNotice {
   detail?: string;
   createdAtMs: number;
   durationMs: number;
+  actionLabel?: string;
+  actionKind?: ToastActionKind;
 }
 
 export interface ChatMessageEntry {
@@ -383,6 +648,11 @@ export interface WebAppViewState {
   serverUrl: string;
   displayName: string;
   identity: string;
+  activeJoinTokenIdentity: string | null;
+  accountSummary: AccountSummary | null;
+  directMessageRequiresAccount: boolean;
+  accountAuthModalOpen: boolean;
+  accountAuthInitialMode: AccountAuthMode | null;
   inviteChannelId: string | null;
   inviteChannelName: string | null;
   serverInfo: ServerInfo | null;
@@ -855,6 +1125,11 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   serverUrl: "http://127.0.0.1:8080",
   displayName: "",
   identity: "",
+  activeJoinTokenIdentity: null,
+  accountSummary: null,
+  directMessageRequiresAccount: false,
+  accountAuthModalOpen: false,
+  accountAuthInitialMode: null,
   inviteChannelId: null,
   inviteChannelName: null,
   serverInfo: null,
