@@ -176,7 +176,8 @@ class LivePhotoRingBuffer(
             val firstPts = videoSamples.first().presentationTimeUs
             val lastPts = videoSamples.last().presentationTimeUs
             val durationUs = lastPts - firstPts
-            if (durationUs <= 0L) {
+            // Require at least 1 full millisecond so ISO BMFF mvhd never truncates to 0 ms.
+            if (durationUs < 1_000L) {
                 return emptySnapshot()
             }
             pruneAudioOutsideLocked(minPtsUs = firstPts, maxPtsUs = lastPts)
@@ -184,7 +185,7 @@ class LivePhotoRingBuffer(
             val frozenAudio = audioSamples.map { it.copy(data = it.data.copyOf()) }
             val computedBytes = frozenVideo.sumOf { it.data.size.toLong() } +
                 frozenAudio.sumOf { it.data.size.toLong() }
-            val durationMs = (durationUs / 1_000L).coerceIn(1L, maxDurationMs)
+            val durationMs = (durationUs / 1_000L).coerceAtMost(maxDurationMs)
             return LivePhotoMuxSnapshot(
                 videoSamples = frozenVideo,
                 audioSamples = frozenAudio,

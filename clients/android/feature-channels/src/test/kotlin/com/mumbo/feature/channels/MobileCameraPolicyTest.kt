@@ -194,6 +194,22 @@ class MobileCameraPolicyTest {
         assertFalse(singleSnapshot.isMuxable)
         assertEquals(0L, singleSnapshot.durationMs)
 
+        // Sub-millisecond pair (< 1000 us) is not muxable so ISO BMFF mvhd never truncates to 0 ms.
+        ring.clear()
+        ring.appendVideo(EncodedVideoSample(ByteArray(100), 0L, isKeyFrame = true))
+        ring.appendVideo(EncodedVideoSample(ByteArray(50), 500L, isKeyFrame = false))
+        val subMsSnapshot = ring.endTailAndSnapshot()
+        assertFalse(subMsSnapshot.isMuxable)
+        assertEquals(0L, subMsSnapshot.durationMs)
+
+        // Exactly 1000 us (1 ms) is muxable.
+        ring.clear()
+        ring.appendVideo(EncodedVideoSample(ByteArray(100), 0L, isKeyFrame = true))
+        ring.appendVideo(EncodedVideoSample(ByteArray(50), 1_000L, isKeyFrame = false))
+        val oneMsSnapshot = ring.endTailAndSnapshot()
+        assertTrue(oneMsSnapshot.isMuxable)
+        assertEquals(1L, oneMsSnapshot.durationMs)
+
         // Rolling pre-shutter drops oldest GOP when exceeding ~1.5s window.
         ring.clear()
         ring.appendVideo(EncodedVideoSample(ByteArray(100), 0L, isKeyFrame = true))

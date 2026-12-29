@@ -45,6 +45,7 @@ import java.nio.file.attribute.PosixFilePermission
 import java.util.EnumSet
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -52,10 +53,15 @@ import kotlin.math.abs
  * IDR-aligned Live Photo MP4 capture (`minSdk = 24`, zero third-party dependencies).
  *
  * Guarantees:
- * - Never opens or constructs [AudioRecord] when `isInVoiceCall == true`.
+ * - Uses a single persistent serial [HandlerThread] until [destroy] so [release] and subsequent
+ *   [start] calls execute strictly in FIFO order with zero cross-thread field races.
+ * - Tags every open/close/callback/main-thread delivery with a monotonic [sessionEpoch] and
+ *   cancels queued main callbacks in [release]/[destroy], deleting any un-delivered MP4 temp file.
+ * - Serializes [AudioRecord] creation, start, and stop under [audioLock] (never blocking the main
+ *   thread), re-verifying [VoiceCallAudioPolicy.shouldOpenAudioRecord] inside [audioLock] right
+ *   before `startRecording()`, and only starting audio when [videoEncoder] is active.
  * - Falls back gracefully to still-only capture on `LEGACY` cameras or encoder/muxer errors.
  * - Writes companion MP4 files strictly inside `cacheDir/camera-capture/` (`0700` dir / `0600` file).
- * - Releases all camera, codec, muxer, audio, and thread resources deterministically on [release].
  */
 class Camera2LivePhotoController(
     context: Context,
@@ -100,15 +106,34 @@ class Camera2LivePhotoController(
     private val captureDir: File = CameraTempFilePolicy.resolveCaptureDirectory(appContext.cacheDir)
     private val ringBuffer = LivePhotoRingBuffer()
 
-    private val released = AtomicBoolean(false)
+    private val threadLock = Any()
+    private val audioLock = Any()
+    private val mainCallbackLock = Any()
+
+    private val sessionEpoch = AtomicLong(0L)
+    private val released = AtomicBoolean(true)
+    private val destroyed = AtomicBoolean(false)
     private val audioLoopActive = AtomicBoolean(false)
     private val captureInFlight = AtomicBoolean(false)
 
+    // Guarded by mainCallbackLock; maps queued runnable to optional temp-file discard hook.
+    private val pendingMainRunnables = LinkedHashMap<Runnable, (() -> Unit)?>()
+
+    // Guarded by threadLock; kept alive across release()/start() until destroy().
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
-    private var audioThread: Thread? = null
 
-    private var textureView: TextureView? = null
+    // Guarded by audioLock (blocking read/dequeue/join/release always run outside audioLock).
+    private var audioThread: Thread? = null
+    private var audioRecord: AudioRecord? = null
+    private var audioEncoder: MediaCodec? = null
+    private var audioOutputFormat: MediaFormat? = null
+
+    // Accessed strictly on the serial cameraHandler thread (except volatile binding metadata).
+    @Volatile
+    private var boundTextureView: TextureView? = null
+    @Volatile
+    private var boundSurfaceTexture: SurfaceTexture? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
@@ -120,16 +145,11 @@ class Camera2LivePhotoController(
     @Volatile
     private var videoOutputFormat: MediaFormat? = null
     @Volatile
-    private var audioOutputFormat: MediaFormat? = null
-    @Volatile
     private var latestVideoPtsUs: Long = 0L
     @Volatile
     private var latestVideoElapsedUs: Long = 0L
     @Volatile
     private var hasSeenVideoTimestamp: Boolean = false
-
-    private var audioRecord: AudioRecord? = null
-    private var audioEncoder: MediaCodec? = null
 
     private var activeCameraId: String? = null
     private var activeCharacteristics: CameraCharacteristics? = null
@@ -158,13 +178,14 @@ class Camera2LivePhotoController(
     @Volatile
     private var hasMicPermission: Boolean = false
     @Volatile
-    private var captureSessionGeneration: Long = 0L
+    private var captureGeneration: Long = 0L
 
     private var pendingStillBytes: ByteArray? = null
     private var pendingTailComplete: Boolean = false
     private var pendingCaptureWantsLive: Boolean = false
     private var pendingCaptureOrientation: Int = 0
     private var pendingCaptureGeneration: Long = 0L
+    private var pendingCaptureEpoch: Long = 0L
     private var tailTimeoutRunnable: Runnable? = null
     private var resetFocusRunnable: Runnable? = null
 
@@ -182,25 +203,37 @@ class Camera2LivePhotoController(
         isInVoiceCall: Boolean,
         hasMicPermission: Boolean,
     ) {
-        val wasReleased = released.getAndSet(false)
-        this.textureView = textureView
-        this.currentFlashMode = flashMode
+        if (destroyed.get()) return
+        val surfaceTexture = textureView.surfaceTexture ?: return
+        val sameBinding = !released.get() &&
+            boundTextureView === textureView &&
+            boundSurfaceTexture === surfaceTexture
+        if (sameBinding) {
+            return
+        }
+
+        val epoch = sessionEpoch.incrementAndGet()
+        released.set(false)
+        cancelPendingMainCallbacks()
+        boundTextureView = textureView
+        boundSurfaceTexture = surfaceTexture
+        currentFlashMode = flashMode
         this.liveEnabled = liveEnabled
         this.isInVoiceCall = isInVoiceCall
         this.hasMicPermission = hasMicPermission
 
-        if (!wasReleased && cameraDevice != null) {
-            return
+        if (isInVoiceCall || !hasMicPermission || !liveEnabled) {
+            audioLoopActive.set(false)
         }
-        ensureCameraThread()
-        val handler = cameraHandler ?: run {
-            postCameraError("Unable to start camera thread.")
+
+        val handler = getOrCreateCameraHandler() ?: run {
+            postToMainIfEpochCurrent(epoch) { callbacks.onCameraError("Unable to start camera thread.") }
             return
         }
 
         val inv = probeHardware()
         if (!inv.hasAny) {
-            mainHandler.post { callbacks.onUnavailable(null) }
+            postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(null) }
             return
         }
 
@@ -214,7 +247,7 @@ class Camera2LivePhotoController(
 
         val cameraId = if (chosenLens == CameraLensFacing.BACK) inv.backCameraId else inv.frontCameraId
         if (cameraId == null) {
-            mainHandler.post { callbacks.onUnavailable(null) }
+            postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(null) }
             return
         }
 
@@ -222,7 +255,7 @@ class Camera2LivePhotoController(
             cameraManager?.getCameraCharacteristics(cameraId)
         }.getOrNull()
         if (characteristics == null) {
-            mainHandler.post { callbacks.onUnavailable(null) }
+            postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(null) }
             return
         }
 
@@ -231,7 +264,7 @@ class Camera2LivePhotoController(
         val zoomRange = readZoomRange(characteristics)
         liveSupported = !isLegacy
 
-        mainHandler.post {
+        postToMainIfEpochCurrent(epoch) {
             callbacks.onHardwareProbed(
                 hasBackCamera = inv.hasBack,
                 hasFrontCamera = inv.hasFront,
@@ -243,7 +276,10 @@ class Camera2LivePhotoController(
         }
 
         handler.post {
-            openCameraInternal(cameraId, characteristics)
+            // Always clean up any previous session on this same serial handler first.
+            closeCameraOnly()
+            if (!isEpochActive(epoch)) return@post
+            openCameraInternal(cameraId, characteristics, epoch)
         }
     }
 
@@ -261,24 +297,35 @@ class Camera2LivePhotoController(
         this.isInVoiceCall = isInVoiceCall
         this.hasMicPermission = hasMicPermission
 
-        if (voiceCallBecameActive || micPermissionRevoked || !liveEnabled) {
-            // Immediately release AudioRecord whenever a VoIP call starts or audio is disallowed.
-            stopAudioCapture()
+        // Immediately signal any running audio loop to exit without blocking the main thread.
+        if (voiceCallBecameActive || micPermissionRevoked || !liveEnabled || isInVoiceCall) {
+            audioLoopActive.set(false)
         }
 
-        val handler = cameraHandler ?: return
+        val epoch = sessionEpoch.get()
+        if (released.get() || destroyed.get()) return
+        val handler = getExistingCameraHandler() ?: return
         handler.post {
-            if (released.get()) return@post
-            if (liveToggled && liveSupported && cameraDevice != null) {
+            if (voiceCallBecameActive || micPermissionRevoked || !liveEnabled || isInVoiceCall) {
+                stopAudioCapture()
+            }
+            if (!isEpochActive(epoch)) return@post
+            if (liveToggled && liveSupported && cameraDevice != null && !captureInFlight.get()) {
                 if (!liveEnabled) {
                     stopAudioCapture()
                     stopVideoEncoder()
                     ringBuffer.clear()
                 }
-                createCaptureSessionInternal()
+                createCaptureSessionInternal(epoch)
             } else {
-                if (!isInVoiceCall && hasMicPermission && liveEnabled && liveSupported && audioRecord == null) {
-                    startAudioCaptureIfAllowed()
+                if (videoEncoder != null &&
+                    liveEnabled &&
+                    liveSupported &&
+                    !isInVoiceCall &&
+                    hasMicPermission &&
+                    !hasActiveAudioCapture()
+                ) {
+                    startAudioCaptureIfAllowed(epoch)
                 }
                 applyRepeatingRequestSettings()
             }
@@ -286,6 +333,7 @@ class Camera2LivePhotoController(
     }
 
     fun setZoomRatio(zoomRatio: Float) {
+        val epoch = sessionEpoch.get()
         val characteristics = activeCharacteristics
         val range = if (characteristics != null) readZoomRange(characteristics) else MobileCameraZoomRange()
         val clamped = MobileCameraGeometry.clampZoomRatio(
@@ -294,46 +342,50 @@ class Camera2LivePhotoController(
             maxZoom = range.maxZoom,
         )
         currentZoomRatio = clamped
-        cameraHandler?.post {
-            if (released.get()) return@post
+        getExistingCameraHandler()?.post {
+            if (!isEpochActive(epoch)) return@post
             applyRepeatingRequestSettings()
         }
     }
 
     fun switchLens(targetLens: CameraLensFacing) {
+        if (released.get() || destroyed.get()) return
         val inv = inventory
         val targetId = when (targetLens) {
             CameraLensFacing.BACK -> inv.backCameraId
             CameraLensFacing.FRONT -> inv.frontCameraId
         } ?: return
+        val epoch = sessionEpoch.incrementAndGet()
+        cancelPendingMainCallbacks()
         currentLens = targetLens
         currentZoomRatio = 1f
-        val handler = cameraHandler ?: return
+        val handler = getExistingCameraHandler() ?: return
         handler.post {
-            if (released.get()) return@post
             closeCameraOnly()
+            if (!isEpochActive(epoch)) return@post
             val chars = runCatching { cameraManager?.getCameraCharacteristics(targetId) }.getOrNull()
             if (chars == null) {
-                mainHandler.post { callbacks.onUnavailable(null) }
+                postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(null) }
                 return@post
             }
             val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             val isLegacy = isLegacyHardware(chars)
             val zoomRange = readZoomRange(chars)
             liveSupported = !isLegacy
-            mainHandler.post {
+            postToMainIfEpochCurrent(epoch) {
                 callbacks.onLensCapabilitiesUpdated(
                     hasFlashUnit = hasFlash,
                     isLegacyHardware = isLegacy,
                     zoomRange = zoomRange,
                 )
             }
-            openCameraInternal(targetId, chars)
+            openCameraInternal(targetId, chars, epoch)
         }
     }
 
     fun updatePreviewTransform() {
-        val tv = textureView ?: return
+        val epoch = sessionEpoch.get()
+        val tv = boundTextureView ?: return
         if (!tv.isAvailable) return
         val surfaceRotation = getDisplayRotation(appContext)
         val viewW = tv.width
@@ -342,8 +394,8 @@ class Camera2LivePhotoController(
         val bufH = previewSize.height
         if (viewW <= 0 || viewH <= 0 || bufW <= 0 || bufH <= 0) return
 
-        mainHandler.post {
-            if (released.get()) return@post
+        postToMainIfEpochCurrent(epoch) {
+            if (boundTextureView !== tv || !tv.isAvailable) return@postToMainIfEpochCurrent
             val matrix = Matrix()
             val viewRect = RectF(0f, 0f, viewW.toFloat(), viewH.toFloat())
             val centerX = viewRect.centerX()
@@ -378,10 +430,12 @@ class Camera2LivePhotoController(
     }
 
     fun triggerFocusAndMetering(normalizedX: Float, normalizedY: Float) {
-        val handler = cameraHandler ?: return
+        val epoch = sessionEpoch.get()
+        val handler = getExistingCameraHandler() ?: return
         val rect = activeArraySize ?: return
         if (maxRegionsAf <= 0 && maxRegionsAe <= 0) return
         handler.post {
+            if (!isEpochActive(epoch)) return@post
             val session = captureSession ?: return@post
             val builder = previewRequestBuilder ?: return@post
             val clampedX = normalizedX.coerceIn(0f, 1f)
@@ -414,7 +468,7 @@ class Camera2LivePhotoController(
 
             resetFocusRunnable?.let { handler.removeCallbacks(it) }
             val reset = Runnable {
-                if (released.get()) return@Runnable
+                if (!isEpochActive(epoch)) return@Runnable
                 runCatching {
                     val activeSession = captureSession ?: return@Runnable
                     val activeBuilder = previewRequestBuilder ?: return@Runnable
@@ -432,18 +486,27 @@ class Camera2LivePhotoController(
     }
 
     fun capturePhoto(wantsLivePhoto: Boolean) {
-        val handler = cameraHandler ?: run {
-            mainHandler.post { callbacks.onCaptureFailed("Camera is not ready.", null) }
+        val epoch = sessionEpoch.get()
+        if (!isEpochActive(epoch)) {
+            callbacks.onCaptureFailed("Camera is not ready.", null)
+            return
+        }
+        val handler = getExistingCameraHandler() ?: run {
+            postToMainIfEpochCurrent(epoch) { callbacks.onCaptureFailed("Camera is not ready.", null) }
             return
         }
         if (!captureInFlight.compareAndSet(false, true)) return
         handler.post {
+            if (!isEpochActive(epoch)) {
+                captureInFlight.set(false)
+                return@post
+            }
             val device = cameraDevice
             val session = captureSession
             val reader = imageReader
             if (device == null || session == null || reader == null) {
                 captureInFlight.set(false)
-                mainHandler.post { callbacks.onCaptureFailed("Camera is not ready.", null) }
+                postToMainIfEpochCurrent(epoch) { callbacks.onCaptureFailed("Camera is not ready.", null) }
                 return@post
             }
 
@@ -458,9 +521,10 @@ class Camera2LivePhotoController(
                 lensFacing = currentLens,
             )
 
-            captureSessionGeneration += 1L
-            val gen = captureSessionGeneration
+            captureGeneration += 1L
+            val gen = captureGeneration
             pendingCaptureGeneration = gen
+            pendingCaptureEpoch = epoch
             pendingStillBytes = null
             pendingTailComplete = !effectiveWantsLive
             pendingCaptureWantsLive = effectiveWantsLive
@@ -470,9 +534,9 @@ class Camera2LivePhotoController(
                 ringBuffer.beginTailCapture(ringBuffer.latestVideoPtsUs())
                 tailTimeoutRunnable?.let { handler.removeCallbacks(it) }
                 val tailRunnable = Runnable {
-                    if (pendingCaptureGeneration != gen || released.get()) return@Runnable
+                    if (!isEpochActive(epoch) || pendingCaptureGeneration != gen) return@Runnable
                     pendingTailComplete = true
-                    tryFinalizeCaptureLocked(gen)
+                    tryFinalizeCaptureLocked(gen, epoch)
                 }
                 tailTimeoutRunnable = tailRunnable
                 handler.postDelayed(tailRunnable, MobileCameraTokens.LIVE_PHOTO_POST_SHUTTER_WINDOW_MS)
@@ -501,7 +565,7 @@ class Camera2LivePhotoController(
 
             if (!captureOk) {
                 cancelPendingCapture(gen)
-                mainHandler.post { callbacks.onCaptureFailed("Unable to capture photo.", null) }
+                postToMainIfEpochCurrent(epoch) { callbacks.onCaptureFailed("Unable to capture photo.", null) }
             }
         }
     }
@@ -511,14 +575,56 @@ class Camera2LivePhotoController(
         CameraTempFilePolicy.deleteIfInsideCaptureDirectory(File(path), captureDir)
     }
 
+    /**
+     * Releases the active camera/encoder/audio session while keeping the serial [HandlerThread]
+     * alive so an immediate [start] (`ON_PAUSE -> ON_RESUME` or `Review -> Retake`) executes
+     * strictly after teardown completes.
+     */
     fun release() {
-        if (released.getAndSet(true)) return
+        sessionEpoch.incrementAndGet()
+        released.set(true)
+        audioLoopActive.set(false)
         captureInFlight.set(false)
-        val oldHandler = cameraHandler
-        val oldThread = cameraThread
-        cameraHandler = null
-        cameraThread = null
-        textureView = null
+        boundTextureView = null
+        boundSurfaceTexture = null
+        cancelPendingMainCallbacks()
+
+        val handler = getExistingCameraHandler()
+        if (handler != null) {
+            handler.post {
+                tailTimeoutRunnable?.let { handler.removeCallbacks(it) }
+                resetFocusRunnable?.let { handler.removeCallbacks(it) }
+                tailTimeoutRunnable = null
+                resetFocusRunnable = null
+                closeCameraOnly()
+            }
+        } else {
+            stopAudioCapture()
+        }
+    }
+
+    /**
+     * Terminal shutdown when the camera overlay leaves composition. Releases all resources and
+     * quits the serial [HandlerThread].
+     */
+    fun destroy() {
+        if (destroyed.getAndSet(true)) return
+        sessionEpoch.incrementAndGet()
+        released.set(true)
+        audioLoopActive.set(false)
+        captureInFlight.set(false)
+        boundTextureView = null
+        boundSurfaceTexture = null
+        cancelPendingMainCallbacks()
+
+        val oldHandler: Handler?
+        val oldThread: HandlerThread?
+        synchronized(threadLock) {
+            oldHandler = cameraHandler
+            oldThread = cameraThread
+            cameraHandler = null
+            cameraThread = null
+        }
         if (oldHandler != null) {
             oldHandler.post {
                 tailTimeoutRunnable?.let { oldHandler.removeCallbacks(it) }
@@ -529,25 +635,77 @@ class Camera2LivePhotoController(
                 runCatching { oldThread?.quitSafely() }
             }
         } else {
-            closeCameraOnly()
+            stopAudioCapture()
             runCatching { oldThread?.quitSafely() }
         }
     }
 
+    private fun isEpochActive(epoch: Long): Boolean =
+        !destroyed.get() && !released.get() && sessionEpoch.get() == epoch
+
+    private fun postToMainIfEpochCurrent(
+        epoch: Long,
+        onDiscarded: (() -> Unit)? = null,
+        action: () -> Unit,
+    ) {
+        val runnable = object : Runnable {
+            override fun run() {
+                synchronized(mainCallbackLock) {
+                    pendingMainRunnables.remove(this)
+                }
+                if (!isEpochActive(epoch)) {
+                    onDiscarded?.invoke()
+                    return
+                }
+                action()
+            }
+        }
+        val accepted = synchronized(mainCallbackLock) {
+            if (!isEpochActive(epoch)) {
+                false
+            } else {
+                pendingMainRunnables[runnable] = onDiscarded
+                true
+            }
+        }
+        if (!accepted) {
+            onDiscarded?.invoke()
+            return
+        }
+        mainHandler.post(runnable)
+    }
+
+    private fun cancelPendingMainCallbacks() {
+        val drained: List<Pair<Runnable, (() -> Unit)?>> = synchronized(mainCallbackLock) {
+            val copy = pendingMainRunnables.entries.map { it.key to it.value }
+            pendingMainRunnables.clear()
+            copy
+        }
+        for ((runnable, onDiscarded) in drained) {
+            mainHandler.removeCallbacks(runnable)
+            onDiscarded?.invoke()
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    private fun openCameraInternal(cameraId: String, characteristics: CameraCharacteristics) {
-        if (released.get()) return
+    private fun openCameraInternal(
+        cameraId: String,
+        characteristics: CameraCharacteristics,
+        epoch: Long,
+    ) {
+        if (!isEpochActive(epoch)) return
         val manager = cameraManager ?: run {
-            mainHandler.post { callbacks.onUnavailable(null) }
+            postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(null) }
             return
         }
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            postCameraError("Camera permission required.")
+            postToMainIfEpochCurrent(epoch) { callbacks.onCameraError("Camera permission required.") }
             return
         }
 
+        val handler = getExistingCameraHandler() ?: return
         activeCameraId = cameraId
         activeCharacteristics = characteristics
         activeArraySize = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -567,52 +725,54 @@ class Camera2LivePhotoController(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (released.get()) {
+                        if (!isEpochActive(epoch)) {
                             runCatching { camera.close() }
                             return
                         }
                         cameraDevice = camera
-                        createCaptureSessionInternal()
+                        createCaptureSessionInternal(epoch)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
                         runCatching { camera.close() }
-                        if (cameraDevice === camera) {
+                        if (isEpochActive(epoch) && cameraDevice === camera) {
                             cameraDevice = null
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         runCatching { camera.close() }
-                        if (cameraDevice === camera) {
+                        if (isEpochActive(epoch) && cameraDevice === camera) {
                             cameraDevice = null
+                            postToMainIfEpochCurrent(epoch) {
+                                callbacks.onCameraError("Camera device error ($error).")
+                            }
                         }
-                        postCameraError("Camera device error ($error).")
                     }
                 },
-                cameraHandler,
+                handler,
             )
         }.onFailure { err ->
             if (err is CameraAccessException || err is SecurityException || err is IllegalArgumentException) {
-                mainHandler.post { callbacks.onUnavailable(err.message) }
+                postToMainIfEpochCurrent(epoch) { callbacks.onUnavailable(err.message) }
             } else {
-                postCameraError(err.message ?: "Unable to open camera.")
+                postToMainIfEpochCurrent(epoch) { callbacks.onCameraError(err.message ?: "Unable to open camera.") }
             }
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun createCaptureSessionInternal() {
-        if (released.get()) return
+    private fun createCaptureSessionInternal(epoch: Long) {
+        if (!isEpochActive(epoch)) return
         val device = cameraDevice ?: return
-        val tv = textureView ?: return
-        val surfaceTexture = tv.surfaceTexture ?: return
-        val handler = cameraHandler ?: return
+        val tv = boundTextureView ?: return
+        val surfaceTexture = boundSurfaceTexture ?: tv.surfaceTexture ?: return
+        val handler = getExistingCameraHandler() ?: return
 
         closeSessionOnly()
 
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-        val preview = Surface(surfaceTexture)
+        val preview = runCatching { Surface(surfaceTexture) }.getOrNull() ?: return
         previewSurface = preview
 
         val reader = ImageReader.newInstance(stillSize.width, stillSize.height, ImageFormat.JPEG, 2)
@@ -624,9 +784,9 @@ class Camera2LivePhotoController(
             } finally {
                 runCatching { image.close() }
             }
-            if (pendingCaptureGeneration != 0L) {
+            if (isEpochActive(epoch) && pendingCaptureGeneration != 0L && pendingCaptureEpoch == epoch) {
                 pendingStillBytes = bytes
-                tryFinalizeCaptureLocked(pendingCaptureGeneration)
+                tryFinalizeCaptureLocked(pendingCaptureGeneration, epoch)
             }
         }, handler)
         imageReader = reader
@@ -634,13 +794,13 @@ class Camera2LivePhotoController(
         val surfaces = mutableListOf(preview, reader.surface)
 
         if (liveSupported && liveEnabled) {
-            val encoderSurface = startVideoEncoder(videoSize, handler)
+            val encoderSurface = startVideoEncoder(videoSize, handler, epoch)
             if (encoderSurface != null) {
                 surfaces.add(encoderSurface)
-                startAudioCaptureIfAllowed()
+                startAudioCaptureIfAllowed(epoch)
             } else {
                 liveSupported = false
-                mainHandler.post {
+                postToMainIfEpochCurrent(epoch) {
                     callbacks.onEncoderFallback(LivePhotoFallbackReason.ENCODER_UNAVAILABLE)
                 }
             }
@@ -653,7 +813,7 @@ class Camera2LivePhotoController(
                 surfaces,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (released.get() || cameraDevice !== device) {
+                        if (!isEpochActive(epoch) || cameraDevice !== device) {
                             runCatching { session.close() }
                             return
                         }
@@ -675,34 +835,41 @@ class Camera2LivePhotoController(
                             previewRequestBuilder = builder
                             session.setRepeatingRequest(builder.build(), null, handler)
                         }.onFailure { err ->
-                            postCameraError(err.message ?: "Failed to start camera preview.")
+                            postToMainIfEpochCurrent(epoch) {
+                                callbacks.onCameraError(err.message ?: "Failed to start camera preview.")
+                            }
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (!isEpochActive(epoch)) return
                         if (videoInputSurface != null && liveSupported) {
                             // Graceful fallback: disable Live encoder surface and retry still-only session.
                             stopAudioCapture()
                             stopVideoEncoder()
                             ringBuffer.clear()
                             liveSupported = false
-                            mainHandler.post {
+                            postToMainIfEpochCurrent(epoch) {
                                 callbacks.onEncoderFallback(LivePhotoFallbackReason.ENCODER_ERROR)
                             }
-                            createCaptureSessionInternal()
+                            createCaptureSessionInternal(epoch)
                         } else {
-                            postCameraError("Unable to configure camera preview.")
+                            postToMainIfEpochCurrent(epoch) {
+                                callbacks.onCameraError("Unable to configure camera preview.")
+                            }
                         }
                     }
                 },
                 handler,
             )
         }.onFailure { err ->
-            postCameraError(err.message ?: "Unable to configure camera session.")
+            postToMainIfEpochCurrent(epoch) {
+                callbacks.onCameraError(err.message ?: "Unable to configure camera session.")
+            }
         }
     }
 
-    private fun startVideoEncoder(size: Size, handler: Handler): Surface? {
+    private fun startVideoEncoder(size: Size, handler: Handler, epoch: Long): Surface? {
         stopVideoEncoder()
         ringBuffer.clear()
         videoOutputFormat = null
@@ -734,7 +901,7 @@ class Camera2LivePhotoController(
                         info: MediaCodec.BufferInfo,
                     ) {
                         try {
-                            if (released.get() || codec !== videoEncoder) {
+                            if (!isEpochActive(epoch) || codec !== videoEncoder) {
                                 return
                             }
                             val buffer = codec.getOutputBuffer(index) ?: return
@@ -758,18 +925,20 @@ class Camera2LivePhotoController(
                                 )
                             }
                         } catch (_: Throwable) {
-                            handleRuntimeEncoderFailure()
+                            handleRuntimeEncoderFailure(epoch)
                         } finally {
                             runCatching { codec.releaseOutputBuffer(index, false) }
                         }
                     }
 
                     override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                        handleRuntimeEncoderFailure()
+                        if (isEpochActive(epoch) && codec === videoEncoder) {
+                            handleRuntimeEncoderFailure(epoch)
+                        }
                     }
 
                     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                        if (codec === videoEncoder) {
+                        if (isEpochActive(epoch) && codec === videoEncoder) {
                             videoOutputFormat = format
                         }
                     }
@@ -787,19 +956,24 @@ class Camera2LivePhotoController(
         }.getOrNull()
     }
 
-    private fun handleRuntimeEncoderFailure() {
-        if (!liveSupported || released.get()) return
+    private fun handleRuntimeEncoderFailure(epoch: Long) {
+        if (!liveSupported || !isEpochActive(epoch)) return
         liveSupported = false
         stopAudioCapture()
         stopVideoEncoder()
         ringBuffer.clear()
-        mainHandler.post {
+        postToMainIfEpochCurrent(epoch) {
             callbacks.onEncoderFallback(LivePhotoFallbackReason.ENCODER_ERROR)
         }
     }
 
+    private fun hasActiveAudioCapture(): Boolean = synchronized(audioLock) {
+        audioRecord != null || audioLoopActive.get()
+    }
+
     @SuppressLint("MissingPermission")
-    private fun startAudioCaptureIfAllowed() {
+    private fun startAudioCaptureIfAllowed(epoch: Long) {
+        if (!isEpochActive(epoch) || videoEncoder == null) return
         if (!VoiceCallAudioPolicy.shouldOpenAudioRecord(
                 isInVoiceCall = isInVoiceCall,
                 hasRecordAudioPermission = hasMicPermission,
@@ -813,7 +987,7 @@ class Camera2LivePhotoController(
         ) {
             return
         }
-        if (audioLoopActive.get()) return
+        if (hasActiveAudioCapture()) return
 
         val sampleRate = 44_100
         val minBuf = AudioRecord.getMinBufferSize(
@@ -859,55 +1033,84 @@ class Camera2LivePhotoController(
             return
         }
 
-        audioRecord = record
-        audioEncoder = codec
-        audioOutputFormat = null
-        audioLoopActive.set(true)
-
-        val started = runCatching {
-            record.startRecording()
-            true
-        }.getOrDefault(false)
-        if (!started) {
-            stopAudioCapture()
-            return
-        }
-
-        val thread = Thread({
-            val pcm = ByteArray(bufferSize)
-            val info = MediaCodec.BufferInfo()
-            while (audioLoopActive.get() && !released.get() && !isInVoiceCall) {
-                val read = runCatching { record.read(pcm, 0, pcm.size) }.getOrDefault(-1)
-                if (read <= 0) continue
-                val nowElapsedUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                val ptsUs = if (hasSeenVideoTimestamp) {
-                    (latestVideoPtsUs + (nowElapsedUs - latestVideoElapsedUs)).coerceAtLeast(0L)
+        val startedThread: Thread? = synchronized(audioLock) {
+            // Re-verify VoIP and epoch strictly inside audioLock right before startRecording().
+            val allowedNow = isEpochActive(epoch) &&
+                videoEncoder != null &&
+                audioRecord == null &&
+                !audioLoopActive.get() &&
+                VoiceCallAudioPolicy.shouldOpenAudioRecord(
+                    isInVoiceCall = isInVoiceCall,
+                    hasRecordAudioPermission = hasMicPermission,
+                    isLivePhotoEnabled = liveEnabled && liveSupported,
+                )
+            if (!allowedNow) {
+                null
+            } else {
+                val started = runCatching {
+                    record.startRecording()
+                    true
+                }.getOrDefault(false)
+                if (!started) {
+                    null
                 } else {
-                    continue
-                }
-                val inIdx = runCatching { codec.dequeueInputBuffer(10_000L) }.getOrDefault(-1)
-                if (inIdx >= 0) {
-                    val inBuf = runCatching { codec.getInputBuffer(inIdx) }.getOrNull()
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        val toCopy = read.coerceAtMost(inBuf.remaining())
-                        inBuf.put(pcm, 0, toCopy)
-                        runCatching { codec.queueInputBuffer(inIdx, 0, toCopy, ptsUs, 0) }
+                    audioRecord = record
+                    audioEncoder = codec
+                    audioOutputFormat = null
+                    audioLoopActive.set(true)
+                    Thread({
+                        val pcm = ByteArray(bufferSize)
+                        val info = MediaCodec.BufferInfo()
+                        while (audioLoopActive.get() && isEpochActive(epoch) && !isInVoiceCall) {
+                            val read = runCatching { record.read(pcm, 0, pcm.size) }.getOrDefault(-1)
+                            if (read <= 0) continue
+                            if (!audioLoopActive.get() || !isEpochActive(epoch) || isInVoiceCall) break
+                            val nowElapsedUs = SystemClock.elapsedRealtimeNanos() / 1_000L
+                            val ptsUs = if (hasSeenVideoTimestamp) {
+                                (latestVideoPtsUs + (nowElapsedUs - latestVideoElapsedUs)).coerceAtLeast(0L)
+                            } else {
+                                continue
+                            }
+                            val inIdx = runCatching { codec.dequeueInputBuffer(10_000L) }.getOrDefault(-1)
+                            if (inIdx >= 0) {
+                                val inBuf = runCatching { codec.getInputBuffer(inIdx) }.getOrNull()
+                                if (inBuf != null) {
+                                    inBuf.clear()
+                                    val toCopy = read.coerceAtMost(inBuf.remaining())
+                                    inBuf.put(pcm, 0, toCopy)
+                                    runCatching { codec.queueInputBuffer(inIdx, 0, toCopy, ptsUs, 0) }
+                                }
+                            }
+                            drainAudioEncoder(codec, info, epoch)
+                        }
+                    }, "mumbo-camera-audio").also { t ->
+                        audioThread = t
                     }
                 }
-                drainAudioEncoder(codec, info)
             }
-        }, "mumbo-camera-audio")
-        audioThread = thread
-        thread.start()
+        }
+
+        if (startedThread == null) {
+            runCatching { record.stop() }
+            runCatching { record.release() }
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
+            return
+        }
+        startedThread.start()
     }
 
-    private fun drainAudioEncoder(codec: MediaCodec, info: MediaCodec.BufferInfo) {
-        while (audioLoopActive.get() && !released.get()) {
+    private fun drainAudioEncoder(codec: MediaCodec, info: MediaCodec.BufferInfo, epoch: Long) {
+        while (audioLoopActive.get() && isEpochActive(epoch) && !isInVoiceCall) {
             val outIdx = runCatching { codec.dequeueOutputBuffer(info, 0L) }.getOrDefault(-1)
             when {
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    audioOutputFormat = runCatching { codec.outputFormat }.getOrNull()
+                    val fmt = runCatching { codec.outputFormat }.getOrNull()
+                    synchronized(audioLock) {
+                        if (audioEncoder === codec && audioLoopActive.get() && isEpochActive(epoch)) {
+                            audioOutputFormat = fmt
+                        }
+                    }
                 }
                 outIdx >= 0 -> {
                     try {
@@ -935,29 +1138,35 @@ class Camera2LivePhotoController(
         }
     }
 
-    private fun tryFinalizeCaptureLocked(gen: Long) {
-        if (pendingCaptureGeneration != gen) return
+    private fun tryFinalizeCaptureLocked(gen: Long, epoch: Long) {
+        if (pendingCaptureGeneration != gen || pendingCaptureEpoch != epoch) return
         val stillBytes = pendingStillBytes ?: return
         if (!pendingTailComplete) return
 
         pendingCaptureGeneration = 0L
+        pendingCaptureEpoch = 0L
         pendingStillBytes = null
-        tailTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        tailTimeoutRunnable?.let { getExistingCameraHandler()?.removeCallbacks(it) }
         tailTimeoutRunnable = null
 
         val wantsLive = pendingCaptureWantsLive
         val orientation = pendingCaptureOrientation
         captureInFlight.set(false)
 
+        if (!isEpochActive(epoch)) {
+            return
+        }
+
         val filename = "IMG_${System.currentTimeMillis()}.jpg"
         val liveFile = if (wantsLive) {
             val snapshot = ringBuffer.endTailAndSnapshot()
             val vFmt = videoOutputFormat
+            val aFmt = synchronized(audioLock) { audioOutputFormat }
             if (snapshot.isMuxable && vFmt != null) {
                 muxSnapshotToMp4(
                     snapshot = snapshot,
                     videoFormat = vFmt,
-                    audioFormat = audioOutputFormat,
+                    audioFormat = aFmt,
                     orientationDegrees = orientation,
                 )
             } else {
@@ -967,6 +1176,11 @@ class Camera2LivePhotoController(
             null
         }
 
+        if (!isEpochActive(epoch)) {
+            CameraTempFilePolicy.deleteIfInsideCaptureDirectory(liveFile, captureDir)
+            return
+        }
+
         val draft = CapturedPhotoDraft(
             stillBytes = stillBytes,
             displayName = filename,
@@ -974,17 +1188,23 @@ class Camera2LivePhotoController(
             liveVideoTempPath = liveFile?.absolutePath,
             isLivePhoto = liveFile != null,
         )
-        mainHandler.post {
+        postToMainIfEpochCurrent(
+            epoch = epoch,
+            onDiscarded = {
+                CameraTempFilePolicy.deleteIfInsideCaptureDirectory(liveFile, captureDir)
+            },
+        ) {
             callbacks.onCaptureCompleted(draft)
         }
     }
 
     private fun cancelPendingCapture(gen: Long) {
-        if (pendingCaptureGeneration == gen) {
+        if (gen != 0L && pendingCaptureGeneration == gen) {
             pendingCaptureGeneration = 0L
+            pendingCaptureEpoch = 0L
             pendingStillBytes = null
             pendingTailComplete = false
-            tailTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+            tailTimeoutRunnable?.let { getExistingCameraHandler()?.removeCallbacks(it) }
             tailTimeoutRunnable = null
         }
         captureInFlight.set(false)
@@ -1073,7 +1293,7 @@ class Camera2LivePhotoController(
     private fun applyRepeatingRequestSettings() {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
-        val handler = cameraHandler ?: return
+        val handler = getExistingCameraHandler() ?: return
         runCatching {
             applyFlashSettings(builder)
             applyZoomSettings(builder)
@@ -1131,6 +1351,7 @@ class Camera2LivePhotoController(
     }
 
     private fun closeSessionOnly() {
+        cancelPendingCapture(pendingCaptureGeneration)
         runCatching { captureSession?.close() }
         captureSession = null
         previewRequestBuilder = null
@@ -1141,10 +1362,6 @@ class Camera2LivePhotoController(
     }
 
     private fun closeCameraOnly() {
-        captureInFlight.set(false)
-        pendingCaptureGeneration = 0L
-        pendingStillBytes = null
-        pendingTailComplete = false
         stopAudioCapture()
         stopVideoEncoder()
         ringBuffer.clear()
@@ -1172,42 +1389,53 @@ class Camera2LivePhotoController(
     }
 
     private fun stopAudioCapture() {
-        audioLoopActive.set(false)
-        val thread = audioThread
-        audioThread = null
-        if (thread != null && thread !== Thread.currentThread()) {
-            runCatching { thread.join(300L) }
+        val oldThread: Thread?
+        val oldRecord: AudioRecord?
+        val oldCodec: MediaCodec?
+        synchronized(audioLock) {
+            audioLoopActive.set(false)
+            oldThread = audioThread
+            oldRecord = audioRecord
+            oldCodec = audioEncoder
+            audioThread = null
+            audioRecord = null
+            audioEncoder = null
+            audioOutputFormat = null
         }
-        val record = audioRecord
-        audioRecord = null
-        if (record != null) {
-            runCatching { record.stop() }
-            runCatching { record.release() }
+        // Stop AudioRecord first outside audioLock so any blocking read() unblocks immediately.
+        if (oldRecord != null) {
+            runCatching { oldRecord.stop() }
         }
-        val codec = audioEncoder
-        audioEncoder = null
-        audioOutputFormat = null
-        if (codec != null) {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            runCatching { oldThread.join(300L) }
+        }
+        if (oldRecord != null) {
+            runCatching { oldRecord.release() }
+        }
+        if (oldCodec != null) {
+            runCatching { oldCodec.stop() }
+            runCatching { oldCodec.release() }
         }
     }
 
-    private fun ensureCameraThread() {
-        if (cameraThread != null) return
+    private fun getOrCreateCameraHandler(): Handler? = synchronized(threadLock) {
+        if (destroyed.get()) return null
+        cameraHandler?.let { return it }
         val thread = HandlerThread("mumbo-camera2").apply { start() }
+        val handler = Handler(thread.looper)
         cameraThread = thread
-        cameraHandler = Handler(thread.looper)
+        cameraHandler = handler
+        handler
+    }
+
+    private fun getExistingCameraHandler(): Handler? = synchronized(threadLock) {
+        cameraHandler
     }
 
     private fun ensureCaptureDirectory(): Boolean {
         if (!captureDir.exists() && !captureDir.mkdirs()) return false
         restrictOwnerOnlyDirectoryPermissions(captureDir)
         return captureDir.isDirectory
-    }
-
-    private fun postCameraError(message: String) {
-        mainHandler.post { callbacks.onCameraError(message) }
     }
 
     private fun isLegacyHardware(characteristics: CameraCharacteristics): Boolean {

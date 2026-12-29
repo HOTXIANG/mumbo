@@ -245,7 +245,11 @@ fun MobileCameraOverlay(
                 }
 
                 override fun onCaptureCompleted(draft: CapturedPhotoDraft) {
+                    // Release camera, encoder, and AudioRecord immediately on entering Review
+                    // and clear the old TextureView reference so Retake cleanly re-opens preview.
                     isReviewPlayingLive = false
+                    previewTextureView = null
+                    controller.release()
                     cameraState = stateMachine.onCaptureCompleted(currentCameraState, draft)
                 }
 
@@ -367,7 +371,7 @@ fun MobileCameraOverlay(
             lifecycleOwner.lifecycle.removeObserver(observer)
             val dismissed = stateMachine.onDismiss(currentCameraState)
             dismissed.tempPathToDelete?.let { controller.deleteTempFile(it) }
-            controller.release()
+            controller.destroy()
         }
     }
 
@@ -487,6 +491,11 @@ fun MobileCameraOverlay(
                     onTextureViewReady = { tv ->
                         previewTextureView = tv
                     },
+                    onTextureViewReleased = { tv ->
+                        if (previewTextureView === tv) {
+                            previewTextureView = null
+                        }
+                    },
                     onTextureViewSizeChanged = { controller.updatePreviewTransform() },
                     onTapToFocus = { offset ->
                         focusReticlePosition = offset
@@ -554,6 +563,7 @@ private fun CameraViewfinderContent(
     focusReticlePosition: Offset?,
     onViewfinderSizeChanged: (IntSize) -> Unit,
     onTextureViewReady: (TextureView) -> Unit,
+    onTextureViewReleased: (TextureView) -> Unit,
     onTextureViewSizeChanged: () -> Unit,
     onTapToFocus: (Offset) -> Unit,
     onPinchZoom: (Float) -> Unit,
@@ -605,7 +615,10 @@ private fun CameraViewfinderContent(
                             onTextureViewSizeChanged()
                         }
 
-                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                            onTextureViewReleased(this@apply)
+                            return true
+                        }
 
                         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
                     }
@@ -613,6 +626,7 @@ private fun CameraViewfinderContent(
             },
             onRelease = { view ->
                 view.surfaceTextureListener = null
+                onTextureViewReleased(view)
             },
         )
 
@@ -678,7 +692,7 @@ private fun CameraViewfinderContent(
 
                 CameraLiveTogglePill(
                     isActive = state.isLiveEnabled && state.isLiveSupported,
-                    enabled = state.canToggleLive,
+                    enabled = state.canToggleLive && state.phase != MobileCameraPhase.CapturingTail,
                     isChinese = isChinese,
                     onClick = onToggleLive,
                 )
