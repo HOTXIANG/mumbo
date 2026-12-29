@@ -6651,10 +6651,11 @@ fn initiate_connect_with_auth(
             Ok(())
         })();
 
-        if connect_gen_slot.load(Ordering::Acquire) == my_connect_gen {
+        let is_gen_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen;
+        if is_gen_current {
             connect_flag.store(false, Ordering::Release);
         }
-        if aborted_stale {
+        if aborted_stale || !is_gen_current {
             return;
         }
         if let Some(toast) = failed_toast {
@@ -10787,7 +10788,7 @@ fn rebuild_saved_identities(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .iter()
         .filter(|(_, s)| !s.is_guest)
         .collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_by_key(|(a, _)| *a);
     let has_entries = !entries.is_empty();
     ctx.widgets
         .saved_identities_heading
