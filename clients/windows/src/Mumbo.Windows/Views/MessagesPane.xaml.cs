@@ -2519,7 +2519,10 @@ public sealed partial class MessagesPane : UserControl
     {
         MentionCandidate? candidate = MentionCandidatesProvider?.Invoke()
             .FirstOrDefault(c => !c.IsAll && string.Equals(c.Identity, targetIdentity, StringComparison.Ordinal));
-        string displayName = candidate?.DisplayName ?? targetIdentity;
+        string displayName = DirectMessageDisplayHelper.ResolveTitle(
+            candidate?.DisplayName ?? DirectPeerDisplayNameProvider?.Invoke(targetIdentity),
+            username: null,
+            targetIdentity);
         bool isOnline = candidate?.IsOnline == true || candidate?.IsInActiveChannel == true;
         (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(targetIdentity);
 
@@ -5781,6 +5784,7 @@ public sealed partial class MessagesPane : UserControl
             }
             else
             {
+                string? candidateHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
                 var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 nameRow.Children.Add(new TextBlock
                 {
@@ -5790,13 +5794,16 @@ public sealed partial class MessagesPane : UserControl
                     Foreground = _primaryTextBrush,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
-                nameRow.Children.Add(new TextBlock
+                if (candidateHandle is not null)
                 {
-                    Text = $"@{candidate.Identity}",
-                    FontSize = 11,
-                    Foreground = _mutedTextBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
+                    nameRow.Children.Add(new TextBlock
+                    {
+                        Text = $"@{candidateHandle}",
+                        FontSize = 11,
+                        Foreground = _mutedTextBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                }
                 labelStack.Children.Add(nameRow);
             }
 
@@ -5838,9 +5845,14 @@ public sealed partial class MessagesPane : UserControl
                 Child = rowGrid,
             };
 
+            string? a11yHandle = candidate.IsAll
+                ? null
+                : ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
             string a11y = candidate.IsAll
                 ? "Mention everyone (@all)"
-                : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{candidate.Identity}, In channel" : $"{candidate.DisplayName}, @{candidate.Identity}");
+                : a11yHandle is not null
+                    ? (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{a11yHandle}, In channel" : $"{candidate.DisplayName}, @{a11yHandle}")
+                    : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, In channel" : candidate.DisplayName);
             AutomationProperties.SetName(row, a11y);
 
             int capturedIndex = i;

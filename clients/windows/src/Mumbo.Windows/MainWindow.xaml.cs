@@ -3614,7 +3614,7 @@ public sealed partial class MainWindow : Window
                 inChannel.Add(id);
                 byIdentity[id] = new MentionCandidate(
                     Identity: id,
-                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    DisplayName: DirectMessageDisplayHelper.ResolveTitle(p.DisplayName, username: null, id),
                     IsAll: false,
                     IsInActiveChannel: true,
                     IsOnline: true,
@@ -3635,7 +3635,7 @@ public sealed partial class MainWindow : Window
             {
                 byIdentity[id] = new MentionCandidate(
                     Identity: id,
-                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    DisplayName: DirectMessageDisplayHelper.ResolveTitle(p.DisplayName, username: null, id),
                     IsAll: false,
                     IsInActiveChannel: inChannel.Contains(id),
                     IsOnline: true,
@@ -3654,7 +3654,7 @@ public sealed partial class MainWindow : Window
 
             byIdentity[id] = new MentionCandidate(
                 Identity: id,
-                DisplayName: ReadReceiptPolicy.NonEmptyTrimmed(conv.PeerDisplayName) ?? id,
+                DisplayName: DirectMessageDisplayHelper.ResolveTitle(conv.PeerDisplayName, username: null, id),
                 IsAll: false,
                 IsInActiveChannel: false,
                 IsOnline: false,

@@ -864,6 +864,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         string expectedUsername = AccountAuthValidation.NormalizeUsername(bookmark.SavedUsername);
+        if (expectedUsername.Length == 0)
+        {
+            return false;
+        }
 
         if (_authCredentialStore is null)
         {
@@ -873,7 +877,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     && string.Equals(active.CanonicalServerUrl, canonical, StringComparison.Ordinal))
                 {
                     string sessionUser = AccountAuthValidation.NormalizeUsername(active.User.Username);
-                    if (expectedUsername.Length == 0 || string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
+                    if (string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
                     {
                         return true;
                     }
@@ -889,7 +893,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (session is { IsGuest: false })
             {
                 string sessionUser = AccountAuthValidation.NormalizeUsername(session.User.Username);
-                if (expectedUsername.Length == 0 || string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
+                if (string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
                 {
                     return true;
                 }
@@ -919,7 +923,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            return expectedUsername.Length == 0 || string.Equals(owner, expectedUsername, StringComparison.Ordinal);
+            return string.Equals(owner, expectedUsername, StringComparison.Ordinal);
         }
         catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
         {
@@ -5309,6 +5313,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ArgumentNullException.ThrowIfNull(bookmark);
         ServerBookmark normalized = bookmark.NormalizedForPersistence();
         ServerBookmark? previous = null;
+        List<ServerBookmark> snapshot;
         lock (_stateSync)
         {
             int index = _bookmarks.FindIndex(b => b.Id == normalized.Id);
@@ -5321,9 +5326,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 _bookmarks.Add(normalized);
             }
+
+            snapshot = _bookmarks.ToList();
         }
 
-        _bookmarkStore?.Save(_bookmarks);
+        _bookmarkStore?.Save(snapshot);
         if (previous is not null && previous.IsAccountMode && previous.RememberPassword)
         {
             bool movedUrl = !SameCanonicalUrl(previous.BaseUrl, normalized.BaseUrl);
@@ -5414,10 +5421,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public void RemoveBookmark(string bookmarkId)
     {
         List<ServerBookmark> removed;
+        List<ServerBookmark> snapshot;
         lock (_stateSync)
         {
             removed = _bookmarks.Where(b => b.Id == bookmarkId).ToList();
             _bookmarks.RemoveAll(b => b.Id == bookmarkId);
+            snapshot = _bookmarks.ToList();
         }
 
         if (removed.Count == 0)
@@ -5425,7 +5434,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        _bookmarkStore?.Save(_bookmarks);
+        _bookmarkStore?.Save(snapshot);
         foreach (ServerBookmark item in removed)
         {
             if (item.IsAccountMode
@@ -5527,6 +5536,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         _authCredentialStore.SaveAccountPasswordRecord(canonicalUrl, normalizedOwner, password);
 
         bool bookmarksMutated = false;
+        List<ServerBookmark>? snapshot = null;
         lock (_stateSync)
         {
             _rememberedPasswordServerUrls.Add(canonicalUrl);
@@ -5563,11 +5573,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     bookmarksMutated = true;
                 }
             }
+
+            if (bookmarksMutated)
+            {
+                snapshot = _bookmarks.ToList();
+            }
         }
 
-        if (bookmarksMutated)
+        if (snapshot is not null)
         {
-            _bookmarkStore?.Save(_bookmarks);
+            _bookmarkStore?.Save(snapshot);
             OnPropertyChanged(nameof(Bookmarks));
         }
 
@@ -5576,20 +5591,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void ClearBookmarkRememberPassword(string bookmarkId, string canonicalUrl, string? normalizedUsername)
     {
-        bool mutated = false;
+        List<ServerBookmark>? snapshot = null;
         lock (_stateSync)
         {
             int idx = _bookmarks.FindIndex(b => string.Equals(b.Id, bookmarkId, StringComparison.Ordinal));
             if (idx >= 0 && _bookmarks[idx].RememberPassword)
             {
                 _bookmarks[idx] = _bookmarks[idx] with { RememberPassword = false };
-                mutated = true;
+                snapshot = _bookmarks.ToList();
             }
         }
 
-        if (mutated)
+        if (snapshot is not null)
         {
-            _bookmarkStore?.Save(_bookmarks);
+            _bookmarkStore?.Save(snapshot);
             OnPropertyChanged(nameof(Bookmarks));
         }
 
@@ -7570,6 +7585,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         bool bookmarksMutated = false;
+        List<ServerBookmark>? bookmarksSnapshot = null;
         if (canonicalTarget is not null)
         {
             lock (_stateSync)
@@ -7595,11 +7611,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         bookmarksMutated = true;
                     }
                 }
+
+                if (bookmarksMutated)
+                {
+                    bookmarksSnapshot = _bookmarks.ToList();
+                }
             }
 
-            if (bookmarksMutated)
+            if (bookmarksSnapshot is not null)
             {
-                _bookmarkStore?.Save(_bookmarks);
+                _bookmarkStore?.Save(bookmarksSnapshot);
                 OnPropertyChanged(nameof(Bookmarks));
             }
         }

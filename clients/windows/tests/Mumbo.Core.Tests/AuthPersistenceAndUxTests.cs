@@ -574,6 +574,11 @@ public sealed class AuthPersistenceAndUxTests
         Assert.False(mismatchStore.CanReconnectAccountWithoutPrompt(bobBookmark));
         await Assert.ThrowsAsync<InvalidOperationException>(() => mismatchStore.ConnectAsync(bobBookmark));
         Assert.Equal(0, unboundLoginCalls);
+
+        // Account bookmark with empty SavedUsername must fail closed in CanReconnectAccountWithoutPrompt
+        // even when a valid session or owner-bound password exists for the same canonical URL.
+        var emptyUserBookmark = bookmark with { SavedUsername = "   " };
+        Assert.False(store.CanReconnectAccountWithoutPrompt(emptyUserBookmark));
     }
 
     // -----------------------------------------------------------------------
