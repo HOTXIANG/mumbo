@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use mumbo_core::credentials::InMemoryCredentialStore;
 use mumbo_core::credentials::{
-    preferred_display_label_parts, CredentialStoreError, IdentityResolutionOutcome,
-    ResolvedIdentityCache, ResolvedIdentitySummary, SecureCredentialStore, StoredAuthSession,
+    preferred_display_label_parts, preferred_handle_parts, CredentialStoreError,
+    IdentityResolutionOutcome, ResolvedIdentityCache, ResolvedIdentitySummary,
+    SecureCredentialStore, StoredAuthSession,
 };
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
@@ -1477,7 +1478,9 @@ impl ServerBookmark {
     pub fn display_subtitle_identity(&self) -> String {
         match self.auth_mode {
             BookmarkAuthMode::Account => {
-                if let Some(username) = self.effective_username() {
+                if let Some(username) =
+                    preferred_handle_parts(self.saved_username.as_deref(), Some(&self.identity))
+                {
                     format!("Account · @{username}")
                 } else {
                     "Account".to_string()
@@ -1522,11 +1525,16 @@ impl std::error::Error for BookmarkImportError {}
 const FORBIDDEN_BOOKMARK_SECRET_KEYS: &[&str] = &[
     "password",
     "account_password",
+    "accountpassword",
     "refresh_token",
+    "refreshtoken",
     "access_token",
+    "accesstoken",
     "passphrase",
     "server_passphrase",
+    "serverpassphrase",
     "invite_code",
+    "invitecode",
     "token",
     "secret",
 ];
@@ -5250,9 +5258,6 @@ impl MumboSessionState {
                 return Some(name);
             }
             let id = bookmark.identity.trim();
-            if !id.is_empty() && !id.starts_with("usr_") {
-                return Some(id);
-            }
             if !id.is_empty() {
                 return Some(id);
             }
@@ -5551,6 +5556,10 @@ impl MumboSessionState {
         if let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) {
             let _ = self.credential_store.delete_auth_session(&base_url);
             self.resolved_identity_cache.remove(&base_url);
+            if let Ok(canonical) = normalize_server_url(&base_url) {
+                self.hydrated_identities.remove(&canonical);
+                self.hydrated_locked_urls.remove(&canonical);
+            }
         }
         self.active_auth_summary = None;
         self.auth_generation = self.auth_generation.wrapping_add(1);
@@ -16745,6 +16754,26 @@ mod server_status_probe_tests {
                 "password".to_string()
             ))
         );
+        for key in ["accessToken", "refreshToken", "accountPassword"] {
+            let bad = format!(
+                r#"[{{"id":"x","name":"X","base_url":"https://x.test","identity":"a","display_name":"A","{key}":"leak"}}]"#
+            );
+            assert_eq!(
+                import_bookmarks_json(&bad),
+                Err(BookmarkImportError::ForbiddenSecretField(key.to_string()))
+            );
+        }
+        let usr_bm = ServerBookmark {
+            id: "u-1".to_string(),
+            name: "Usr".to_string(),
+            base_url: "https://voice.example.com".to_string(),
+            identity: "usr_abc".to_string(),
+            display_name: "usr_abc".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: None,
+            remember_password: false,
+        };
+        assert_eq!(usr_bm.display_subtitle_identity(), "Account");
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "mumbo-linux-bookmarks-test-{}-{}",

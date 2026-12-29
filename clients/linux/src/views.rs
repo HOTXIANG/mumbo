@@ -6549,6 +6549,10 @@ fn initiate_connect_with_auth(
         let mut aborted_stale = false;
 
         let result = (|| -> Result<(), SessionError> {
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
             let client = MumboApiClient::new(&bookmark.base_url)?;
             // Pre-connect login / restore / <=60s auto-refresh runs BEFORE joining
             // so Account mode never flashes Guest and never double-joins.
@@ -6578,10 +6582,11 @@ fn initiate_connect_with_auth(
                 }
             };
 
-            let still_current = session
-                .lock()
-                .map(|g| g.is_connect_attempt_current(session_connect_gen))
-                .unwrap_or(false);
+            let still_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen
+                && session
+                    .lock()
+                    .map(|g| g.is_connect_attempt_current(session_connect_gen))
+                    .unwrap_or(false);
             if !still_current {
                 aborted_stale = true;
                 return Ok(());
@@ -6602,10 +6607,18 @@ fn initiate_connect_with_auth(
                 auth_display,
             )?;
 
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
             let mut guard = match session.lock() {
                 Ok(g) => g,
                 Err(_) => return Ok(()),
             };
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
             let refreshed_or_logged_in = pre_auth.session_to_save.is_some();
             if !guard.apply_connected_with_pre_auth(
                 session_connect_gen,
@@ -10974,41 +10987,20 @@ fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark)
         }
     });
 
-    // Unchecking "Remember account & password" deletes saved password immediately (ref-counted).
-    let ctx_rem = Rc::downgrade(ctx);
-    let bm_id_rem = bookmark.id.clone();
-    let url_rem = url_entry.downgrade();
-    let user_rem = username_entry.downgrade();
-    let acc_rem = account_btn.downgrade();
-    remember_check.connect_toggled(move |chk| {
-        if chk.is_active() || !acc_rem.upgrade().is_some_and(|b| b.is_active()) {
-            return;
-        }
-        let Some(ctx) = ctx_rem.upgrade() else {
-            return;
-        };
-        let url_txt = url_rem
-            .upgrade()
-            .map(|e| e.text().trim().to_string())
-            .unwrap_or_default();
-        let user_txt = user_rem
-            .upgrade()
-            .map(|e| normalized_username(&e.text()))
-            .unwrap_or_default();
-        if url_txt.is_empty() || user_txt.is_empty() {
-            return;
-        }
-        if let Ok(mut guard) = ctx.session.lock() {
-            let _ = guard.delete_account_password_if_unreferenced(
-                &url_txt,
-                Some(&user_txt),
-                Some(&bm_id_rem),
-            );
-            let snap = guard.snapshot();
-            drop(guard);
-            apply_snapshot(&ctx, snap);
-        }
-    });
+    // Apply password deletion strictly on Save (never on toggle) so Cancel
+    // never destroys an already-remembered keyring password.
+    let remember_explicitly_unchecked = Rc::new(Cell::new(false));
+    {
+        let initial_remember = bookmark.remember_password;
+        let unchecked_flag = Rc::clone(&remember_explicitly_unchecked);
+        remember_check.connect_toggled(move |chk| {
+            if initial_remember && !chk.is_active() {
+                unchecked_flag.set(true);
+            } else if chk.is_active() {
+                unchecked_flag.set(false);
+            }
+        });
+    }
 
     let pw_cancel = password_entry.downgrade();
     let win_cancel = win.downgrade();
@@ -11032,6 +11024,7 @@ fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark)
     let pw_save = password_entry.downgrade();
     let disp_save = display_entry.downgrade();
     let rem_save = remember_check.downgrade();
+    let rem_unchecked_save = Rc::clone(&remember_explicitly_unchecked);
     save_btn.connect_clicked(move |_| {
         let Some(ctx) = ctx_save.upgrade() else {
             return;
@@ -11111,6 +11104,7 @@ fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark)
             }
         };
         let mut pw_warn: Option<String> = None;
+        let explicitly_unchecked = rem_unchecked_save.get();
         if let Ok(mut guard) = ctx.session.lock() {
             let url_pw = updated.base_url.clone();
             let user_pw = updated.effective_username();
@@ -11121,6 +11115,8 @@ fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark)
                     if let Err(err) = guard.save_remembered_account_password(&url_pw, &u, &pw) {
                         pw_warn = Some(credential_save_failure_notice(&err));
                     }
+                } else if !rem_pw && explicitly_unchecked {
+                    let _ = guard.delete_account_password_if_unreferenced(&url_pw, Some(&u), None);
                 }
             }
             let snap = guard.snapshot();
@@ -11129,7 +11125,7 @@ fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark)
             if let Some(msg) = pw_warn {
                 ctx.widgets.toast_banner.show(&msg, ToastSeverity::Warning);
             }
-        }
+        };
         if let Some(w) = win_save.upgrade() {
             w.close();
         }
@@ -17170,13 +17166,16 @@ fn populate_reader_inspector_box(
         read_section.append(&empty_row);
     } else {
         for reader in &model.readers {
+            let safe_disp =
+                resolve_peer_display_label(Some(&reader.display_name), &reader.identity);
+            let safe_handle = resolve_peer_handle(&reader.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &reader.identity,
-                &reader.display_name,
+                safe_disp,
                 reader.has_avatar,
                 reader.avatar_etag.as_deref(),
                 INSPECTOR_AVATAR_SIZE,
@@ -17185,18 +17184,20 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&reader.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", reader.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
 
             row.append(&avatar);
             row.append(&text_col);
@@ -17207,9 +17208,11 @@ fn populate_reader_inspector_box(
                 time_lbl.set_valign(gtk::Align::Center);
                 row.append(&time_lbl);
             }
-            let a11y = match time_text {
-                Some(ref hhmm) => format!("{}, @{}, {hhmm}", reader.display_name, reader.identity),
-                None => format!("{}, @{}", reader.display_name, reader.identity),
+            let a11y = match (safe_handle, time_text.as_deref()) {
+                (Some(handle), Some(hhmm)) => format!("{safe_disp}, @{handle}, {hhmm}"),
+                (Some(handle), None) => format!("{safe_disp}, @{handle}"),
+                (None, Some(hhmm)) => format!("{safe_disp}, {hhmm}"),
+                (None, None) => safe_disp.to_string(),
             };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             read_section.append(&row);
@@ -17230,13 +17233,16 @@ fn populate_reader_inspector_box(
         unread_section.append(&unread_header);
 
         for member in &model.unread_participants {
+            let safe_disp =
+                resolve_peer_display_label(Some(&member.display_name), &member.identity);
+            let safe_handle = resolve_peer_handle(&member.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &member.identity,
-                &member.display_name,
+                safe_disp,
                 None,
                 None,
                 INSPECTOR_AVATAR_SIZE,
@@ -17245,21 +17251,26 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&member.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", member.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
             row.append(&avatar);
             row.append(&text_col);
-            let a11y = format!("{}, @{}", member.display_name, member.identity);
+            let a11y = match safe_handle {
+                Some(handle) => format!("{safe_disp}, @{handle}"),
+                None => safe_disp.to_string(),
+            };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             unread_section.append(&row);
         }

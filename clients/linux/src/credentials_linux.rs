@@ -56,7 +56,14 @@ impl SecretToolRunner for SystemSecretToolRunner {
 
         if let Some(bytes) = stdin_data {
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(bytes)?;
+                // If `secret-tool` exited early (e.g. locked/unavailable daemon),
+                // ignore BrokenPipe so `wait_with_output()` still captures stderr
+                // and maps `InteractionNotAllowed` / `NotSupported` accurately.
+                if let Err(err) = stdin.write_all(bytes) {
+                    if err.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(err);
+                    }
+                }
             }
         }
 
