@@ -172,9 +172,41 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let mcpEndpoint: String?
     public let serverLoopbackEnabled: Bool?
     public let retentionPolicy: MumboRetentionPolicy?
+    public let authMode: String?
+    public let allowLocalAccounts: Bool?
+    public let guestDirectMessages: Bool?
+    public let adminAPIAvailable: Bool?
 
     public var isServerLoopbackEnabled: Bool {
         serverLoopbackEnabled ?? false
+    }
+
+    public var normalizedAuthMode: String? {
+        guard let trimmed = authMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public var requiresPassphraseForAccountRegistration: Bool {
+        normalizedAuthMode == "passphrase"
+    }
+
+    public var requiresInviteForAccountRegistration: Bool {
+        normalizedAuthMode == "invite_only"
+    }
+
+    public var areLocalAccountsExplicitlyDisabled: Bool {
+        allowLocalAccounts == false
+    }
+
+    public var areGuestDirectMessagesExplicitlyDisabled: Bool {
+        guestDirectMessages == false
+    }
+
+    public var isAdminAPIExplicitlyUnavailable: Bool {
+        adminAPIAvailable == false
     }
 
     enum CodingKeys: String, CodingKey {
@@ -188,6 +220,10 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case mcpEndpoint = "mcp_endpoint"
         case serverLoopbackEnabled = "server_loopback_enabled"
         case retentionPolicy = "retention_policy"
+        case authMode = "auth_mode"
+        case allowLocalAccounts = "allow_local_accounts"
+        case guestDirectMessages = "guest_direct_messages"
+        case adminAPIAvailable = "admin_api_available"
     }
 
     public init(
@@ -200,7 +236,11 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         mcpEndpoint: String? = nil,
         serverID: String? = nil,
         serverLoopbackEnabled: Bool? = nil,
-        retentionPolicy: MumboRetentionPolicy? = nil
+        retentionPolicy: MumboRetentionPolicy? = nil,
+        authMode: String? = nil,
+        allowLocalAccounts: Bool? = nil,
+        guestDirectMessages: Bool? = nil,
+        adminAPIAvailable: Bool? = nil
     ) {
         self.serverID = serverID
         self.name = name
@@ -212,6 +252,10 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.mcpEndpoint = mcpEndpoint
         self.serverLoopbackEnabled = serverLoopbackEnabled
         self.retentionPolicy = retentionPolicy
+        self.authMode = authMode
+        self.allowLocalAccounts = allowLocalAccounts
+        self.guestDirectMessages = guestDirectMessages
+        self.adminAPIAvailable = adminAPIAvailable
     }
 
     public init(from decoder: Decoder) throws {
@@ -226,6 +270,10 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.mcpEndpoint = try container.decodeIfPresent(String.self, forKey: .mcpEndpoint)
         self.serverLoopbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .serverLoopbackEnabled)
         self.retentionPolicy = try container.decodeIfPresent(MumboRetentionPolicy.self, forKey: .retentionPolicy)
+        self.authMode = try container.decodeIfPresent(String.self, forKey: .authMode)
+        self.allowLocalAccounts = try container.decodeIfPresent(Bool.self, forKey: .allowLocalAccounts)
+        self.guestDirectMessages = try container.decodeIfPresent(Bool.self, forKey: .guestDirectMessages)
+        self.adminAPIAvailable = try container.decodeIfPresent(Bool.self, forKey: .adminAPIAvailable)
     }
 }
 
@@ -842,6 +890,132 @@ public struct AuthUser: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.lastSeenAt = lastSeenAt
+    }
+}
+
+public enum MumboAccountAuthMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case localLogin = "local_login"
+    case localRegister = "local_register"
+    case invite = "invite"
+    case passphrase = "passphrase"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .localLogin: return "Sign In"
+        case .localRegister: return "Create Account"
+        case .invite: return "Invite Code"
+        case .passphrase: return "Passphrase"
+        }
+    }
+}
+
+/// Client-side input validation matching `server/internal/auth/service.go` (`validateUsername` and password rules).
+public enum MumboAccountAuthValidation {
+    public static let minUsernameLength = 3
+    public static let maxUsernameLength = 64
+    public static let minPasswordLength = 8
+    public static let maxPasswordLength = 128
+
+    public static func normalizedUsername(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func validateUsername(_ raw: String) -> String? {
+        let normalized = normalizedUsername(raw)
+        guard normalized.count >= minUsernameLength else {
+            return "Username must be at least 3 characters."
+        }
+        guard normalized.count <= maxUsernameLength else {
+            return "Username must be 64 characters or fewer."
+        }
+        for scalar in normalized.unicodeScalars {
+            let value = scalar.value
+            let isLowerAlpha = value >= 0x61 && value <= 0x7A
+            let isDigit = value >= 0x30 && value <= 0x39
+            let isAllowedPunct = value == 0x5F || value == 0x2D || value == 0x2E // '_', '-', '.'
+            guard isLowerAlpha || isDigit || isAllowedPunct else {
+                return "Username may only contain letters, numbers, '_', '-', and '.'."
+            }
+        }
+        return nil
+    }
+
+    public static func validateRegistrationPassword(_ raw: String) -> String? {
+        guard raw.count >= minPasswordLength else {
+            return "Password must be at least 8 characters."
+        }
+        guard raw.count <= maxPasswordLength else {
+            return "Password must be 128 characters or fewer."
+        }
+        return nil
+    }
+}
+
+/// Static, privacy-safe copy and error mappers for Account Auth, Guest DM rejection, and Operator Token gating.
+/// Never echoes submitted passwords, passphrases, invite codes, bearer tokens, peer IDs, or message bodies.
+public enum MumboAccountAuthCopy {
+    public static let directMessagesRequireAccount = "Direct messages require a signed-in account."
+    public static let directMessageFailureReasonSignInRequired = "Sign in required"
+    public static let adminAPIUnavailableMessage = "Admin API is not mounted on the main client listener. Enable MUMBO_ADMIN_ENABLED=true and set MUMBO_ADMIN_LISTEN_ADDR=\"\" on the server to use Operator Token moderation here. Operator Tokens are separate from normal user account passwords."
+    public static let adminAPINotFoundMessage = "Admin API endpoint was not found (HTTP 404). It may be disabled or bound to a dedicated loopback listener (MUMBO_ADMIN_LISTEN_ADDR)."
+
+    public static func isDirectMessageAccountRequiredError(_ error: Error) -> Bool {
+        if case let MumboAPIError.httpError(statusCode, code, _) = error {
+            return statusCode == 403 && code == "account_required"
+        }
+        return false
+    }
+
+    public static func isAdminAPINotFoundError(_ error: Error) -> Bool {
+        if case let MumboAPIError.httpError(statusCode, _, _) = error {
+            return statusCode == 404
+        }
+        return false
+    }
+}
+
+/// Maps `POST /api/v1/auth/session` and auth errors to localized, secret-free user-facing message keys.
+public enum MumboAccountAuthErrorMapper {
+    public static func userMessage(for error: Error) -> String {
+        guard case let MumboAPIError.httpError(statusCode, code, _) = error else {
+            return "Unable to reach the server. Please check your connection and try again."
+        }
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "invalid_credentials":
+            return "Invalid username or password."
+        case "username_taken":
+            return "That username is already taken."
+        case "invalid_invite":
+            return "The invite code is invalid."
+        case "invite_required":
+            return "An invite code is required for this server."
+        case "invite_expired":
+            return "This invite code has expired."
+        case "invite_revoked":
+            return "This invite code has been revoked."
+        case "invite_exhausted":
+            return "This invite code has reached its usage limit."
+        case "local_accounts_disabled":
+            return "Local accounts are disabled on this server."
+        case "passphrase_required":
+            return "A server passphrase is required."
+        case "invalid_passphrase":
+            return "The server passphrase is incorrect."
+        case "invalid_request", "invalid_input":
+            return "Please check your details and try again."
+        case "rate_limited":
+            return "Too many attempts. Please wait and try again."
+        case "auth_unavailable":
+            return "Authentication is temporarily unavailable on this server."
+        case "federation_not_implemented":
+            return "External sign-in is not supported on this server."
+        case "unauthorized":
+            return "Your session is not authorized. Please sign in again."
+        default:
+            return "Authentication failed (HTTP \(statusCode))."
+        }
     }
 }
 
@@ -3535,15 +3709,29 @@ public enum MumboToastType: String, Codable, Equatable, Sendable {
     case error
 }
 
+public enum MumboToastAction: String, Equatable, Sendable {
+    case openAccountAuth
+}
+
 public struct MumboToast: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let type: MumboToastType
     public let message: String
+    public let actionLabel: String?
+    public let action: MumboToastAction?
 
-    public init(id: UUID = UUID(), type: MumboToastType, message: String) {
+    public init(
+        id: UUID = UUID(),
+        type: MumboToastType,
+        message: String,
+        actionLabel: String? = nil,
+        action: MumboToastAction? = nil
+    ) {
         self.id = id
         self.type = type
         self.message = message
+        self.actionLabel = actionLabel
+        self.action = action
     }
 }
 

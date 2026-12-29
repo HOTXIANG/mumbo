@@ -99,6 +99,7 @@ public struct PreferencesView: View {
     @State private var audioPermissionErrorMessage: String?
     @State private var showingE2EESettings = false
     @State private var showingTTSSettings = false
+    @State private var showingAccountAuth = false
     @State private var showingLogoutConfirmation = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
     @State private var notificationAuthState: MumboNotificationAuthorizationState = .notDetermined
@@ -271,6 +272,9 @@ public struct PreferencesView: View {
         }
         .sheet(isPresented: $showingE2EESettings) {
             E2EESettingsSheet(store: store)
+        }
+        .sheet(isPresented: $showingAccountAuth) {
+            AccountAuthSheet(store: store)
         }
         .sheet(item: $pendingVADToken, onDismiss: {
             if isAudioTabVisible {
@@ -1116,12 +1120,25 @@ public struct PreferencesView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Button(role: .destructive) {
-                    showingLogoutConfirmation = true
-                } label: {
-                    Label(l10n("Log Out & Clear Credentials"), systemImage: "rectangle.portrait.and.arrow.right")
+                if !store.isSignedInToServerAccount {
+                    Button {
+                        showingAccountAuth = true
+                    } label: {
+                        Label(l10n("Sign In / Create Account"), systemImage: "person.crop.circle.badge.plus")
+                    }
+                    .disabled(!store.isConnectedToServer)
+                    if !store.isConnectedToServer {
+                        Text(l10n("Connect to a server to sign in or create an account."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        showingLogoutConfirmation = true
+                    } label: {
+                        Label(l10n("Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
+                    }
                 }
-                .disabled(store.resolvedIdentity == nil && !store.isConnectedToServer)
             }
         }
         #if os(macOS)

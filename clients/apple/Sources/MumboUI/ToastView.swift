@@ -7,6 +7,7 @@ import UIKit
 /// Cross-platform glass banner toast migrated from NeoMumble's `ToastView.swift`.
 public struct ToastView: View {
     public let toast: MumboToast
+    public let onAction: ((MumboToastAction) -> Void)?
 
     private let cornerRadius: CGFloat = 24
 
@@ -20,8 +21,9 @@ public struct ToastView: View {
         #endif
     }
 
-    public init(toast: MumboToast) {
+    public init(toast: MumboToast, onAction: ((MumboToastAction) -> Void)? = nil) {
         self.toast = toast
+        self.onAction = onAction
     }
 
     public var body: some View {
@@ -34,6 +36,17 @@ public struct ToastView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.leading)
+
+            if let action = toast.action,
+               let actionLabel = toast.actionLabel,
+               let onAction {
+                Button(l10n(actionLabel)) {
+                    onAction(action)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityLabel(l10n(actionLabel))
+            }
         }
         .padding(.vertical, 10)
         .padding(.horizontal, 16)
@@ -42,6 +55,16 @@ public struct ToastView: View {
         .contentShape(Capsule())
         .padding(.horizontal, 16)
         .padding(.top, 8)
+    }
+
+    private func l10n(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
     }
 
     private var iconName: String {
