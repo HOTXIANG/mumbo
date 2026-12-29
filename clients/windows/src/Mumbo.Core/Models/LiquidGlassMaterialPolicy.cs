@@ -226,6 +226,7 @@ public static class LiquidGlassMaterialPolicy
     private static readonly LiquidGlassColor LightInactiveStaticTint = new(0xE0, 0xF2, 0xF2, 0xF4);      // #F2F2F4 @ 0.88
     private static readonly LiquidGlassColor LightInactiveOverlayTint = new(0xEB, 0xF2, 0xF2, 0xF4);     // #F2F2F4 @ 0.92
     private static readonly LiquidGlassColor LightSolidTint = new(0xF2, 0xF5, 0xF5, 0xF7);
+    private static readonly LiquidGlassColor LightSolidInactiveTint = new(0xF5, 0xF2, 0xF2, 0xF4);
     private static readonly LiquidGlassColor LightSolidFallback = new(0xFF, 0xF5, 0xF5, 0xF7);
     private static readonly LiquidGlassColor LightBorder = new(0x14, 0x00, 0x00, 0x00);                  // black @ 0.08
     private static readonly LiquidGlassColor LightInactiveBorder = new(0x1F, 0x00, 0x00, 0x00);          // black @ 0.12
@@ -242,6 +243,7 @@ public static class LiquidGlassMaterialPolicy
     private static readonly LiquidGlassColor DarkInactiveStaticTint = new(0xD6, 0x28, 0x28, 0x2A);       // #28282A @ 0.84
     private static readonly LiquidGlassColor DarkInactiveOverlayTint = new(0xE6, 0x30, 0x30, 0x33);      // #303033 @ 0.90
     private static readonly LiquidGlassColor DarkSolidTint = new(0xEB, 0x2C, 0x2C, 0x30);
+    private static readonly LiquidGlassColor DarkSolidInactiveTint = new(0xF0, 0x28, 0x28, 0x2A);
     private static readonly LiquidGlassColor DarkSolidFallback = new(0xFF, 0x2C, 0x2C, 0x30);
     private static readonly LiquidGlassColor DarkBorder = new(0x24, 0xFF, 0xFF, 0xFF);                   // white @ 0.14 (--glass-specular-hairline)
     private static readonly LiquidGlassColor DarkInactiveBorder = new(0x1A, 0xFF, 0xFF, 0xFF);           // white @ 0.10
@@ -348,10 +350,10 @@ public static class LiquidGlassMaterialPolicy
             tint = isLightTheme
                 ? (activeChrome || role == LiquidGlassSurfaceRole.ScrollingRow
                     ? LightSolidTint
-                    : LightInactiveOverlayTint)
+                    : LightSolidInactiveTint)
                 : (activeChrome || role == LiquidGlassSurfaceRole.ScrollingRow
                     ? DarkSolidTint
-                    : DarkInactiveOverlayTint);
+                    : DarkSolidInactiveTint);
             fallback = isLightTheme ? LightSolidFallback : DarkSolidFallback;
             blur = 0.0f;
             saturation = InactiveWindowSaturation;

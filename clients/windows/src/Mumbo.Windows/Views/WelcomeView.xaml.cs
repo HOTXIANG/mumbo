@@ -562,9 +562,14 @@ public sealed partial class WelcomeView : UserControl
         ShowSidebarButton.BorderBrush = specularBorder;
         ShowSidebarButton.Opacity = chromeOpacity;
 
+        // Dark #C2C1FF on #265E5CE6 over #3C3D3C (#414255) = 5.79:1; Light #4B49C8 on #E2E2F7 = 5.33:1.
         VadRecommendedText.Foreground = new SolidColorBrush(isLight
             ? Color.FromArgb(0xFF, 0x4B, 0x49, 0xC8)
-            : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
+            : Color.FromArgb(0xFF, 0xC2, 0xC1, 0xFF));
+        // Light #B40012 on #24FF3B30 over #FFFFFF (#FFE3E2) = 5.88:1; Dark #FF6961 on #472523 = 4.78:1.
+        ErrorBannerText.Foreground = new SolidColorBrush(isLight
+            ? Color.FromArgb(0xFF, 0xB4, 0x00, 0x12)
+            : Color.FromArgb(0xFF, 0xFF, 0x69, 0x61));
         FavouritesEmptyCard.Background = cardBg;
         FavouritesEmptyCard.BorderBrush = cardSpecularBorder;
         ApplyQuickConnectStatusVisuals();

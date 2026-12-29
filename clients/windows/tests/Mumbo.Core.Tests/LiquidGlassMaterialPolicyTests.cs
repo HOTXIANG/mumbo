@@ -224,6 +224,37 @@ public sealed class LiquidGlassMaterialPolicyTests
             LiquidGlassMaterialPolicy.ComputeContrastRatio(
                 LiquidGlassMaterialPolicy.GetActiveRowTextColor(isLightTheme: false),
                 LiquidGlassMaterialPolicy.GetActiveRowColor(isLightTheme: false)) >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        // WelcomeView VAD recommended badge and inline ErrorBanner WCAG AA checks (#750 review).
+        var darkCardBg = new LiquidGlassColor(0xFF, 0x3C, 0x3D, 0x3C);
+        var lightCardBg = new LiquidGlassColor(0xFF, 0xFD, 0xFD, 0xFD);
+        var darkVadPillBg = new LiquidGlassColor(0x26, 0x5E, 0x5C, 0xE6).CompositeOver(darkCardBg);
+        var lightVadPillBg = new LiquidGlassColor(0x29, 0x58, 0x56, 0xD6).CompositeOver(lightCardBg);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xC2, 0xC1, 0xFF), darkVadPillBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0x4B, 0x49, 0xC8), lightVadPillBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        var lightErrorBg = new LiquidGlassColor(0x24, 0xFF, 0x3B, 0x30).CompositeOver(new LiquidGlassColor(0xFF, 0xFF, 0xFF, 0xFF));
+        var darkErrorBg = new LiquidGlassColor(0x2E, 0xFF, 0x45, 0x3A).CompositeOver(new LiquidGlassColor(0xFF, 0x1E, 0x1E, 0x1E));
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xB4, 0x00, 0x12), lightErrorBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+        Assert.True(
+            LiquidGlassMaterialPolicy.ComputeContrastRatio(new LiquidGlassColor(0xFF, 0xFF, 0x69, 0x61), darkErrorBg)
+            >= LiquidGlassMaterialPolicy.MinWcagContrastRatio);
+
+        // Inactive SolidTranslucent chrome keeps tint alpha >= active SolidTranslucent.
+        foreach (bool isLight in new[] { true, false })
+        {
+            LiquidGlassMaterialTokens activeSolid = LiquidGlassMaterialPolicy.GetTokens(
+                LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.SolidTranslucent, isLight, isWindowActive: true);
+            LiquidGlassMaterialTokens inactiveSolid = LiquidGlassMaterialPolicy.GetTokens(
+                LiquidGlassSurfaceRole.StaticChrome, LiquidGlassMaterialTier.SolidTranslucent, isLight, isWindowActive: false);
+            Assert.True(inactiveSolid.TintColor.A >= activeSolid.TintColor.A);
+        }
     }
 
     [Fact]
