@@ -826,8 +826,14 @@ public sealed class ServerLatencyBoardTests
         using var http = new HttpClient(new StubHandler(req => req.RequestUri!.AbsolutePath switch
         {
             "/healthz" => JsonResponse(HttpStatusCode.OK, """{"status":"ok"}"""),
-            "/api/v1/server" => JsonResponse(HttpStatusCode.OK, """{"name":"Demo","version":"0.1.0","root_channel_id":"root","livekit_url":"ws://localhost:7880","allow_anonymous":true}"""),
-            "/api/v1/channels" => JsonResponse(HttpStatusCode.OK, """{"channels":[{"id":"root","name":"Root","position":0}]}"""),
+            "/api/v1/server" => JsonResponse(
+                HttpStatusCode.OK,
+                JsonSerializer.Serialize(new ServerInfo("Demo", "0.1.0", "1", "ws://localhost:7880", "root", 1))),
+            "/api/v1/channels" => JsonResponse(
+                HttpStatusCode.OK,
+                JsonSerializer.Serialize(new ChannelsResponse([
+                    new Channel("root", null, "Root", string.Empty, 0, 0, "mumbo-root", "2026-12-28T00:00:00Z"),
+                ]))),
             "/api/v1/presence" => JsonResponse(HttpStatusCode.OK, """{"participants":[]}"""),
             "/api/v1/events" => JsonResponse(HttpStatusCode.NotFound, """{"error":{"code":"not_found","message":"no sse"}}"""),
             _ => JsonResponse(HttpStatusCode.NotFound, """{"error":{"code":"not_found","message":"missing"}}"""),
@@ -954,8 +960,14 @@ public sealed class ServerLatencyBoardTests
         using var http = new HttpClient(new StubHandler(req => req.RequestUri!.AbsolutePath switch
         {
             "/healthz" => JsonResponse(HttpStatusCode.OK, """{"status":"ok"}"""),
-            "/api/v1/server" => JsonResponse(HttpStatusCode.OK, """{"name":"Demo","version":"0.1.0","root_channel_id":"root","livekit_url":"ws://localhost:7880","allow_anonymous":true}"""),
-            "/api/v1/channels" => JsonResponse(HttpStatusCode.OK, """{"channels":[{"id":"root","name":"Root","position":0}]}"""),
+            "/api/v1/server" => JsonResponse(
+                HttpStatusCode.OK,
+                JsonSerializer.Serialize(new ServerInfo("Demo", "0.1.0", "1", "ws://localhost:7880", "root", 1))),
+            "/api/v1/channels" => JsonResponse(
+                HttpStatusCode.OK,
+                JsonSerializer.Serialize(new ChannelsResponse([
+                    new Channel("root", null, "Root", string.Empty, 0, 0, "mumbo-root", "2026-12-28T00:00:00Z"),
+                ]))),
             "/api/v1/presence" => JsonResponse(HttpStatusCode.OK, """{"participants":[]}"""),
             "/api/v1/events" => JsonResponse(HttpStatusCode.NotFound, """{"error":{"code":"not_found","message":"no sse"}}"""),
             _ => JsonResponse(HttpStatusCode.NotFound, """{"error":{"code":"not_found","message":"missing"}}"""),
