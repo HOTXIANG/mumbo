@@ -390,7 +390,7 @@ class AccountAuthAndDmAccessTest {
 
         val failedMsg = vm.uiState.value.activeDirectMessages.last()
         assertEquals(MessageDeliveryState.FAILED, failedMsg.deliveryState)
-        assertEquals("Direct messages require a signed-in account.", failedMsg.errorMessage)
+        assertEquals("Direct messages require a signed-in account.", failedMsg.deliveryError)
     }
 
     @Test
@@ -596,8 +596,8 @@ class AccountAuthAndDmAccessTest {
                     id = "dm-1",
                     scope = "direct",
                     recipientIdentity = peerIdentity,
-                    senderIdentity = request.senderIdentity,
-                    senderDisplayName = request.senderDisplayName,
+                    senderIdentity = request.senderIdentity.orEmpty(),
+                    senderDisplayName = request.senderDisplayName.orEmpty(),
                     body = request.body,
                     createdAt = "2026-12-29T04:00:00Z",
                 ),
@@ -614,8 +614,8 @@ class AccountAuthAndDmAccessTest {
                 message = MessageDto(
                     id = "msg-1",
                     channelId = channelId,
-                    senderIdentity = request.senderIdentity,
-                    senderDisplayName = request.senderDisplayName,
+                    senderIdentity = request.senderIdentity.orEmpty(),
+                    senderDisplayName = request.senderDisplayName.orEmpty(),
                     body = request.body,
                     createdAt = "2026-12-29T04:00:00Z",
                 ),

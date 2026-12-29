@@ -5977,6 +5977,21 @@ class ChannelSessionViewModel(
                         sessionCredentialStore.clear(serverKey)
                     }
                 }
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                    return@launch
+                }
+            }
+            if (previousChannel != null) {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                voiceTransport.disconnect()
+                activeVoiceNodeUrl = null
+                _uiState.update {
+                    it.copy(
+                        activeChannelId = null,
+                        mediaQoS = null,
+                        isScreenSharing = false,
+                    )
+                }
             }
             try {
                 if (client != null && (!tokenToRevoke.isNullOrBlank() || !refreshToRevoke.isNullOrBlank())) {
@@ -5996,18 +6011,6 @@ class ChannelSessionViewModel(
             if (allowGuestStay && previousChannel != null) {
                 joinChannel(previousChannel)
             } else {
-                if (previousChannel != null) {
-                    runCatching { voiceTransport.disconnectSplitStreamRoom() }
-                    voiceTransport.disconnect()
-                    activeVoiceNodeUrl = null
-                    _uiState.update {
-                        it.copy(
-                            activeChannelId = null,
-                            mediaQoS = null,
-                            isScreenSharing = false,
-                        )
-                    }
-                }
                 client?.let { startEventSync(it) }
                 showFeedback(FeedbackType.Info, "Signed out.")
             }

@@ -132,6 +132,9 @@ class AndroidKeyStoreSessionCredentialStore(
     @Synchronized
     override fun load(serverUrl: String): StoredAuthSession? {
         val canonicalUrl = canonicalAuthServerUrl(serverUrl) ?: return null
+        if (authDir.exists() && (!authDir.isDirectory || isSymbolicLinkSafe(authDir))) {
+            throw SessionCredentialStoreUnavailableException("Session storage directory is unsafe.")
+        }
         val target = resolveSessionFileSafely(canonicalUrl)
         if (!target.exists()) return null
         if (!target.isFile || isSymbolicLinkSafe(target)) {
