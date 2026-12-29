@@ -2973,9 +2973,23 @@ pub fn hover_max_width_chars(resting_chars: i32) -> i32 {
 pub const TOOLBAR_PILL_HEIGHT: i32 = 36;
 pub const TOOLBAR_PILL_RADIUS: i32 = 18;
 pub const TOOLBAR_SLOT_WIDTH: i32 = 36;
+pub const COMPOSER_CAPSULE_CORNER_RADIUS_PX: i32 = 18;
 pub const UNREAD_BADGE_RED_HEX: &str = "#d70015";
 pub const SELF_ACCENT_LIGHT_HEX: &str = "#0070b8";
 pub const SELF_ACCENT_DARK_HEX: &str = "#00e5ff";
+pub const DARK_CANVAS_BG_HEX: &str = "#1e1e1e";
+pub const CHANNEL_ACTIVE_LIGHT_BG_HEX: &str = "#aed3f4";
+pub const CHANNEL_ACTIVE_DARK_BG_HEX: &str = "#246ba1";
+pub const CHANNEL_ACTIVE_BACKDROP_LIGHT_BG_HEX: &str = "#a7b6c3";
+pub const CHANNEL_ACTIVE_BACKDROP_DARK_BG_HEX: &str = "#1e3a4f";
+pub const CHANNEL_ACTIVE_TEXT_LIGHT_HEX: &str = "#054d1f";
+pub const CHANNEL_ACTIVE_TEXT_DARK_HEX: &str = "#7fffb8";
+pub const EDIT_BANNER_LIGHT_BG_HEX: &str = "#efefef";
+pub const EDIT_BANNER_DARK_BG_HEX: &str = "#333333";
+pub const EDIT_BANNER_TITLE_LIGHT_HEX: &str = "#9a4b00";
+pub const EDIT_BANNER_TITLE_DARK_HEX: &str = "#ff9f0a";
+pub const HANGUP_ICON_LIGHT_HEX: &str = "#f32e31";
+pub const HANGUP_ICON_DARK_HEX: &str = "#ff7272";
 
 pub const fn toolbar_pill_order() -> [&'static str; 3] {
     ["deafen", "mute", "leave"]
@@ -4153,6 +4167,251 @@ mod tests {
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_LIGHT_HEX, "#FFFFFF").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, "#1C1C1E").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex(UNREAD_BADGE_RED_HEX, "#FFFFFF").unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn focused_macos_benchmark_css_backdrop_tokens_and_wcag_aa() {
+        use crate::read_receipts::wcag_contrast_ratio_hex;
+
+        assert_eq!(COMPOSER_CAPSULE_CORNER_RADIUS_PX, 18);
+        assert_eq!(OUTER_CORNER_RADIUS, 18);
+
+        // WCAG AA text contrast (>= 4.5:1) across active, `:backdrop`, and semantic states.
+        assert!(wcag_contrast_ratio_hex("#f5f5f7", DARK_CANVAS_BG_HEX).unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#a8a8ad", DARK_CANVAS_BG_HEX).unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, DARK_CANVAS_BG_HEX).unwrap() >= 4.5);
+        assert!(
+            wcag_contrast_ratio_hex(CHANNEL_ACTIVE_TEXT_DARK_HEX, CHANNEL_ACTIVE_DARK_BG_HEX)
+                .unwrap()
+                >= 4.5
+        );
+        assert!(
+            wcag_contrast_ratio_hex(
+                CHANNEL_ACTIVE_TEXT_DARK_HEX,
+                CHANNEL_ACTIVE_BACKDROP_DARK_BG_HEX
+            )
+            .unwrap()
+                >= 4.5
+        );
+        assert!(
+            wcag_contrast_ratio_hex(CHANNEL_ACTIVE_TEXT_LIGHT_HEX, CHANNEL_ACTIVE_LIGHT_BG_HEX)
+                .unwrap()
+                >= 4.5
+        );
+        assert!(
+            wcag_contrast_ratio_hex(
+                CHANNEL_ACTIVE_TEXT_LIGHT_HEX,
+                CHANNEL_ACTIVE_BACKDROP_LIGHT_BG_HEX
+            )
+            .unwrap()
+                >= 4.5
+        );
+        assert!(wcag_contrast_ratio_hex("#1c1c1e", CHANNEL_ACTIVE_LIGHT_BG_HEX).unwrap() >= 4.5);
+        assert!(
+            wcag_contrast_ratio_hex("#1c1c1e", CHANNEL_ACTIVE_BACKDROP_LIGHT_BG_HEX).unwrap()
+                >= 4.5
+        );
+        assert!(wcag_contrast_ratio_hex("#f5f5f7", CHANNEL_ACTIVE_DARK_BG_HEX).unwrap() >= 4.5);
+        assert!(
+            wcag_contrast_ratio_hex("#f5f5f7", CHANNEL_ACTIVE_BACKDROP_DARK_BG_HEX).unwrap() >= 4.5
+        );
+        assert!(
+            wcag_contrast_ratio_hex(EDIT_BANNER_TITLE_LIGHT_HEX, EDIT_BANNER_LIGHT_BG_HEX).unwrap()
+                >= 4.5
+        );
+        assert!(
+            wcag_contrast_ratio_hex(EDIT_BANNER_TITLE_DARK_HEX, EDIT_BANNER_DARK_BG_HEX).unwrap()
+                >= 4.5
+        );
+        assert!(wcag_contrast_ratio_hex("#f5f5f7", "#494949").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#1c1c1e", "#f3f2f2").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#f5f5f7", "#3a3a3a").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#1c1c1e", "#fbfbfb").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#166534", "#eaf7ee").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#30d158", "#26362b").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#b91c1c", "#fce9eb").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#ff6975", "#3b2427").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#9a4b00", "#f0f0f0").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#ff9f0a", "#2e2f2f").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#0059b3", "#ddebf9").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#64b5ff", "#1d2e42").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#9a4b00", "#fcf0de").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#ff9f0a", "#3b2f1f").unwrap() >= 4.5);
+        // Non-text UI icon contrast (>= 3.0:1) for icon-only red hangup inside toolbar pill.
+        assert!(wcag_contrast_ratio_hex(HANGUP_ICON_LIGHT_HEX, "#f2f7ff").unwrap() >= 3.0);
+        assert!(wcag_contrast_ratio_hex(HANGUP_ICON_DARK_HEX, "#4a4e54").unwrap() >= 3.0);
+
+        let views_src = include_str!("views.rs");
+        let live_src = include_str!("live_stage_view.rs");
+        let stack_src = include_str!("photo_stack.rs");
+
+        for selector in [
+            ".mumbo-dark .mumbo-glass-card:backdrop",
+            ".mumbo-light .mumbo-glass-card:backdrop",
+            ".mumbo-dark .mumbo-fav-row:backdrop",
+            ".mumbo-light .mumbo-fav-row:backdrop",
+            ".mumbo-dark .mumbo-channel-row-active:backdrop",
+            ".mumbo-light .mumbo-channel-row-active:backdrop",
+            ".mumbo-dark .mumbo-search-capsule:backdrop",
+            ".mumbo-light .mumbo-search-capsule:backdrop",
+            ".mumbo-dark .mumbo-audio-pill:backdrop",
+            ".mumbo-light .mumbo-audio-pill:backdrop",
+            ".mumbo-leave-icon-btn:backdrop",
+            ".mumbo-dark .mumbo-sidebar:backdrop",
+            ".mumbo-light .mumbo-sidebar:backdrop",
+            ".mumbo-dark .mumbo-sender-pill:backdrop",
+            ".mumbo-light .mumbo-sender-pill:backdrop",
+            ".mumbo-dark .mumbo-scroll-bottom-btn:backdrop",
+            ".mumbo-light .mumbo-scroll-bottom-btn:backdrop",
+            ".mumbo-dark .mumbo-composer-capsule:backdrop",
+            ".mumbo-light .mumbo-composer-capsule:backdrop",
+            ".mumbo-dark .mumbo-composer-capsule:focus-within:backdrop",
+            ".mumbo-dark .mumbo-composer-icon-btn:backdrop",
+            ".mumbo-light .mumbo-composer-icon-btn:backdrop",
+            ".mumbo-composer-send-btn:backdrop",
+            ".mumbo-dark .mumbo-mixer-sidebar-row-selected:backdrop",
+            ".mumbo-light .mumbo-mixer-sidebar-row-selected:backdrop",
+            ".mumbo-dark .mumbo-mention-popover:backdrop",
+            ".mumbo-light .mumbo-mention-popover:backdrop",
+        ] {
+            assert!(
+                views_src.contains(selector),
+                "missing selector {selector} in views.rs"
+            );
+        }
+
+        // Key `#942` token alignments in views.rs.
+        for expected in [
+            "background-color: #1e1e1e;",
+            "background-color: #246ba1;",
+            "background-color: #1e3a4f;",
+            "background-color: #aed3f4;",
+            "background-color: #a7b6c3;",
+            "color: #7fffb8;",
+            "color: #054d1f;",
+            "color: #f32e31;",
+            "color: #ff7272;",
+            "background-color: rgba(0, 0, 0, 0.42);",
+            "background-color: rgba(0, 0, 0, 0.44);",
+            "background-color: rgba(58, 58, 58, 0.74);",
+            "background-color: rgba(251, 251, 251, 0.80);",
+            "min-width: 36px;",
+            "min-height: 36px;",
+            "background-color: #efefef;",
+            "background-color: #333333;",
+            "border-left-color: #eb9641;",
+            "border-left-color: #ec9a46;",
+            "color: #9a4b00;",
+            "state.handle_window_focus_lost();",
+            "plus_menu_box.add_css_class(\"mumbo-liquid-glass-popover\");",
+            "sync_static_glass_surfaces(&ctx_focus, animations_enabled());",
+        ] {
+            assert!(
+                views_src.contains(expected),
+                "missing expected token/invariant {expected:?} in views.rs"
+            );
+        }
+
+        // Dark neutral static chrome uses zero outer drop shadow (inset specular only).
+        for rule_head in [
+            ".mumbo-dark .mumbo-glass-card {",
+            ".mumbo-dark .mumbo-audio-pill {",
+            ".mumbo-dark .mumbo-composer-capsule {",
+            ".mumbo-dark .mumbo-mention-popover {",
+            ".mumbo-dark .mumbo-scroll-bottom-btn {",
+        ] {
+            let start = views_src.find(rule_head).unwrap();
+            let end = views_src[start..].find('}').unwrap();
+            let rule = &views_src[start..=start + end];
+            assert!(
+                rule.contains("box-shadow: inset 0 0.75px 0"),
+                "expected inset 0.75px specular rim in {rule_head}, got:\n{rule}"
+            );
+            assert!(
+                !rule.contains("), 0 "),
+                "unexpected outer drop shadow on dark neutral chrome {rule_head}:\n{rule}"
+            );
+        }
+
+        for selector in [
+            ".mumbo-dark .mumbo-live-shelf:backdrop",
+            ".mumbo-light .mumbo-live-shelf:backdrop",
+            ".mumbo-dark .mumbo-live-card:backdrop",
+            ".mumbo-light .mumbo-live-card:backdrop",
+            ".mumbo-live-stage-frame:backdrop",
+            ".mumbo-live-overlay-pill:backdrop",
+            ".mumbo-live-stats-hud:backdrop",
+            ".mumbo-dark .mumbo-golive-segmented:backdrop",
+            ".mumbo-light .mumbo-golive-segmented:backdrop",
+            ".mumbo-dark .mumbo-golive-card:backdrop",
+            ".mumbo-light .mumbo-golive-card:backdrop",
+            ".mumbo-light .mumbo-golive-e2ee-ok",
+            ".mumbo-light .mumbo-golive-error",
+            ".mumbo-light .mumbo-golive-orange-note",
+            ".mumbo-light .mumbo-split-badge",
+            ".mumbo-light .mumbo-split-badge-error",
+            "sync_go_live_appearance(&window, parent);",
+        ] {
+            assert!(
+                live_src.contains(selector),
+                "missing selector {selector} in live_stage_view.rs"
+            );
+        }
+
+        // Photo Stack stays strictly pure CSS with zero `gsk::BlurNode` in executable code.
+        let stack_code: String = stack_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!stack_code.contains("gsk::BlurNode"));
+        assert!(!stack_code.contains("BlurNode::new"));
+
+        let extract_css_slice = |src: &str, marker: &str| -> String {
+            let start = src
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing {marker}"));
+            let rest = &src[start..];
+            let body_start = rest.find("r#\"").expect("raw string start") + 3;
+            let body = &rest[body_start..];
+            let body_end = body.find("\"#;").expect("raw string end");
+            // Strip CSS block comments so explanatory comments do not trip API checks.
+            let mut out = String::with_capacity(body_end);
+            let mut rem = &body[..body_end];
+            while let Some(cs) = rem.find("/*") {
+                out.push_str(&rem[..cs]);
+                if let Some(ce) = rem[cs + 2..].find("*/") {
+                    rem = &rem[cs + 2 + ce + 2..];
+                } else {
+                    rem = "";
+                }
+            }
+            out.push_str(rem);
+            out
+        };
+        let views_css = extract_css_slice(views_src, "const NEOMUMBLE_CSS: &str =");
+        let live_css = extract_css_slice(live_src, "pub(crate) const LIVE_STAGE_CSS: &str =");
+        for forbidden in [
+            "GskGLShader",
+            "GLShaderNode",
+            "backdrop-filter",
+            "wgpu",
+            "tiny-skia",
+            "femtovg",
+        ] {
+            assert!(
+                !views_css.contains(forbidden),
+                "forbidden token {forbidden} found in NEOMUMBLE_CSS"
+            );
+            assert!(
+                !live_css.contains(forbidden),
+                "forbidden token {forbidden} found in LIVE_STAGE_CSS"
+            );
+            assert!(
+                !stack_code.contains(forbidden),
+                "forbidden token {forbidden} found in photo_stack.rs"
+            );
+        }
     }
 
     #[test]

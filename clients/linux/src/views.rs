@@ -163,7 +163,7 @@ use crate::voice_ai_view::VoiceAiSettingsSection;
 /// `docs/ui-reference/neomumble/design-tokens.md` (Light & Dark variants).
 const NEOMUMBLE_CSS: &str = r#"
 .mumbo-window.mumbo-dark {
-    background-color: #161618;
+    background-color: #1e1e1e;
     color: #f5f5f7;
 }
 .mumbo-window.mumbo-light {
@@ -176,13 +176,24 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 16px;
 }
 .mumbo-dark .mumbo-glass-card {
-    background-color: rgba(44, 44, 46, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(60, 61, 60, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-glass-card:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
 }
 .mumbo-light .mumbo-glass-card {
-    background-color: rgba(255, 255, 255, 0.80);
+    background-color: rgba(253, 253, 253, 0.88);
     border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.10);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 10px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-glass-card:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 
 .mumbo-fav-row {
@@ -192,11 +203,23 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-fav-row {
     background-color: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.16);
+}
+.mumbo-dark .mumbo-fav-row:backdrop {
+    background-color: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-fav-row {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.10);
+    background-color: rgba(253, 253, 253, 0.86);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-fav-row:backdrop {
+    background-color: rgba(245, 245, 247, 0.80);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-fav-title {
     font-size: 14px;
@@ -263,17 +286,37 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(0, 0, 0, 0.08);
 }
 .mumbo-channel-active {
-    color: #34c759;
     font-weight: 600;
+}
+.mumbo-dark .mumbo-channel-active {
+    color: #7fffb8;
     text-shadow: 0 0 8px rgba(52, 199, 89, 0.35);
 }
+.mumbo-light .mumbo-channel-active {
+    color: #054d1f;
+    text-shadow: 0 0 6px rgba(5, 77, 31, 0.16);
+}
 .mumbo-dark .mumbo-channel-row-active {
-    background-color: rgba(52, 199, 89, 0.15);
-    border: 1px solid rgba(52, 199, 89, 0.42);
+    background-color: #246ba1;
+    border: 1px solid rgba(72, 160, 229, 0.55);
+    box-shadow: inset 0 0.75px 0 rgba(72, 160, 229, 0.72);
+    color: #f5f5f7;
+}
+.mumbo-dark .mumbo-channel-row-active:backdrop {
+    background-color: #1e3a4f;
+    border-color: rgba(72, 160, 229, 0.24);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-channel-row-active {
-    background-color: rgba(52, 199, 89, 0.16);
-    border: 1px solid rgba(52, 199, 89, 0.32);
+    background-color: #aed3f4;
+    border: 1px solid #95b8d8;
+    box-shadow: inset 0 0.75px 0 #c4f3ff;
+    color: #1c1c1e;
+}
+.mumbo-light .mumbo-channel-row-active:backdrop {
+    background-color: #a7b6c3;
+    border-color: rgba(0, 0, 0, 0.08);
+    box-shadow: none;
 }
 /* Non-enterable category/folder & restricted rows stay flat and recessed (zero shaders). */
 .mumbo-dark .mumbo-channel-row.mumbo-channel-row-flat,
@@ -384,12 +427,22 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0 10px;
 }
 .mumbo-dark .mumbo-search-capsule {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(44, 44, 46, 0.72);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.18);
+}
+.mumbo-dark .mumbo-search-capsule:backdrop {
+    background-color: rgba(38, 38, 40, 0.64);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-search-capsule {
-    background-color: rgba(0, 0, 0, 0.06);
+    background-color: rgba(255, 255, 255, 0.78);
     border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-search-capsule:backdrop {
+    background-color: rgba(235, 235, 238, 0.76);
+    border-color: rgba(0, 0, 0, 0.06);
 }
 
 .mumbo-pill {
@@ -447,13 +500,24 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-audio-pill {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(74, 78, 84, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-audio-pill:backdrop {
+    background-color: rgba(48, 48, 52, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
 }
 .mumbo-light .mumbo-audio-pill {
-    background-color: rgba(255, 255, 255, 0.85);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    background-color: rgba(242, 247, 255, 0.84);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 8px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-audio-pill:backdrop {
+    background-color: rgba(240, 240, 243, 0.80);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-audio-btn {
     min-width: 36px;
@@ -481,13 +545,16 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-light .mumbo-leave-icon-btn {
-    color: #ff3b30;
+    color: #f32e31;
 }
 .mumbo-dark .mumbo-leave-icon-btn {
-    color: #ff453a;
+    color: #ff7272;
+}
+.mumbo-leave-icon-btn:backdrop {
+    opacity: 0.55;
 }
 .mumbo-leave-icon-btn:hover {
-    background-color: rgba(255, 59, 48, 0.12);
+    background-color: rgba(243, 46, 49, 0.12);
 }
 
 .mumbo-ptt-btn {
@@ -506,6 +573,18 @@ const NEOMUMBLE_CSS: &str = r#"
 
 .mumbo-sidebar {
     min-width: 240px;
+}
+.mumbo-dark .mumbo-sidebar {
+    background-color: #262627;
+}
+.mumbo-dark .mumbo-sidebar:backdrop {
+    background-color: #222224;
+}
+.mumbo-light .mumbo-sidebar {
+    background-color: #ededed;
+}
+.mumbo-light .mumbo-sidebar:backdrop {
+    background-color: #e6e6e8;
 }
 
 .mumbo-menu-item {
@@ -531,10 +610,20 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: rgba(245, 245, 247, 0.88);
 }
+.mumbo-dark .mumbo-sender-pill:backdrop {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.08);
+}
 .mumbo-light .mumbo-sender-pill {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(255, 255, 255, 0.82);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.75);
     color: rgba(28, 28, 30, 0.86);
+}
+.mumbo-light .mumbo-sender-pill:backdrop {
+    background-color: rgba(245, 245, 247, 0.76);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-sender-avatar {
     border-radius: 999px;
@@ -573,8 +662,8 @@ const NEOMUMBLE_CSS: &str = r#"
     color: rgba(245, 245, 247, 0.80);
 }
 .mumbo-light .mumbo-system-pill {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(255, 255, 255, 0.82);
+    border: 1px solid rgba(0, 0, 0, 0.08);
     color: rgba(28, 28, 30, 0.78);
 }
 .mumbo-msg-outgoing {
@@ -585,6 +674,12 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.24);
 }
+.mumbo-light .mumbo-msg-outgoing {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.32), 0 2px 7px rgba(10, 132, 255, 0.26);
+}
+.mumbo-dark .mumbo-msg-outgoing {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.32), 0 2px 7px rgba(10, 132, 255, 0.22);
+}
 .mumbo-msg-outgoing link {
     color: #ffffff;
     text-decoration: underline;
@@ -594,13 +689,14 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 9px 14px;
 }
 .mumbo-dark .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.11);
+    background-color: rgba(73, 73, 73, 0.90);
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.84);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(243, 242, 242, 0.94);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
     color: #1c1c1e;
 }
 .mumbo-msg-friend {
@@ -613,7 +709,7 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-friend {
-    background-color: rgba(255, 45, 85, 0.12);
+    background-color: rgba(255, 45, 85, 0.14);
     border: 1px solid rgba(255, 45, 85, 0.36);
     color: #1c1c1e;
 }
@@ -627,7 +723,7 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-dm {
-    background-color: rgba(175, 82, 222, 0.12);
+    background-color: rgba(175, 82, 222, 0.14);
     border: 1px solid rgba(175, 82, 222, 0.42);
     color: #1c1c1e;
 }
@@ -636,7 +732,7 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 9px 14px;
 }
 .mumbo-dark .mumbo-msg-failed {
-    background-color: rgba(255, 69, 58, 0.22);
+    background-color: rgba(255, 69, 58, 0.20);
     border: 1px solid rgba(255, 69, 58, 0.48);
     color: #f5f5f7;
 }
@@ -735,7 +831,7 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-reader-mini-avatar {
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-reader-overflow-capsule {
     min-width: 20px;
@@ -754,7 +850,7 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-dark .mumbo-reader-overflow-capsule {
     background-color: #353538;
     color: #f5f5f7;
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-reader-inspector-avatar {
     border-radius: 999px;
@@ -912,7 +1008,7 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-typing-mini-avatar {
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 /* Floating glass scroll-to-bottom pill */
 .mumbo-scroll-bottom-btn {
@@ -922,16 +1018,26 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-scroll-bottom-btn {
-    background-color: rgba(44, 44, 46, 0.86);
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    background-color: rgba(54, 54, 58, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     color: #f5f5f7;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-scroll-bottom-btn:backdrop {
+    background-color: rgba(44, 44, 46, 0.80);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-scroll-bottom-btn {
-    background-color: rgba(255, 255, 255, 0.90);
-    border: 1px solid rgba(0, 0, 0, 0.12);
+    background-color: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 10px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-scroll-bottom-btn:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 /* Frameless single image & fanned Photo Stack */
 .mumbo-single-image-card {
@@ -941,11 +1047,11 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 44px;
 }
 .mumbo-dark .mumbo-single-image-card {
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 .mumbo-light .mumbo-single-image-card {
-    border: 1px solid rgba(0, 0, 0, 0.08);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.10);
 }
 .mumbo-stack-card {
@@ -954,12 +1060,12 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-stack-card {
     background-color: rgba(44, 44, 46, 0.82);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
 }
 .mumbo-light .mumbo-stack-card {
     background-color: rgba(242, 242, 247, 0.90);
-    border: 1px solid rgba(0, 0, 0, 0.08);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.14);
 }
 .mumbo-stack-glass-pill {
@@ -968,8 +1074,8 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    background-color: rgba(0, 0, 0, 0.56);
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    background-color: rgba(0, 0, 0, 0.42);
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
     color: #ffffff;
 }
 .mumbo-stack-icon-btn {
@@ -982,8 +1088,8 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 26px;
     border-radius: 999px;
     padding: 0;
-    background-color: rgba(0, 0, 0, 0.54);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    background-color: rgba(0, 0, 0, 0.44);
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
     color: #ffffff;
 }
 .mumbo-stack-grid-pill {
@@ -994,13 +1100,13 @@ const NEOMUMBLE_CSS: &str = r#"
     font-variant-numeric: tabular-nums;
 }
 .mumbo-dark .mumbo-stack-grid-pill {
-    background-color: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background-color: rgba(44, 44, 46, 0.80);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-stack-grid-pill {
     background-color: rgba(255, 255, 255, 0.86);
-    border: 1px solid rgba(0, 0, 0, 0.10);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
 }
 .mumbo-stack-grid-tile {
@@ -1139,7 +1245,7 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-composer-dock {
-    background-image: linear-gradient(180deg, rgba(22, 22, 24, 0.0) 0%, rgba(22, 22, 24, 0.86) 65%);
+    background-image: linear-gradient(180deg, rgba(30, 30, 30, 0.0) 0%, rgba(30, 30, 30, 0.88) 65%);
 }
 .mumbo-light .mumbo-composer-dock {
     background-image: linear-gradient(180deg, rgba(245, 245, 247, 0.0) 0%, rgba(245, 245, 247, 0.90) 65%);
@@ -1148,29 +1254,49 @@ const NEOMUMBLE_CSS: &str = r#"
     border-radius: 18px;
     padding: 0;
 }
+.mumbo-dark .mumbo-composer-capsule {
+    background-color: rgba(58, 58, 58, 0.74);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.25);
+}
+.mumbo-dark .mumbo-composer-capsule:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-composer-capsule {
+    background-color: rgba(251, 251, 251, 0.80);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(0, 0, 0, 0.07);
+}
+.mumbo-light .mumbo-composer-capsule:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.07);
+    box-shadow: none;
+}
 /* Static Tier 3 flat-tinted Edit Banner (zero GskGLShader / blur nodes per liquid-glass spec). */
 .mumbo-edit-banner {
     border-radius: 12px;
     padding: 7px 12px;
-    border: 0.75px solid rgba(0, 0, 0, 0.10);
-    border-left: 2.5px solid #ff9500;
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
+    border-left: 2.5px solid #eb9641;
 }
 .mumbo-light .mumbo-edit-banner {
-    background-color: rgba(255, 149, 0, 0.08);
-    border-color: rgba(0, 0, 0, 0.09);
-    border-left-color: #d97706;
+    background-color: #efefef;
+    border-color: rgba(0, 0, 0, 0.08);
+    border-left-color: #eb9641;
 }
 .mumbo-dark .mumbo-edit-banner {
-    background-color: rgba(255, 159, 10, 0.12);
+    background-color: #333333;
     border-color: rgba(255, 255, 255, 0.12);
-    border-left-color: #ff9f0a;
+    border-left-color: #ec9a46;
 }
 .mumbo-edit-banner-title {
     font-size: 11px;
     font-weight: 600;
 }
 .mumbo-light .mumbo-edit-banner-title {
-    color: #c25e00;
+    color: #9a4b00;
 }
 .mumbo-dark .mumbo-edit-banner-title {
     color: #ff9f0a;
@@ -1218,26 +1344,42 @@ const NEOMUMBLE_CSS: &str = r#"
     border-color: rgba(10, 132, 255, 0.55);
     box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.55);
 }
+.mumbo-dark .mumbo-composer-capsule:focus-within:backdrop,
+.mumbo-light .mumbo-composer-capsule:focus-within:backdrop {
+    border-color: rgba(128, 128, 134, 0.28);
+    box-shadow: none;
+}
 .mumbo-composer-divider {
     margin: 0 12px;
 }
 .mumbo-composer-icon-btn,
 .mumbo-composer-icon-btn > button {
-    min-width: 34px;
-    min-height: 34px;
+    min-width: 36px;
+    min-height: 36px;
     border-radius: 999px;
     padding: 0;
 }
 .mumbo-dark .mumbo-composer-icon-btn {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(58, 58, 58, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
     color: #f5f5f7;
+}
+.mumbo-dark .mumbo-composer-icon-btn:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-composer-icon-btn {
     background-color: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
+}
+.mumbo-light .mumbo-composer-icon-btn:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-composer-field {
     min-height: 34px;
@@ -1261,8 +1403,12 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: #0d82ff;
     background-image: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    box-shadow: 0 2px 6px rgba(5, 112, 245, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.26), 0 2px 6px rgba(5, 112, 245, 0.32);
+}
+.mumbo-composer-send-btn:backdrop {
+    opacity: 0.72;
+    box-shadow: none;
 }
 .mumbo-composer-send-btn:disabled {
     background-image: none;
@@ -1448,12 +1594,20 @@ window.mumbo-gallery-window {
     background-color: rgba(0, 0, 0, 0.045);
 }
 .mumbo-dark .mumbo-mixer-sidebar-row-selected {
-    background-color: rgba(10, 132, 255, 0.22);
-    border-color: rgba(10, 132, 255, 0.38);
+    background-color: rgba(75, 126, 247, 0.30);
+    border-color: rgba(75, 126, 247, 0.52);
+}
+.mumbo-dark .mumbo-mixer-sidebar-row-selected:backdrop {
+    background-color: rgba(30, 58, 79, 0.72);
+    border-color: rgba(75, 126, 247, 0.22);
 }
 .mumbo-light .mumbo-mixer-sidebar-row-selected {
-    background-color: rgba(0, 112, 184, 0.14);
-    border-color: rgba(0, 112, 184, 0.28);
+    background-color: rgba(75, 126, 247, 0.16);
+    border-color: rgba(0, 112, 184, 0.34);
+}
+.mumbo-light .mumbo-mixer-sidebar-row-selected:backdrop {
+    background-color: rgba(167, 182, 195, 0.42);
+    border-color: rgba(0, 0, 0, 0.08);
 }
 .mumbo-mixer-sidebar-footer {
     padding: 10px 14px;
@@ -1638,14 +1792,24 @@ window.mumbo-gallery-window {
     padding: 6px 8px;
 }
 .mumbo-light .mumbo-mention-popover {
-    background-color: rgba(255, 255, 255, 0.94);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 6px 24px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-mention-popover:backdrop {
+    background-color: rgba(242, 242, 245, 0.86);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-dark .mumbo-mention-popover {
-    background-color: rgba(40, 40, 44, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    background-color: rgba(54, 54, 58, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-mention-popover:backdrop {
+    background-color: rgba(44, 44, 46, 0.84);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-mention-row {
     min-height: 38px;
@@ -1729,7 +1893,7 @@ window.mumbo-gallery-window {
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-dm-online-dot {
-    border: 1.5px solid #1e1e20;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-dm-preview {
     font-size: 12px;
@@ -3278,6 +3442,7 @@ pub fn build_main_window(app: &adw::Application) {
     let composer_plus_streams_item = make_overflow_menu_button("Streams", false);
 
     let plus_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    plus_menu_box.add_css_class("mumbo-liquid-glass-popover");
     plus_menu_box.set_margin_start(6);
     plus_menu_box.set_margin_end(6);
     plus_menu_box.set_margin_top(6);
@@ -4357,9 +4522,11 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
     window.add_controller(key_controller);
 
     // Force PTT release on focus loss when operating in WindowFocusFallback mode,
+    // refresh static glass surfaces for `:backdrop` active/inactive state,
     // and gate Welcome Hub / in-channel 1 s health loops to foreground active state.
     let ctx_focus = Rc::clone(ctx);
     window.connect_is_active_notify(move |win| {
+        sync_static_glass_surfaces(&ctx_focus, animations_enabled());
         if win.is_active() {
             sync_welcome_probe_lifecycle(&ctx_focus);
             sync_in_channel_health_lifecycle(&ctx_focus);

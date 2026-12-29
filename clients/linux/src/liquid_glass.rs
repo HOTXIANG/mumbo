@@ -46,6 +46,271 @@ pub const POPOVER_CORNER_RADIUS: f64 = MENTION_POPOVER_CORNER_RADIUS as f64;
 /// Fallback corner radius (px) matching [`OUTER_CORNER_RADIUS`].
 pub const DEFAULT_GLASS_CORNER_RADIUS: f64 = OUTER_CORNER_RADIUS as f64;
 
+/// Normalized linear RGBA color used by the headless `gsk::BlurNode` glass palette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassPaletteRgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl GlassPaletteRgba {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+/// Active-vs-`:backdrop` Light/Dark color recipe for static `gsk::BlurNode`
+/// glass backing layers, recalibrated to the focused macOS 27.3.1 benchmark
+/// (`docs/ui-reference/liquid-glass-materials/README.md` §1.1–§1.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassBlurPalette {
+    pub top_color: GlassPaletteRgba,
+    pub bottom_color: GlassPaletteRgba,
+    pub bloom_top: GlassPaletteRgba,
+    pub bloom_bottom: GlassPaletteRgba,
+    pub clear_white: GlassPaletteRgba,
+    pub specular_top: GlassPaletteRgba,
+    pub specular_bottom: GlassPaletteRgba,
+}
+
+/// Resolves the `gsk::BlurNode` glass backing palette for active key-window
+/// vs. inactive `:backdrop` states in Light and Dark appearances.
+pub const fn glass_blur_palette(is_dark: bool, is_backdrop: bool) -> GlassBlurPalette {
+    match (is_dark, is_backdrop) {
+        (true, false) => GlassBlurPalette {
+            // Focused Dark (`#942`): `#3a3a3a`/`#3c3d3c` fill, `#677185` cool bloom, `white @ 0.26` rim.
+            top_color: GlassPaletteRgba::new(0.23, 0.23, 0.25, 0.42),
+            bottom_color: GlassPaletteRgba::new(0.17, 0.17, 0.19, 0.32),
+            bloom_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.22),
+            bloom_bottom: GlassPaletteRgba::new(0.40, 0.44, 0.52, 0.14),
+            clear_white: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+            specular_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.26),
+            specular_bottom: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+        },
+        (true, true) => GlassBlurPalette {
+            // Inactive Dark (`:backdrop`): visibly dimmer, flattened bloom and top rim.
+            top_color: GlassPaletteRgba::new(0.18, 0.18, 0.20, 0.26),
+            bottom_color: GlassPaletteRgba::new(0.15, 0.15, 0.17, 0.22),
+            bloom_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.08),
+            bloom_bottom: GlassPaletteRgba::new(0.50, 0.50, 0.54, 0.04),
+            clear_white: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+            specular_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.10),
+            specular_bottom: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+        },
+        (false, false) => GlassBlurPalette {
+            // Focused Light (`#942`): `#fbfbfb`/`#f2f7ff` cool bottom refraction, crisp white rim.
+            top_color: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.52),
+            bottom_color: GlassPaletteRgba::new(0.95, 0.97, 1.0, 0.36),
+            bloom_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.48),
+            bloom_bottom: GlassPaletteRgba::new(0.82, 0.88, 0.96, 0.20),
+            clear_white: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+            specular_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.85),
+            specular_bottom: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+        },
+        (false, true) => GlassBlurPalette {
+            // Inactive Light (`:backdrop`): muted neutral tint and reduced specular highlight.
+            top_color: GlassPaletteRgba::new(0.94, 0.94, 0.96, 0.32),
+            bottom_color: GlassPaletteRgba::new(0.91, 0.91, 0.93, 0.24),
+            bloom_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.16),
+            bloom_bottom: GlassPaletteRgba::new(0.88, 0.88, 0.90, 0.06),
+            clear_white: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+            specular_top: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.34),
+            specular_bottom: GlassPaletteRgba::new(1.0, 1.0, 1.0, 0.0),
+        },
+    }
+}
+
+/// Layered specular highlight & graceful fallback CSS for static floating
+/// Liquid Glass chrome and lightweight inline Photo Stack rims (`#679` / `#751`).
+///
+/// Recalibrated to `docs/ui-reference/liquid-glass-materials/README.md` (`#942`):
+/// - Zero `backdrop-filter` / `GskGLShader` / `wgpu` / per-row blur rules.
+/// - Light-only neutral drop shadows; Dark neutral chrome relies on `0.75px`
+///   `white @ 0.24` top specular rims and `1px` hairlines.
+/// - Explicit `:backdrop` inactive-window dimming rules.
+/// - Inline Photo Stack badges inside `messages_box` receive crisp specular
+///   CSS edge highlights ONLY (zero `gsk::BlurNode`).
+pub const LIQUID_GLASS_CSS: &str = r#"
+.mumbo-liquid-glass {
+    background-clip: padding-box;
+    transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+.mumbo-dark .mumbo-liquid-glass-specular {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), inset 0 -0.5px 0 rgba(255, 255, 255, 0.06);
+}
+.mumbo-dark .mumbo-liquid-glass-specular:backdrop {
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-liquid-glass-specular {
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 8px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-liquid-glass-specular:backdrop {
+    border-color: rgba(0, 0, 0, 0.07);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.42), 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+/* Software renderer frosted CSS fallback (zero gsk::BlurNode). */
+.mumbo-dark .mumbo-liquid-glass-fallback {
+    background-color: rgba(44, 44, 46, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.22);
+}
+.mumbo-dark .mumbo-liquid-glass-fallback:backdrop {
+    background-color: rgba(38, 38, 40, 0.78);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-liquid-glass-fallback {
+    background-color: rgba(255, 255, 255, 0.90);
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-liquid-glass-fallback:backdrop {
+    background-color: rgba(242, 242, 245, 0.84);
+    border-color: rgba(0, 0, 0, 0.07);
+    box-shadow: none;
+}
+
+/* Reduced-motion / high-contrast / reduced-transparency solid fallback. */
+.mumbo-dark .mumbo-liquid-glass-solid,
+.mumbo-dark.mumbo-reduced-motion .mumbo-liquid-glass,
+.mumbo-reduced-motion .mumbo-dark .mumbo-liquid-glass,
+.mumbo-dark .mumbo-reduced-motion .mumbo-liquid-glass {
+    background-color: #2c2c2e;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    box-shadow: none;
+    transition: none;
+}
+.mumbo-dark .mumbo-liquid-glass-solid:backdrop {
+    border-color: rgba(255, 255, 255, 0.14);
+}
+.mumbo-light .mumbo-liquid-glass-solid,
+.mumbo-light.mumbo-reduced-motion .mumbo-liquid-glass,
+.mumbo-reduced-motion .mumbo-light .mumbo-liquid-glass,
+.mumbo-light .mumbo-reduced-motion .mumbo-liquid-glass {
+    background-color: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.20);
+    box-shadow: none;
+    transition: none;
+}
+.mumbo-light .mumbo-liquid-glass-solid:backdrop {
+    border-color: rgba(0, 0, 0, 0.12);
+}
+
+.mumbo-reduced-motion .mumbo-liquid-glass-specular {
+    transition: none;
+}
+
+/* Glass surface wrapper draws GSK G2 squircle + BlurNode only; border/radius stay on the child. */
+mumbo-glass-surface,
+mumbo-glass-surface.mumbo-liquid-glass,
+mumbo-glass-surface.mumbo-liquid-glass-specular,
+mumbo-glass-surface.mumbo-liquid-glass-fallback,
+mumbo-glass-surface.mumbo-liquid-glass-solid,
+.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-specular,
+.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-specular,
+.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-fallback,
+.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-fallback,
+.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-solid,
+.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-solid,
+.mumbo-dark.mumbo-reduced-motion mumbo-glass-surface.mumbo-liquid-glass,
+.mumbo-light.mumbo-reduced-motion mumbo-glass-surface.mumbo-liquid-glass {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
+
+/* Static dialog / preferences surface specular rim (OS window chrome untouched). */
+.mumbo-dark.mumbo-glass-dialog,
+.mumbo-dark .mumbo-glass-dialog {
+    background-color: rgba(31, 32, 32, 0.94);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+.mumbo-dark.mumbo-glass-dialog:backdrop,
+.mumbo-dark .mumbo-glass-dialog:backdrop {
+    background-color: rgba(28, 28, 30, 0.92);
+    border-top-color: rgba(255, 255, 255, 0.08);
+}
+.mumbo-light.mumbo-glass-dialog,
+.mumbo-light .mumbo-glass-dialog {
+    background-color: rgba(255, 255, 255, 0.95);
+    border-top: 1px solid rgba(255, 255, 255, 0.85);
+}
+.mumbo-light.mumbo-glass-dialog:backdrop,
+.mumbo-light .mumbo-glass-dialog:backdrop {
+    background-color: rgba(245, 245, 247, 0.94);
+    border-top-color: rgba(0, 0, 0, 0.06);
+}
+
+/* Floating popover body radii so specular rims match G2 squircle clipping. */
+.mumbo-liquid-glass-popover,
+.mumbo-profile-popover-body {
+    border-radius: 14px;
+}
+.mumbo-dark .mumbo-liquid-glass-popover:backdrop,
+.mumbo-dark .mumbo-profile-popover-body:backdrop {
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
+}
+.mumbo-light .mumbo-liquid-glass-popover:backdrop,
+.mumbo-light .mumbo-profile-popover-body:backdrop {
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
+}
+
+/* Inline Photo Stack badges inside messages_box: pure CSS specular rim ONLY (zero gsk::BlurNode). */
+.mumbo-stack-glass-pill {
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+.mumbo-stack-glass-pill:backdrop {
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+.mumbo-stack-chevron-btn {
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.26);
+}
+.mumbo-stack-chevron-btn:backdrop {
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+.mumbo-dark .mumbo-stack-grid-pill {
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-stack-grid-pill:backdrop {
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
+}
+.mumbo-light .mumbo-stack-grid-pill {
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-stack-grid-pill:backdrop {
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
+}
+.mumbo-dark .mumbo-single-image-card {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.14), 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+.mumbo-dark .mumbo-stack-card {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.14), 0 4px 10px rgba(0, 0, 0, 0.35);
+}
+.mumbo-light .mumbo-single-image-card {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.62), 0 2px 6px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-stack-card {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.62), 0 4px 10px rgba(0, 0, 0, 0.14);
+}
+"#;
+
 /// Scroll-edge fade band sizes re-exported from `chat_presentation`.
 pub const GLASS_SCROLL_EDGE_BAND_PX: f64 = SCROLL_EDGE_FADE_BAND_PX;
 pub const GLASS_SCROLL_EDGE_HORIZONTAL_BAND_PX: f64 = SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX;
@@ -487,133 +752,15 @@ mod gui {
     use libadwaita as adw;
 
     use super::{
-        build_g2_squircle_path, clamp_blur_radius, clamp_squircle_radius,
+        build_g2_squircle_path, clamp_blur_radius, clamp_squircle_radius, glass_blur_palette,
         is_software_gsk_renderer_name, overscanned_scroll_edge_geometry, resolve_material_tier,
-        scroll_edge_blur_strength, MaterialPolicyInput, MaterialTier, SquircleCmd, SurfaceRole,
+        scroll_edge_blur_strength, GlassPaletteRgba, MaterialPolicyInput, MaterialTier,
+        SquircleCmd, SurfaceRole,
     };
 
-    /// Layered specular highlight & graceful fallback CSS for static floating
-    /// Liquid Glass chrome and lightweight inline Photo Stack rims (`#679`).
-    ///
-    /// Notice:
-    /// - Zero `backdrop-filter` / `GskGLShader` / per-row blur rules.
-    /// - Light/Dark parity preserves WCAG AA `>= 4.5:1` foreground contrast.
-    /// - Inline Photo Stack badges inside `messages_box` receive crisp specular
-    ///   CSS edge highlights ONLY (zero `gsk::BlurNode`).
-    pub const LIQUID_GLASS_CSS: &str = r#"
-.mumbo-liquid-glass {
-    background-clip: padding-box;
-    transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
-}
-.mumbo-dark .mumbo-liquid-glass-specular {
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -0.5px 0 rgba(255, 255, 255, 0.05);
-}
-.mumbo-light .mumbo-liquid-glass-specular {
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.68), 0 3px 8px rgba(0, 0, 0, 0.08);
-}
-
-/* Software renderer frosted CSS fallback (zero gsk::BlurNode). */
-.mumbo-dark .mumbo-liquid-glass-fallback {
-    background-color: rgba(44, 44, 46, 0.84);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-}
-.mumbo-light .mumbo-liquid-glass-fallback {
-    background-color: rgba(255, 255, 255, 0.90);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 2px 6px rgba(0, 0, 0, 0.08);
-}
-
-/* Reduced-motion / high-contrast / reduced-transparency solid fallback. */
-.mumbo-dark .mumbo-liquid-glass-solid,
-.mumbo-dark.mumbo-reduced-motion .mumbo-liquid-glass,
-.mumbo-reduced-motion .mumbo-dark .mumbo-liquid-glass,
-.mumbo-dark .mumbo-reduced-motion .mumbo-liquid-glass {
-    background-color: #2c2c2e;
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    box-shadow: none;
-    transition: none;
-}
-.mumbo-light .mumbo-liquid-glass-solid,
-.mumbo-light.mumbo-reduced-motion .mumbo-liquid-glass,
-.mumbo-reduced-motion .mumbo-light .mumbo-liquid-glass,
-.mumbo-light .mumbo-reduced-motion .mumbo-liquid-glass {
-    background-color: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.20);
-    box-shadow: none;
-    transition: none;
-}
-
-.mumbo-reduced-motion .mumbo-liquid-glass-specular {
-    transition: none;
-}
-
-/* Glass surface wrapper draws GSK G2 squircle + BlurNode only; border/radius stay on the child. */
-mumbo-glass-surface,
-mumbo-glass-surface.mumbo-liquid-glass,
-mumbo-glass-surface.mumbo-liquid-glass-specular,
-mumbo-glass-surface.mumbo-liquid-glass-fallback,
-mumbo-glass-surface.mumbo-liquid-glass-solid,
-.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-specular,
-.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-specular,
-.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-fallback,
-.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-fallback,
-.mumbo-dark mumbo-glass-surface.mumbo-liquid-glass-solid,
-.mumbo-light mumbo-glass-surface.mumbo-liquid-glass-solid,
-.mumbo-dark.mumbo-reduced-motion mumbo-glass-surface.mumbo-liquid-glass,
-.mumbo-light.mumbo-reduced-motion mumbo-glass-surface.mumbo-liquid-glass {
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
-    padding: 0;
-}
-
-/* Static dialog / preferences surface specular rim (OS window chrome untouched). */
-.mumbo-dark.mumbo-glass-dialog,
-.mumbo-dark .mumbo-glass-dialog {
-    background-color: rgba(34, 34, 38, 0.92);
-    border-top: 1px solid rgba(255, 255, 255, 0.14);
-}
-.mumbo-light.mumbo-glass-dialog,
-.mumbo-light .mumbo-glass-dialog {
-    background-color: rgba(248, 248, 250, 0.94);
-    border-top: 1px solid rgba(255, 255, 255, 0.78);
-}
-
-/* Floating popover body radii so specular rims match G2 squircle clipping. */
-.mumbo-liquid-glass-popover,
-.mumbo-profile-popover-body {
-    border-radius: 14px;
-}
-
-/* Inline Photo Stack badges inside messages_box: crisp specular CSS rim ONLY. */
-.mumbo-stack-glass-pill {
-    border: 0.75px solid rgba(255, 255, 255, 0.28);
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.34), 0 1px 4px rgba(0, 0, 0, 0.28);
-}
-.mumbo-stack-chevron-btn {
-    border: 0.75px solid rgba(255, 255, 255, 0.26);
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.30), 0 1px 4px rgba(0, 0, 0, 0.26);
-}
-.mumbo-dark .mumbo-stack-grid-pill {
-    border: 0.75px solid rgba(255, 255, 255, 0.18);
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.20);
-}
-.mumbo-light .mumbo-stack-grid-pill {
-    border: 0.75px solid rgba(0, 0, 0, 0.10);
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.72), 0 1px 3px rgba(0, 0, 0, 0.08);
-}
-.mumbo-dark .mumbo-single-image-card,
-.mumbo-dark .mumbo-stack-card {
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.18), 0 3px 8px rgba(0, 0, 0, 0.32);
-}
-.mumbo-light .mumbo-single-image-card,
-.mumbo-light .mumbo-stack-card {
-    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.62), 0 2px 6px rgba(0, 0, 0, 0.10);
-}
-"#;
+    fn to_gdk_rgba(c: GlassPaletteRgba) -> gdk::RGBA {
+        gdk::RGBA::new(c.r, c.g, c.b, c.a)
+    }
 
     /// Returns `true` when the runtime GTK4 library is version 4.14 or newer.
     pub fn is_gtk_4_14_or_later() -> bool {
@@ -778,6 +925,29 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
         is_dark: bool,
         tier: MaterialTier,
     ) {
+        append_bounded_blur_glass_layer_with_backdrop(
+            snapshot,
+            width,
+            height,
+            radius,
+            blur_radius,
+            is_dark,
+            false,
+            tier,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_bounded_blur_glass_layer_with_backdrop(
+        snapshot: &gtk::Snapshot,
+        width: f32,
+        height: f32,
+        radius: f32,
+        blur_radius: f32,
+        is_dark: bool,
+        is_backdrop: bool,
+        tier: MaterialTier,
+    ) {
         if !tier.allows_gsk_blur_node() {
             return;
         }
@@ -798,35 +968,14 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
         let padded_end = graphene::Point::new(0.0, height + pad);
         let start = graphene::Point::new(0.0, 0.0);
 
-        let (
-            top_color,
-            bottom_color,
-            bloom_top,
-            bloom_bottom,
-            clear_white,
-            specular_top,
-            specular_bottom,
-        ) = if is_dark {
-            (
-                gdk::RGBA::new(0.24, 0.24, 0.26, 0.34),
-                gdk::RGBA::new(0.14, 0.14, 0.16, 0.26),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.18),
-                gdk::RGBA::new(0.68, 0.74, 0.88, 0.10),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.24),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
-            )
-        } else {
-            (
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.44),
-                gdk::RGBA::new(0.95, 0.95, 0.97, 0.30),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.42),
-                gdk::RGBA::new(0.84, 0.89, 0.96, 0.18),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.62),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
-            )
-        };
+        let palette = glass_blur_palette(is_dark, is_backdrop);
+        let top_color = to_gdk_rgba(palette.top_color);
+        let bottom_color = to_gdk_rgba(palette.bottom_color);
+        let bloom_top = to_gdk_rgba(palette.bloom_top);
+        let bloom_bottom = to_gdk_rgba(palette.bloom_bottom);
+        let clear_white = to_gdk_rgba(palette.clear_white);
+        let specular_top = to_gdk_rgba(palette.specular_top);
+        let specular_bottom = to_gdk_rgba(palette.specular_bottom);
 
         // Overscan the base translucent fill by `pad = clamped_blur` on all 4
         // sides so edges never erode inward against transparent space, and layer
@@ -931,13 +1080,15 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
                     resolve_widget_material_tier(&*widget, anim_on, SurfaceRole::StaticChrome);
                 if tier.allows_gsk_blur_node() && w > 0.0 && h > 0.0 {
                     let is_dark = detect_is_dark(&*widget);
-                    append_bounded_blur_glass_layer(
+                    let is_backdrop = widget.state_flags().contains(gtk::StateFlags::BACKDROP);
+                    append_bounded_blur_glass_layer_with_backdrop(
                         snapshot,
                         w,
                         h,
                         self.corner_radius.get(),
                         self.blur_radius.get(),
                         is_dark,
+                        is_backdrop,
                         tier,
                     );
                 }
@@ -1072,7 +1223,7 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
 
                 let is_dark = detect_is_dark(&*widget);
                 let (r, g, b) = if is_dark {
-                    (0.086_f32, 0.086_f32, 0.094_f32)
+                    (0.118_f32, 0.118_f32, 0.118_f32)
                 } else {
                     (0.961_f32, 0.961_f32, 0.969_f32)
                 };
@@ -1545,5 +1696,86 @@ mod tests {
         let clamped = overscanned_scroll_edge_geometry(200.0, 24.0, true, true, 99.0).unwrap();
         assert_eq!(clamped.x, -MAX_GSK_BLUR_RADIUS_PX);
         assert_eq!(clamped.height, 24.0 + 2.0 * MAX_GSK_BLUR_RADIUS_PX);
+    }
+
+    #[test]
+    fn liquid_glass_palette_and_css_match_focused_benchmark_and_backdrop() {
+        assert_eq!(COMPOSER_CAPSULE_CORNER_RADIUS, 18.0);
+        assert_eq!(AUDIO_PILL_CORNER_RADIUS, 18.0);
+        assert_eq!(TIER1_BLUR_RADIUS_PX, 22.0);
+        assert_eq!(TIER2_BLUR_RADIUS_PX, 18.0);
+
+        for is_dark in [false, true] {
+            let active = glass_blur_palette(is_dark, false);
+            let backdrop = glass_blur_palette(is_dark, true);
+            for color in [
+                active.top_color,
+                active.bottom_color,
+                active.bloom_top,
+                active.bloom_bottom,
+                active.specular_top,
+                backdrop.top_color,
+                backdrop.bottom_color,
+                backdrop.bloom_top,
+                backdrop.bloom_bottom,
+                backdrop.specular_top,
+            ] {
+                for ch in [color.r, color.g, color.b, color.a] {
+                    assert!((0.0..=1.0).contains(&ch), "RGBA out of range: {color:?}");
+                }
+            }
+            assert!(active.top_color.a > backdrop.top_color.a);
+            assert!(active.specular_top.a > backdrop.specular_top.a);
+            assert!(active.bloom_top.a > backdrop.bloom_top.a);
+        }
+
+        // Specular CSS and `:backdrop` rules.
+        for selector in [
+            ".mumbo-dark .mumbo-liquid-glass-specular:backdrop",
+            ".mumbo-light .mumbo-liquid-glass-specular:backdrop",
+            ".mumbo-dark .mumbo-liquid-glass-fallback:backdrop",
+            ".mumbo-light .mumbo-liquid-glass-fallback:backdrop",
+            ".mumbo-dark .mumbo-liquid-glass-solid:backdrop",
+            ".mumbo-light .mumbo-liquid-glass-solid:backdrop",
+            ".mumbo-dark.mumbo-glass-dialog:backdrop",
+            ".mumbo-light.mumbo-glass-dialog:backdrop",
+            ".mumbo-stack-glass-pill:backdrop",
+            ".mumbo-stack-chevron-btn:backdrop",
+            ".mumbo-dark .mumbo-stack-grid-pill:backdrop",
+            ".mumbo-light .mumbo-stack-grid-pill:backdrop",
+        ] {
+            assert!(
+                LIQUID_GLASS_CSS.contains(selector),
+                "missing backdrop selector {selector} in LIQUID_GLASS_CSS"
+            );
+        }
+
+        // Dark neutral specular rim must have zero outer drop shadow and 0.75px specular edge.
+        let dark_spec_start = LIQUID_GLASS_CSS
+            .find(".mumbo-dark .mumbo-liquid-glass-specular {")
+            .unwrap();
+        let dark_spec_end = LIQUID_GLASS_CSS[dark_spec_start..].find('}').unwrap();
+        let dark_spec_rule = &LIQUID_GLASS_CSS[dark_spec_start..=dark_spec_start + dark_spec_end];
+        assert!(dark_spec_rule.contains("inset 0 0.75px 0 rgba(255, 255, 255, 0.24)"));
+        assert!(!dark_spec_rule.contains("0 3px 8px"));
+
+        assert!(LIQUID_GLASS_CSS.contains("0.75px solid rgba(255, 255, 255, 0.24)"));
+        assert!(LIQUID_GLASS_CSS.contains("0 2px 6px rgba(0, 0, 0, 0.28)"));
+        assert!(LIQUID_GLASS_CSS.contains("0 4px 10px rgba(0, 0, 0, 0.35)"));
+
+        // Zero forbidden APIs inside CSS payload.
+        for forbidden in [
+            "GskGLShader",
+            "GLShaderNode",
+            "backdrop-filter",
+            "wgpu",
+            "tiny-skia",
+            "femtovg",
+        ] {
+            assert!(
+                !LIQUID_GLASS_CSS.contains(forbidden),
+                "forbidden token {forbidden} found in LIQUID_GLASS_CSS"
+            );
+        }
     }
 }
