@@ -6,9 +6,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mumbo_core::{
@@ -592,6 +592,11 @@ pub fn channel_password_error(err: &ApiError) -> Option<ChannelPasswordError> {
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded per-tick timeout for lightweight `GET /healthz` keep-alive probes.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MAX_IDLE_CONNS_PER_HOST: usize = 4;
+const MAX_IDLE_HOSTS: usize = 32;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
 const PREWARM_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -2065,23 +2070,152 @@ pub trait HttpTransport: Send + Sync {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError>;
 }
 
-/// Minimal zero-dependency HTTP/1.1 transport supporting `http://` URLs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    host: String,
+    port: u16,
+}
+
+struct PooledConnection {
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct KeepAlivePool {
+    idle: HashMap<PoolKey, Vec<PooledConnection>>,
+}
+
+impl KeepAlivePool {
+    fn prune_expired(&mut self) {
+        self.idle.retain(|_, conns| {
+            conns.retain(|conn| conn.last_used.elapsed() <= IDLE_CONN_TTL);
+            !conns.is_empty()
+        });
+    }
+
+    fn take(&mut self, key: &PoolKey) -> Option<BufReader<TcpStream>> {
+        self.prune_expired();
+        let conns = self.idle.get_mut(key)?;
+        let conn = conns.pop()?;
+        if conns.is_empty() {
+            self.idle.remove(key);
+        }
+        Some(conn.reader)
+    }
+
+    fn put(&mut self, key: PoolKey, reader: BufReader<TcpStream>) {
+        if !reader.buffer().is_empty() {
+            return;
+        }
+        self.prune_expired();
+        if !self.idle.contains_key(&key) && self.idle.len() >= MAX_IDLE_HOSTS {
+            return;
+        }
+        let conns = self.idle.entry(key).or_default();
+        if conns.len() < MAX_IDLE_CONNS_PER_HOST {
+            conns.push(PooledConnection {
+                reader,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+/// Minimal zero-dependency HTTP/1.1 transport supporting `http://` URLs with
+/// a bounded per-host keep-alive connection pool.
+#[derive(Clone)]
 pub struct StdHttpTransport {
     timeout: Duration,
+    pool: Arc<Mutex<KeepAlivePool>>,
+}
+
+impl fmt::Debug for StdHttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdHttpTransport")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for StdHttpTransport {
     fn default() -> Self {
-        Self {
-            timeout: DEFAULT_TIMEOUT,
-        }
+        Self::new(DEFAULT_TIMEOUT)
     }
 }
 
 impl StdHttpTransport {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
+        }
+    }
+
+    fn take_pooled(&self, key: &PoolKey) -> Option<BufReader<TcpStream>> {
+        self.pool.lock().ok().and_then(|mut pool| pool.take(key))
+    }
+
+    fn put_pooled(&self, key: PoolKey, reader: BufReader<TcpStream>) {
+        let _ = self.pool.lock().map(|mut pool| pool.put(key, reader));
+    }
+
+    fn connect_stream(&self, parsed: &ParsedUrl) -> Result<BufReader<TcpStream>, ApiError> {
+        let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
+        let mut addrs = addr_str
+            .to_socket_addrs()
+            .map_err(|err| ApiError::Transport(format!("resolve {addr_str}: {err}")))?;
+        let sock_addr = addrs
+            .next()
+            .ok_or_else(|| ApiError::Transport(format!("no addresses resolved for {addr_str}")))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, self.timeout)
+            .map_err(|err| ApiError::Transport(format!("connect {addr_str}: {err}")))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        Ok(BufReader::new(stream))
+    }
+
+    fn send_once(
+        &self,
+        mut reader: BufReader<TcpStream>,
+        method: &str,
+        raw_headers: &str,
+        body: Option<&[u8]>,
+        max_bytes: usize,
+        allow_stale_retry: bool,
+    ) -> Result<(HttpResponse, bool, BufReader<TcpStream>), (ApiError, bool)> {
+        let _ = reader.get_ref().set_read_timeout(Some(self.timeout));
+        let _ = reader.get_ref().set_write_timeout(Some(self.timeout));
+
+        if let Err(err) = reader.get_mut().write_all(raw_headers.as_bytes()) {
+            let retry = allow_stale_retry && is_stale_write_error(&err);
+            return Err((
+                ApiError::Transport(format!("write request headers: {err}")),
+                retry,
+            ));
+        }
+        if let Some(payload) = body {
+            if let Err(err) = reader.get_mut().write_all(payload) {
+                let retry = allow_stale_retry && is_stale_write_error(&err);
+                return Err((
+                    ApiError::Transport(format!("write request body: {err}")),
+                    retry,
+                ));
+            }
+        }
+        if let Err(err) = reader.get_mut().flush() {
+            let retry = allow_stale_retry && is_stale_write_error(&err);
+            return Err((ApiError::Transport(format!("flush request: {err}")), retry));
+        }
+
+        match read_http_response_from_reader(&mut reader, method, max_bytes) {
+            Ok((resp, keep_alive)) => Ok((resp, keep_alive, reader)),
+            Err(ReadResponseError::StaleConnection(err)) => {
+                let retry = allow_stale_retry && is_idempotent_for_retry(method);
+                Err((err, retry))
+            }
+            Err(ReadResponseError::Fatal(err)) => Err((err, false)),
+        }
     }
 }
 
@@ -2094,18 +2228,6 @@ impl HttpTransport for StdHttpTransport {
             )));
         }
         let parsed = ParsedUrl::parse(&request.url)?;
-        let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
-        let mut addrs = addr_str
-            .to_socket_addrs()
-            .map_err(|err| ApiError::Transport(format!("resolve {addr_str}: {err}")))?;
-        let sock_addr = addrs
-            .next()
-            .ok_or_else(|| ApiError::Transport(format!("no addresses resolved for {addr_str}")))?;
-
-        let mut stream = TcpStream::connect_timeout(&sock_addr, self.timeout)
-            .map_err(|err| ApiError::Transport(format!("connect {addr_str}: {err}")))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
 
         let mut has_accept = false;
         let mut has_content_type = false;
@@ -2137,7 +2259,7 @@ impl HttpTransport for StdHttpTransport {
         }
 
         let mut raw = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
             request.method,
             parsed.path_and_query,
             parsed.host_header()
@@ -2156,34 +2278,388 @@ impl HttpTransport for StdHttpTransport {
         }
         raw.push_str("\r\n");
 
-        stream
-            .write_all(raw.as_bytes())
-            .map_err(|err| ApiError::Transport(format!("write request headers: {err}")))?;
-        if let Some(body) = &request.body {
-            stream
-                .write_all(body)
-                .map_err(|err| ApiError::Transport(format!("write request body: {err}")))?;
-        }
-        stream
-            .flush()
-            .map_err(|err| ApiError::Transport(format!("flush request: {err}")))?;
-
         let max_bytes = request
             .max_response_bytes
             .unwrap_or(MAX_RESPONSE_BYTES)
             .min(MAX_LIVE_VIDEO_DOWNLOAD_BYTES);
-        let mut buf = Vec::new();
-        stream
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|err| ApiError::Transport(format!("read response: {err}")))?;
-        if buf.len() > max_bytes {
-            return Err(ApiError::Transport(format!(
-                "response exceeded {max_bytes} byte safety limit"
-            )));
+        let key = PoolKey {
+            host: parsed.host.to_ascii_lowercase(),
+            port: parsed.port,
+        };
+
+        if let Some(pooled) = self.take_pooled(&key) {
+            match self.send_once(
+                pooled,
+                &request.method,
+                &raw,
+                request.body.as_deref(),
+                max_bytes,
+                true,
+            ) {
+                Ok((resp, keep_alive, reader)) => {
+                    if keep_alive {
+                        self.put_pooled(key, reader);
+                    }
+                    return Ok(resp);
+                }
+                Err((_, true)) => {
+                    // Server closed the idle keep-alive socket; fall back cleanly once.
+                }
+                Err((err, false)) => return Err(err),
+            }
         }
 
-        parse_http_response_with_limit(&buf, max_bytes)
+        let fresh = self.connect_stream(&parsed)?;
+        match self.send_once(
+            fresh,
+            &request.method,
+            &raw,
+            request.body.as_deref(),
+            max_bytes,
+            false,
+        ) {
+            Ok((resp, keep_alive, reader)) => {
+                if keep_alive {
+                    self.put_pooled(key, reader);
+                }
+                Ok(resp)
+            }
+            Err((err, _)) => Err(err),
+        }
+    }
+}
+
+fn is_idempotent_for_retry(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+}
+
+fn is_stale_write_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+fn is_stale_read_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+enum ReadResponseError {
+    StaleConnection(ApiError),
+    Fatal(ApiError),
+}
+
+fn has_header_token(header_value: &str, token: &str) -> bool {
+    header_value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn read_crlf_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut line = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF before CRLF line terminator",
+            ));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len().saturating_add(take) > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP header or chunk line exceeded safety limit",
+                ));
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            if line.ends_with(b"\r\n") {
+                line.truncate(line.len() - 2);
+                return Ok(Some(line));
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP line missing CR before LF",
+            ));
+        }
+        let len = available.len();
+        if line.len().saturating_add(len) > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP header or chunk line exceeded safety limit",
+            ));
+        }
+        line.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn read_http_response_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    method: &str,
+    max_bytes: usize,
+) -> Result<(HttpResponse, bool), ReadResponseError> {
+    let mut header_bytes = 0usize;
+    let status_line_bytes = match read_crlf_line_limited(reader, MAX_SSE_HEADER_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            return Err(ReadResponseError::StaleConnection(ApiError::Transport(
+                "unexpected EOF before HTTP status line".to_string(),
+            )));
+        }
+        Err(err) => {
+            let api_err = ApiError::Transport(format!("read HTTP status line: {err}"));
+            return Err(if is_stale_read_error(&err) {
+                ReadResponseError::StaleConnection(api_err)
+            } else {
+                ReadResponseError::Fatal(api_err)
+            });
+        }
+    };
+    header_bytes = header_bytes.saturating_add(status_line_bytes.len() + 2);
+    let status_line = std::str::from_utf8(&status_line_bytes).map_err(|_| {
+        ReadResponseError::Fatal(ApiError::Transport(
+            "non-UTF-8 HTTP status line".to_string(),
+        ))
+    })?;
+
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().ok_or_else(|| {
+        ReadResponseError::Fatal(ApiError::Transport(format!(
+            "invalid HTTP status line: {status_line}"
+        )))
+    })?;
+    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+        return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+            "unsupported HTTP protocol version in status line: {status_line}"
+        ))));
+    }
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or_else(|| {
+            ReadResponseError::Fatal(ApiError::Transport(format!(
+                "invalid HTTP status line: {status_line}"
+            )))
+        })?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let mut headers = Vec::new();
+    loop {
+        let remaining = MAX_SSE_HEADER_BYTES.saturating_sub(header_bytes).max(2);
+        let line_bytes = match read_crlf_line_limited(reader, remaining) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(ReadResponseError::Fatal(ApiError::Transport(
+                    "malformed HTTP response headers".to_string(),
+                )));
+            }
+            Err(err) => {
+                return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                    "read HTTP response headers: {err}"
+                ))));
+            }
+        };
+        header_bytes = header_bytes.saturating_add(line_bytes.len() + 2);
+        if line_bytes.is_empty() {
+            break;
+        }
+        if header_bytes > MAX_SSE_HEADER_BYTES {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(
+                "HTTP response headers exceeded safety limit".to_string(),
+            )));
+        }
+        let line = std::str::from_utf8(&line_bytes).map_err(|_| {
+            ReadResponseError::Fatal(ApiError::Transport(
+                "non-UTF-8 HTTP response headers".to_string(),
+            ))
+        })?;
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            headers.push((key.to_string(), val.to_string()));
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                conn_close |= has_header_token(val, "close");
+                conn_keep_alive |= has_header_token(val, "keep-alive");
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                        "invalid Content-Length header: '{val}'"
+                    ))));
+                }
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    ReadResponseError::Fatal(ApiError::Transport(format!(
+                        "invalid Content-Length header: '{val}'"
+                    )))
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(ReadResponseError::Fatal(ApiError::Transport(
+                            "conflicting Content-Length headers".to_string(),
+                        )));
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+
+    let ambiguous_framing = is_chunked && content_length.is_some();
+    let mut keep_alive = if proto == "HTTP/1.1" {
+        !conn_close
+    } else {
+        conn_keep_alive
+    };
+    if status < 200 || ambiguous_framing {
+        keep_alive = false;
+    }
+
+    let body = if method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 304) {
+        Vec::new()
+    } else if is_chunked {
+        read_chunked_body_from_reader(reader, max_bytes).map_err(ReadResponseError::Fatal)?
+    } else if let Some(expected_len) = content_length {
+        if expected_len > max_bytes {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "Content-Length exceeded {max_bytes} byte safety limit"
+            ))));
+        }
+        let mut body = Vec::new();
+        reader
+            .take(expected_len as u64)
+            .read_to_end(&mut body)
+            .map_err(|err| {
+                ReadResponseError::Fatal(ApiError::Transport(format!("read response body: {err}")))
+            })?;
+        if body.len() < expected_len {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "truncated HTTP response body: expected {expected_len} bytes, got {}",
+                body.len()
+            ))));
+        }
+        body
+    } else {
+        keep_alive = false;
+        let mut body = Vec::new();
+        reader
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|err| {
+                ReadResponseError::Fatal(ApiError::Transport(format!("read response body: {err}")))
+            })?;
+        if body.len() > max_bytes {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "response body exceeded {max_bytes} byte safety limit"
+            ))));
+        }
+        body
+    };
+
+    Ok((
+        HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        keep_alive,
+    ))
+}
+
+fn read_chunked_body_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line_bytes = read_crlf_line_limited(reader, 4 * 1024)
+            .map_err(|err| ApiError::Transport(format!("read chunk size line: {err}")))?
+            .ok_or_else(|| {
+                ApiError::Transport("unexpected EOF before terminating zero chunk".to_string())
+            })?;
+        let size_line = std::str::from_utf8(&size_line_bytes)
+            .map_err(|_| ApiError::Transport("invalid UTF-8 chunk size".to_string()))?;
+        let hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::Transport(format!("invalid chunk size '{hex}'")));
+        }
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| ApiError::Transport(format!("invalid chunk size '{hex}'")))?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_SSE_HEADER_BYTES.saturating_sub(trailer_bytes).max(2);
+                let line = read_crlf_line_limited(reader, remaining)
+                    .map_err(|err| ApiError::Transport(format!("read chunk trailer: {err}")))?
+                    .ok_or_else(|| {
+                        ApiError::Transport(
+                            "missing trailing CRLF after terminating zero chunk".to_string(),
+                        )
+                    })?;
+                trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                if line.is_empty() {
+                    return Ok(out);
+                }
+                if trailer_bytes > MAX_SSE_HEADER_BYTES {
+                    return Err(ApiError::Transport(
+                        "chunk trailer headers exceeded safety limit".to_string(),
+                    ));
+                }
+            }
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "chunked response exceeded {max_bytes} byte safety limit"
+            )));
+        }
+        let mut chunk = Vec::new();
+        reader
+            .take(size as u64)
+            .read_to_end(&mut chunk)
+            .map_err(|err| ApiError::Transport(format!("read chunk payload: {err}")))?;
+        if chunk.len() != size {
+            return Err(ApiError::Transport("truncated chunk payload".to_string()));
+        }
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| ApiError::Transport(format!("read chunk terminator: {err}")))?;
+        if &crlf != b"\r\n" {
+            return Err(ApiError::Transport(
+                "missing trailing CRLF after chunk payload".to_string(),
+            ));
+        }
+        out.extend_from_slice(&chunk);
     }
 }
 
@@ -2462,6 +2938,19 @@ impl MumboApiClient {
     /// `GET /healthz`
     pub fn health(&self) -> Result<HealthResponse, ApiError> {
         self.get_json("/healthz")
+    }
+
+    /// Lightweight unauthenticated `GET /healthz` with `Cache-Control: no-cache`,
+    /// `Accept: application/json`, and zero `Authorization`, cookie, or identity headers.
+    pub fn health_no_cache(&self) -> Result<HealthResponse, ApiError> {
+        let resp = self.get_response_with_headers(
+            "/healthz",
+            &[
+                ("Cache-Control", "no-cache"),
+                ("Accept", "application/json"),
+            ],
+        )?;
+        decode_json_response(&resp)
     }
 
     /// Unauthenticated `GET /api/v1/status` with `Cache-Control: no-store`,
@@ -4464,6 +4953,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     parse_http_response_with_limit(raw, MAX_RESPONSE_BYTES)
 }
 
+#[cfg(test)]
 fn parse_http_response_with_limit(raw: &[u8], max_bytes: usize) -> Result<HttpResponse, ApiError> {
     let header_end = raw
         .windows(4)
@@ -4563,6 +5053,7 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
     decode_chunked_body_with_limit(input, MAX_RESPONSE_BYTES)
 }
 
+#[cfg(test)]
 fn decode_chunked_body_with_limit(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -6958,5 +7449,182 @@ mod tests {
         assert_eq!(parse_retry_after_secs("0"), None);
         assert_eq!(parse_retry_after_secs("abc"), None);
         assert_eq!(parse_retry_after_secs(""), None);
+    }
+
+    fn read_http_request_headers(reader: &mut std::io::BufReader<TcpStream>) -> Option<String> {
+        let mut req = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => return if req.is_empty() { None } else { Some(req) },
+                Ok(_) => {
+                    req.push_str(&line);
+                    if line == "\r\n" {
+                        return Some(req);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn std_http_transport_reuses_keep_alive_and_sends_no_cache_healthz() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept single socket");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut writer = stream.try_clone().expect("clone writer");
+            let mut reader = std::io::BufReader::new(stream);
+            for i in 0..3 {
+                let req = read_http_request_headers(&mut reader).expect("request headers");
+                let lower = req.to_ascii_lowercase();
+                assert!(req.starts_with("GET /healthz HTTP/1.1\r\n"));
+                assert!(lower.contains("cache-control: no-cache\r\n"));
+                assert!(lower.contains("accept: application/json\r\n"));
+                assert!(lower.contains("connection: keep-alive\r\n"));
+                assert!(!lower.contains("authorization:"));
+                assert!(!lower.contains("cookie:"));
+                let body = r#"{"status":"ok"}"#;
+                let resp = if i < 2 {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    )
+                };
+                writer.write_all(resp.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        }
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn std_http_transport_reconnects_after_idle_close_and_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let body = r#"{"status":"ok"}"#;
+            // Connection 1: keep-alive response, then server closes idle socket once signalled.
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r1 = std::io::BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r1).expect("req 1");
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            let _ = close_rx.recv();
+            drop(r1);
+            drop(s1);
+
+            // Connection 2: transparent reconnect after idle close; replies Connection: close.
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r2 = std::io::BufReader::new(s2.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r2).expect("req 2");
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            drop(r2);
+            drop(s2);
+
+            // Connection 3: fresh socket because conn 2 sent Connection: close.
+            let (mut s3, _) = listener.accept().expect("accept 3");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r3 = std::io::BufReader::new(s3.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r3).expect("req 3");
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s3.flush().unwrap();
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        close_tx.send(()).unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn std_http_transport_enforces_bounded_timeout_without_retrying() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept slow socket");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = done_rx.recv();
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(Duration::from_millis(80)));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        let started = Instant::now();
+        let err = client.health_no_cache().expect_err("expected timeout");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+
+        assert!(matches!(err, ApiError::Transport(_)));
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "timeout took {elapsed:?}"
+        );
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn health_no_cache_rejects_https_without_tls_transport() {
+        let client = MumboApiClient::new("https://demo.example.org").unwrap();
+        assert!(matches!(
+            client.health_no_cache(),
+            Err(ApiError::UnsupportedScheme(ref s)) if s == "https"
+        ));
     }
 }
