@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MumboCore
 import SwiftUI
@@ -383,6 +384,7 @@ final class WelcomeServerUserCountTests: XCTestCase {
     @MainActor
     func testAutoRefreshLifecycleGatingAndDefaultCadence() async throws {
         XCTAssertEqual(WelcomeHubState.defaultAutoRefreshInterval, .seconds(30))
+        XCTAssertEqual(WelcomeHubState.defaultHealthPingInterval, .seconds(1))
 
         let bookmark = MumboServerBookmark(
             name: "Demo",
@@ -399,18 +401,28 @@ final class WelcomeServerUserCountTests: XCTestCase {
         let (store, transport) = try Self.makeStore(bookmarks: [bookmark], recentServers: [recent])
         let recorder = ProbeCallRecorder()
 
-        let probeModel = FavouriteServerProbeViewModel { url in
-            await recorder.record(url)
-            return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 2, maxUsers: 10), rttMs: 15)
-        }
+        let probeModel = FavouriteServerProbeViewModel(
+            probeHandler: { url in
+                await recorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 2, maxUsers: 10), rttMs: 15)
+            },
+            healthProbeHandler: { _ in
+                MumboHealthProbeResult(rttMs: 14, isReusedConnection: true)
+            }
+        )
         let state = WelcomeHubState(
             probeModel: probeModel,
-            autoRefreshInterval: .milliseconds(80)
+            quickHealthProbeHandler: { _ in
+                MumboHealthProbeResult(rttMs: 14, isReusedConnection: true)
+            },
+            autoRefreshInterval: .milliseconds(80),
+            healthPingInterval: .seconds(3600)
         )
 
         // Appear on sidebar starts immediate probe (deduplicated -> 1 call) + periodic timer.
         state.surfaceDidAppear("sidebar", store: store, isSceneActive: true)
         XCTAssertTrue(state.isAutoRefreshActive)
+        XCTAssertTrue(state.isHealthPingActive)
         let initialSettled = await Self.waitUntil { await recorder.count() == 1 }
         XCTAssertTrue(initialSettled)
 
@@ -424,44 +436,305 @@ final class WelcomeServerUserCountTests: XCTestCase {
         let periodicTicked = await Self.waitUntil { await recorder.count() >= 2 }
         XCTAssertTrue(periodicTicked)
 
-        // Backgrounding cancels periodic refresh cleanly.
+        // Backgrounding cancels both periodic loops cleanly.
         state.scenePhaseDidChange(to: false, store: store)
         XCTAssertFalse(state.isAutoRefreshActive)
+        XCTAssertFalse(state.isHealthPingActive)
         let countAtBackground = await recorder.count()
         try await Task.sleep(for: .milliseconds(160))
         let countWhileBackground = await recorder.count()
         XCTAssertEqual(countWhileBackground, countAtBackground)
 
-        // Returning to foreground resumes auto-refresh and triggers a refresh.
+        // Returning to foreground resumes both loops and triggers a refresh.
         state.scenePhaseDidChange(to: true, store: store)
         XCTAssertTrue(state.isAutoRefreshActive)
+        XCTAssertTrue(state.isHealthPingActive)
         let countAfterResume = await Self.waitUntil { await recorder.count() > countAtBackground }
         XCTAssertTrue(countAfterResume)
 
-        // Connecting stops auto-refresh and cancels in-flight probes.
+        // Connecting stops both loops and cancels in-flight probes.
         state.connectionLoadingDidChange(true, store: store)
         XCTAssertFalse(state.isAutoRefreshActive)
+        XCTAssertFalse(state.isHealthPingActive)
         XCTAssertEqual(state.probeModel.activeTaskCount(), 0)
         let countAtConnecting = await recorder.count()
         try await Task.sleep(for: .milliseconds(160))
         let countWhileConnecting = await recorder.count()
         XCTAssertEqual(countWhileConnecting, countAtConnecting)
 
-        // Clearing loading while visible resumes auto-refresh.
+        // Clearing loading while visible resumes both loops.
         state.connectionLoadingDidChange(false, store: store)
         XCTAssertTrue(state.isAutoRefreshActive)
+        XCTAssertTrue(state.isHealthPingActive)
 
-        // Collapsing sidebar keeps auto-refresh alive while detail remains visible.
+        // Collapsing sidebar keeps both loops alive while detail remains visible.
         state.surfaceDidDisappear("sidebar")
         XCTAssertTrue(state.isAutoRefreshActive)
+        XCTAssertTrue(state.isHealthPingActive)
 
-        // Disappearing final surface strictly cancels auto-refresh and tasks.
+        // Disappearing final surface strictly cancels both loops and tasks.
         state.surfaceDidDisappear("detail")
         XCTAssertFalse(state.isAutoRefreshActive)
+        XCTAssertFalse(state.isHealthPingActive)
         XCTAssertEqual(state.probeModel.activeTaskCount(), 0)
 
         XCTAssertEqual(transport.microphoneCaptureActivatedCount, 0)
         XCTAssertEqual(transport.connectionState, .disconnected)
+    }
+
+    private actor HealthConcurrencyRecorder {
+        private var active = 0
+        private(set) var maxConcurrent = 0
+        private(set) var urls: [URL] = []
+        var delay: Duration = .zero
+        var nextRTT = 10
+        var shouldFail = false
+
+        func setBehavior(delay: Duration = .zero, nextRTT: Int, shouldFail: Bool) {
+            self.delay = delay
+            self.nextRTT = nextRTT
+            self.shouldFail = shouldFail
+        }
+
+        func probe(_ url: URL) async throws -> MumboHealthProbeResult {
+            active += 1
+            if active > maxConcurrent { maxConcurrent = active }
+            urls.append(url)
+            let wait = delay
+            let rtt = nextRTT
+            let fail = shouldFail
+            if wait > .zero {
+                try? await Task.sleep(for: wait)
+            }
+            active -= 1
+            if fail {
+                throw URLError(.cannotConnectToHost)
+            }
+            return MumboHealthProbeResult(rttMs: rtt, isReusedConnection: true)
+        }
+
+        func count() -> Int { urls.count }
+    }
+
+    private final class MutableClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var instant = ContinuousClock.now
+        func now() -> ContinuousClock.Instant {
+            lock.lock()
+            defer { lock.unlock() }
+            return instant
+        }
+        func advance(by duration: Duration) {
+            lock.lock()
+            instant = instant + duration
+            lock.unlock()
+        }
+    }
+
+    @MainActor
+    func testTwoTierHealthLoopIsSerialDeduplicatedPreservesStatusAndNeverFlickers() async throws {
+        let bookmark = MumboServerBookmark(
+            name: "Demo",
+            baseURLString: "https://Demo.Example.Org:443/?token=strip",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let recent = MumboRecentServer(
+            name: "Demo Recent",
+            baseURLString: "https://demo.example.org/",
+            identity: "bob",
+            displayName: "Bob"
+        )
+        let (store, transport) = try Self.makeStore(bookmarks: [bookmark], recentServers: [recent])
+        let healthRecorder = HealthConcurrencyRecorder()
+        await healthRecorder.setBehavior(delay: .milliseconds(30), nextRTT: 21, shouldFail: false)
+        let statusRecorder = ProbeCallRecorder()
+
+        let probeModel = FavouriteServerProbeViewModel(
+            probeHandler: { url in
+                await statusRecorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 9, maxUsers: 64), rttMs: 12)
+            },
+            healthProbeHandler: { url in
+                try await healthRecorder.probe(url)
+            }
+        )
+        let state = WelcomeHubState(
+            probeModel: probeModel,
+            quickStatusProbeHandler: { url in
+                await statusRecorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 9, maxUsers: 64), rttMs: 12)
+            },
+            quickHealthProbeHandler: { url in
+                try await healthRecorder.probe(url)
+            },
+            autoRefreshInterval: .seconds(3600),
+            healthPingInterval: .milliseconds(15)
+        )
+        // Quick Connect matches Bookmark and Recent after canonical normalization.
+        state.quickURLString = "https://DEMO.example.org"
+        state.surfaceDidAppear("sidebar", store: store, isSceneActive: true)
+
+        let initialReady = await Self.waitUntil {
+            probeModel.resultsByID[bookmark.id] != nil && probeModel.probeResult(for: recent) != nil
+        }
+        XCTAssertTrue(initialReady)
+
+        // Observe flicker invariants across silent health ticks.
+        var cancellables = Set<AnyCancellable>()
+        var sawProbingID = false
+        var sawRecentProbingID = false
+        var sawIsPinging = false
+        probeModel.$probingIDs
+            .sink { if !$0.isEmpty { sawProbingID = true } }
+            .store(in: &cancellables)
+        probeModel.$recentProbingIDs
+            .sink { if !$0.isEmpty { sawRecentProbingID = true } }
+            .store(in: &cancellables)
+        state.$isPinging
+            .sink { if $0 { sawIsPinging = true } }
+            .store(in: &cancellables)
+
+        let ticked = await Self.waitUntil { await healthRecorder.count() >= 3 }
+        XCTAssertTrue(ticked)
+        let maxConcurrent = await healthRecorder.maxConcurrent
+        XCTAssertEqual(maxConcurrent, 1, "Health loop must be strictly serial wait-after-complete")
+
+        let healthURLs = await healthRecorder.urls
+        XCTAssertTrue(healthURLs.allSatisfy { $0.absoluteString == "https://demo.example.org" })
+        // Each tick must deduplicate Bookmark + Recent + Quick Connect into a single request.
+        let statusCount = await statusRecorder.count()
+        XCTAssertEqual(statusCount, 1, "Initial /api/v1/status must stay at 1 (never polled at 1 s)")
+        XCTAssertEqual(probeModel.resultsByID[bookmark.id]?.rttMs, 21)
+        XCTAssertEqual(probeModel.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge, "9/64")
+        XCTAssertEqual(probeModel.probeResult(for: recent)?.rttMs, 21)
+        XCTAssertEqual(probeModel.probeResult(for: recent)?.status.formattedOnlineUsersBadge, "9/64")
+        XCTAssertEqual(state.quickLatencyMs, 21)
+        XCTAssertFalse(sawProbingID, "Silent /healthz ticks must not insert into probingIDs")
+        XCTAssertFalse(sawRecentProbingID, "Silent /healthz ticks must not insert into recentProbingIDs")
+        XCTAssertFalse(sawIsPinging, "Silent /healthz ticks must not toggle isPinging")
+
+        // Verify Quick Connect preserves quickPublicStatus across healthy silent ticks.
+        state.checkLatency(using: store)
+        let manualDone = await Self.waitUntil { !state.isPinging && state.quickPublicStatus != nil }
+        XCTAssertTrue(manualDone)
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 33, shouldFail: false)
+        sawIsPinging = false
+        let updatedQuick = await Self.waitUntil { state.quickLatencyMs == 33 }
+        XCTAssertTrue(updatedQuick)
+        XCTAssertEqual(state.quickPublicStatus?.formattedOnlineUsersBadge, "9/64")
+        XCTAssertFalse(sawIsPinging)
+
+        state.surfaceDidDisappear("sidebar")
+        XCTAssertEqual(transport.microphoneCaptureActivatedCount, 0)
+    }
+
+    @MainActor
+    func testOfflineToOnlineRecoveryCooldownAndDeferredRefresh() async throws {
+        let clock = MutableClock()
+        let bookmark = MumboServerBookmark(
+            name: "Flaky",
+            baseURLString: "https://flaky.example.org",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let healthRecorder = HealthConcurrencyRecorder()
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 15, shouldFail: true)
+        let statusRecorder = ProbeCallRecorder()
+        let model = FavouriteServerProbeViewModel(
+            probeHandler: { url in
+                await statusRecorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 5, maxUsers: 20), rttMs: 15)
+            },
+            healthProbeHandler: { url in
+                try await healthRecorder.probe(url)
+            },
+            recoveryCooldown: .seconds(5),
+            nowProvider: { clock.now() }
+        )
+
+        // First /healthz fails -> bookmark offline.
+        _ = await model.probeHealthzAll(bookmarks: [bookmark])
+        XCTAssertTrue(model.failedIDs.contains(bookmark.id))
+        let statusAfterFail = await statusRecorder.count()
+        XCTAssertEqual(statusAfterFail, 0)
+
+        // Recover at t=0 -> fires 1 recovery /api/v1/status refresh and restores status.
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 18, shouldFail: false)
+        _ = await model.probeHealthzAll(bookmarks: [bookmark])
+        let recovered1 = await Self.waitUntil {
+            model.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge == "5/20"
+        }
+        XCTAssertTrue(recovered1)
+        let count1 = await statusRecorder.count()
+        XCTAssertEqual(count1, 1)
+
+        // Fail and recover again at t=+2s (< 5s cooldown) -> NO second /api/v1/status yet.
+        clock.advance(by: .seconds(2))
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 18, shouldFail: true)
+        _ = await model.probeHealthzAll(bookmarks: [bookmark])
+        XCTAssertTrue(model.failedIDs.contains(bookmark.id))
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 19, shouldFail: false)
+        _ = await model.probeHealthzAll(bookmarks: [bookmark])
+        XCTAssertEqual(model.latencyMs(for: bookmark.id), 19)
+        XCTAssertFalse(model.failedIDs.contains(bookmark.id))
+        try await Task.sleep(for: .milliseconds(25))
+        let countDuringCooldown = await statusRecorder.count()
+        XCTAssertEqual(countDuringCooldown, 1, "Recovery within 5 s cooldown must suppress duplicate /api/v1/status")
+
+        // Advance to t=+5s (>= 5s cooldown) -> deferred recovery fires cleanly.
+        clock.advance(by: .seconds(3))
+        _ = await model.probeHealthzAll(bookmarks: [bookmark])
+        let recovered2 = await Self.waitUntil { await statusRecorder.count() == 2 }
+        XCTAssertTrue(recovered2)
+        XCTAssertEqual(model.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge, "5/20")
+    }
+
+    @MainActor
+    func testFavouriteServerPeriodicProbingLifecycle() async throws {
+        let bookmark = MumboServerBookmark(
+            name: "Sheet",
+            baseURLString: "https://sheet.example.org",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let healthRecorder = HealthConcurrencyRecorder()
+        await healthRecorder.setBehavior(delay: .zero, nextRTT: 17, shouldFail: false)
+        let statusRecorder = ProbeCallRecorder()
+        let model = FavouriteServerProbeViewModel(
+            probeHandler: { url in
+                await statusRecorder.record(url)
+                return MumboStatusProbeResult(status: Self.makeStatus(activeUsers: 3, maxUsers: 12), rttMs: 12)
+            },
+            healthProbeHandler: { url in
+                try await healthRecorder.probe(url)
+            }
+        )
+
+        model.probeAll(bookmarks: [bookmark])
+        let loaded = await Self.waitUntil { model.resultsByID[bookmark.id] != nil }
+        XCTAssertTrue(loaded)
+
+        model.startPeriodicProbing(
+            bookmarksProvider: { [bookmark] },
+            healthInterval: .milliseconds(15),
+            statusInterval: .seconds(3600)
+        )
+        XCTAssertTrue(model.isHealthPingActive)
+        XCTAssertTrue(model.isStatusRefreshActive)
+
+        let ticked = await Self.waitUntil { await healthRecorder.count() >= 2 }
+        XCTAssertTrue(ticked)
+        XCTAssertEqual(model.resultsByID[bookmark.id]?.rttMs, 17)
+        XCTAssertEqual(model.resultsByID[bookmark.id]?.status.formattedOnlineUsersBadge, "3/12")
+
+        model.stopPeriodicProbing()
+        XCTAssertFalse(model.isHealthPingActive)
+        XCTAssertFalse(model.isStatusRefreshActive)
+        let pausedCount = await healthRecorder.count()
+        try await Task.sleep(for: .milliseconds(60))
+        let countAfterPause = await healthRecorder.count()
+        XCTAssertEqual(countAfterPause, pausedCount)
     }
 
     @MainActor

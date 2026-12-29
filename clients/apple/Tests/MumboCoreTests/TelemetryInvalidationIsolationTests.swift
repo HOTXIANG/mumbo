@@ -231,4 +231,316 @@ final class TelemetryInvalidationIsolationTests: XCTestCase {
         XCTAssertFalse(MumboTimelinePolicy.currentPlatformDismissesKeyboardInteractively)
         #endif
     }
+
+    private final class LatencyStubProtocol: URLProtocol, @unchecked Sendable {
+        static var handler: ((URLRequest, LatencyStubProtocol) -> Void)?
+        private let finishLock = NSLock()
+        private var isFinished = false
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let handler = Self.handler else {
+                complete(error: URLError(.badURL))
+                return
+            }
+            handler(request, self)
+        }
+
+        override func stopLoading() {
+            finishLock.lock()
+            isFinished = true
+            finishLock.unlock()
+        }
+
+        func complete(response: HTTPURLResponse, data: Data) {
+            finishLock.lock()
+            guard !isFinished else {
+                finishLock.unlock()
+                return
+            }
+            isFinished = true
+            finishLock.unlock()
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        func complete(error: Error) {
+            finishLock.lock()
+            guard !isFinished else {
+                finishLock.unlock()
+                return
+            }
+            isFinished = true
+            finishLock.unlock()
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    private final class HealthPollTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var active = 0
+        var maxConcurrent = 0
+        var healthPaths: [String] = []
+        var requests: [URLRequest] = []
+        var blockHost: String?
+        private var pendingBlocked: [(LatencyStubProtocol, HTTPURLResponse)] = []
+
+        func setBlockHost(_ host: String?) {
+            lock.lock()
+            blockHost = host
+            lock.unlock()
+        }
+
+        func blockedCount() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return pendingBlocked.count
+        }
+
+        func releaseAllBlocked() {
+            lock.lock()
+            let pending = pendingBlocked
+            pendingBlocked.removeAll()
+            blockHost = nil
+            lock.unlock()
+            for (proto, resp) in pending {
+                lock.lock()
+                active = max(0, active - 1)
+                lock.unlock()
+                proto.complete(response: resp, data: Data(#"{"status":"ok"}"#.utf8))
+            }
+        }
+
+        func handleHealth(_ request: URLRequest, protocolInstance: LatencyStubProtocol) {
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"]
+            )!
+            lock.lock()
+            active += 1
+            if active > maxConcurrent { maxConcurrent = active }
+            healthPaths.append(request.url?.host ?? "")
+            requests.append(request)
+            let shouldBlock = (request.url?.host == blockHost)
+            if shouldBlock {
+                pendingBlocked.append((protocolInstance, resp))
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                if let self {
+                    self.lock.lock()
+                    self.active = max(0, self.active - 1)
+                    self.lock.unlock()
+                }
+                protocolInstance.complete(response: resp, data: Data(#"{"status":"ok"}"#.utf8))
+            }
+        }
+
+        func count(forHost host: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return healthPaths.filter { $0 == host }.count
+        }
+
+        func lastRequest(forHost host: String) -> URLRequest? {
+            lock.lock()
+            defer { lock.unlock() }
+            return requests.last(where: { $0.url?.host == host })
+        }
+    }
+
+    private static func makeJSONResponse(for request: URLRequest) -> HTTPURLResponse {
+        HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+    }
+
+    private static func makeStubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LatencyStubProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private static func waitUntil(
+        timeout: Duration = .seconds(1),
+        _ predicate: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await predicate()
+    }
+
+    @MainActor
+    func testInChannelLatencyPollingIsolationLifecycleAndGenerationGuards() async throws {
+        let defaults = makeDefaults()
+        let tracker = HealthPollTracker()
+        let session = Self.makeStubSession()
+        defer {
+            tracker.releaseAllBlocked()
+            LatencyStubProtocol.handler = nil
+        }
+
+        let encoder = JSONEncoder()
+        LatencyStubProtocol.handler = { req, proto in
+            let path = req.url?.path ?? ""
+            let host = req.url?.host ?? ""
+            if path == "/healthz" {
+                tracker.handleHealth(req, protocolInstance: proto)
+                return
+            }
+            do {
+                let data: Data
+                if path == "/api/v1/server" {
+                    let info = MumboServerInfo(
+                        name: host,
+                        version: "1.0.0",
+                        protocolVersion: "1",
+                        livekitURL: nil,
+                        rootChannelID: "root",
+                        channelCount: 1,
+                        mcpEndpoint: nil,
+                        serverID: host == "alpha.example.org" ? "srv-alpha" : "srv-beta"
+                    )
+                    data = try encoder.encode(info)
+                } else if path == "/api/v1/channels" {
+                    let root = MumboChannel(
+                        id: "root",
+                        parentID: nil,
+                        name: "Root",
+                        description: "",
+                        position: 0,
+                        maxUsers: 0,
+                        temporary: false,
+                        roomName: "mumbo-root",
+                        createdAt: "2026-12-29T00:00:00Z"
+                    )
+                    data = try encoder.encode(["channels": [root]])
+                } else if path == "/api/v1/presence" {
+                    data = Data(#"{"participants":[]}"#.utf8)
+                } else if path == "/api/v1/auth/logout" {
+                    data = Data(#"{"status":"ok"}"#.utf8)
+                } else {
+                    data = Data("{}".utf8)
+                }
+                proto.complete(response: Self.makeJSONResponse(for: req), data: data)
+            } catch {
+                proto.complete(error: error)
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            presencePollInterval: .seconds(3600),
+            serverLatencyPollInterval: .milliseconds(15),
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    continuation.onTermination = { _ in }
+                }
+            },
+            apiClientFactory: { url in MumboAPIClient(baseURL: url, session: session) }
+        )
+
+        let bookmarkA = MumboServerBookmark(
+            name: "Alpha",
+            baseURLString: "https://alpha.example.org",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let bookmarkB = MumboServerBookmark(
+            name: "Beta",
+            baseURLString: "https://beta.example.org",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        await store.connect(to: bookmarkA, autoJoinRoot: false)
+        XCTAssertTrue(store.isServerLatencyPollingActive)
+
+        var cancellables = Set<AnyCancellable>()
+        var rootInvalidations = 0
+        var latencyInvalidations = 0
+        store.objectWillChange
+            .sink { rootInvalidations += 1 }
+            .store(in: &cancellables)
+        store.latencyStore.objectWillChange
+            .sink { latencyInvalidations += 1 }
+            .store(in: &cancellables)
+
+        let ticked = await Self.waitUntil { tracker.count(forHost: "alpha.example.org") >= 2 }
+        XCTAssertTrue(ticked)
+        XCTAssertEqual(tracker.maxConcurrent, 1, "In-channel /healthz loop must be serial wait-after-complete")
+        XCTAssertEqual(rootInvalidations, 0, "1 Hz RTT ticks must trigger zero MumboSessionStore.objectWillChange emissions")
+        XCTAssertGreaterThan(latencyInvalidations, 0, "Leaf MumboLatencyStore must emit RTT updates")
+
+        // Verify legacy ping helpers also route through probeHealthz with no-cache & timeout.
+        let manualPing = await store.pingLatency(baseURL: URL(string: "https://alpha.example.org")!)
+        XCTAssertNotNil(manualPing)
+        let alphaReq = try XCTUnwrap(tracker.lastRequest(forHost: "alpha.example.org"))
+        XCTAssertEqual(alphaReq.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(alphaReq.value(forHTTPHeaderField: "Cache-Control"), "no-cache")
+        XCTAssertEqual(alphaReq.timeoutInterval, 2.5, accuracy: 0.001)
+        XCTAssertFalse(alphaReq.httpShouldHandleCookies)
+
+        // Backgrounding cancels polling immediately (allow any already-dispatched tick to drain).
+        store.setApplicationActive(false)
+        XCTAssertFalse(store.isServerLatencyPollingActive)
+        try await Task.sleep(for: .milliseconds(25))
+        let countAfterPauseDrain = tracker.count(forHost: "alpha.example.org")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(tracker.count(forHost: "alpha.example.org"), countAfterPauseDrain)
+
+        // Returning active restarts polling immediately.
+        store.setApplicationActive(true)
+        XCTAssertTrue(store.isServerLatencyPollingActive)
+        let resumed = await Self.waitUntil { tracker.count(forHost: "alpha.example.org") > countAfterPauseDrain }
+        XCTAssertTrue(resumed)
+
+        // Server switch discards late in-flight response from Alpha without blocking Beta.
+        tracker.setBlockHost("alpha.example.org")
+        let entered = await Self.waitUntil { tracker.blockedCount() >= 1 }
+        XCTAssertTrue(entered)
+
+        await store.connect(to: bookmarkB, autoJoinRoot: false)
+        let betaTicked = await Self.waitUntil { tracker.count(forHost: "beta.example.org") >= 1 }
+        XCTAssertTrue(betaTicked)
+        XCTAssertEqual(store.apiClient?.baseURL.host, "beta.example.org")
+        XCTAssertNotNil(store.serverLatencyMs)
+        tracker.releaseAllBlocked()
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(store.apiClient?.baseURL.host, "beta.example.org")
+
+        // Logout stops polling and clears latencyStore.
+        await store.logoutAndClearCredentials()
+        XCTAssertFalse(store.isServerLatencyPollingActive)
+        XCTAssertNil(store.serverLatencyMs)
+
+        // Disconnect path also guards against late in-flight responses.
+        tracker.setBlockHost("alpha.example.org")
+        await store.connect(to: bookmarkA, autoJoinRoot: false)
+        let disconnectEntered = await Self.waitUntil { tracker.blockedCount() >= 1 }
+        XCTAssertTrue(disconnectEntered)
+        await store.disconnectFromServer()
+        XCTAssertFalse(store.isServerLatencyPollingActive)
+        XCTAssertNil(store.serverLatencyMs)
+        tracker.releaseAllBlocked()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(store.serverLatencyMs, "Late /healthz response after disconnect must be discarded")
+    }
 }

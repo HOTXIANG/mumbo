@@ -106,6 +106,8 @@ public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
 }
 
 public struct MumboAPIClient: Sendable {
+    public static let defaultHealthProbeTimeout: TimeInterval = 2.5
+
     public let baseURL: URL
     private let session: URLSession
     private let decoder: JSONDecoder
@@ -119,7 +121,38 @@ public struct MumboAPIClient: Sendable {
     }
 
     public func healthz() async throws -> HealthResponse {
-        try await send(method: "GET", path: "healthz")
+        let data = try await perform(
+            method: "GET",
+            path: "healthz",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            headers: ["Cache-Control": "no-cache"],
+            timeoutInterval: Self.defaultHealthProbeTimeout,
+            shouldHandleCookies: false
+        )
+        return try decode(HealthResponse.self, from: data)
+    }
+
+    /// Probes `GET /healthz` with cache-bypass headers, a bounded short timeout,
+    /// zero cookies/auth, and persistent keep-alive `URLSession` reuse, returning
+    /// wall-clock RTT and connection-reuse metadata.
+    public func probeHealthz(
+        timeoutInterval: TimeInterval = MumboAPIClient.defaultHealthProbeTimeout
+    ) async throws -> MumboHealthProbeResult {
+        var request = URLRequest(url: try makeURL(path: "healthz"))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = timeoutInterval
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+
+        let (data, rttMs, collected) = try await executeTimedProbeRequest(request)
+        _ = try decode(HealthResponse.self, from: data)
+        return MumboHealthProbeResult(
+            rttMs: rttMs,
+            isReusedConnection: collected.isReusedConnection,
+            handshakeMs: collected.isReusedConnection ? nil : collected.handshakeMs
+        )
     }
 
     public func fetchStatus() async throws -> MumboPublicStatus {
@@ -136,6 +169,19 @@ public struct MumboAPIClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
+        let (data, rttMs, collected) = try await executeTimedProbeRequest(request)
+        let status = try decode(MumboPublicStatus.self, from: data)
+        return MumboStatusProbeResult(
+            status: status,
+            rttMs: rttMs,
+            isReusedConnection: collected.isReusedConnection,
+            handshakeMs: collected.isReusedConnection ? nil : collected.handshakeMs
+        )
+    }
+
+    private func executeTimedProbeRequest(
+        _ request: URLRequest
+    ) async throws -> (Data, Int, StatusProbeMetricsDelegate.Snapshot) {
         let metricsDelegate = StatusProbeMetricsDelegate()
         let clock = ContinuousClock()
         let start = clock.now
@@ -168,14 +214,7 @@ public struct MumboAPIClient: Sendable {
             )
         }
 
-        let status = try decode(MumboPublicStatus.self, from: data)
-        let collected = metricsDelegate.snapshot()
-        return MumboStatusProbeResult(
-            status: status,
-            rttMs: rttMs,
-            isReusedConnection: collected.isReusedConnection,
-            handshakeMs: collected.isReusedConnection ? nil : collected.handshakeMs
-        )
+        return (data, rttMs, metricsDelegate.snapshot())
     }
 
     public func fetchServerInfo() async throws -> MumboServerInfo {
@@ -1928,7 +1967,9 @@ public struct MumboAPIClient: Sendable {
         bearerToken: String? = nil,
         ifMatch: String? = nil,
         csrfToken: String? = nil,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval? = nil,
+        shouldHandleCookies: Bool = true
     ) async throws -> Data {
         let (data, _) = try await performWithResponse(
             method: method,
@@ -1938,7 +1979,9 @@ public struct MumboAPIClient: Sendable {
             bearerToken: bearerToken,
             ifMatch: ifMatch,
             csrfToken: csrfToken,
-            headers: headers
+            headers: headers,
+            timeoutInterval: timeoutInterval,
+            shouldHandleCookies: shouldHandleCookies
         )
         return data
     }
@@ -1951,11 +1994,17 @@ public struct MumboAPIClient: Sendable {
         bearerToken: String? = nil,
         ifMatch: String? = nil,
         csrfToken: String? = nil,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval? = nil,
+        shouldHandleCookies: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
         request.cachePolicy = cachePolicy
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
+        request.httpShouldHandleCookies = shouldHandleCookies
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (headerName, headerValue) in headers {
             let trimmedName = headerName.trimmingCharacters(in: .whitespacesAndNewlines)

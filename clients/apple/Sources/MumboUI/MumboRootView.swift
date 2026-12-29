@@ -1125,8 +1125,6 @@ public struct MumboWorkspaceView: View {
                         store.isParticipantIgnored(id)
                     },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
-                    serverLatencyMs: store.latencyStore.serverLatencyMs,
-                    serverLatencyTier: store.latencyStore.activeServerLatencyTier(activeBookmarkID: store.activeBookmark?.id),
                     audioTelemetry: store.audioTelemetry,
                     avatarServerKey: store.currentServerKey ?? "",
                     avatarIdentity: store.activeBookmark?.identity ?? "",
