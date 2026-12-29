@@ -299,11 +299,13 @@ class AccountAuthAndDmAccessTest {
     fun `locked credential store prevents silent downgrade to Guest on connect and join`() = runTest {
         val api = FakeAuthApiClient()
         val store = InMemorySessionCredentialStore().apply { isLocked = true }
+        val baseNowMs = parseIsoUtcMillis("2026-12-29T10:00:00Z")!!
         val vm = ChannelSessionViewModel(
             voiceTransport = FakeVoiceTransport(),
             apiClientFactory = { api },
             ioDispatcher = testDispatcher,
             sessionCredentialStore = store,
+            authWallClockMs = { baseNowMs },
         )
         val bookmark = ServerBookmark("srv-1", "Test", "https://srv.example.test", "guest_jordan", "Jordan")
 
@@ -334,11 +336,13 @@ class AccountAuthAndDmAccessTest {
                 authMethod = "local_login",
             ),
         )
+        val baseNowMs = parseIsoUtcMillis("2026-12-29T10:00:00Z")!!
         val vm = ChannelSessionViewModel(
             voiceTransport = FakeVoiceTransport(),
             apiClientFactory = { api },
             ioDispatcher = testDispatcher,
             sessionCredentialStore = store,
+            authWallClockMs = { baseNowMs },
         )
         val bookmark = ServerBookmark("srv-1", "Test", "https://srv.example.test", "guest_jordan", "Jordan")
 
@@ -401,11 +405,13 @@ class AccountAuthAndDmAccessTest {
     fun `logoutAuthSession calls server logout clears store DM inbox and active channel`() = runTest {
         val api = FakeAuthApiClient()
         val store = InMemorySessionCredentialStore()
+        val baseNowMs = parseIsoUtcMillis("2026-12-29T10:00:00Z")!!
         val vm = ChannelSessionViewModel(
             voiceTransport = FakeVoiceTransport(),
             apiClientFactory = { api },
             ioDispatcher = testDispatcher,
             sessionCredentialStore = store,
+            authWallClockMs = { baseNowMs },
         )
         val bookmark = ServerBookmark("srv-1", "Test", "https://srv.example.test", "guest_jordan", "Jordan")
 
@@ -709,7 +715,9 @@ class AccountAuthAndDmAccessTest {
         vm.connectToServer(bookmark, autoJoinChannelId = "lobby", accountPassword = "pw-1", rememberPassword = false)
         advanceUntilIdle()
 
-        assertEquals(listOf("serverInfo", "authSession", "listChannels", "token"), api.callOrder)
+        assertEquals(listOf("serverInfo", "authSession"), api.callOrder.take(2))
+        assertEquals(setOf("serverInfo", "authSession", "listChannels", "token"), api.callOrder.toSet())
+        assertEquals(4, api.callOrder.size)
         assertEquals("mbs_alice_access", api.lastListChannelsBearer)
         assertEquals("mbs_alice_access", api.lastTokenBearer)
         assertEquals(1, api.tokenMintCount)

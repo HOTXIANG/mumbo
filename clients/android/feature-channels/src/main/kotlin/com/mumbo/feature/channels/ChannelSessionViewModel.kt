@@ -1459,102 +1459,166 @@ class ChannelSessionViewModel(
                 val result = try {
                     val client = apiClientFactory(bookmark)
                     apiClient = client
+                    // Peek credential store once before choosing fan-out path:
+                    // - Guest with no stored non-guest session keeps full 4-way concurrent fan-out.
+                    // - Account mode, stored non-guest session, or locked store resolves auth strictly
+                    //   before listChannels / speculative token minting (zero Guest flash / double-join).
+                    var preloadStoreLocked = false
+                    val preloadedNonGuestSession = if (!isAccountMode && canonicalServerKey != null) {
+                        try {
+                            withContext(ioDispatcher) {
+                                sessionCredentialStore.load(canonicalServerKey)
+                            }?.takeIf { !it.isGuest }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: SessionCredentialStoreUnavailableException) {
+                            preloadStoreLocked = true
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                        throw CancellationException("Connect superseded")
+                    }
+                    val hasPendingNonGuestAuth = isAccountMode || preloadStoreLocked || preloadedNonGuestSession != null
                     val fanOut = coroutineScope {
                         val healthDeferred = async {
                             val startNs = statusNanoClock()
                             client.healthzProbe()
                             ((statusNanoClock() - startNs).coerceAtLeast(0L)) / 1_000_000L
                         }
-                        val info = client.getServerInfo()
-                        if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
-                            throw CancellationException("Connect superseded")
-                        }
-                        if (info.livekitUrl.isNotBlank()) {
-                            sfuPrewarmJob?.cancel()
-                            sfuPrewarmJob = viewModelScope.launch(ioDispatcher) {
+                        val info: ServerInfo
+                        val authRestore: AuthRestoreOutcome
+                        val channelsDeferred: kotlinx.coroutines.Deferred<List<Channel>>
+                        val presenceDeferred: kotlinx.coroutines.Deferred<List<PresenceParticipant>>
+
+                        if (!hasPendingNonGuestAuth) {
+                            val serverInfoDeferred = async { client.getServerInfo() }
+                            channelsDeferred = async { client.listChannels(bearerToken = null) }
+                            presenceDeferred = async {
                                 try {
-                                    if (isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
-                                        client.prewarmSfuHost(info.livekitUrl)
-                                    }
+                                    client.listPresence()
                                 } catch (cancel: CancellationException) {
                                     throw cancel
                                 } catch (_: Throwable) {
-                                    // Best-effort DNS/TLS pre-warm never blocks or fails connect.
+                                    emptyList()
                                 }
                             }
-                        }
-
-                        // Resolve auth strictly BEFORE listChannels/speculative token minting (zero Guest flash / double-join).
-                        val authRestore = when {
-                            canonicalServerKey == null -> AuthRestoreOutcome.None
-                            isAccountMode && !accountPassword.isNullOrEmpty() -> {
-                                if (info.areLocalAccountsExplicitlyDisabled) {
-                                    AuthRestoreOutcome.NeedsReauth(
-                                        message = "Local accounts are disabled on this server.",
-                                        requiresPasswordPrompt = false,
-                                    )
-                                } else {
-                                    performPreConnectAccountLogin(
-                                        client = client,
-                                        bookmark = bookmark,
-                                        canonicalServerKey = canonicalServerKey,
-                                        normalizedUsername = expectedAccountUsername!!,
-                                        password = accountPassword,
-                                        rememberPassword = rememberPassword,
-                                        expectedConnectGen = myConnectGen,
-                                        expectedAuthGen = authGenAtConnect,
-                                        expectedScopeGen = connectGen,
-                                    )
+                            info = serverInfoDeferred.await()
+                            if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                                throw CancellationException("Connect superseded")
+                            }
+                            if (info.livekitUrl.isNotBlank()) {
+                                sfuPrewarmJob?.cancel()
+                                sfuPrewarmJob = viewModelScope.launch(ioDispatcher) {
+                                    try {
+                                        if (isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                                            client.prewarmSfuHost(info.livekitUrl)
+                                        }
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (_: Throwable) {
+                                        // Best-effort DNS/TLS pre-warm never blocks or fails connect.
+                                    }
                                 }
                             }
-                            else -> restoreAuthSessionForConnect(
-                                client = client,
-                                canonicalServerKey = canonicalServerKey,
-                                serverInfo = info,
-                                expectedUsername = expectedAccountUsername,
-                                requireNonGuest = isAccountMode,
-                                explicitRememberPassword = if (isAccountMode) rememberPassword else null,
-                                displayNameHint = bookmark.displayName,
-                                expectedConnectGen = myConnectGen,
-                                expectedAuthGen = authGenAtConnect,
-                                expectedScopeGen = connectGen,
-                            )
-                        }
-                        if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
-                            throw CancellationException("Connect superseded")
-                        }
-                        if (authRestore is AuthRestoreOutcome.Restored && authRestore.didMutateStoredSession) {
-                            didMutateSameServerSession = true
-                        } else if (authRestore is AuthRestoreOutcome.NeedsReauth && authRestore.didMutateStoredSession) {
-                            didMutateSameServerSession = true
-                        }
+                            authRestore = AuthRestoreOutcome.None
+                        } else {
+                            info = client.getServerInfo()
+                            if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                                throw CancellationException("Connect superseded")
+                            }
+                            if (info.livekitUrl.isNotBlank()) {
+                                sfuPrewarmJob?.cancel()
+                                sfuPrewarmJob = viewModelScope.launch(ioDispatcher) {
+                                    try {
+                                        if (isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                                            client.prewarmSfuHost(info.livekitUrl)
+                                        }
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (_: Throwable) {
+                                        // Best-effort DNS/TLS pre-warm never blocks or fails connect.
+                                    }
+                                }
+                            }
 
-                        // In Account mode, missing credentials open ephemeral prompt instead of Guest downgrade.
-                        if (isAccountMode && authRestore is AuthRestoreOutcome.None) {
-                            healthDeferred.cancel()
-                            return@coroutineScope ConnectOutcome.NeedsPasswordPrompt(bookmark, null)
-                        }
-                        if (authRestore is AuthRestoreOutcome.NeedsReauth) {
-                            healthDeferred.cancel()
-                            return@coroutineScope ConnectOutcome.NeedsPasswordPrompt(
-                                bookmark = if (authRestore.requiresPasswordPrompt) bookmark else null,
-                                errorMessage = authRestore.message,
-                            )
+                            // Resolve auth strictly BEFORE listChannels/speculative token minting (zero Guest flash / double-join).
+                            authRestore = when {
+                                canonicalServerKey == null -> AuthRestoreOutcome.None
+                                preloadStoreLocked -> AuthRestoreOutcome.Locked
+                                isAccountMode && !accountPassword.isNullOrEmpty() -> {
+                                    if (info.areLocalAccountsExplicitlyDisabled) {
+                                        AuthRestoreOutcome.NeedsReauth(
+                                            message = "Local accounts are disabled on this server.",
+                                            requiresPasswordPrompt = false,
+                                        )
+                                    } else {
+                                        performPreConnectAccountLogin(
+                                            client = client,
+                                            bookmark = bookmark,
+                                            canonicalServerKey = canonicalServerKey,
+                                            normalizedUsername = expectedAccountUsername!!,
+                                            password = accountPassword,
+                                            rememberPassword = rememberPassword,
+                                            expectedConnectGen = myConnectGen,
+                                            expectedAuthGen = authGenAtConnect,
+                                            expectedScopeGen = connectGen,
+                                        )
+                                    }
+                                }
+                                else -> restoreAuthSessionForConnect(
+                                    client = client,
+                                    canonicalServerKey = canonicalServerKey,
+                                    serverInfo = info,
+                                    expectedUsername = expectedAccountUsername,
+                                    requireNonGuest = isAccountMode,
+                                    explicitRememberPassword = if (isAccountMode) rememberPassword else null,
+                                    displayNameHint = bookmark.displayName,
+                                    expectedConnectGen = myConnectGen,
+                                    expectedAuthGen = authGenAtConnect,
+                                    expectedScopeGen = connectGen,
+                                )
+                            }
+                            if (!isConnectStillCurrent(myConnectGen, connectGen, authGenAtConnect)) {
+                                throw CancellationException("Connect superseded")
+                            }
+                            if (authRestore is AuthRestoreOutcome.Restored && authRestore.didMutateStoredSession) {
+                                didMutateSameServerSession = true
+                            } else if (authRestore is AuthRestoreOutcome.NeedsReauth && authRestore.didMutateStoredSession) {
+                                didMutateSameServerSession = true
+                            }
+
+                            // In Account mode, missing credentials open ephemeral prompt instead of Guest downgrade.
+                            if (isAccountMode && authRestore is AuthRestoreOutcome.None) {
+                                healthDeferred.cancel()
+                                return@coroutineScope ConnectOutcome.NeedsPasswordPrompt(bookmark, null)
+                            }
+                            if (authRestore is AuthRestoreOutcome.NeedsReauth) {
+                                healthDeferred.cancel()
+                                return@coroutineScope ConnectOutcome.NeedsPasswordPrompt(
+                                    bookmark = if (authRestore.requiresPasswordPrompt) bookmark else null,
+                                    errorMessage = authRestore.message,
+                                )
+                            }
+
+                            val restoredBearer = (authRestore as? AuthRestoreOutcome.Restored)?.session?.accessToken
+                            channelsDeferred = async {
+                                client.listChannels(bearerToken = restoredBearer)
+                            }
+                            presenceDeferred = async {
+                                try {
+                                    client.listPresence()
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Throwable) {
+                                    emptyList()
+                                }
+                            }
                         }
 
                         val restoredSession = (authRestore as? AuthRestoreOutcome.Restored)?.session
-                        val channelsDeferred = async {
-                            client.listChannels(bearerToken = restoredSession?.accessToken)
-                        }
-                        val presenceDeferred = async {
-                            try {
-                                client.listPresence()
-                            } catch (cancel: CancellationException) {
-                                throw cancel
-                            } catch (_: Throwable) {
-                                emptyList()
-                            }
-                        }
                         val specIdentity = when (authRestore) {
                             is AuthRestoreOutcome.Restored -> authRestore.session.user.userId
                             AuthRestoreOutcome.Locked -> null
