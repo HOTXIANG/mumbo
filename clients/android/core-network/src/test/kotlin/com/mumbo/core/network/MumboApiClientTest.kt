@@ -2,16 +2,22 @@ package com.mumbo.core.network
 
 import kotlinx.serialization.descriptors.elementNames
 import kotlinx.coroutines.test.runTest
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class MumboApiClientTest {
 
@@ -141,7 +147,73 @@ class MumboApiClientTest {
         val healthReq = server.takeRequest()
         assertEquals("GET", healthReq.method)
         assertEquals("/healthz", healthReq.path)
+        assertEquals("no-cache", healthReq.getHeader("Cache-Control"))
         assertNull(healthReq.getHeader("Authorization"))
+        assertNull(healthReq.getHeader("Cookie"))
+    }
+
+    @Test
+    fun `sharedHttpClient and healthzClient reuse pooled dispatcher and connection pool`() {
+        val shared = MumboApiClient.sharedHttpClient()
+        val sharedAgain = MumboApiClient.sharedHttpClient()
+        assertSame(shared, sharedAgain)
+
+        val apiA = MumboApiClient(baseUrl = server.url("/").toString(), client = shared)
+        val apiB = MumboApiClient(baseUrl = server.url("/alt").toString(), client = shared)
+        assertSame(apiA.healthzClient, apiB.healthzClient)
+        assertSame(shared.connectionPool, apiA.healthzClient.connectionPool)
+        assertSame(shared.dispatcher, apiA.healthzClient.dispatcher)
+        assertEquals(MumboApiClient.HEALTHZ_PROBE_TIMEOUT_MS.toInt(), apiA.healthzClient.callTimeoutMillis)
+        assertSame(CookieJar.NO_COOKIES, apiA.healthzClient.cookieJar)
+
+        val customPoolClient = OkHttpClient.Builder().build()
+        val customApi = MumboApiClient(baseUrl = server.url("/").toString(), client = customPoolClient)
+        assertSame(customPoolClient.connectionPool, customApi.healthzClient.connectionPool)
+        assertSame(customPoolClient.dispatcher, customApi.healthzClient.dispatcher)
+        assertEquals(MumboApiClient.HEALTHZ_PROBE_TIMEOUT_MS.toInt(), customApi.healthzClient.callTimeoutMillis)
+        assertSame(CookieJar.NO_COOKIES, customApi.healthzClient.cookieJar)
+    }
+
+    @Test
+    fun `healthzProbe forces network sends no auth or cookies and enforces bounded timeout`() = runTest {
+        val cookieClient = OkHttpClient.Builder()
+            .cookieJar(object : CookieJar {
+                override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = Unit
+                override fun loadForRequest(url: HttpUrl): List<Cookie> = listOf(
+                    Cookie.Builder()
+                        .name("session")
+                        .value("secret-cookie")
+                        .domain(url.host)
+                        .build(),
+                )
+            })
+            .build()
+        val probingClient = MumboApiClient(baseUrl = server.url("/").toString(), client = cookieClient)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+        val health = probingClient.healthzProbe()
+        assertEquals("ok", health.status)
+
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/healthz", req.path)
+        assertEquals("no-cache", req.getHeader("Cache-Control"))
+        assertEquals("application/json", req.getHeader("Accept"))
+        assertNull(req.getHeader("Authorization"))
+        assertNull(req.getHeader("Cookie"))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeadersDelay(600, TimeUnit.MILLISECONDS)
+                .setBody("""{"status":"ok"}"""),
+        )
+        try {
+            probingClient.healthzProbe(timeoutMs = 100L)
+            fail("Expected timeout NetworkError")
+        } catch (_: MumboApiException.NetworkError) {
+            // Expected bounded call timeout failure.
+        }
     }
 
     @Test

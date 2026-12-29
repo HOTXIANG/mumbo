@@ -70,7 +70,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,7 +89,10 @@ import java.util.UUID
 class ChannelSessionViewModel(
     private val voiceTransport: VoiceTransport,
     private val apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
-        MumboApiClient(baseUrl = bookmark.baseUrl)
+        MumboApiClient(
+            baseUrl = bookmark.baseUrl,
+            client = MumboApiClient.sharedHttpClient(),
+        )
     },
     initialBookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
     private val attachmentCache: AttachmentCache = AttachmentCache(),
@@ -111,6 +116,8 @@ class ChannelSessionViewModel(
     private val updatesCacheDir: File? = null,
     private val statusNanoClock: () -> Long = { System.nanoTime() },
     private val statusWallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val serverRttRefreshIntervalMs: Long = SERVER_RTT_REFRESH_INTERVAL_MS,
+    private val serverStatusRefreshIntervalMs: Long = SERVER_STATUS_REFRESH_INTERVAL_MS,
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -152,6 +159,13 @@ class ChannelSessionViewModel(
     /** Distinct-until-changed active speaker ID set isolated from [uiState]. */
     private val _speakingState = MutableStateFlow(SpeakingState())
     val speakingState: StateFlow<SpeakingState> = _speakingState.asStateFlow()
+
+    /**
+     * Live `1 s` control-plane HTTP `/healthz` RTT (ms) isolated from [uiState] so `1 Hz`
+     * ticks only recompose the leaf `ServerRttBadge` inside `NeoChannelTopBar`.
+     */
+    private val _inChannelServerRttMs = MutableStateFlow<Long?>(null)
+    val inChannelServerRttMs: StateFlow<Long?> = _inChannelServerRttMs.asStateFlow()
 
     /** Per-attachment eager `.original` download states driven by [attachmentCache]. */
     val originalDownloadStates: StateFlow<Map<String, OriginalDownloadState>> =
@@ -198,15 +212,25 @@ class ChannelSessionViewModel(
     private var muteBeforePtt: Boolean = false
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
-    // Pre-connect server status probe coordinator state (isolated from voice/auth state).
+    // Pre-connect server status & RTT probe coordinator state (isolated from voice/auth state).
     private val serverStatusGenerationByUrl = mutableMapOf<String, Long>()
     private val serverStatusInFlightJobs = mutableMapOf<String, Job>()
+    private val serverRttGenerationByUrl = mutableMapOf<String, Long>()
+    private val serverRttInFlightJobs = mutableMapOf<String, Job>()
     private val serverStatusBackoffUntilMs = mutableMapOf<String, Long>()
+    private val serverStatusLastRecoveryRefreshMs = mutableMapOf<String, Long>()
+    private val serverStatusPendingRecoveryUrls = mutableSetOf<String>()
     private var serverStatusPeriodicJob: Job? = null
+    private var serverRttPeriodicJob: Job? = null
     private var quickConnectDebounceJob: Job? = null
     private var lastQuickConnectNormalizedUrl: String? = null
     private var isServerHubForeground: Boolean = false
     private var serverHubSessionGeneration: Long = 0L
+
+    // In-channel control-plane `1 s` `/healthz` RTT polling state.
+    private var isAppForeground: Boolean = false
+    private var inChannelRttJob: Job? = null
+    private var inChannelRttPollGeneration: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -432,23 +456,20 @@ class ChannelSessionViewModel(
                 state.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == targetUrl } ||
                 lastQuickConnectNormalizedUrl == targetUrl
             if (!stillReferenced) {
-                serverStatusInFlightJobs.remove(targetUrl)?.cancel()
-                serverStatusGenerationByUrl[targetUrl] = (serverStatusGenerationByUrl[targetUrl] ?: 0L) + 1L
+                clearUnreferencedServerProbeState(targetUrl)
             }
         }
     }
 
-    /**
-     * Triggers deduplicated anonymous `GET /api/v1/status` probes across saved bookmarks,
-     * in-memory recent connections, [extraUrls], and the active Quick Connect URL.
-     * Never touches `voiceTransport`, microphone hardware, or auth tokens.
-     */
-    fun refreshServerStatuses(
-        extraUrls: List<String> = emptyList(),
-        force: Boolean = true,
-    ) {
+    private fun isServerStatusUrlReferenced(normalized: String): Boolean {
         val state = _uiState.value
-        if (state.activeBookmark != null) return
+        return state.bookmarks.any { normalizeServerStatusUrl(it.baseUrl) == normalized } ||
+            state.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == normalized } ||
+            lastQuickConnectNormalizedUrl == normalized
+    }
+
+    private fun collectServerStatusUrls(extraUrls: List<String> = emptyList()): Set<String> {
+        val state = _uiState.value
         val uniqueUrls = LinkedHashSet<String>()
         for (bookmark in state.bookmarks) {
             normalizeServerStatusUrl(bookmark.baseUrl)?.let(uniqueUrls::add)
@@ -460,6 +481,29 @@ class ChannelSessionViewModel(
             normalizeServerStatusUrl(extra)?.let(uniqueUrls::add)
         }
         lastQuickConnectNormalizedUrl?.let(uniqueUrls::add)
+        return uniqueUrls
+    }
+
+    private fun clearUnreferencedServerProbeState(normalized: String) {
+        serverStatusInFlightJobs.remove(normalized)?.cancel()
+        serverStatusGenerationByUrl[normalized] = (serverStatusGenerationByUrl[normalized] ?: 0L) + 1L
+        serverRttInFlightJobs.remove(normalized)?.cancel()
+        serverRttGenerationByUrl[normalized] = (serverRttGenerationByUrl[normalized] ?: 0L) + 1L
+        serverStatusLastRecoveryRefreshMs.remove(normalized)
+        serverStatusPendingRecoveryUrls.remove(normalized)
+    }
+
+    /**
+     * Triggers deduplicated anonymous `GET /api/v1/status` probes across saved bookmarks,
+     * in-memory recent connections, [extraUrls], and the active Quick Connect URL.
+     * Never touches `voiceTransport`, microphone hardware, or auth tokens.
+     */
+    fun refreshServerStatuses(
+        extraUrls: List<String> = emptyList(),
+        force: Boolean = true,
+    ) {
+        if (_uiState.value.activeBookmark != null) return
+        val uniqueUrls = collectServerStatusUrls(extraUrls)
         for (url in uniqueUrls) {
             launchServerStatusProbe(url, force = force)
         }
@@ -482,8 +526,7 @@ class ChannelSessionViewModel(
             val stillReferenced = state.bookmarks.any { normalizeServerStatusUrl(it.baseUrl) == previous } ||
                 state.recentBookmarks.any { normalizeServerStatusUrl(it.baseUrl) == previous }
             if (!stillReferenced) {
-                serverStatusInFlightJobs.remove(previous)?.cancel()
-                serverStatusGenerationByUrl[previous] = (serverStatusGenerationByUrl[previous] ?: 0L) + 1L
+                clearUnreferencedServerProbeState(previous)
                 _uiState.update { current ->
                     if (previous in current.serverStatusByUrl) {
                         current.copy(serverStatusByUrl = current.serverStatusByUrl - previous)
@@ -510,16 +553,38 @@ class ChannelSessionViewModel(
     }
 
     /**
-     * Manages the `30 s` foreground auto-refresh loop for the disconnected Server List hub.
-     * Cancels immediately when backgrounded (`active == false`), connecting, or cleared.
+     * Manages the two-tier foreground refresh loops for the disconnected Server List hub:
+     * a `30 s` `GET /api/v1/status` user-count loop and a separate serial wait-after-complete
+     * `1 s` `GET /healthz` RTT loop. Cancels immediately when backgrounded, connecting, or cleared.
      */
     fun setServerHubForeground(active: Boolean) {
+        val wasActive = isServerHubForeground
         isServerHubForeground = active
         if (!active || _uiState.value.activeBookmark != null) {
             cancelServerStatusProbing()
             return
         }
+        if (wasActive && serverStatusPeriodicJob?.isActive == true && serverRttPeriodicJob?.isActive == true) {
+            return
+        }
         restartServerStatusPeriodicRefresh()
+        restartServerRttPeriodicRefresh()
+    }
+
+    /**
+     * Tracks app foreground visibility (`ON_RESUME` vs `ON_PAUSE`/`ON_STOP`) for the
+     * connected-workspace `1 s` control-plane `GET /healthz` RTT loop.
+     */
+    fun setAppForeground(active: Boolean) {
+        if (isAppForeground == active) return
+        isAppForeground = active
+        if (!active) {
+            cancelInChannelRttPolling(clearValue = false)
+            return
+        }
+        if (_uiState.value.activeBookmark != null && apiClient != null && !_uiState.value.isLoading) {
+            restartInChannelRttPolling(probeImmediately = true)
+        }
     }
 
     private fun restartServerStatusPeriodicRefresh() {
@@ -534,7 +599,7 @@ class ChannelSessionViewModel(
                 _uiState.value.activeBookmark == null &&
                 serverHubSessionGeneration == hubGen
             ) {
-                delay(SERVER_STATUS_REFRESH_INTERVAL_MS)
+                delay(serverStatusRefreshIntervalMs)
                 if (!isServerHubForeground ||
                     _uiState.value.activeBookmark != null ||
                     serverHubSessionGeneration != hubGen
@@ -546,18 +611,239 @@ class ChannelSessionViewModel(
         }
     }
 
+    private fun restartServerRttPeriodicRefresh() {
+        serverRttPeriodicJob?.cancel()
+        serverRttPeriodicJob = null
+        if (!isServerHubForeground || _uiState.value.activeBookmark != null) return
+        val hubGen = serverHubSessionGeneration
+        serverRttPeriodicJob = viewModelScope.launch {
+            while (isActive &&
+                isServerHubForeground &&
+                _uiState.value.activeBookmark == null &&
+                serverHubSessionGeneration == hubGen
+            ) {
+                // Sleep after the initial `/api/v1/status` kick-off and after every finished cycle
+                // so ticks are strictly serial (wait-after-complete) with zero overlapping cycles.
+                delay(serverRttRefreshIntervalMs)
+                if (!isActive ||
+                    !isServerHubForeground ||
+                    _uiState.value.activeBookmark != null ||
+                    serverHubSessionGeneration != hubGen
+                ) {
+                    break
+                }
+                probeServerHealthOnce(hubGen)
+            }
+        }
+    }
+
+    private suspend fun probeServerHealthOnce(hubGen: Long) {
+        val urls = collectServerStatusUrls().filter { url ->
+            serverStatusInFlightJobs[url]?.isActive != true &&
+                serverRttInFlightJobs[url]?.isActive != true
+        }
+        if (urls.isEmpty()) return
+        coroutineScope {
+            urls.map { url ->
+                launch {
+                    probeSingleServerHealth(url, hubGen)
+                }
+            }.joinAll()
+        }
+    }
+
+    private suspend fun probeSingleServerHealth(url: String, hubGen: Long) {
+        val currentJob = currentCoroutineContext()[Job]
+        val statusGen = serverStatusGenerationByUrl[url] ?: 0L
+        val nextRttGen = (serverRttGenerationByUrl[url] ?: 0L) + 1L
+        serverRttGenerationByUrl[url] = nextRttGen
+        if (currentJob != null) {
+            serverRttInFlightJobs[url] = currentJob
+        }
+        val probeBookmark = ServerBookmark(
+            id = "health-probe:$url",
+            name = url,
+            baseUrl = url,
+            identity = "",
+            displayName = "",
+        )
+        try {
+            val startNs = statusNanoClock()
+            val result = try {
+                withContext(ioDispatcher) {
+                    apiClientFactory(probeBookmark).healthzProbe()
+                }
+                Result.success(((statusNanoClock() - startNs).coerceAtLeast(0L)) / 1_000_000L)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (serverRttGenerationByUrl[url] != nextRttGen ||
+                (serverStatusGenerationByUrl[url] ?: 0L) != statusGen ||
+                serverStatusInFlightJobs[url]?.isActive == true ||
+                serverHubSessionGeneration != hubGen ||
+                _uiState.value.activeBookmark != null ||
+                !isServerStatusUrlReferenced(url)
+            ) {
+                return
+            }
+            result.onSuccess { elapsedMs ->
+                val existing = _uiState.value.serverStatusByUrl[url]
+                val wasOffline = existing?.failed == true
+                val hasPendingRecovery = url in serverStatusPendingRecoveryUrls
+                // Preserve cached activeUsers/maxUsers across silent /healthz ticks; never fabricate 0.
+                _uiState.update { current ->
+                    val currentExisting = current.serverStatusByUrl[url]
+                    val merged = ServerStatusProbeSnapshot(
+                        rttMs = elapsedMs,
+                        activeUsers = currentExisting?.activeUsers,
+                        maxUsers = currentExisting?.maxUsers,
+                        isProbing = false,
+                        failed = false,
+                    )
+                    if (currentExisting == merged) {
+                        current
+                    } else {
+                        current.copy(serverStatusByUrl = current.serverStatusByUrl + (url to merged))
+                    }
+                }
+                if (wasOffline || hasPendingRecovery) {
+                    maybeTriggerRecoveryStatusRefresh(url)
+                }
+            }.onFailure {
+                serverStatusPendingRecoveryUrls.remove(url)
+                val failedSnapshot = ServerStatusProbeSnapshot(isProbing = false, failed = true)
+                _uiState.update { current ->
+                    if (current.serverStatusByUrl[url] == failedSnapshot) {
+                        current
+                    } else {
+                        current.copy(serverStatusByUrl = current.serverStatusByUrl + (url to failedSnapshot))
+                    }
+                }
+            }
+        } finally {
+            if (serverRttGenerationByUrl[url] == nextRttGen) {
+                serverRttInFlightJobs.remove(url)
+            }
+        }
+    }
+
+    private fun maybeTriggerRecoveryStatusRefresh(url: String) {
+        if (serverStatusInFlightJobs[url]?.isActive == true) return
+        val nowMs = statusWallClockMs()
+        val backoffUntil = serverStatusBackoffUntilMs[url]
+        if (backoffUntil != null) {
+            if (nowMs < backoffUntil) {
+                serverStatusPendingRecoveryUrls.add(url)
+                return
+            }
+            serverStatusBackoffUntilMs.remove(url)
+        }
+        val lastRecoveryMs = serverStatusLastRecoveryRefreshMs[url]
+        if (lastRecoveryMs != null && (nowMs - lastRecoveryMs) < SERVER_STATUS_RECOVERY_COOLDOWN_MS) {
+            serverStatusPendingRecoveryUrls.add(url)
+            return
+        }
+        serverStatusPendingRecoveryUrls.remove(url)
+        serverStatusLastRecoveryRefreshMs[url] = nowMs
+        launchServerStatusProbe(url, force = false)
+    }
+
+    private fun restartInChannelRttPolling(probeImmediately: Boolean) {
+        cancelInChannelRttPolling(clearValue = false)
+        val client = apiClient ?: return
+        if (!isAppForeground || _uiState.value.activeBookmark == null || _uiState.value.isLoading) {
+            return
+        }
+        val scopeGen = sessionScopeGeneration
+        val pollGen = inChannelRttPollGeneration
+        inChannelRttJob = viewModelScope.launch {
+            if (probeImmediately) {
+                probeInChannelRttOnce(client, scopeGen, pollGen)
+            }
+            while (isActive &&
+                isAppForeground &&
+                _uiState.value.activeBookmark != null &&
+                !_uiState.value.isLoading &&
+                apiClient === client &&
+                sessionScopeGeneration == scopeGen &&
+                inChannelRttPollGeneration == pollGen
+            ) {
+                delay(serverRttRefreshIntervalMs)
+                if (!isActive ||
+                    !isAppForeground ||
+                    _uiState.value.activeBookmark == null ||
+                    _uiState.value.isLoading ||
+                    apiClient !== client ||
+                    sessionScopeGeneration != scopeGen ||
+                    inChannelRttPollGeneration != pollGen
+                ) {
+                    break
+                }
+                probeInChannelRttOnce(client, scopeGen, pollGen)
+            }
+        }
+    }
+
+    private suspend fun probeInChannelRttOnce(
+        client: MumboControlPlaneClient,
+        scopeGen: Long,
+        pollGen: Long,
+    ) {
+        val startNs = statusNanoClock()
+        val measuredRttMs: Long? = try {
+            withContext(ioDispatcher) {
+                client.healthzProbe()
+            }
+            ((statusNanoClock() - startNs).coerceAtLeast(0L)) / 1_000_000L
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            null
+        }
+        if (sessionScopeGeneration != scopeGen ||
+            inChannelRttPollGeneration != pollGen ||
+            apiClient !== client ||
+            _uiState.value.activeBookmark == null ||
+            !isAppForeground
+        ) {
+            return
+        }
+        _inChannelServerRttMs.value = measuredRttMs
+    }
+
+    private fun cancelInChannelRttPolling(clearValue: Boolean) {
+        inChannelRttPollGeneration += 1L
+        inChannelRttJob?.cancel()
+        inChannelRttJob = null
+        if (clearValue) {
+            _inChannelServerRttMs.value = null
+        }
+    }
+
     private fun cancelServerStatusProbing() {
         serverHubSessionGeneration += 1L
         serverStatusPeriodicJob?.cancel()
         serverStatusPeriodicJob = null
+        serverRttPeriodicJob?.cancel()
+        serverRttPeriodicJob = null
         quickConnectDebounceJob?.cancel()
         quickConnectDebounceJob = null
-        val jobs = serverStatusInFlightJobs.values.toList()
+        val statusJobs = serverStatusInFlightJobs.values.toList()
         serverStatusInFlightJobs.clear()
+        val rttJobs = serverRttInFlightJobs.values.toList()
+        serverRttInFlightJobs.clear()
         for (url in serverStatusGenerationByUrl.keys.toList()) {
             serverStatusGenerationByUrl[url] = (serverStatusGenerationByUrl[url] ?: 0L) + 1L
         }
-        for (job in jobs) {
+        for (url in serverRttGenerationByUrl.keys.toList()) {
+            serverRttGenerationByUrl[url] = (serverRttGenerationByUrl[url] ?: 0L) + 1L
+        }
+        for (job in statusJobs) {
+            job.cancel()
+        }
+        for (job in rttJobs) {
             job.cancel()
         }
         _uiState.update { current ->
@@ -589,11 +875,16 @@ class ChannelSessionViewModel(
         previousJob?.cancel()
 
         val hubGen = serverHubSessionGeneration
-        _uiState.update { current ->
-            val existing = current.serverStatusByUrl[normalized]
-            val nextSnapshot = existing?.copy(isProbing = true, failed = false)
-                ?: ServerStatusProbeSnapshot(isProbing = true)
-            current.copy(serverStatusByUrl = current.serverStatusByUrl + (normalized to nextSnapshot))
+        val shouldShowSpinner = force || _uiState.value.serverStatusByUrl[normalized]?.let { existing ->
+            existing.rttMs == null && !existing.failed
+        } != false
+        if (shouldShowSpinner) {
+            _uiState.update { current ->
+                val existing = current.serverStatusByUrl[normalized]
+                val nextSnapshot = existing?.copy(isProbing = true, failed = false)
+                    ?: ServerStatusProbeSnapshot(isProbing = true)
+                current.copy(serverStatusByUrl = current.serverStatusByUrl + (normalized to nextSnapshot))
+            }
         }
 
         val probeBookmark = ServerBookmark(
@@ -625,6 +916,7 @@ class ChannelSessionViewModel(
                 }
                 result.onSuccess { status ->
                     serverStatusBackoffUntilMs.remove(normalized)
+                    serverStatusPendingRecoveryUrls.remove(normalized)
                     _uiState.update { current ->
                         current.copy(
                             serverStatusByUrl = current.serverStatusByUrl + (
@@ -654,6 +946,7 @@ class ChannelSessionViewModel(
                             )
                         }
                     } else {
+                        serverStatusPendingRecoveryUrls.remove(normalized)
                         _uiState.update { current ->
                             current.copy(
                                 serverStatusByUrl = current.serverStatusByUrl + (
@@ -753,7 +1046,11 @@ class ChannelSessionViewModel(
                 val client = apiClientFactory(bookmark)
                 apiClient = client
                 val fanOut = coroutineScope {
-                    val healthDeferred = async { client.healthz() }
+                    val healthDeferred = async {
+                        val startNs = statusNanoClock()
+                        client.healthzProbe()
+                        ((statusNanoClock() - startNs).coerceAtLeast(0L)) / 1_000_000L
+                    }
                     val serverInfoDeferred = async { client.getServerInfo() }
                     val channelsDeferred = async { client.listChannels(bearerToken = null) }
                     val presenceDeferred = async {
@@ -798,7 +1095,7 @@ class ChannelSessionViewModel(
                             }
                         }
                     }
-                    healthDeferred.await()
+                    val initialHealthRttMs = healthDeferred.await()
                     val loadedChannels = channelsDeferred.await()
                     val loadedPresence = presenceDeferred.await()
                     val specToken = speculativeTokenDeferred?.await()
@@ -807,6 +1104,7 @@ class ChannelSessionViewModel(
                         channels = loadedChannels,
                         presence = loadedPresence,
                         speculativeToken = specToken,
+                        initialHealthRttMs = initialHealthRttMs,
                     )
                 }
                 Result.success(fanOut)
@@ -876,6 +1174,8 @@ class ChannelSessionViewModel(
                     )
                 }
                 val client = apiClient ?: return@onSuccess
+                _inChannelServerRttMs.value = fanOut.initialHealthRttMs
+                restartInChannelRttPolling(probeImmediately = false)
                 startEventSync(client)
                 initialChannelId?.let { loadChannelHistory(it) }
             }.onFailure { err ->
@@ -884,6 +1184,7 @@ class ChannelSessionViewModel(
                 speculativeTokenEntry = null
                 lastServerConnectMs = null
                 apiClient = null
+                cancelInChannelRttPolling(clearValue = true)
                 _uiState.update {
                     it.copy(
                         activeBookmark = null,
@@ -4698,6 +4999,7 @@ class ChannelSessionViewModel(
     private fun advanceSessionScope() {
         sessionScopeGeneration += 1L
         eventSequenceApplied = 0L
+        cancelInChannelRttPolling(clearValue = true)
         sfuPrewarmJob?.cancel()
         sfuPrewarmJob = null
         speculativeTokenEntry = null
@@ -4726,6 +5028,7 @@ class ChannelSessionViewModel(
         val channels: List<Channel>,
         val presence: List<com.mumbo.core.network.PresenceParticipant>,
         val speculativeToken: JoinTokenResult?,
+        val initialHealthRttMs: Long,
     )
 
     private fun captureScope(): SessionScope? {
@@ -5384,6 +5687,8 @@ class ChannelSessionViewModel(
 
         private const val SPECULATIVE_TOKEN_MAX_AGE_NS = 30_000_000_000L
         internal const val SERVER_STATUS_REFRESH_INTERVAL_MS = 30_000L
+        internal const val SERVER_RTT_REFRESH_INTERVAL_MS = 1_000L
+        internal const val SERVER_STATUS_RECOVERY_COOLDOWN_MS = 5_000L
         internal const val QUICK_CONNECT_DEBOUNCE_MS = 350L
         internal const val STATUS_RATE_LIMIT_BACKOFF_MS = 60_000L
         private const val MAX_RECENT_BOOKMARKS = 10
@@ -5412,7 +5717,10 @@ class ChannelSessionViewModel(
         fun factory(
             voiceTransport: VoiceTransport,
             apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
-                MumboApiClient(baseUrl = bookmark.baseUrl)
+                MumboApiClient(
+                    baseUrl = bookmark.baseUrl,
+                    client = MumboApiClient.sharedHttpClient(),
+                )
             },
             appUpdateService: AppUpdateService? = null,
             currentVersionName: String = "0.1.0",

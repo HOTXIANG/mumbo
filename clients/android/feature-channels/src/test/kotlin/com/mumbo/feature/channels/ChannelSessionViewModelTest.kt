@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.lifecycle.ViewModelStore
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
 import com.mumbo.core.mcp.MediaQoSSnapshot
@@ -43,14 +44,20 @@ import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1112,6 +1119,212 @@ class ChannelSessionViewModelTest {
         )
     }
 
+    @Test
+    fun `in-channel 1s healthz loop isolates uiState pauses in background and clears on disconnect and onCleared`() = runTest {
+        var fakeNano = 1_000_000_000L
+        var probeCalls = 0
+        var activeProbes = 0
+        var maxConcurrentProbes = 0
+        var probeDelayMs = 0L
+        var nextRttMs = 15L
+        var shouldFail = false
+        val scopedApi = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                probeCalls += 1
+                activeProbes += 1
+                if (activeProbes > maxConcurrentProbes) {
+                    maxConcurrentProbes = activeProbes
+                }
+                try {
+                    if (probeDelayMs > 0L) {
+                        delay(probeDelayMs)
+                    }
+                    if (shouldFail) {
+                        throw MumboApiException.NetworkError("timeout")
+                    }
+                    fakeNano += nextRttMs * 1_000_000L
+                    HealthResponse("ok")
+                } finally {
+                    activeProbes -= 1
+                }
+            }
+        }
+        val store = ViewModelStore()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { scopedApi },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+        store.put("in-channel-rtt", vm)
+
+        vm.setAppForeground(true)
+        vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        runCurrent()
+        assertEquals(15L, vm.inChannelServerRttMs.value)
+        assertEquals(1, probeCalls)
+
+        // Track uiState emissions: 1 Hz RTT updates must never emit into uiState.
+        var uiStateEmissions = 0
+        val observerJob = launch {
+            vm.uiState.collect { uiStateEmissions += 1 }
+        }
+        runCurrent()
+        val baselineEmissions = uiStateEmissions
+
+        nextRttMs = 42L
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(42L, vm.inChannelServerRttMs.value)
+        assertEquals(2, probeCalls)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Serial wait-after-complete: 1500ms probe must not overlap next tick.
+        probeDelayMs = 1_500L
+        nextRttMs = 28L
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(3, probeCalls)
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertEquals(28L, vm.inChannelServerRttMs.value)
+        assertEquals(3, probeCalls)
+        assertEquals(1, maxConcurrentProbes)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Failure clears RTT to null without emitting into uiState.
+        probeDelayMs = 0L
+        shouldFail = true
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Pause stops polling immediately; resume triggers an immediate recovery probe.
+        shouldFail = false
+        nextRttMs = 19L
+        vm.setAppForeground(false)
+        val callsWhilePaused = probeCalls
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsWhilePaused, probeCalls)
+
+        vm.setAppForeground(true)
+        runCurrent()
+        assertEquals(callsWhilePaused + 1, probeCalls)
+        assertEquals(19L, vm.inChannelServerRttMs.value)
+
+        // Disconnect clears RTT to null and stops polling.
+        vm.disconnectFromServer()
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        val callsAfterDisconnect = probeCalls
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsAfterDisconnect, probeCalls)
+
+        // Reconnect and verify onCleared() cancels loop and clears RTT to null.
+        vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        runCurrent()
+        assertEquals(19L, vm.inChannelServerRttMs.value)
+        val callsBeforeClear = probeCalls
+        store.clear()
+        assertNull(vm.inChannelServerRttMs.value)
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsBeforeClear, probeCalls)
+        observerJob.cancel()
+    }
+
+    @Test
+    fun `stale in-channel healthz response after disconnect or server switch is discarded`() = runTest {
+        val lateGateA = CompletableDeferred<HealthResponse>()
+        var serverACalls = 0
+        val apiA = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                serverACalls += 1
+                if (serverACalls == 1) {
+                    HealthResponse("ok")
+                } else {
+                    withContext(NonCancellable) { lateGateA.await() }
+                }
+            }
+        }
+        var fakeNano = 1_000_000_000L
+        val apiB = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                fakeNano += 11_000_000L
+                HealthResponse("ok")
+            }
+        }
+        val serverA = ServerBookmark("srv-a", "A", "https://a.example.org", "alice", "Alice")
+        val serverB = ServerBookmark("srv-b", "B", "https://b.example.org", "alice", "Alice")
+
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { target -> if (target.id == "srv-a") apiA else apiB },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+
+        vm.setAppForeground(true)
+        vm.connectToServer(serverA)
+        runCurrent()
+        assertEquals(0L, vm.inChannelServerRttMs.value)
+
+        // Start in-flight tick #2 on server A.
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, serverACalls)
+
+        // Disconnect clears to null; late server A response must be ignored.
+        vm.disconnectFromServer()
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        lateGateA.complete(HealthResponse("ok"))
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+
+        // Switch from A -> B with an in-flight probe on A; late A response must not overwrite B's RTT.
+        val switchGateA = CompletableDeferred<HealthResponse>()
+        var switchCallsA = 0
+        val switchApiA = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                switchCallsA += 1
+                if (switchCallsA == 1) {
+                    fakeNano += 3_000_000L
+                    HealthResponse("ok")
+                } else {
+                    withContext(NonCancellable) { switchGateA.await() }
+                }
+            }
+        }
+        val vmSwitch = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { target -> if (target.id == "srv-a") switchApiA else apiB },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+        vmSwitch.setAppForeground(true)
+        vmSwitch.connectToServer(serverA)
+        runCurrent()
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, switchCallsA)
+
+        vmSwitch.connectToServer(serverB)
+        runCurrent()
+        assertEquals(11L, vmSwitch.inChannelServerRttMs.value)
+
+        fakeNano += 999_000_000L
+        switchGateA.complete(HealthResponse("ok"))
+        runCurrent()
+        assertEquals(11L, vmSwitch.inChannelServerRttMs.value)
+        vmSwitch.disconnectFromServer()
+        vmSwitch.setAppForeground(false)
+        runCurrent()
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
@@ -1127,6 +1340,7 @@ class ChannelSessionViewModelTest {
         var tokenCallCount: Int = 0
         var failTokenForChannel: String? = null
         var serverTimingOverride: TokenServerTiming? = null
+        var healthzProbeHandler: (suspend () -> HealthResponse)? = null
         var healthzStarted: CompletableDeferred<Unit>? = null
         var serverInfoStarted: CompletableDeferred<Unit>? = null
         var listChannelsStarted: CompletableDeferred<Unit>? = null
@@ -1168,6 +1382,9 @@ class ChannelSessionViewModelTest {
             healthzGate?.await()
             return HealthResponse("ok")
         }
+
+        override suspend fun healthzProbe(): HealthResponse =
+            healthzProbeHandler?.invoke() ?: healthz()
 
         override suspend fun getServerInfo(): ServerInfo {
             serverInfoStarted?.complete(Unit)

@@ -370,6 +370,7 @@ class MainActivity : ComponentActivity() {
                             onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                             localInputMonitorFlow = viewModel.localInputMonitor,
                             speakingStateFlow = viewModel.speakingState,
+                            serverRttMsFlow = viewModel.inChannelServerRttMs,
                             onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                             onPasteImage = { uri ->
                                 lifecycleScope.launch {
@@ -460,15 +461,18 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as MumboApplication
         viewModel.setCanRequestPackageInstalls(app.apkInstallHelper.canRequestPackageInstalls())
+        viewModel.setAppForeground(true)
     }
 
     override fun onPause() {
         viewModel.releasePtt()
+        viewModel.setAppForeground(false)
         super.onPause()
     }
 
     override fun onStop() {
         viewModel.releasePtt()
+        viewModel.setAppForeground(false)
         super.onStop()
     }
 
