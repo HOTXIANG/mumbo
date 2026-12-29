@@ -232,6 +232,51 @@ public sealed class ChatUxHelpersTests
         Assert.Equal(1.5, (w - 24) / (h - 104), 2);
 
         Assert.Equal((640.0, 480.0), PhotoStackMath.ComputeQuickLookPanelSize(0, 0, 1, 1440, 900, 24, 104));
+
+        // 1920x1080 and 2560x1440 @ 1x allow the full 78% viewport clamp without capping at 1400x1000.
+        (double w1080, double h1080) = PhotoStackMath.ComputeQuickLookPanelSize(3840, 1600, 1, 1920, 1080, 24, 104);
+        Assert.Equal(1497.0, w1080);
+        Assert.Equal(718.0, h1080);
+        (double w1440, double h1440) = PhotoStackMath.ComputeQuickLookPanelSize(3840, 2160, 1, 2560, 1440, 24, 104);
+        Assert.Equal(1123.0, h1440);
+        Assert.InRange(w1440, 1800.0, 1996.0);
+    }
+
+    [Fact]
+    public void AttachmentDimensionCache_PreservesMeasuredDimsWithLruAndMetadataPrecedence()
+    {
+        Assert.Equal(512, AttachmentDimensionCache.DefaultMaxEntries);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AttachmentDimensionCache(0));
+
+        var cache = new AttachmentDimensionCache(maxEntries: 2);
+        cache.Record("att-1", 800, 600);
+        cache.Record("att-2", 1200, 900);
+        Assert.Equal(2, cache.Count);
+
+        // Ignore invalid inputs without disturbing existing entries.
+        cache.Record("", 100, 100);
+        cache.Record("att-bad", 0, 100);
+        cache.Record("att-bad", 100, -5);
+        Assert.Equal(2, cache.Count);
+
+        // Access att-1 so att-2 becomes least-recently-used and gets evicted on insert.
+        Assert.True(cache.TryGet("att-1", out int w1, out int h1));
+        Assert.Equal((800, 600), (w1, h1));
+        cache.Record("att-3", 640, 480);
+
+        Assert.Equal(2, cache.Count);
+        Assert.False(cache.TryGet("att-2", out _, out _));
+        Assert.Equal((800, 600), cache.Resolve("att-1", 0, 0));
+        Assert.Equal((1600, 1200), cache.Resolve("att-1", 1600, 1200));
+        Assert.Null(cache.Resolve("att-missing", 0, 0));
+
+        // Re-recording updates dimensions in place.
+        cache.Record("att-3", 1024, 768);
+        Assert.Equal((1024, 768), cache.Resolve("att-3", 0, 0));
+
+        cache.Clear();
+        Assert.Equal(0, cache.Count);
+        Assert.Null(cache.Resolve("att-1", 0, 0));
     }
 
     [Fact]

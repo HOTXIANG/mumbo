@@ -67,6 +67,7 @@ public sealed partial class PhotoStackControl : UserControl
     private Func<string, CancellationToken, Task<string?>>? _loadLiveVideoFileAsync;
     private Func<bool, bool>? _shouldMuteLivePhotoByDefault;
     private Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
+    private AttachmentDimensionCache? _dimensionCache;
     private QuickLookFrameStore? _frameStore;
     private Func<QuickLookSourceRect?>? _viewportProvider;
     private FrameworkElement? _topCardElement;
@@ -189,7 +190,8 @@ public sealed partial class PhotoStackControl : UserControl
         Func<string, byte[]?>? originalBytesProvider = null,
         Func<string, CancellationToken, Task<string?>>? loadLiveVideoFileAsync = null,
         Func<bool, bool>? shouldMuteLivePhotoByDefault = null,
-        Func<RetentionPolicyInfo?>? retentionPolicyProvider = null)
+        Func<RetentionPolicyInfo?>? retentionPolicyProvider = null,
+        AttachmentDimensionCache? dimensionCache = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         CancelPendingLoads();
@@ -204,6 +206,7 @@ public sealed partial class PhotoStackControl : UserControl
         _loadLiveVideoFileAsync = loadLiveVideoFileAsync;
         _shouldMuteLivePhotoByDefault = shouldMuteLivePhotoByDefault;
         _retentionPolicyProvider = retentionPolicyProvider;
+        _dimensionCache = dimensionCache;
         _animationsEnabled = animationsEnabled;
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count);
 
@@ -560,8 +563,12 @@ public sealed partial class PhotoStackControl : UserControl
     private void RenderSingleImage(string attachmentId)
     {
         AttachmentResponse? meta = _metadataProvider?.Invoke(attachmentId);
-        (double width, double height) = meta is { Width: > 0, Height: > 0 }
-            ? ComputeFittedSize(meta.Width, meta.Height, PhotoStackMetrics.SingleImageMaxWidth, PhotoStackMetrics.SingleImageMaxHeight)
+        bool hasMetaDims = meta is { Width: > 0, Height: > 0 };
+        (int Width, int Height)? resolvedDims = hasMetaDims
+            ? (meta!.Width, meta.Height)
+            : _dimensionCache?.Resolve(attachmentId, 0, 0);
+        (double width, double height) = resolvedDims is { Width: > 0, Height: > 0 } known
+            ? ComputeFittedSize(known.Width, known.Height, PhotoStackMetrics.SingleImageMaxWidth, PhotoStackMetrics.SingleImageMaxHeight)
             : (200.0, 150.0);
 
         SingleImageBorder.Width = width;
@@ -591,6 +598,22 @@ public sealed partial class PhotoStackControl : UserControl
 
         if (DecodedImageCache.Thumbnails.TryGet(GetThumbnailCacheKey(attachmentId), out BitmapImage? cached))
         {
+            if (!hasMetaDims && cached.PixelWidth > 0 && cached.PixelHeight > 0)
+            {
+                _dimensionCache?.Record(attachmentId, cached.PixelWidth, cached.PixelHeight);
+                (double cachedW, double cachedH) = ComputeFittedSize(
+                    cached.PixelWidth,
+                    cached.PixelHeight,
+                    PhotoStackMetrics.SingleImageMaxWidth,
+                    PhotoStackMetrics.SingleImageMaxHeight);
+                SingleImageBorder.Width = cachedW;
+                SingleImageBorder.Height = cachedH;
+                SingleImageStage.Width = cachedW;
+                SingleImageStage.Height = cachedH;
+                SingleImageView.Width = cachedW;
+                SingleImageView.Height = cachedH;
+            }
+
             SingleImageView.Source = cached;
             SingleImageView.Visibility = Visibility.Visible;
             SingleLoadingRing.IsActive = false;
@@ -620,8 +643,9 @@ public sealed partial class PhotoStackControl : UserControl
 
         _ = LoadThumbnailAsync(attachmentId, bitmap =>
         {
-            if (bitmap.PixelWidth > 0 && bitmap.PixelHeight > 0)
+            if (!hasMetaDims && bitmap.PixelWidth > 0 && bitmap.PixelHeight > 0)
             {
+                _dimensionCache?.Record(attachmentId, bitmap.PixelWidth, bitmap.PixelHeight);
                 (double fittedW, double fittedH) = ComputeFittedSize(
                     bitmap.PixelWidth,
                     bitmap.PixelHeight,
