@@ -104,6 +104,31 @@ public sealed partial class MainWindow : Window
     private bool _wasMessagesJoined;
     private string? _lastDirectPeerId;
     private string? _hydratedDirectInboxScopeKey;
+    private string? _inFlightDirectInboxScopeKey;
+    private long _directInboxHydrationGeneration;
+    private readonly record struct SwitchThemeBrushes(
+        SolidColorBrush TrackBrush,
+        SolidColorBrush AccentBrush,
+        SolidColorBrush OrangeBrush,
+        SolidColorBrush FailedTextBrush,
+        SolidColorBrush PhaseTextBrush);
+    private ElementTheme _cachedSwitchBrushTheme = ElementTheme.Default;
+    private SwitchThemeBrushes? _cachedSwitchBrushes;
+    private bool _switchChromeVisible;
+    private bool _lastSwitchIsFailed;
+    private ChannelSwitchPhase _lastSwitchUiPhase = ChannelSwitchPhase.Idle;
+    private string? _lastSwitchUiChannelId;
+    private string? _lastSwitchUiChannelName;
+    private string? _lastSwitchUiPhaseText;
+    private int _lastSwitchUiPercent = -1;
+    private string? _lastSwitchUiError;
+    private bool _lastSwitchUiRetryVisible;
+    private bool _lastSwitchUiAnimationsEnabled = true;
+    private ElementTheme _lastSwitchUiTheme = ElementTheme.Default;
+    private string? _lastSwitchCapsuleA11yName;
+    private string? _lastSwitchBarItemStatus;
+    private double _lastAppliedSwitchScaleX;
+    private Microsoft.UI.Xaml.Media.Animation.Storyboard? _switchProgressStoryboard;
     private LiquidGlassBrush? _toolbarGlassBrush;
     private LiquidGlassBrush? _switchCapsuleGlassBrush;
     private NotificationPreferencesSnapshot _notificationPreferences = new(
@@ -499,10 +524,13 @@ public sealed partial class MainWindow : Window
         Activated -= MainWindow_Activated;
         RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
+        _switchProgressStoryboard?.Stop();
+        _switchProgressStoryboard = null;
         G2CornerClipHelper.DetachContinuousCornerClip(ToolbarControlPill);
         G2CornerClipHelper.DetachContinuousCornerClip(SwitchStatusCapsule);
         _toolbarGlassBrush = null;
         _switchCapsuleGlassBrush = null;
+        _cachedSwitchBrushes = null;
         try
         {
             AppWindow.Changed -= MainAppWindow_Changed;
@@ -649,6 +677,7 @@ public sealed partial class MainWindow : Window
 
         ApplyLiquidGlassChromeTheme();
         UpdateToolbarState(_session.IsConnected);
+        UpdateChannelSwitchUi(_session.IsConnected);
     }
 
     private void ConfigureLiquidGlassChrome()
@@ -899,8 +928,8 @@ public sealed partial class MainWindow : Window
                 Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
                 break;
 
-            case SessionPropertyRoute.ChannelSwitchProgress:
-                // Phase changes also raise SwitchPhase, which still takes the full path.
+            case SessionPropertyRoute.SwitchTransitionLeafOnly:
+                // Progress-only ticks update the hairline GPU scale transform and percent text only.
                 Interlocked.Exchange(ref _needsChannelSwitchUpdate, 1);
                 break;
 
@@ -981,7 +1010,7 @@ public sealed partial class MainWindow : Window
 
                 if (channelSwitchUpdate)
                 {
-                    UpdateChannelSwitchUi(_session.IsConnected);
+                    UpdateChannelSwitchProgressLeaf(_session.IsConnected);
                 }
             }
         }))
@@ -1026,6 +1055,8 @@ public sealed partial class MainWindow : Window
         if (!connected)
         {
             _hydratedDirectInboxScopeKey = null;
+            _inFlightDirectInboxScopeKey = null;
+            Interlocked.Increment(ref _directInboxHydrationGeneration);
             _lastDirectPeerId = null;
             ChannelTreePane.ClearAvatarLoads();
             DecodedImageCache.ClearAll();
@@ -1041,15 +1072,19 @@ public sealed partial class MainWindow : Window
             string? inboxScopeKey = _session.GetDirectInboxScopeKey();
             if (!string.IsNullOrEmpty(inboxScopeKey))
             {
-                if (!string.Equals(_hydratedDirectInboxScopeKey, inboxScopeKey, StringComparison.Ordinal))
+                if (!string.Equals(_hydratedDirectInboxScopeKey, inboxScopeKey, StringComparison.Ordinal)
+                    && !string.Equals(_inFlightDirectInboxScopeKey, inboxScopeKey, StringComparison.Ordinal))
                 {
-                    _hydratedDirectInboxScopeKey = inboxScopeKey;
-                    _ = _session.LoadDirectConversationsAsync();
+                    _inFlightDirectInboxScopeKey = inboxScopeKey;
+                    long hydrationGen = Interlocked.Increment(ref _directInboxHydrationGeneration);
+                    _ = HydrateDirectInboxPostJoinAsync(inboxScopeKey, hydrationGen);
                 }
             }
             else
             {
                 _hydratedDirectInboxScopeKey = null;
+                _inFlightDirectInboxScopeKey = null;
+                Interlocked.Increment(ref _directInboxHydrationGeneration);
             }
 
             HashSet<string> onlineIds = new(StringComparer.Ordinal);
@@ -1273,108 +1308,329 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void UpdateChannelSwitchUi(bool connected)
+    private async Task HydrateDirectInboxPostJoinAsync(string inboxScopeKey, long hydrationGen)
+    {
+        bool completed = await _session.SchedulePostJoinDirectConversationsRefreshAsync();
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (_isClosed || Interlocked.Read(ref _directInboxHydrationGeneration) != hydrationGen)
+            {
+                return;
+            }
+
+            if (string.Equals(_inFlightDirectInboxScopeKey, inboxScopeKey, StringComparison.Ordinal))
+            {
+                _inFlightDirectInboxScopeKey = null;
+            }
+
+            if (completed && string.Equals(_session.GetDirectInboxScopeKey(), inboxScopeKey, StringComparison.Ordinal))
+            {
+                _hydratedDirectInboxScopeKey = inboxScopeKey;
+            }
+        });
+    }
+
+    private SwitchThemeBrushes GetSwitchThemeBrushes(ElementTheme theme)
+    {
+        if (_cachedSwitchBrushes is { } cached && _cachedSwitchBrushTheme == theme)
+        {
+            return cached;
+        }
+
+        var created = new SwitchThemeBrushes(
+            TrackBrush: NeoMumbleThemeHelper.CreateBrush(
+                theme == ElementTheme.Light
+                    ? global::Windows.UI.Color.FromArgb(0x1A, 0x00, 0x00, 0x00)
+                    : global::Windows.UI.Color.FromArgb(0x29, 0xFF, 0xFF, 0xFF)),
+            AccentBrush: NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme)),
+            OrangeBrush: NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticOrange(theme)),
+            FailedTextBrush: NeoMumbleThemeHelper.CreateBrush(
+                theme == ElementTheme.Light
+                    ? global::Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E)
+                    : global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7)),
+            PhaseTextBrush: NeoMumbleThemeHelper.CreateBrush(
+                theme == ElementTheme.Light
+                    ? global::Windows.UI.Color.FromArgb(0x99, 0x3C, 0x3C, 0x43)
+                    : global::Windows.UI.Color.FromArgb(0x99, 0xEB, 0xEB, 0xF5)));
+
+        _cachedSwitchBrushTheme = theme;
+        _cachedSwitchBrushes = created;
+        return created;
+    }
+
+    private void HideChannelSwitchUi()
+    {
+        if (!_switchChromeVisible)
+        {
+            return;
+        }
+
+        _switchProgressStoryboard?.Stop();
+        _switchProgressStoryboard = null;
+        SwitchProgressScaleTransform.ScaleX = 0.0;
+        _lastAppliedSwitchScaleX = 0.0;
+
+        SwitchProgressBar.Visibility = Visibility.Collapsed;
+        SwitchCapsuleRing.IsActive = false;
+        SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+        SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+        SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
+        SwitchRetryButton.Visibility = Visibility.Collapsed;
+        SwitchDismissButton.Visibility = Visibility.Collapsed;
+        SwitchStatusCapsuleHost.Visibility = Visibility.Collapsed;
+
+        _switchChromeVisible = false;
+        _lastSwitchIsFailed = false;
+        _lastSwitchUiPhase = ChannelSwitchPhase.Idle;
+        _lastSwitchUiChannelId = null;
+        _lastSwitchUiChannelName = null;
+        _lastSwitchUiPhaseText = null;
+        _lastSwitchUiPercent = -1;
+        _lastSwitchUiError = null;
+        _lastSwitchUiRetryVisible = false;
+        _lastSwitchCapsuleA11yName = null;
+        _lastSwitchBarItemStatus = null;
+    }
+
+    private void ApplySwitchProgressScale(double targetScale, bool animationsEnabled, bool isFailed)
+    {
+        double clamped = Math.Clamp(targetScale, 0.0, 1.0);
+        if (Math.Abs(clamped - _lastAppliedSwitchScaleX) < 0.0001)
+        {
+            return;
+        }
+
+        double previousScale = _lastAppliedSwitchScaleX;
+        _switchProgressStoryboard?.Stop();
+        _switchProgressStoryboard = null;
+        SwitchProgressScaleTransform.ScaleX = clamped;
+        _lastAppliedSwitchScaleX = clamped;
+
+        if (animationsEnabled && !isFailed && clamped > previousScale)
+        {
+            var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                From = previousScale,
+                To = clamped,
+                Duration = new Duration(TimeSpan.FromMilliseconds(260)),
+                EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase
+                {
+                    EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+                },
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, SwitchProgressScaleTransform);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "ScaleX");
+
+            var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+            sb.Children.Add(anim);
+            _switchProgressStoryboard = sb;
+            sb.Begin();
+        }
+    }
+
+    private void UpdateChannelSwitchProgressLeaf(bool connected)
     {
         ChannelSwitchStatus status = _session.ChannelSwitchStatus;
         if (!connected || status.IsIdle || status.IsReady)
         {
-            SwitchProgressBar.IsIndeterminate = false;
-            SwitchProgressBar.Visibility = Visibility.Collapsed;
-            SwitchCapsuleRing.IsActive = false;
-            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
-            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
-            SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
-            SwitchRetryButton.Visibility = Visibility.Collapsed;
-            SwitchDismissButton.Visibility = Visibility.Collapsed;
-            SwitchStatusCapsuleHost.Visibility = Visibility.Collapsed;
+            HideChannelSwitchUi();
             return;
         }
 
         ElementTheme theme = RootGrid.ActualTheme;
         bool animationsEnabled = GetAnimationsEnabled();
-        double progressPercent = Math.Round(ChannelSwitchStatus.ClampProgress(status.Progress) * 100.0);
+        if (!_switchChromeVisible
+            || status.Phase != _lastSwitchUiPhase
+            || status.IsFailed != _lastSwitchIsFailed
+            || !string.Equals(status.TargetChannelId, _lastSwitchUiChannelId, StringComparison.Ordinal)
+            || !string.Equals(status.Error, _lastSwitchUiError, StringComparison.Ordinal)
+            || theme != _lastSwitchUiTheme
+            || animationsEnabled != _lastSwitchUiAnimationsEnabled)
+        {
+            UpdateChannelSwitchUi(connected);
+            return;
+        }
 
-        SwitchProgressBar.Background = theme == ElementTheme.Light
-            ? NeoMumbleThemeHelper.CreateBrush(global::Windows.UI.Color.FromArgb(0x1A, 0x00, 0x00, 0x00))
-            : NeoMumbleThemeHelper.CreateBrush(global::Windows.UI.Color.FromArgb(0x29, 0xFF, 0xFF, 0xFF));
-        SwitchProgressBar.IsIndeterminate = false;
-        SwitchProgressBar.Value = progressPercent;
-        SwitchProgressBar.Visibility = Visibility.Visible;
-        AutomationProperties.SetItemStatus(SwitchProgressBar, $"{(int)progressPercent} percent");
+        double clampedProgress = ChannelSwitchStatus.ClampProgress(status.Progress);
+        int progressPercent = (int)Math.Round(clampedProgress * 100.0);
+        ApplySwitchProgressScale(clampedProgress, animationsEnabled, status.IsFailed);
+
+        if (!status.IsFailed && progressPercent != _lastSwitchUiPercent)
+        {
+            SwitchCapsulePercentText.Text = $"{progressPercent}%";
+            _lastSwitchUiPercent = progressPercent;
+        }
+
+        string itemStatus = $"{progressPercent} percent";
+        if (!string.Equals(itemStatus, _lastSwitchBarItemStatus, StringComparison.Ordinal))
+        {
+            AutomationProperties.SetItemStatus(SwitchProgressBar, itemStatus);
+            _lastSwitchBarItemStatus = itemStatus;
+        }
+
+        string phaseLabel = status.IsFailed
+            ? ChannelSwitchStatus.SanitizeError(status.Error)
+            : status.Phase.GetStatusLabel();
+        if (!string.Equals(phaseLabel, _lastSwitchUiPhaseText, StringComparison.Ordinal))
+        {
+            SwitchCapsulePhaseText.Text = phaseLabel;
+            _lastSwitchUiPhaseText = phaseLabel;
+        }
+    }
+
+    private void UpdateChannelSwitchUi(bool connected)
+    {
+        ChannelSwitchStatus status = _session.ChannelSwitchStatus;
+        if (!connected || status.IsIdle || status.IsReady)
+        {
+            HideChannelSwitchUi();
+            return;
+        }
+
+        ElementTheme theme = RootGrid.ActualTheme;
+        bool animationsEnabled = GetAnimationsEnabled();
+        double clampedProgress = ChannelSwitchStatus.ClampProgress(status.Progress);
+        int progressPercent = (int)Math.Round(clampedProgress * 100.0);
+        SwitchThemeBrushes brushes = GetSwitchThemeBrushes(theme);
+
+        bool wasVisible = _switchChromeVisible;
+        bool themeChanged = !wasVisible || theme != _lastSwitchUiTheme;
+        bool stateChanged = !wasVisible || status.IsFailed != _lastSwitchIsFailed || themeChanged;
+        bool motionChanged = !wasVisible || animationsEnabled != _lastSwitchUiAnimationsEnabled;
+
+        if (themeChanged)
+        {
+            SwitchProgressBar.Background = brushes.TrackBrush;
+        }
+
+        if (!wasVisible)
+        {
+            SwitchProgressBar.Visibility = Visibility.Visible;
+            SwitchStatusCapsuleHost.Visibility = Visibility.Visible;
+        }
+
+        string itemStatus = $"{progressPercent} percent";
+        if (!string.Equals(itemStatus, _lastSwitchBarItemStatus, StringComparison.Ordinal))
+        {
+            AutomationProperties.SetItemStatus(SwitchProgressBar, itemStatus);
+            _lastSwitchBarItemStatus = itemStatus;
+        }
 
         string channelDisplayName = ResolveSwitchDisplayName(status);
-        SwitchStatusCapsuleHost.Visibility = Visibility.Visible;
+        bool retryVisible = status.IsFailed && !string.IsNullOrWhiteSpace(status.TargetChannelId);
 
         if (status.IsFailed)
         {
-            SolidColorBrush orangeBrush = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticOrange(theme));
-            SwitchProgressBar.Foreground = orangeBrush;
-            SwitchCapsuleRing.IsActive = false;
-            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
-            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
-            SwitchCapsuleErrorIcon.Visibility = Visibility.Visible;
-            SwitchCapsuleErrorIcon.Foreground = orangeBrush;
+            if (stateChanged)
+            {
+                SwitchProgressFill.Background = brushes.OrangeBrush;
+                SwitchCapsuleRing.IsActive = false;
+                SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+                SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+                SwitchCapsuleErrorIcon.Foreground = brushes.OrangeBrush;
+                SwitchCapsuleErrorIcon.Visibility = Visibility.Visible;
+                SwitchCapsuleChannelText.Text = string.Empty;
+                SwitchCapsuleChannelText.Visibility = Visibility.Collapsed;
+                SwitchCapsulePhaseText.Foreground = brushes.FailedTextBrush;
+                SwitchCapsulePercentText.Text = string.Empty;
+                SwitchCapsulePercentText.Visibility = Visibility.Collapsed;
+                SwitchDismissButton.Visibility = Visibility.Visible;
+                _lastSwitchUiChannelName = string.Empty;
+                _lastSwitchUiPercent = -1;
+            }
+
+            if (!wasVisible || retryVisible != _lastSwitchUiRetryVisible || status.IsFailed != _lastSwitchIsFailed)
+            {
+                SwitchRetryButton.Visibility = retryVisible ? Visibility.Visible : Visibility.Collapsed;
+            }
 
             string safeError = ChannelSwitchStatus.SanitizeError(status.Error);
-            SwitchCapsuleChannelText.Text = string.Empty;
-            SwitchCapsuleChannelText.Visibility = Visibility.Collapsed;
-            SwitchCapsulePhaseText.Text = safeError;
-            SwitchCapsulePhaseText.Foreground = NeoMumbleThemeHelper.CreateBrush(
-                theme == ElementTheme.Light
-                    ? global::Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E)
-                    : global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
-            SwitchCapsulePercentText.Text = string.Empty;
-            SwitchCapsulePercentText.Visibility = Visibility.Collapsed;
-            SwitchRetryButton.Visibility = !string.IsNullOrWhiteSpace(status.TargetChannelId)
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-            SwitchDismissButton.Visibility = Visibility.Visible;
+            if (!string.Equals(safeError, _lastSwitchUiPhaseText, StringComparison.Ordinal))
+            {
+                SwitchCapsulePhaseText.Text = safeError;
+                _lastSwitchUiPhaseText = safeError;
+            }
 
             string a11yFailed = string.IsNullOrWhiteSpace(channelDisplayName)
                 ? $"Channel switch failed: {safeError}"
                 : $"Channel switch to {channelDisplayName} failed: {safeError}";
-            AutomationProperties.SetName(SwitchStatusCapsule, a11yFailed);
-            return;
-        }
-
-        SolidColorBrush accentBrush = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme));
-        SwitchProgressBar.Foreground = accentBrush;
-        SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
-        SwitchRetryButton.Visibility = Visibility.Collapsed;
-        SwitchDismissButton.Visibility = Visibility.Collapsed;
-
-        if (animationsEnabled)
-        {
-            SwitchCapsuleRing.Foreground = accentBrush;
-            SwitchCapsuleRing.Visibility = Visibility.Visible;
-            SwitchCapsuleRing.IsActive = true;
-            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+            if (!string.Equals(a11yFailed, _lastSwitchCapsuleA11yName, StringComparison.Ordinal))
+            {
+                AutomationProperties.SetName(SwitchStatusCapsule, a11yFailed);
+                _lastSwitchCapsuleA11yName = a11yFailed;
+            }
         }
         else
         {
-            SwitchCapsuleRing.IsActive = false;
-            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
-            SwitchCapsuleStaticRing.BorderBrush = accentBrush;
-            SwitchCapsuleStaticRing.Visibility = Visibility.Visible;
+            if (stateChanged)
+            {
+                SwitchProgressFill.Background = brushes.AccentBrush;
+                SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
+                SwitchRetryButton.Visibility = Visibility.Collapsed;
+                SwitchDismissButton.Visibility = Visibility.Collapsed;
+                SwitchCapsulePhaseText.Foreground = brushes.PhaseTextBrush;
+                SwitchCapsulePercentText.Visibility = Visibility.Visible;
+            }
+
+            if (stateChanged || motionChanged)
+            {
+                if (animationsEnabled)
+                {
+                    SwitchCapsuleRing.Foreground = brushes.AccentBrush;
+                    SwitchCapsuleRing.Visibility = Visibility.Visible;
+                    SwitchCapsuleRing.IsActive = true;
+                    SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    SwitchCapsuleRing.IsActive = false;
+                    SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+                    SwitchCapsuleStaticRing.BorderBrush = brushes.AccentBrush;
+                    SwitchCapsuleStaticRing.Visibility = Visibility.Visible;
+                }
+            }
+
+            if (!string.Equals(channelDisplayName, _lastSwitchUiChannelName, StringComparison.Ordinal) || stateChanged)
+            {
+                SwitchCapsuleChannelText.Text = channelDisplayName;
+                SwitchCapsuleChannelText.Visibility = string.IsNullOrEmpty(channelDisplayName)
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
+                _lastSwitchUiChannelName = channelDisplayName;
+            }
+
+            string phaseLabel = status.Phase.GetStatusLabel();
+            if (!string.Equals(phaseLabel, _lastSwitchUiPhaseText, StringComparison.Ordinal))
+            {
+                SwitchCapsulePhaseText.Text = phaseLabel;
+                _lastSwitchUiPhaseText = phaseLabel;
+            }
+
+            if (progressPercent != _lastSwitchUiPercent)
+            {
+                SwitchCapsulePercentText.Text = $"{progressPercent}%";
+                _lastSwitchUiPercent = progressPercent;
+            }
+
+            string a11yPhase = status.Phase.GetAccessibilityLabel();
+            string a11yName = string.IsNullOrEmpty(channelDisplayName) ? a11yPhase : $"{a11yPhase} to {channelDisplayName}";
+            if (!string.Equals(a11yName, _lastSwitchCapsuleA11yName, StringComparison.Ordinal))
+            {
+                AutomationProperties.SetName(SwitchStatusCapsule, a11yName);
+                _lastSwitchCapsuleA11yName = a11yName;
+            }
         }
 
-        string phaseLabel = status.Phase.GetStatusLabel();
-        SwitchCapsuleChannelText.Text = channelDisplayName;
-        SwitchCapsuleChannelText.Visibility = string.IsNullOrEmpty(channelDisplayName)
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-        SwitchCapsulePhaseText.Text = phaseLabel;
-        SwitchCapsulePhaseText.Foreground = NeoMumbleThemeHelper.CreateBrush(
-            theme == ElementTheme.Light
-                ? global::Windows.UI.Color.FromArgb(0x99, 0x3C, 0x3C, 0x43)
-                : global::Windows.UI.Color.FromArgb(0x99, 0xEB, 0xEB, 0xF5));
-        SwitchCapsulePercentText.Text = $"{(int)progressPercent}%";
-        SwitchCapsulePercentText.Visibility = Visibility.Visible;
+        ApplySwitchProgressScale(clampedProgress, animationsEnabled, status.IsFailed);
 
-        string a11yPhase = status.Phase.GetAccessibilityLabel();
-        AutomationProperties.SetName(
-            SwitchStatusCapsule,
-            string.IsNullOrEmpty(channelDisplayName) ? a11yPhase : $"{a11yPhase} to {channelDisplayName}");
+        _switchChromeVisible = true;
+        _lastSwitchIsFailed = status.IsFailed;
+        _lastSwitchUiPhase = status.Phase;
+        _lastSwitchUiChannelId = status.TargetChannelId;
+        _lastSwitchUiError = status.Error;
+        _lastSwitchUiRetryVisible = retryVisible;
+        _lastSwitchUiAnimationsEnabled = animationsEnabled;
+        _lastSwitchUiTheme = theme;
     }
 
     private string ResolveSwitchDisplayName(ChannelSwitchStatus status)

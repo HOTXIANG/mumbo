@@ -220,9 +220,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private string? _adminCsrfToken;
     private bool _canModerateParticipants;
     private string? _activeVoiceServerUrl;
+    internal static readonly TimeSpan DefaultPostJoinRefreshDelay = TimeSpan.FromMilliseconds(275);
+    private readonly TimeSpan _postJoinRefreshDelay;
+    private readonly Func<TimeSpan, CancellationToken, Task> _postJoinRefreshDelayScheduler;
     private ulong _switchGeneration;
     private CancellationTokenSource? _switchCts;
+    private ulong _postJoinRefreshGeneration;
+    private CancellationTokenSource? _postJoinRefreshCts;
     private ChannelSwitchStatus _channelSwitchStatus = ChannelSwitchStatus.Idle;
+    private bool _hasNotifiedChannelSwitchStatus;
+    private ChannelSwitchPhase _lastNotifiedSwitchPhase = ChannelSwitchPhase.Idle;
+    private bool _lastNotifiedIsChannelSwitching;
+    private string? _lastNotifiedSwitchingChannelId;
+    private float _lastNotifiedSwitchProgress;
+    private string? _lastNotifiedSwitchTargetChannelId;
+    private string? _lastNotifiedSwitchError;
     private long _attachmentSessionEpoch;
     private CancellationTokenSource? _presencePollCts;
     private Task? _presencePollTask;
@@ -453,7 +465,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         Func<MumboApiClient, CancellationToken, Task<long>>? serverLatencyProbe = null,
         Func<TimeSpan, CancellationToken, Task>? serverLatencyDelay = null,
         IAuthCredentialStore? authCredentialStore = null,
-        Func<DateTimeOffset>? nowProvider = null)
+        Func<DateTimeOffset>? nowProvider = null,
+        TimeSpan? postJoinRefreshDelay = null,
+        Func<TimeSpan, CancellationToken, Task>? postJoinRefreshDelayScheduler = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
@@ -488,11 +502,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             maxDelay: TimeSpan.FromSeconds(15),
             maxAttempts: int.MaxValue);
 
+        TimeSpan resolvedPostJoinDelay = postJoinRefreshDelay ?? DefaultPostJoinRefreshDelay;
+        if (resolvedPostJoinDelay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(postJoinRefreshDelay), "Post-join refresh delay must be non-negative.");
+        }
+
         _presencePollInterval = resolvedInterval;
         _serverLatencyPollInterval = resolvedLatencyInterval;
         _serverLatencyProbeTimeout = resolvedLatencyTimeout;
         _serverLatencyProbe = serverLatencyProbe ?? DefaultServerLatencyProbeAsync;
         _serverLatencyDelay = serverLatencyDelay ?? Task.Delay;
+        _postJoinRefreshDelay = resolvedPostJoinDelay;
+        _postJoinRefreshDelayScheduler = postJoinRefreshDelayScheduler ?? Task.Delay;
         _transport.StateChanged += OnTransportStateChanged;
         if (_audioDeviceEnumerator is not null)
         {
@@ -3610,15 +3632,44 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         List<LiveStream> active = (response.Streams ?? [])
             .Where(s => s.IsActive)
             .ToList();
+        bool configChanged;
+        bool streamsChanged;
+        bool badgeChanged;
         lock (_stateSync)
         {
-            _liveConfigByChannel[response.ChannelId] = response;
-            _liveStreamsByChannel[response.ChannelId] = active;
+            string? prevBadge = _liveConfigByChannel.TryGetValue(response.ChannelId, out ChannelLiveResponse? prevConfig)
+                ? prevConfig.SplitBadgeLabel
+                : null;
+            configChanged = prevConfig is null || !ChannelLiveResponsesEqual(prevConfig, response);
+            if (configChanged)
+            {
+                _liveConfigByChannel[response.ChannelId] = response;
+            }
+
+            streamsChanged = !_liveStreamsByChannel.TryGetValue(response.ChannelId, out IReadOnlyList<LiveStream>? prevStreams)
+                || !LiveStreamListsEqual(prevStreams, active);
+            if (streamsChanged)
+            {
+                _liveStreamsByChannel[response.ChannelId] = active;
+            }
+
+            badgeChanged = !string.Equals(prevBadge, response.SplitBadgeLabel, StringComparison.Ordinal);
         }
 
-        OnPropertyChanged(nameof(LiveConfigByChannel));
-        OnPropertyChanged(nameof(LiveStreamsByChannel));
-        OnPropertyChanged(nameof(SplitNodeBadgeLabel));
+        if (configChanged)
+        {
+            OnPropertyChanged(nameof(LiveConfigByChannel));
+        }
+
+        if (streamsChanged)
+        {
+            OnPropertyChanged(nameof(LiveStreamsByChannel));
+        }
+
+        if (badgeChanged)
+        {
+            OnPropertyChanged(nameof(SplitNodeBadgeLabel));
+        }
     }
 
     private void UpsertLiveStream(LiveStream stream)
@@ -3757,20 +3808,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(LiveTracksSnapshot));
     }
 
-    private async Task RefreshChannelLiveStreamsSilentAsync(string channelId, ulong generation)
+    private async Task RefreshChannelLiveStreamsSilentAsync(
+        string channelId,
+        ulong generation,
+        ulong postJoinGeneration,
+        CancellationToken cancellationToken)
     {
         try
         {
-            if (IsDisposed() || !IsCurrentSwitchGeneration(generation, CancellationToken.None))
+            if (!await WaitForPostJoinDeferralAsync(generation, postJoinGeneration, cancellationToken)
+                    .ConfigureAwait(false))
             {
                 return;
             }
 
-            await RefreshChannelLiveStreamsAsync(channelId, CancellationToken.None).ConfigureAwait(false);
+            await RefreshChannelLiveStreamsAsync(channelId, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            // Keep existing live stream state if server does not support /live or returns transient error.
+            // Keep existing live stream state if server does not support /live, is cancelled, or returns transient error.
         }
     }
 
@@ -7952,6 +8008,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationTokenSource linkedCts;
         CancellationTokenSource? previousCts;
         CancellationTokenSource? previousMicCts;
+        CancellationTokenSource? previousPostJoinCts;
         double? serverConnectMs;
         bool hasActiveConnection = _transport.ConnectionState != VoiceConnectionState.Disconnected;
         string? currentVoiceOrigin = _activeVoiceServerUrl ?? _transport.ActiveVoiceServerUrl;
@@ -7965,6 +8022,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             previousCts = _switchCts;
             previousMicCts = _micPublishCts;
             _micPublishCts = null;
+            previousPostJoinCts = _postJoinRefreshCts;
+            _postJoinRefreshCts = null;
+            _postJoinRefreshGeneration++;
             serverConnectMs = _lastServerConnectMs;
             generation = ++_switchGeneration;
             linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -7984,6 +8044,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         TryCancel(previousCts);
         TryCancel(previousMicCts);
+        TryCancel(previousPostJoinCts);
         NotifyChannelSwitchStatusChanged();
 
         ulong transportGen = 0UL;
@@ -8245,7 +8306,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             SetJoinTimingDiagnostics(diagnostics, generation);
             AppendSystemChatMessage(channelId, $"Joined #{displayChannelName}.");
             PushToast("Joined channel", $"Joined {displayChannelName}.", ToastSeverity.Success);
-            CompleteChannelSwitch(generation, diagnostics);
+            (ulong postJoinGeneration, CancellationToken postJoinToken) = CompleteChannelSwitch(generation, diagnostics);
 
             if (shouldEnableMicAsync)
             {
@@ -8255,10 +8316,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 _ = EnableTransmittingInBackgroundAsync(generation, displayChannelName, joinStopwatch, diagnostics);
             }
 
-            _ = RefreshChannelsSilentAsync(client, generation);
-            _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation);
+            // Keep active channel history mount immediate; defer non-critical post-join refreshes.
             _ = LoadChannelHistorySilentAsync(channelId);
-            _ = RefreshChannelReadCursorsPostJoinAsync(channelId, generation);
+            if (postJoinGeneration != 0)
+            {
+                _ = RefreshChannelsSilentAsync(client, generation, postJoinGeneration, postJoinToken);
+                _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation, postJoinGeneration, postJoinToken);
+                _ = RefreshChannelReadCursorsPostJoinAsync(channelId, generation, postJoinGeneration, postJoinToken);
+            }
             if (token.StreamSplit)
             {
                 ScheduleSplitStreamRoomConnect(channelId, token.Token, LiveStreamTokenRole.Viewer, generation);
@@ -8819,6 +8884,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         Task? latencyPollTask;
         CancellationTokenSource? switchCts;
         CancellationTokenSource? micCts;
+        CancellationTokenSource? postJoinCts;
         CancellationTokenSource? prewarmCts;
         CancellationTokenSource? audioRefreshCts;
         CancellationTokenSource? splitStreamCts;
@@ -8844,6 +8910,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _switchCts = null;
             micCts = _micPublishCts;
             _micPublishCts = null;
+            postJoinCts = _postJoinRefreshCts;
+            _postJoinRefreshCts = null;
+            _postJoinRefreshGeneration++;
             prewarmCts = _prewarmCts;
             _prewarmCts = null;
             splitStreamCts = _splitStreamCts;
@@ -8853,6 +8922,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _speculativeJoinToken = null;
             _switchGeneration++;
             _channelSwitchStatus = ChannelSwitchStatus.Idle;
+            _hasNotifiedChannelSwitchStatus = false;
+            _lastNotifiedSwitchPhase = ChannelSwitchPhase.Idle;
+            _lastNotifiedIsChannelSwitching = false;
+            _lastNotifiedSwitchingChannelId = null;
+            _lastNotifiedSwitchProgress = 0f;
+            _lastNotifiedSwitchTargetChannelId = null;
+            _lastNotifiedSwitchError = null;
             _activeVoiceServerUrl = null;
             _activeVoiceNodeId = null;
             _activeVoiceNodeRegion = null;
@@ -8913,6 +8989,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         TryCancel(micCts);
+        TryCancel(postJoinCts);
         TryCancel(prewarmCts);
         TryCancel(audioRefreshCts);
         TryCancel(splitStreamCts);
@@ -9896,6 +9973,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void ApplyChannels(IReadOnlyList<Channel> channels)
     {
+        bool channelsChanged;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            channelsChanged = !ChannelListsEqual(_channels, channels);
+        }
+
+        if (!channelsChanged)
+        {
+            return;
+        }
+
         Channels = channels;
         RebuildFilteredTree();
         OnPropertyChanged(nameof(SelectedChannel));
@@ -10289,6 +10382,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         CancellationTokenSource? ctsToCancel;
         CancellationTokenSource? micCtsToCancel;
+        CancellationTokenSource? postJoinCtsToCancel;
         bool hadStatus;
         lock (_stateSync)
         {
@@ -10296,6 +10390,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _switchCts = null;
             micCtsToCancel = _micPublishCts;
             _micPublishCts = null;
+            postJoinCtsToCancel = _postJoinRefreshCts;
+            _postJoinRefreshCts = null;
+            _postJoinRefreshGeneration++;
             _switchGeneration++;
             hadStatus = !_channelSwitchStatus.IsIdle;
             _channelSwitchStatus = ChannelSwitchStatus.Idle with
@@ -10307,6 +10404,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         TryCancel(ctsToCancel);
         TryCancel(micCtsToCancel);
+        TryCancel(postJoinCtsToCancel);
         if (hadStatus || _transport.ChannelSwitchStatus.IsInFlight)
         {
             _ = CancelChannelSwitchSafeAsync(0UL);
@@ -10354,14 +10452,29 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 _ => phase.GetDefaultProgress(),
             };
             float progress = Math.Max(_channelSwitchStatus.Progress, phaseProgress);
+            string? nextChannelId = targetChannelId ?? _channelSwitchStatus.TargetChannelId;
+            string? nextRoomName = targetRoomName ?? _channelSwitchStatus.TargetRoomName;
+            string? nextDisplayName = targetDisplayName ?? _channelSwitchStatus.TargetDisplayName;
+            if (_channelSwitchStatus.Phase == phase
+                && Math.Abs(_channelSwitchStatus.Progress - progress) < 0.0001f
+                && string.Equals(_channelSwitchStatus.TargetChannelId, nextChannelId, StringComparison.Ordinal)
+                && string.Equals(_channelSwitchStatus.TargetRoomName, nextRoomName, StringComparison.Ordinal)
+                && string.Equals(_channelSwitchStatus.TargetDisplayName, nextDisplayName, StringComparison.Ordinal)
+                && _channelSwitchStatus.SameServer == sameServer
+                && _channelSwitchStatus.WarmAudioRetained == warmAudioRetained
+                && _channelSwitchStatus.Error is null)
+            {
+                return;
+            }
+
             _channelSwitchStatus = _channelSwitchStatus with
             {
                 Phase = phase,
                 SwitchGeneration = generation,
                 Progress = progress,
-                TargetChannelId = targetChannelId ?? _channelSwitchStatus.TargetChannelId,
-                TargetRoomName = targetRoomName ?? _channelSwitchStatus.TargetRoomName,
-                TargetDisplayName = targetDisplayName ?? _channelSwitchStatus.TargetDisplayName,
+                TargetChannelId = nextChannelId,
+                TargetRoomName = nextRoomName,
+                TargetDisplayName = nextDisplayName,
                 SameServer = sameServer,
                 WarmAudioRetained = warmAudioRetained,
                 Error = null,
@@ -10389,20 +10502,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            if (progress <= _channelSwitchStatus.Progress)
+            float clamped = ChannelSwitchStatus.ClampProgress(progress);
+            float current = ChannelSwitchStatus.ClampProgress(_channelSwitchStatus.Progress);
+            if (clamped <= current
+                || (int)Math.Round(clamped * 100.0) <= (int)Math.Round(current * 100.0))
             {
                 return true;
             }
 
             _channelSwitchStatus = _channelSwitchStatus with
             {
-                Progress = progress,
+                Progress = clamped,
                 UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
         }
 
-        // Only the status changed, so the UI can move the progress bar without a full refresh.
-        OnPropertyChanged(nameof(ChannelSwitchStatus));
+        // Progress-only updates emit ChannelSwitchStatus alone (SwitchTransitionLeafOnly).
+        NotifyChannelSwitchStatusChanged();
         return true;
     }
 
@@ -10426,15 +10542,26 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void CompleteChannelSwitch(ulong generation, JoinTimingDiagnostics? timingDiagnostics = null)
+    private (ulong PostJoinGeneration, CancellationToken PostJoinToken) CompleteChannelSwitch(
+        ulong generation,
+        JoinTimingDiagnostics? timingDiagnostics = null)
     {
         bool changed = false;
+        CancellationTokenSource? previousPostJoinCts = null;
+        ulong postJoinGeneration = 0;
+        CancellationToken postJoinToken = CancellationToken.None;
         lock (_stateSync)
         {
             if (_disposed || _switchGeneration != generation)
             {
-                return;
+                return (0, CancellationToken.None);
             }
+
+            previousPostJoinCts = _postJoinRefreshCts;
+            var nextPostJoinCts = new CancellationTokenSource();
+            _postJoinRefreshCts = nextPostJoinCts;
+            postJoinGeneration = ++_postJoinRefreshGeneration;
+            postJoinToken = nextPostJoinCts.Token;
 
             _channelSwitchStatus = ChannelSwitchStatus.Idle with
             {
@@ -10446,10 +10573,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             changed = true;
         }
 
+        TryCancel(previousPostJoinCts);
         if (changed)
         {
             NotifyChannelSwitchStatusChanged();
         }
+
+        return (postJoinGeneration, postJoinToken);
     }
 
     private void FailChannelSwitch(ulong generation, string targetDisplayName, string safeError)
@@ -10509,16 +10639,188 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void NotifyChannelSwitchStatusChanged()
     {
-        OnPropertyChanged(nameof(ChannelSwitchStatus));
-        OnPropertyChanged(nameof(IsChannelSwitching));
-        OnPropertyChanged(nameof(SwitchingChannelId));
-        OnPropertyChanged(nameof(SwitchPhase));
+        bool emitStatus;
+        bool emitPhase;
+        bool emitSwitching;
+        bool emitTarget;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ChannelSwitchStatus status = _channelSwitchStatus;
+            bool isSwitching = status.IsInFlight;
+            string? switchingId = isSwitching ? status.TargetChannelId : null;
+            float clampedProgress = ChannelSwitchStatus.ClampProgress(status.Progress);
+            string? targetChannelId = status.TargetChannelId;
+            string? error = status.Error;
+
+            if (!_hasNotifiedChannelSwitchStatus)
+            {
+                _hasNotifiedChannelSwitchStatus = true;
+                emitStatus = true;
+                emitPhase = status.Phase != _lastNotifiedSwitchPhase;
+                emitSwitching = isSwitching != _lastNotifiedIsChannelSwitching;
+                emitTarget = !string.Equals(switchingId, _lastNotifiedSwitchingChannelId, StringComparison.Ordinal);
+            }
+            else
+            {
+                emitPhase = status.Phase != _lastNotifiedSwitchPhase;
+                emitSwitching = isSwitching != _lastNotifiedIsChannelSwitching;
+                emitTarget = !string.Equals(switchingId, _lastNotifiedSwitchingChannelId, StringComparison.Ordinal);
+                bool progressChanged = Math.Abs(clampedProgress - _lastNotifiedSwitchProgress) >= 0.0001f;
+                bool targetChanged = !string.Equals(targetChannelId, _lastNotifiedSwitchTargetChannelId, StringComparison.Ordinal);
+                bool errorChanged = !string.Equals(error, _lastNotifiedSwitchError, StringComparison.Ordinal);
+                emitStatus = emitPhase || emitSwitching || emitTarget || progressChanged || targetChanged || errorChanged;
+            }
+
+            _lastNotifiedSwitchPhase = status.Phase;
+            _lastNotifiedIsChannelSwitching = isSwitching;
+            _lastNotifiedSwitchingChannelId = switchingId;
+            _lastNotifiedSwitchProgress = clampedProgress;
+            _lastNotifiedSwitchTargetChannelId = targetChannelId;
+            _lastNotifiedSwitchError = error;
+        }
+
+        if (emitStatus)
+        {
+            OnPropertyChanged(nameof(ChannelSwitchStatus));
+        }
+
+        if (emitSwitching)
+        {
+            OnPropertyChanged(nameof(IsChannelSwitching));
+        }
+
+        if (emitTarget)
+        {
+            OnPropertyChanged(nameof(SwitchingChannelId));
+        }
+
+        if (emitPhase)
+        {
+            OnPropertyChanged(nameof(SwitchPhase));
+        }
     }
 
-    private async Task RefreshChannelsSilentAsync(MumboApiClient client, ulong expectedGeneration)
+    private bool IsCurrentPostJoinGeneration(
+        ulong expectedSwitchGeneration,
+        ulong expectedPostJoinGeneration,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            return !_disposed
+                && _switchGeneration == expectedSwitchGeneration
+                && _postJoinRefreshGeneration == expectedPostJoinGeneration;
+        }
+    }
+
+    private async Task<bool> WaitForPostJoinDeferralAsync(
+        ulong expectedSwitchGeneration,
+        ulong expectedPostJoinGeneration,
+        CancellationToken cancellationToken)
+    {
+        if (!IsCurrentPostJoinGeneration(expectedSwitchGeneration, expectedPostJoinGeneration, cancellationToken))
+        {
+            return false;
+        }
+
+        if (_postJoinRefreshDelay > TimeSpan.Zero)
+        {
+            try
+            {
+                await _postJoinRefreshDelayScheduler(_postJoinRefreshDelay, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        return IsCurrentPostJoinGeneration(expectedSwitchGeneration, expectedPostJoinGeneration, cancellationToken);
+    }
+
+    /// <summary>
+    /// Schedules a non-critical direct-conversation inbox refresh after the post-join deferral window,
+    /// guarded by the active switch/post-join generation and cancelled on superseded switch, disconnect, or disposal.
+    /// Returns <see langword="false"/> if cancelled, superseded, disconnected, or disposed before completing.
+    /// </summary>
+    public async Task<bool> SchedulePostJoinDirectConversationsRefreshAsync(
+        CancellationToken cancellationToken = default)
+    {
+        ulong capturedSwitchGen;
+        ulong capturedPostJoinGen;
+        CancellationToken postJoinToken;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return false;
+            }
+
+            if (_postJoinRefreshCts is null || _postJoinRefreshCts.IsCancellationRequested)
+            {
+                _postJoinRefreshCts = new CancellationTokenSource();
+                _postJoinRefreshGeneration++;
+            }
+
+            capturedSwitchGen = _switchGeneration;
+            capturedPostJoinGen = _postJoinRefreshGeneration;
+            postJoinToken = _postJoinRefreshCts.Token;
+        }
+
+        CancellationTokenSource? linkedCts = null;
+        CancellationToken effectiveToken = postJoinToken;
+        try
+        {
+            if (cancellationToken.CanBeCanceled)
+            {
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(postJoinToken, cancellationToken);
+                effectiveToken = linkedCts.Token;
+            }
+
+            if (!await WaitForPostJoinDeferralAsync(capturedSwitchGen, capturedPostJoinGen, effectiveToken)
+                    .ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            await LoadDirectConversationsAsync(cancellationToken: effectiveToken).ConfigureAwait(false);
+            return IsCurrentPostJoinGeneration(capturedSwitchGen, capturedPostJoinGen, effectiveToken);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            linkedCts?.Dispose();
+        }
+    }
+
+    private async Task RefreshChannelsSilentAsync(
+        MumboApiClient client,
+        ulong expectedGeneration,
+        ulong postJoinGeneration,
+        CancellationToken cancellationToken)
     {
         try
         {
+            if (!await WaitForPostJoinDeferralAsync(expectedGeneration, postJoinGeneration, cancellationToken)
+                    .ConfigureAwait(false))
+            {
+                return;
+            }
+
             SessionScopeSnapshot scope;
             lock (_stateSync)
             {
@@ -10530,18 +10832,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 scope = CaptureSessionScopeUnderLock(_activeJoinToken);
             }
 
-            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(scope.JoinToken, CancellationToken.None)
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(scope.JoinToken, cancellationToken)
                 .ConfigureAwait(false);
-            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, CancellationToken.None)
+            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
                 .ConfigureAwait(false);
+            bool unreadChanged = false;
             bool accepted;
             lock (_stateSync)
             {
                 accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false)
-                    && !(_switchGeneration != expectedGeneration && _channelSwitchStatus.IsInFlight);
+                    && !_disposed
+                    && !cancellationToken.IsCancellationRequested
+                    && _switchGeneration == expectedGeneration
+                    && _postJoinRefreshGeneration == postJoinGeneration;
                 if (accepted)
                 {
-                    ApplyChannelUnreadCountsUnderLock(channels, scope.EventSequence);
+                    unreadChanged = ApplyChannelUnreadCountsUnderLock(channels, scope.EventSequence);
                 }
             }
 
@@ -10556,7 +10862,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ApplyServerParticipants(presence);
             }
 
-            OnPropertyChanged("ReadReceipts");
+            if (unreadChanged)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
         }
         catch
         {
@@ -11614,6 +11923,72 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private static bool ChannelListsEqual(IReadOnlyList<Channel> left, IReadOnlyList<Channel> right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool LiveStreamListsEqual(IReadOnlyList<LiveStream> left, IReadOnlyList<LiveStream> right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ChannelLiveResponsesEqual(ChannelLiveResponse left, ChannelLiveResponse right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        return string.Equals(left.ChannelId, right.ChannelId, StringComparison.Ordinal)
+            && string.Equals(left.RoomName, right.RoomName, StringComparison.Ordinal)
+            && left.E2eeEnabled == right.E2eeEnabled
+            && left.WhipAvailable == right.WhipAvailable
+            && left.MaxConcurrentStreams == right.MaxConcurrentStreams
+            && left.ActiveCount == right.ActiveCount
+            && string.Equals(left.VoiceNodeId, right.VoiceNodeId, StringComparison.Ordinal)
+            && string.Equals(left.StreamNodeId, right.StreamNodeId, StringComparison.Ordinal)
+            && string.Equals(left.StreamNodeRegion, right.StreamNodeRegion, StringComparison.Ordinal)
+            && left.StreamSplit == right.StreamSplit
+            && LiveStreamListsEqual(left.Streams ?? [], right.Streams ?? []);
+    }
+
     private static bool PresenceListsEqual(
         IReadOnlyList<PresenceParticipant> left,
         IReadOnlyList<PresenceParticipant> right)
@@ -12122,21 +12497,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         map.Clear();
     }
 
-    private void ApplyChannelUnreadCountsUnderLock(IReadOnlyList<Channel> channels, ulong capturedEventSeq)
+    private bool ApplyChannelUnreadCountsUnderLock(IReadOnlyList<Channel> channels, ulong capturedEventSeq)
     {
         // Guard against stale HTTP responses racing ahead of newer SSE mutations.
         if (_eventSequenceApplied != capturedEventSeq)
         {
-            return;
+            return false;
         }
 
+        bool changed = false;
         foreach (Channel ch in channels)
         {
             if (ch.UnreadCount is int count && count >= 0)
             {
-                _channelUnreadCountsByChannel[ch.Id] = count;
+                if (!_channelUnreadCountsByChannel.TryGetValue(ch.Id, out int existing) || existing != count)
+                {
+                    _channelUnreadCountsByChannel[ch.Id] = count;
+                    changed = true;
+                }
             }
         }
+
+        return changed;
     }
 
     private bool ApplySelfChannelCursorUnreadUnderLock(string channelId, ReadCursor cursor, ulong capturedEventSeq)
@@ -12834,17 +13216,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             historySenderNames: historyNames);
     }
 
-    private async Task RefreshChannelReadCursorsPostJoinAsync(string joinedChannelId, ulong expectedSwitchGeneration)
+    private async Task RefreshChannelReadCursorsPostJoinAsync(
+        string joinedChannelId,
+        ulong expectedSwitchGeneration,
+        ulong postJoinGeneration,
+        CancellationToken cancellationToken)
     {
         try
         {
-            if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+            if (!await WaitForPostJoinDeferralAsync(expectedSwitchGeneration, postJoinGeneration, cancellationToken)
+                    .ConfigureAwait(false))
             {
                 return;
             }
 
-            await RefreshChannelReadCursorsAsync(joinedChannelId, expectedSwitchGeneration).ConfigureAwait(false);
-            if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+            await RefreshChannelReadCursorsAsync(joinedChannelId, expectedSwitchGeneration, cancellationToken)
+                .ConfigureAwait(false);
+            if (!IsCurrentPostJoinGeneration(expectedSwitchGeneration, postJoinGeneration, cancellationToken))
             {
                 return;
             }
@@ -12860,8 +13248,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (!string.IsNullOrWhiteSpace(selectedId)
                 && !string.Equals(selectedId, joinedChannelId, StringComparison.Ordinal))
             {
-                await RefreshChannelReadCursorsAsync(selectedId, expectedSwitchGeneration).ConfigureAwait(false);
-                if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+                await RefreshChannelReadCursorsAsync(selectedId, expectedSwitchGeneration, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!IsCurrentPostJoinGeneration(expectedSwitchGeneration, postJoinGeneration, cancellationToken))
                 {
                     return;
                 }
@@ -12869,7 +13258,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (!string.IsNullOrWhiteSpace(focusedPeer))
             {
-                await RefreshDirectReadCursorAsync(focusedPeer, expectedSwitchGeneration).ConfigureAwait(false);
+                await RefreshDirectReadCursorAsync(focusedPeer, expectedSwitchGeneration, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         catch
