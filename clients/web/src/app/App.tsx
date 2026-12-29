@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
+import type { AttachmentVariant, Channel, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
   PASSIVE_SCROLL_LISTENER_OPTIONS,
+  areChannelSwitchStatesEqual,
   canMoveParticipant,
   classifyLatencyTone,
   computeSplitViewEnabled,
@@ -10,6 +11,7 @@ import {
   formatChannelSwitchPhaseLabel,
 } from "./state.ts";
 import type {
+  ChannelSwitchState,
   CompactPane,
   LocalMicPreviewState,
   SpeakingStateSnapshot,
@@ -172,6 +174,112 @@ function ServerRttBadge({ subscribeServerRtt, initialRttMs }: ServerRttBadgeProp
     >
       {rttMs !== null ? `${rttMs} ms` : "—"}
     </span>
+  );
+}
+
+interface ChannelSwitchBannerProps {
+  getChannelSwitchState: () => ChannelSwitchState;
+  subscribeChannelSwitch: (listener: (sw: ChannelSwitchState) => void) => () => void;
+  channels: readonly Channel[];
+  onRetry: () => void;
+  onDismiss: () => void;
+}
+
+function ChannelSwitchBanner({
+  getChannelSwitchState,
+  subscribeChannelSwitch,
+  channels,
+  onRetry,
+  onDismiss,
+}: ChannelSwitchBannerProps) {
+  const [sw, setSw] = useState<ChannelSwitchState>(() => getChannelSwitchState());
+
+  useEffect(
+    () =>
+      subscribeChannelSwitch((next) => {
+        setSw((prev) => (areChannelSwitchStatesEqual(prev, next) ? prev : next));
+      }),
+    [subscribeChannelSwitch],
+  );
+
+  if (sw.phase === "idle") {
+    return null;
+  }
+
+  const clampedProgress = Number.isFinite(sw.progress)
+    ? Math.max(0, Math.min(1, sw.progress))
+    : 0;
+  const switchPct = Math.round(clampedProgress * 100);
+  const switchIsFailed = sw.phase === "failed";
+  const switchScale = switchIsFailed ? Math.max(0.25, clampedProgress) : clampedProgress;
+  const switchDisplayName =
+    sw.targetChannelName ??
+    channels.find((c) => c.id === sw.targetChannelId)?.name ??
+    "channel";
+
+  return (
+    <div class="switch-transition-chrome">
+      <div
+        class="switch-progress-bar"
+        role="progressbar"
+        aria-label="Channel switch progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={switchPct}
+      >
+        <div
+          class={`switch-progress-fill${switchIsFailed ? " failed" : ""}`}
+          style={{ transform: `scaleX(${switchScale})` }}
+        />
+      </div>
+
+      <div class="switch-status-wrap">
+        <div
+          class={`switch-status-pill${switchIsFailed ? " failed" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {switchIsFailed ? (
+            <>
+              <span class="switch-pill-alert" aria-hidden="true">
+                <IconAlert size={13} />
+              </span>
+              <span class="switch-pill-error">
+                Switch to {switchDisplayName} failed:{" "}
+                {sw.errorMessage || "Unable to switch channel."}
+              </span>
+              <button
+                type="button"
+                class="switch-pill-retry"
+                aria-label="Retry switching channel"
+                onClick={onRetry}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="switch-pill-dismiss"
+                aria-label="Dismiss channel switch error"
+                onClick={onDismiss}
+              >
+                <IconClose size={12} />
+              </button>
+            </>
+          ) : (
+            <>
+              <span class="channel-row-spinner" aria-hidden="true" />
+              <span class="switch-pill-target">{switchDisplayName}</span>
+              <span class="switch-pill-phase">
+                {formatChannelSwitchPhaseLabel(sw.phase)}
+              </span>
+              <span class="switch-pill-percent" aria-hidden="true">
+                {switchPct}%
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -567,6 +675,21 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       controller.subscribeServerRtt(listener),
     [controller],
   );
+  const handleGetChannelSwitchState = useCallback(
+    () => controller.getChannelSwitchState(),
+    [controller],
+  );
+  const handleSubscribeChannelSwitch = useCallback(
+    (listener: (sw: ChannelSwitchState) => void) =>
+      controller.subscribeChannelSwitch(listener),
+    [controller],
+  );
+  const handleRetryChannelSwitch = useCallback(() => {
+    void controller.retryChannelSwitch();
+  }, [controller]);
+  const handleDismissChannelSwitch = useCallback(() => {
+    controller.dismissChannelSwitchError();
+  }, [controller]);
 
   const handleCopyInvite = async () => {
     const url = controller.buildCurrentInviteUrl();
@@ -705,14 +828,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     : "channel";
   const failedVoice =
     state.connectionState.status === "failed" ? state.connectionState.message : null;
-  const sw = state.channelSwitch;
-  const showSwitchBar = sw.phase !== "idle";
-  const switchPct = Math.max(0, Math.min(100, Math.round(sw.progress * 100)));
-  const switchDisplayName =
-    sw.targetChannelName ??
-    state.channels.find((c) => c.id === sw.targetChannelId)?.name ??
-    "channel";
-  const switchIsFailed = sw.phase === "failed";
 
   return (
     <div class="app-shell">
@@ -882,70 +997,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         </div>
       </header>
 
-      {showSwitchBar && (
-        <div class="switch-transition-chrome">
-          <div
-            class="switch-progress-bar"
-            role="progressbar"
-            aria-label="Channel switch progress"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={switchPct}
-          >
-            <div
-              class={`switch-progress-fill${switchIsFailed ? " failed" : ""}`}
-              style={{ width: `${switchIsFailed ? Math.max(switchPct, 25) : switchPct}%` }}
-            />
-          </div>
-
-          <div class="switch-status-wrap">
-            <div
-              class={`switch-status-pill${switchIsFailed ? " failed" : ""}`}
-              role="status"
-              aria-live="polite"
-            >
-              {switchIsFailed ? (
-                <>
-                  <span class="switch-pill-alert" aria-hidden="true">
-                    <IconAlert size={13} />
-                  </span>
-                  <span class="switch-pill-error">
-                    Switch to {switchDisplayName} failed:{" "}
-                    {sw.errorMessage || "Unable to switch channel."}
-                  </span>
-                  <button
-                    type="button"
-                    class="switch-pill-retry"
-                    aria-label="Retry switching channel"
-                    onClick={() => void controller.retryChannelSwitch()}
-                  >
-                    Retry
-                  </button>
-                  <button
-                    type="button"
-                    class="switch-pill-dismiss"
-                    aria-label="Dismiss channel switch error"
-                    onClick={() => controller.dismissChannelSwitchError()}
-                  >
-                    <IconClose size={12} />
-                  </button>
-                </>
-              ) : (
-                <>
-                  <span class="channel-row-spinner" aria-hidden="true" />
-                  <span class="switch-pill-target">{switchDisplayName}</span>
-                  <span class="switch-pill-phase">
-                    {formatChannelSwitchPhaseLabel(sw.phase)}
-                  </span>
-                  <span class="switch-pill-percent" aria-hidden="true">
-                    {switchPct}%
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <ChannelSwitchBanner
+        getChannelSwitchState={handleGetChannelSwitchState}
+        subscribeChannelSwitch={handleSubscribeChannelSwitch}
+        channels={state.channels}
+        onRetry={handleRetryChannelSwitch}
+        onDismiss={handleDismissChannelSwitch}
+      />
 
       <LoopbackBanner
         loopback={state.loopback}
@@ -990,6 +1048,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 state={state}
                 getSpeakingState={handleGetSpeakingState}
                 subscribeSpeakingState={handleSubscribeSpeakingState}
+                getChannelSwitchState={handleGetChannelSwitchState}
+                subscribeChannelSwitch={handleSubscribeChannelSwitch}
                 searchRevealSignal={searchRevealSignal}
                 onQueryChange={(q) => controller.setChannelQuery(q)}
                 onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}

@@ -694,7 +694,8 @@ test("controller guards stale DM inbox GET, keeps voice alive on Back, and wipes
   controller.setDisplayName("Jordan");
   await controller.connectToServer();
   await controller.joinChannel("ch-1");
-  await new Promise((r) => setTimeout(r, 20));
+  // Post-join DM inbox refresh is deferred ~250–300 ms (Issue #970).
+  await new Promise((r) => setTimeout(r, 340));
   assert.equal(inboxFetchStarted, true);
 
   // Send a newer optimistic DM while inbox GET is still in flight

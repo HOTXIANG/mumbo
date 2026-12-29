@@ -2393,9 +2393,10 @@ test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel
     assert.equal(await controller.loadUserAvatarUrl("maya", "etag-maya"), null);
     assert.equal(avatarFetchCount, 0, "must not fetch user avatar without active join token");
 
-    // Joining the already-selected channel refreshes read cursors AND re-fires mark-read.
+    // Joining the already-selected channel refreshes read cursors AND re-fires mark-read
+    // after the post-join deferral window (~250–300 ms, Issue #970).
     assert.equal(await controller.joinChannel("lobby"), true);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 340));
     assert.ok(cursorGetCount >= 1, "joinChannel must refresh channel read cursors");
     assert.ok(putReadCalls.some((c) => c.msgId === "msg_42"), "joinChannel must re-fire mark-read on latest message");
     const mayaCursor = controller.getState().readCursorsByChannel.lobby?.find((c) => c.identity === "maya");
@@ -3053,8 +3054,8 @@ test("Issue #706: channel switch progress is monotonic and keeps moving while me
     internals.session.connect = () => new Promise<void>((resolve) => (finishConnect = resolve));
 
     const seen: number[] = [];
-    const unsubscribe = controller.subscribe((s) => {
-      if (s.channelSwitch.phase !== "idle") seen.push(s.channelSwitch.progress);
+    const unsubscribe = controller.subscribeChannelSwitch((sw) => {
+      if (sw.phase !== "idle") seen.push(sw.progress);
     });
     const join = controller.joinChannel("ch-a");
     await new Promise((r) => setTimeout(r, 380));
