@@ -489,7 +489,7 @@ class ChannelSessionViewModelTest {
         // Speculative token reused without issuing a second token RPC.
         assertEquals(1, fakeApi.tokenCallCount)
         assertEquals("general", viewModel.uiState.value.activeChannelId)
-        val timing = viewModel.uiState.value.switchStatus.timing
+        val timing = viewModel.channelSwitchState.value.timing
         assertEquals(0.2, timing?.serverAclMs ?: -1.0, 0.0001)
         assertEquals(0.4, timing?.serverConflictMs ?: -1.0, 0.0001)
         assertEquals(1.1, timing?.serverMintMs ?: -1.0, 0.0001)
@@ -608,19 +608,19 @@ class ChannelSessionViewModelTest {
 
         viewModel.joinChannel(alpha)
         testScheduler.runCurrent() // Ensure alpha enters createChannelToken and suspends on gateA.
-        assertEquals("alpha", viewModel.uiState.value.switchStatus.targetChannelId)
-        assertEquals("Alpha", viewModel.uiState.value.switchStatus.targetChannelName)
-        assertEquals(ChannelSwitchPhase.REQUESTING_TOKEN, viewModel.uiState.value.switchStatus.phase)
+        assertEquals("alpha", viewModel.channelSwitchState.value.targetChannelId)
+        assertEquals("Alpha", viewModel.channelSwitchState.value.targetChannelName)
+        assertEquals(ChannelSwitchPhase.REQUESTING_TOKEN, viewModel.channelSwitchState.value.phase)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         viewModel.joinChannel(beta)
         testScheduler.runCurrent() // Ensure beta enters createChannelToken and suspends on gateB.
-        assertEquals("beta", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertEquals("beta", viewModel.channelSwitchState.value.targetChannelId)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         viewModel.joinChannel(gamma)
         testScheduler.runCurrent() // Ensure gamma enters createChannelToken and suspends on gateC.
-        assertEquals("gamma", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertEquals("gamma", viewModel.channelSwitchState.value.targetChannelId)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         // Complete out of order: A -> B -> C
@@ -636,6 +636,7 @@ class ChannelSessionViewModelTest {
         assertEquals("gamma", viewModel.uiState.value.activeChannelId)
         assertEquals(1, fakeVoice.connectCallCount)
         assertEquals("mumbo-gamma", fakeVoice.lastJoinToken?.roomName)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
         assertTrue(viewModel.uiState.value.chatMessagesByChannel["gamma"].orEmpty().any { it.body == "Joined #Gamma" })
         assertTrue(viewModel.uiState.value.chatMessagesByChannel["alpha"].orEmpty().isEmpty())
@@ -656,7 +657,7 @@ class ChannelSessionViewModelTest {
         slowViewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         advanceUntilIdle()
         val general = slowViewModel.uiState.value.channels.first { it.id == "general" }
-        fun status() = slowViewModel.uiState.value.switchStatus
+        fun status() = slowViewModel.channelSwitchState.value.status
 
         slowViewModel.joinChannel(general)
         assertEquals(0.15f, status().progress, 0f)
@@ -706,10 +707,10 @@ class ChannelSessionViewModelTest {
         fakeApi.tokenGates["general"] = gate
 
         viewModel.joinChannel(general)
-        assertTrue(viewModel.uiState.value.switchStatus.isActive)
+        assertTrue(viewModel.channelSwitchState.value.isActive)
 
         viewModel.leaveChannel()
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertTrue(fakeVoice.cancelChannelSwitchCallCount >= 1)
 
         gate.complete(Unit)
@@ -717,7 +718,7 @@ class ChannelSessionViewModelTest {
 
         assertNull(viewModel.uiState.value.activeChannelId)
         assertEquals(0, fakeVoice.connectCallCount)
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Error)
     }
 
@@ -742,15 +743,17 @@ class ChannelSessionViewModelTest {
         advanceUntilIdle()
 
         val state = viewModel.uiState.value
+        val switchStatus = viewModel.channelSwitchState.value.status
         assertEquals("general", state.activeChannelId)
-        assertEquals(ChannelSwitchPhase.FAILED, state.switchStatus.phase)
-        assertEquals("Studio A", state.switchStatus.targetChannelName)
-        assertFalse(state.switchStatus.errorMessage.orEmpty().contains(secretJwt))
-        assertTrue(state.switchStatus.errorMessage.orEmpty().contains("<redacted>"))
-        assertFalse(state.switchStatus.toString().contains(secretJwt))
+        assertEquals(ChannelSwitchPhase.FAILED, switchStatus.phase)
+        assertEquals("Studio A", switchStatus.targetChannelName)
+        assertFalse(switchStatus.errorMessage.orEmpty().contains(secretJwt))
+        assertTrue(switchStatus.errorMessage.orEmpty().contains("<redacted>"))
+        assertFalse(switchStatus.toString().contains(secretJwt))
+        assertEquals(ChannelSwitchPhase.IDLE, state.switchStatus.phase)
 
         viewModel.dismissChannelSwitch()
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
     }
 
     @Test

@@ -7,8 +7,13 @@ import android.provider.Settings
 import android.view.View
 import java.io.File
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -95,7 +100,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -129,6 +133,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -169,7 +174,6 @@ import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.network.UserProfile
-import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
@@ -179,6 +183,7 @@ import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
+import com.mumbo.feature.channels.ChannelSwitchUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatHistoryWindowState
 import com.mumbo.feature.channels.FeedbackAction
@@ -196,7 +201,9 @@ import com.mumbo.feature.channels.channelRowContentType
 import com.mumbo.feature.channels.conversationScrollStateKey
 import com.mumbo.feature.channels.precomputeParentChannelIds
 import com.mumbo.feature.channels.resolveToolbarControlOrder
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlin.math.abs
@@ -533,6 +540,7 @@ fun ChannelTreeScreen(
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     speakingStateFlow: StateFlow<SpeakingState>? = null,
     serverRttMsFlow: StateFlow<Long?>? = null,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
@@ -762,7 +770,7 @@ fun ChannelTreeScreen(
 
             // Apple-benchmark hairline progress indicator + translucent phase status capsule
             ChannelSwitchTransitionBanner(
-                switchStatus = state.switchStatus,
+                channelSwitchStateFlow = channelSwitchStateFlow,
                 reducedMotion = reducedMotion,
                 horizontalPadding = metrics.paneHorizontalPadding,
                 onRetry = onRetryChannelSwitch,
@@ -834,6 +842,7 @@ fun ChannelTreeScreen(
                         collapsedChannelIds = collapsedChannelIds,
                         onToggleCollapseChannel = onToggleCollapseChannel,
                         speakingStateFlow = speakingStateFlow,
+                        channelSwitchStateFlow = channelSwitchStateFlow,
                         onSearchQueryChange = onSearchQueryChange,
                         onJoinChannel = onRequestJoinChannel,
                         onDeleteChannel = onDeleteChannel,
@@ -1053,6 +1062,7 @@ fun ChannelTreeScreen(
                                 collapsedChannelIds = collapsedChannelIds,
                                 onToggleCollapseChannel = onToggleCollapseChannel,
                                 speakingStateFlow = speakingStateFlow,
+                                channelSwitchStateFlow = channelSwitchStateFlow,
                                 onSearchQueryChange = onSearchQueryChange,
                                 onJoinChannel = onRequestJoinChannel,
                                 onDeleteChannel = onDeleteChannel,
@@ -1998,6 +2008,7 @@ private fun ChannelListPane(
     collapsedChannelIds: Set<String> = emptySet(),
     onToggleCollapseChannel: (String) -> Unit = {},
     speakingStateFlow: StateFlow<SpeakingState>? = null,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -2252,8 +2263,6 @@ private fun ChannelListPane(
                     },
                 ) { row ->
                     val isActive = row.channel.id == state.activeChannelId
-                    val isSwitchingTarget = row.channel.id == state.switchStatus.targetChannelId &&
-                        state.switchStatus.isActive
                     val participants = participantsMap[row.channel.id].orEmpty()
                     val hasChildren = row.channel.id in parentChannelIds
                     val isCollapsed = !isSearching && hasChildren && row.channel.id in collapsedChannelIds
@@ -2262,7 +2271,7 @@ private fun ChannelListPane(
                         depth = row.depth,
                         metrics = metrics,
                         isActive = isActive,
-                        isSwitchingTarget = isSwitchingTarget,
+                        channelSwitchStateFlow = channelSwitchStateFlow,
                         reducedMotion = reducedMotion,
                         hasChildren = hasChildren,
                         isCollapsed = isCollapsed,
@@ -2333,21 +2342,54 @@ private fun ChannelListPane(
 @Composable
 private fun rememberReducedMotionEnabled(): Boolean = rememberMochiReducedMotion()
 
+private val EmptyChannelSwitchStateFlow: StateFlow<ChannelSwitchUiState> =
+    MutableStateFlow(ChannelSwitchUiState()).asStateFlow()
+
+/**
+ * Leaf collector isolating boolean target-highlight changes per channel row so
+ * progress float ticks never recompose unrelated rows, participants, or the LazyColumn.
+ */
+@Composable
+private fun ChannelRowSwitchTargetScope(
+    channelId: String,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>?,
+    content: @Composable (isSwitchingTarget: Boolean) -> Unit,
+) {
+    val flow = channelSwitchStateFlow
+    val isSwitchingTarget = if (flow != null) {
+        val perChannelFlow = remember(flow, channelId) {
+            flow.map { it.isTargeting(channelId) }.distinctUntilChanged()
+        }
+        val active by perChannelFlow.collectAsStateWithLifecycle(
+            initialValue = flow.value.isTargeting(channelId),
+        )
+        active
+    } else {
+        false
+    }
+    content(isSwitchingTarget)
+}
+
 /**
  * Replicates `docs/ui-reference/channel-switch-transition/README.md`:
- * - Hairline `2.5.dp` `LinearProgressIndicator` (`accentBlue` when switching, `warningOrange` on failure)
+ * - Hairline `2.5.dp` GPU-composited progress bar (`accentBlue` when switching, `warningOrange` on failure)
  * - Translucent phase status capsule (`12.dp` continuous radius, `10.dp`/`5.dp` padding, `6.dp` spacing)
  * - Human-readable channel display name only (never raw `roomName`)
- * - Reduced-motion fallback (`ANIMATOR_DURATION_SCALE == 0f`): opacity-only enter/exit, static dot, deterministic fill.
+ * - Reduced-motion fallback (`ANIMATOR_DURATION_SCALE == 0f`): opacity-only enter/exit, static dot, deterministic fill, no shimmer.
  */
 @Composable
 private fun ChannelSwitchTransitionBanner(
-    switchStatus: ChannelSwitchStatus,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>?,
     reducedMotion: Boolean,
     horizontalPadding: androidx.compose.ui.unit.Dp,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val switchSource = remember(channelSwitchStateFlow) {
+        channelSwitchStateFlow ?: EmptyChannelSwitchStateFlow
+    }
+    val switchState by switchSource.collectAsStateWithLifecycle()
+    val switchStatus = switchState.status
     val palette = rememberNeoMumblePalette()
     var lastVisibleStatus by remember { mutableStateOf(switchStatus) }
     if (switchStatus.isVisible) {
@@ -2361,16 +2403,6 @@ private fun ChannelSwitchTransitionBanner(
         Color.Black.copy(alpha = 0.10f)
     }
     val targetProgress = displayStatus.clampedProgress
-    val animatedProgress by animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = if (reducedMotion) {
-            tween(durationMillis = 160)
-        } else {
-            // SwiftUI `spring(response: 0.42, dampingFraction: 0.92)`.
-            spring(dampingRatio = 0.92f, stiffness = 224f)
-        },
-        label = "channelSwitchProgress",
-    )
 
     AnimatedVisibility(
         visible = switchStatus.isVisible,
@@ -2481,21 +2513,96 @@ private fun ChannelSwitchTransitionBanner(
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { if (reducedMotion) targetProgress else animatedProgress },
-                color = tint,
+            ChannelSwitchProgressBar(
+                targetProgress = targetProgress,
+                tint = tint,
                 trackColor = trackColor,
-                strokeCap = StrokeCap.Round,
-                gapSize = 0.dp,
-                drawStopIndicator = {},
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .semantics {
-                        contentDescription = "Channel switch progress"
-                        stateDescription = "${(targetProgress * 100f).roundToInt()} percent"
-                    },
+                isFailed = displayStatus.isFailed,
+                reducedMotion = reducedMotion,
             )
+        }
+    }
+}
+
+@Composable
+private fun ChannelSwitchProgressBar(
+    targetProgress: Float,
+    tint: Color,
+    trackColor: Color,
+    isFailed: Boolean,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val animatedProgress = animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = if (reducedMotion) {
+            tween(durationMillis = 160)
+        } else {
+            // SwiftUI `spring(response: 0.42, dampingFraction: 0.92)`.
+            spring(dampingRatio = 0.92f, stiffness = 224f)
+        },
+        label = "channelSwitchProgress",
+    )
+    val showShimmer = !reducedMotion && !isFailed
+    val shimmerProgress = if (showShimmer) {
+        val transition = rememberInfiniteTransition(label = "channelSwitchShimmer")
+        transition.animateFloat(
+            initialValue = -0.32f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1100, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "channelSwitchShimmerOffset",
+        )
+    } else {
+        null
+    }
+    val shimmerBrush = remember {
+        Brush.horizontalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0f),
+                Color.White.copy(alpha = 0.55f),
+                Color.White.copy(alpha = 0f),
+            ),
+        )
+    }
+    val percentInt = (targetProgress * 100f).roundToInt()
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .semantics {
+                contentDescription = "Channel switch progress"
+                stateDescription = "$percentInt percent"
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = (if (reducedMotion) targetProgress else animatedProgress.value)
+                        .coerceIn(0f, 1f)
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                }
+                .clip(CircleShape)
+                .background(tint),
+        ) {
+            if (shimmerProgress != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(0.32f)
+                        .graphicsLayer {
+                            val parentSpan = size.width / 0.32f
+                            translationX = shimmerProgress.value * parentSpan
+                        }
+                        .background(shimmerBrush),
+                )
+            }
         }
     }
 }
@@ -2578,7 +2685,7 @@ private fun ChannelRowCard(
     depth: Int,
     metrics: NeoMumbleMetrics,
     isActive: Boolean,
-    isSwitchingTarget: Boolean,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     reducedMotion: Boolean,
     hasChildren: Boolean,
     isCollapsed: Boolean = false,
@@ -2613,35 +2720,7 @@ private fun ChannelRowCard(
             isCollapsed = isCollapsed,
         )
     }
-    val isHighlighted = isActive || isSwitchingTarget
-    val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
-    val rowBg = when {
-        isActive || isSwitchingTarget -> palette.activeChannelTint
-        showsCardSurface -> palette.normalRowTint
-        else -> Color.Transparent
-    }
-    val borderColor = when {
-        isActive -> palette.activeChannelBorder
-        isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
-        else -> palette.glassBorder
-    }
-    val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
     val isFull = channel.maxUsers > 0 && participants.size >= channel.maxUsers
-    val channelTitleColor = when {
-        isActive -> palette.activeChannelTitle
-        isSwitchingTarget -> palette.accentBlue
-        presentation.usesSecondaryTitle -> palette.labelSecondary
-        else -> palette.labelPrimary
-    }
-    val leadingIconTint = when {
-        isActive -> palette.activeChannelTitle
-        isSwitchingTarget -> palette.accentBlue
-        presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
-            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
-        presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
-            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
-        else -> palette.labelPrimary
-    }
     val baseTitleSize = MaterialTheme.typography.bodyLarge.fontSize
         .takeIf { it != TextUnit.Unspecified } ?: 16.sp
     val titleFontSize = (baseTitleSize.value + presentation.titleFontSizeDeltaSp).sp
@@ -2677,7 +2756,39 @@ private fun ChannelRowCard(
             .padding(start = metrics.indentUnit * depth, top = presentation.topPaddingDp.dp),
         verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
     ) {
-        Box {
+        ChannelRowSwitchTargetScope(
+            channelId = channel.id,
+            channelSwitchStateFlow = channelSwitchStateFlow,
+        ) { isSwitchingTarget ->
+            val isHighlighted = isActive || isSwitchingTarget
+            val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
+            val rowBg = when {
+                isActive || isSwitchingTarget -> palette.activeChannelTint
+                showsCardSurface -> palette.normalRowTint
+                else -> Color.Transparent
+            }
+            val borderColor = when {
+                isActive -> palette.activeChannelBorder
+                isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
+                else -> palette.glassBorder
+            }
+            val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
+            val channelTitleColor = when {
+                isActive -> palette.activeChannelTitle
+                isSwitchingTarget -> palette.accentBlue
+                presentation.usesSecondaryTitle -> palette.labelSecondary
+                else -> palette.labelPrimary
+            }
+            val leadingIconTint = when {
+                isActive -> palette.activeChannelTitle
+                isSwitchingTarget -> palette.accentBlue
+                presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
+                    palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+                presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
+                    palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+                else -> palette.labelPrimary
+            }
+            Box {
             Surface(
                 shape = shape,
                 color = rowBg,
@@ -2992,6 +3103,7 @@ private fun ChannelRowCard(
                     },
                 )
             }
+        }
         }
 
         if (showDeleteConfirm) {

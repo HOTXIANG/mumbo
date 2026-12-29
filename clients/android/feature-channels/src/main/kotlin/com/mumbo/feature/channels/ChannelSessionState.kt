@@ -28,7 +28,9 @@ import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.network.formatSplitNodeBadgeLabel
 import com.mumbo.core.network.preferredDisplayHandle
 import com.mumbo.core.network.preferredDisplayLabel
+import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.LiveVideoTrackInfo
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.SplitStreamRoomState
@@ -82,6 +84,57 @@ data class SpeakingState(
     val activeSpeakerIds: Set<String> = emptySet(),
     val isLocalSpeaking: Boolean = false,
 )
+
+/**
+ * Isolated channel-switch transition progress state emitted outside monolithic
+ * [ChannelSessionUiState] so `CONNECT_MILESTONES` ticks and transport switch updates
+ * only invalidate leaf transition chrome and target row indicators.
+ */
+@Immutable
+data class ChannelSwitchUiState(
+    val status: ChannelSwitchStatus = ChannelSwitchStatus(),
+) {
+    val generation: Long
+        get() = status.generation
+
+    val targetChannelId: String?
+        get() = status.targetChannelId
+
+    val targetChannelName: String?
+        get() = status.targetChannelName
+
+    val phase: ChannelSwitchPhase
+        get() = status.phase
+
+    val progress: Float
+        get() = status.progress
+
+    val clampedProgress: Float
+        get() = status.clampedProgress
+
+    val errorMessage: String?
+        get() = status.errorMessage
+
+    val timing: JoinTimingDiagnostics?
+        get() = status.timing
+
+    val isActive: Boolean
+        get() = status.isActive
+
+    val isFailed: Boolean
+        get() = status.isFailed
+
+    val isVisible: Boolean
+        get() = status.isVisible
+
+    val displayChannelName: String?
+        get() = status.displayChannelName
+
+    val accessibilitySummary: String?
+        get() = status.accessibilitySummary
+
+    fun isTargeting(channelId: String): Boolean = status.isTargeting(channelId)
+}
 
 /**
  * Per-channel LiveStage capability & concurrency metadata derived from `GET /api/v1/channels/{id}/live`.
@@ -754,6 +807,8 @@ data class ChannelSessionUiState(
     val isPttPressed: Boolean = false,
     val isLoading: Boolean = false,
     val isRefreshingChannels: Boolean = false,
+    // Frozen legacy compatibility field; live switch progress flows exclusively through
+    // `ChannelSessionViewModel.channelSwitchState` so progress ticks never recompose `_uiState`.
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
     val feedback: FeedbackMessage? = null,
     // LiveStage & WHIP state (on-demand default: autoWatchLive = false).

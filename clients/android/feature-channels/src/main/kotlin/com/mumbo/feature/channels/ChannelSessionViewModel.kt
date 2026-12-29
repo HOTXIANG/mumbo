@@ -212,6 +212,10 @@ class ChannelSessionViewModel(
     private val _speakingState = MutableStateFlow(SpeakingState())
     val speakingState: StateFlow<SpeakingState> = _speakingState.asStateFlow()
 
+    /** Isolated channel-switch transition progress state so progress ticks never emit on [uiState]. */
+    private val _channelSwitchState = MutableStateFlow(ChannelSwitchUiState())
+    val channelSwitchState: StateFlow<ChannelSwitchUiState> = _channelSwitchState.asStateFlow()
+
     /**
      * Live `1 s` control-plane HTTP `/healthz` RTT (ms) isolated from [uiState] so `1 Hz`
      * ticks only recompose the leaf `ServerRttBadge` inside `NeoChannelTopBar`.
@@ -257,6 +261,7 @@ class ChannelSessionViewModel(
     private var pollingJob: Job? = null
     private var channelSwitchGen: Long = 0L
     private var channelSwitchJob: Job? = null
+    private var postJoinRefreshJob: Job? = null
     private var sfuPrewarmJob: Job? = null
     private var speculativeTokenEntry: SpeculativeTokenEntry? = null
     private var lastServerConnectMs: Double? = null
@@ -300,14 +305,15 @@ class ChannelSessionViewModel(
                 val previousNormalized = lastNormalizedTransportSnapshot
                 val incomingMicError = snapshot.micPublishError
 
-                // Fast path: high-frequency monitor ticks and speaking-state pulses
-                // never touch `_uiState` so root screens and LazyColumns stay idle.
+                // Fast path: high-frequency monitor ticks, speaking-state pulses, and transport
+                // switch progress updates never touch `_uiState` so root screens and LazyColumns stay idle.
                 if (previousNormalized != null &&
                     normalizedSnapshot == previousNormalized &&
                     incomingMicError == lastSeenMicPublishError
                 ) {
                     updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
                     updateSpeakingState(snapshot.participants, _uiState.value.effectiveLocalIdentity)
+                    mergeTransportSwitchTimingIfReady(snapshot)
                     return@collect
                 }
                 lastNormalizedTransportSnapshot = normalizedSnapshot
@@ -315,9 +321,9 @@ class ChannelSessionViewModel(
                 var disconnectedFromActive = false
                 var previousSubscribed = emptySet<String>()
                 var newMicPublishError: String? = null
-                val transportTiming = normalizedSnapshot.switchStatus.timing
+                val activeSwitchStatus = _channelSwitchState.value.status
                 _uiState.update { current ->
-                    val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
+                    val suppressDisconnect = activeSwitchStatus.isActive || activeSwitchStatus.isFailed
                     disconnectedFromActive = !suppressDisconnect && when (normalizedSnapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
@@ -333,24 +339,6 @@ class ChannelSessionViewModel(
                         null
                     } else {
                         current.activeChannelId
-                    }
-                    val currentTiming = current.switchStatus.timing
-                    val nextSwitchStatus = if (
-                        !disconnectedFromActive &&
-                        transportTiming != null &&
-                        normalizedSnapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
-                        current.switchStatus.phase == ChannelSwitchPhase.IDLE &&
-                        currentTiming != null
-                    ) {
-                        current.switchStatus.copy(
-                            timing = mergeJoinTiming(
-                                tokenTiming = currentTiming,
-                                transportTiming = transportTiming,
-                                fallbackTimeToEnterMs = currentTiming.timeToEnterMs,
-                            ),
-                        )
-                    } else {
-                        current.switchStatus
                     }
                     val transportSplit = normalizedSnapshot.splitStreamState
                     val matchesCurrentLiveRoom = transportSplit.liveRoomName == null ||
@@ -396,7 +384,6 @@ class ChannelSessionViewModel(
                         activeLiveRoomName = if (disconnectedFromActive) null else current.activeLiveRoomName,
                         isStreamRoomSplit = if (disconnectedFromActive) false else current.isStreamRoomSplit,
                         activeChannelId = nextActiveChannelId,
-                        switchStatus = nextSwitchStatus,
                         pendingAttachments = if (disconnectedFromActive) {
                             emptyList()
                         } else {
@@ -428,6 +415,7 @@ class ChannelSessionViewModel(
                 } else {
                     updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
                     updateSpeakingState(snapshot.participants, _uiState.value.effectiveLocalIdentity)
+                    mergeTransportSwitchTimingIfReady(snapshot)
                 }
                 newMicPublishError = if (incomingMicError == null) {
                     lastSeenMicPublishError = null
@@ -1378,7 +1366,7 @@ class ChannelSessionViewModel(
 
         val hadActiveVoice = currentState.activeChannelId != null ||
             currentState.connectionState is VoiceConnectionState.Connected ||
-            currentState.switchStatus.isActive
+            _channelSwitchState.value.isActive
         cancelServerStatusProbing()
         advanceSessionScope()
         authSessionGeneration += 1L
@@ -1451,7 +1439,6 @@ class ChannelSessionViewModel(
                         isAuthenticatingAccount = false,
                         accountAuthError = null,
                         directMessageRequiresAccount = false,
-                        switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                         feedback = null,
                     )
                 }
@@ -2071,7 +2058,6 @@ class ChannelSessionViewModel(
                     isRecording = false,
                     e2eeEnabled = false,
                     isRefreshingChannels = false,
-                    switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     availableAudioDevices = emptyList(),
                     selectedAudioDeviceId = null,
                     liveStreamsByChannel = emptyMap(),
@@ -2485,11 +2471,9 @@ class ChannelSessionViewModel(
     }
 
     fun dismissChannelSwitch() {
-        val current = _uiState.value.switchStatus
+        val current = _channelSwitchState.value.status
         if (current.isFailed) {
-            _uiState.update {
-                it.copy(switchStatus = ChannelSwitchStatus(generation = channelSwitchGen))
-            }
+            setChannelSwitchStatus(ChannelSwitchStatus(generation = channelSwitchGen))
         }
     }
 
@@ -2497,16 +2481,16 @@ class ChannelSessionViewModel(
         generation: Long,
         phase: ChannelSwitchPhase,
         progress: Float,
-        timing: JoinTimingDiagnostics? = _uiState.value.switchStatus.timing,
+        timing: JoinTimingDiagnostics? = _channelSwitchState.value.timing,
     ) {
-        _uiState.update { current ->
-            if (generation != channelSwitchGen) return@update current
-            current.copy(switchStatus = current.switchStatus.advance(generation, phase, progress, timing))
+        updateChannelSwitchStatus { current ->
+            if (generation != channelSwitchGen) return@updateChannelSwitchStatus current
+            current.advance(generation, phase, progress, timing)
         }
     }
 
     fun retryChannelSwitch() {
-        val targetId = _uiState.value.switchStatus.targetChannelId ?: return
+        val targetId = _channelSwitchState.value.targetChannelId ?: return
         val target = _uiState.value.channels.firstOrNull { it.id == targetId } ?: return
         joinChannel(target)
     }
@@ -2528,27 +2512,34 @@ class ChannelSessionViewModel(
             return
         }
         // Ignore duplicate tap for the exact channel already in flight; other channels supersede (latest-wins).
-        if (_uiState.value.switchStatus.isTargeting(channel.id)) return
+        if (_channelSwitchState.value.isTargeting(channel.id)) return
 
         channelSwitchGen += 1L
         val gen = channelSwitchGen
         channelSwitchJob?.cancel()
         channelSwitchJob = null
+        cancelPostJoinRefresh()
         voiceTransport.cancelChannelSwitch()
 
         // 0ms optimistic target highlight while keeping previous activeChannelId intact until commit.
-        _uiState.update {
-            it.copy(
-                selectedChannelId = channel.id,
-                switchStatus = ChannelSwitchStatus(
-                    generation = gen,
-                    targetChannelId = channel.id,
-                    targetChannelName = channel.name,
-                    phase = ChannelSwitchPhase.REQUESTING_TOKEN,
-                    progress = ChannelSwitchPhase.REQUESTING_TOKEN.defaultProgress,
-                ),
-                feedback = null,
-            )
+        setChannelSwitchStatus(
+            ChannelSwitchStatus(
+                generation = gen,
+                targetChannelId = channel.id,
+                targetChannelName = channel.name,
+                phase = ChannelSwitchPhase.REQUESTING_TOKEN,
+                progress = ChannelSwitchPhase.REQUESTING_TOKEN.defaultProgress,
+            ),
+        )
+        _uiState.update { current ->
+            if (current.selectedChannelId == channel.id && current.feedback == null) {
+                current
+            } else {
+                current.copy(
+                    selectedChannelId = channel.id,
+                    feedback = null,
+                )
+            }
         }
 
         channelSwitchJob = viewModelScope.launch {
@@ -2671,8 +2662,10 @@ class ChannelSessionViewModel(
                 }
 
                 val targetLiveRoom = joinToken.effectiveLiveRoomName
+                var committed = false
                 _uiState.update { current ->
                     if (gen != channelSwitchGen) return@update current
+                    committed = true
                     val nextMsgs = appendSystemMessage(
                         existing = current.chatMessagesByChannel,
                         channelId = channel.id,
@@ -2696,25 +2689,26 @@ class ChannelSessionViewModel(
                         directPeerReceiptsByPeer = emptyMap(),
                         mentionUnreadCountsByChannel = current.mentionUnreadCountsByChannel - channel.id,
                         chatMessagesByChannel = nextMsgs,
-                        switchStatus = ChannelSwitchStatus(
-                            generation = gen,
-                            targetChannelId = channel.id,
-                            targetChannelName = channel.name,
-                            phase = ChannelSwitchPhase.READY,
-                            progress = 1f,
-                            timing = mergedTiming,
-                        ),
                     )
                 }
-                _uiState.update { current ->
-                    if (gen != channelSwitchGen) return@update current
-                    current.copy(
-                        switchStatus = ChannelSwitchStatus(
-                            generation = gen,
-                            timing = mergedTiming,
-                        ),
-                    )
-                }
+                if (!committed || gen != channelSwitchGen) return@launch
+                setChannelSwitchStatus(
+                    ChannelSwitchStatus(
+                        generation = gen,
+                        targetChannelId = channel.id,
+                        targetChannelName = channel.name,
+                        phase = ChannelSwitchPhase.READY,
+                        progress = 1f,
+                        timing = mergedTiming,
+                    ),
+                )
+                if (gen != channelSwitchGen) return@launch
+                setChannelSwitchStatus(
+                    ChannelSwitchStatus(
+                        generation = gen,
+                        timing = mergedTiming,
+                    ),
+                )
                 if (joinToken.isStreamSplit) {
                     if (routingDecision.shouldDisconnectSecondaryStreamRoom) {
                         runCatching { voiceTransport.disconnectSplitStreamRoom() }
@@ -2730,14 +2724,17 @@ class ChannelSessionViewModel(
                 } else if (previousStreamSplit || voiceTransport.isStreamSplitActive) {
                     teardownSplitStreamRoom()
                 }
+                val dmMutationGenAtJoin = directConversationsMutationGeneration
                 // Restart SSE with rotated join token via Authorization: Bearer header only.
                 startEventSync(client)
                 loadChannelHistory(channel.id)
-                refreshChannelReadCursors(channel.id)
-                reportLatestChannelReadIfVisible(channel.id)
-                loadDirectConversations()
-                refreshChannels()
-                refreshChannelLive(channel.id)
+                schedulePostJoinRefreshes(
+                    channelId = channel.id,
+                    expectedSwitchGen = gen,
+                    expectedScopeGen = scopeGenAtJoin,
+                    expectedAuthGen = authGenAtJoin,
+                    dmMutationGenAtJoin = dmMutationGenAtJoin,
+                )
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
             } catch (cancel: CancellationException) {
                 if (gen != channelSwitchGen) {
@@ -2753,17 +2750,15 @@ class ChannelSessionViewModel(
                     err.message ?: "Failed to join ${channel.name}",
                     pendingToken,
                 )
-                _uiState.update { current ->
-                    if (gen != channelSwitchGen) return@update current
-                    current.copy(
-                        switchStatus = ChannelSwitchStatus(
-                            generation = gen,
-                            targetChannelId = channel.id,
-                            targetChannelName = channel.name,
-                            phase = ChannelSwitchPhase.FAILED,
-                            progress = current.switchStatus.clampedProgress,
-                            errorMessage = safeMessage,
-                        ),
+                updateChannelSwitchStatus { current ->
+                    if (gen != channelSwitchGen) return@updateChannelSwitchStatus current
+                    ChannelSwitchStatus(
+                        generation = gen,
+                        targetChannelId = channel.id,
+                        targetChannelName = channel.name,
+                        phase = ChannelSwitchPhase.FAILED,
+                        progress = current.clampedProgress,
+                        errorMessage = safeMessage,
                     )
                 }
             } finally {
@@ -2820,7 +2815,6 @@ class ChannelSessionViewModel(
                     mentionUnreadCountsByChannel = emptyMap(),
                     typingByChannel = emptyMap(),
                     typingByDirectPeer = emptyMap(),
-                    switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
             }
@@ -2874,7 +2868,7 @@ class ChannelSessionViewModel(
                 client.deleteChannel(channelId)
             }.onSuccess {
                 val isDeletingActive = _uiState.value.activeChannelId == channelId
-                val isDeletingSwitchTarget = _uiState.value.switchStatus.targetChannelId == channelId
+                val isDeletingSwitchTarget = _channelSwitchState.value.targetChannelId == channelId
                 if (isDeletingActive || isDeletingSwitchTarget) {
                     cancelActiveSwitch(resetStatus = true)
                 }
@@ -2890,7 +2884,6 @@ class ChannelSessionViewModel(
                             activeChannelId = null,
                             mediaQoS = null,
                             pendingAttachments = emptyList(),
-                            switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                             liveStreamsByChannel = it.liveStreamsByChannel - channelId,
                             liveConfigByChannel = it.liveConfigByChannel - channelId,
                         )
@@ -3052,10 +3045,19 @@ class ChannelSessionViewModel(
     }
 
     fun loadDirectConversations(limit: Int = 50) {
+        loadDirectConversationsInternal(
+            limit = limit,
+            baselineMutationGeneration = directConversationsMutationGeneration,
+        )
+    }
+
+    private fun loadDirectConversationsInternal(
+        limit: Int = 50,
+        baselineMutationGeneration: Long,
+    ) {
         val client = apiClient ?: return
         val scope = captureScope() ?: return
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
-        val mutationGenAtStart = directConversationsMutationGeneration
         val boundedLimit = limit.coerceIn(1, 100)
         viewModelScope.launch {
             try {
@@ -3064,7 +3066,7 @@ class ChannelSessionViewModel(
                     limit = boundedLimit,
                 )
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
-                val mutationChanged = directConversationsMutationGeneration != mutationGenAtStart
+                val mutationChanged = directConversationsMutationGeneration != baselineMutationGeneration
                 _uiState.update { current ->
                     val mergedConversations = MentionsAndDmPolicy.mergeDirectConversations(
                         existing = current.directConversations,
@@ -5168,16 +5170,84 @@ class ChannelSessionViewModel(
         CameraTempFilePolicy.deleteIfInsideCaptureDirectory(file, dir)
     }
 
+    private fun cancelPostJoinRefresh() {
+        postJoinRefreshJob?.cancel()
+        postJoinRefreshJob = null
+    }
+
+    private fun schedulePostJoinRefreshes(
+        channelId: String,
+        expectedSwitchGen: Long,
+        expectedScopeGen: Long,
+        expectedAuthGen: Long,
+        dmMutationGenAtJoin: Long,
+    ) {
+        cancelPostJoinRefresh()
+        postJoinRefreshJob = viewModelScope.launch {
+            try {
+                delay(POST_JOIN_REFRESH_DELAY_MS)
+                if (
+                    expectedSwitchGen != channelSwitchGen ||
+                    expectedScopeGen != sessionScopeGeneration ||
+                    expectedAuthGen != authSessionGeneration ||
+                    _uiState.value.activeChannelId != channelId
+                ) {
+                    return@launch
+                }
+                refreshChannelReadCursors(channelId)
+                reportLatestChannelReadIfVisible(channelId)
+                loadDirectConversationsInternal(baselineMutationGeneration = dmMutationGenAtJoin)
+                refreshChannels()
+                refreshChannelLive(channelId)
+            } finally {
+                if (expectedSwitchGen == channelSwitchGen) {
+                    postJoinRefreshJob = null
+                }
+            }
+        }
+    }
+
+    private fun setChannelSwitchStatus(next: ChannelSwitchStatus) {
+        val nextState = ChannelSwitchUiState(next)
+        if (_channelSwitchState.value != nextState) {
+            _channelSwitchState.value = nextState
+        }
+    }
+
+    private fun updateChannelSwitchStatus(transform: (ChannelSwitchStatus) -> ChannelSwitchStatus) {
+        _channelSwitchState.update { current ->
+            val next = transform(current.status)
+            if (next == current.status) current else ChannelSwitchUiState(next)
+        }
+    }
+
+    private fun mergeTransportSwitchTimingIfReady(snapshot: VoiceSessionSnapshot) {
+        val transportTiming = snapshot.switchStatus.timing ?: return
+        if (snapshot.switchStatus.phase != ChannelSwitchPhase.READY) return
+        updateChannelSwitchStatus { current ->
+            val currentTiming = current.timing
+            if (current.phase == ChannelSwitchPhase.IDLE && currentTiming != null) {
+                val merged = mergeJoinTiming(
+                    tokenTiming = currentTiming,
+                    transportTiming = transportTiming,
+                    fallbackTimeToEnterMs = currentTiming.timeToEnterMs,
+                )
+                if (merged == currentTiming) current else current.copy(timing = merged)
+            } else {
+                current
+            }
+        }
+    }
+
     private fun cancelActiveSwitch(resetStatus: Boolean = true) {
         channelSwitchGen += 1L
         val nextGen = channelSwitchGen
         channelSwitchJob?.cancel()
         channelSwitchJob = null
+        cancelPostJoinRefresh()
         voiceTransport.cancelChannelSwitch()
         if (resetStatus) {
-            _uiState.update {
-                it.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
-            }
+            setChannelSwitchStatus(ChannelSwitchStatus(generation = nextGen))
         }
     }
 
@@ -5217,10 +5287,12 @@ class ChannelSessionViewModel(
 
     private fun normalizeSnapshotForUiState(snapshot: VoiceSessionSnapshot): VoiceSessionSnapshot {
         val needsParticipantNormalize = snapshot.participants.any { it.talkingState != TalkingState.Passive }
+        val needsSwitchNormalize = snapshot.switchStatus != DEFAULT_CHANNEL_SWITCH_STATUS
         return if (
             snapshot.localInputMonitorLevel == 0f &&
             snapshot.localInputMonitorDbfs == -60f &&
-            !needsParticipantNormalize
+            !needsParticipantNormalize &&
+            !needsSwitchNormalize
         ) {
             snapshot
         } else {
@@ -5234,6 +5306,7 @@ class ChannelSessionViewModel(
                 } else {
                     snapshot.participants
                 },
+                switchStatus = if (needsSwitchNormalize) DEFAULT_CHANNEL_SWITCH_STATUS else snapshot.switchStatus,
             )
         }
     }
@@ -7566,6 +7639,8 @@ class ChannelSessionViewModel(
 
     companion object {
         private const val PRESENCE_POLL_INTERVAL_MS = 10_000L
+        internal const val POST_JOIN_REFRESH_DELAY_MS = 280L
+        private val DEFAULT_CHANNEL_SWITCH_STATUS = ChannelSwitchStatus()
 
         /**
          * Formats an error from `POST /api/v1/channels/{id}/participants/{identity}/move`

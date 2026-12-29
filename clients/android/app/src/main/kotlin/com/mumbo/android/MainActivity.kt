@@ -410,6 +410,7 @@ class MainActivity : ComponentActivity() {
                             localInputMonitorFlow = viewModel.localInputMonitor,
                             speakingStateFlow = viewModel.speakingState,
                             serverRttMsFlow = viewModel.inChannelServerRttMs,
+                            channelSwitchStateFlow = viewModel.channelSwitchState,
                             onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                             onPasteImage = { uri ->
                                 lifecycleScope.launch {
