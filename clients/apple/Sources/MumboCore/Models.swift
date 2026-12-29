@@ -2556,8 +2556,12 @@ public struct MumboDirectConversation: Codable, Identifiable, Equatable, Sendabl
     }
 
     public var resolvedDisplayName: String {
-        let trimmed = peerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? peerIdentity : trimmed
+        MumboResolvedIdentitySummary.resolveDisplayLabel(
+            displayName: peerDisplayName,
+            username: nil,
+            userID: peerIdentity,
+            isGuest: !peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("usr_")
+        )
     }
 
     public func updating(unreadCount: Int) -> MumboDirectConversation {
@@ -3673,25 +3677,77 @@ public struct MumboAPIErrorEnvelope: Codable, Equatable, Sendable {
 
 // MARK: - Client UI & Bookmark Models
 
+public enum MumboBookmarkAuthMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case guest
+    case account
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .guest: return "Guest"
+        case .account: return "Account"
+        }
+    }
+}
+
 public struct MumboServerBookmark: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public var name: String
     public var baseURLString: String
     public var identity: String
     public var displayName: String
+    public var authMode: MumboBookmarkAuthMode
+    public var savedUsername: String?
+    public var rememberPassword: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case baseURLString
+        case identity
+        case displayName
+        case authMode
+        case savedUsername
+        case rememberPassword
+    }
 
     public init(
         id: UUID = UUID(),
         name: String,
         baseURLString: String,
         identity: String,
-        displayName: String
+        displayName: String,
+        authMode: MumboBookmarkAuthMode = .guest,
+        savedUsername: String? = nil,
+        rememberPassword: Bool = false
     ) {
         self.id = id
         self.name = name
         self.baseURLString = baseURLString
         self.identity = identity
         self.displayName = displayName
+        self.authMode = authMode
+        let cleanUsername = savedUsername?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.savedUsername = (cleanUsername?.isEmpty == false) ? cleanUsername : nil
+        self.rememberPassword = authMode == .account ? rememberPassword : false
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        baseURLString = try container.decode(String.self, forKey: .baseURLString)
+        identity = try container.decode(String.self, forKey: .identity)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        let decodedMode = try container.decodeIfPresent(MumboBookmarkAuthMode.self, forKey: .authMode) ?? .guest
+        authMode = decodedMode
+        let decodedUsername = try container.decodeIfPresent(String.self, forKey: .savedUsername)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        savedUsername = (decodedUsername?.isEmpty == false) ? decodedUsername : nil
+        rememberPassword = decodedMode == .account
+            ? (try container.decodeIfPresent(Bool.self, forKey: .rememberPassword) ?? false)
+            : false
     }
 
     public static let localDevDefault = MumboServerBookmark(

@@ -140,5 +140,138 @@ final class AccountAuthUITests: XCTestCase {
             ),
             onAction: { _ in }
         )
+        _ = ServerBookmarkEditorView(
+            bookmark: MumboServerBookmark(
+                name: "Acct",
+                baseURLString: "https://voice.example.com",
+                identity: "alice",
+                displayName: "Alice",
+                authMode: .account,
+                savedUsername: "alice",
+                rememberPassword: true
+            ),
+            initiallyHasRememberedPassword: true,
+            onSave: { _ in },
+            onSaveAccountPassword: { _, _ in },
+            onDeleteAccountPassword: { _ in }
+        )
+        _ = MumboDirectMessageHeaderView(
+            peerIdentity: "usr_alice_42",
+            displayName: "Alice",
+            channelName: "Lobby",
+            onBackToChannel: {}
+        )
+        _ = MumboDirectConversationRowView(
+            conversation: MumboDirectConversation(
+                peerIdentity: "usr_alice_42",
+                peerDisplayName: "usr_alice_42",
+                lastMessageID: "m1",
+                lastMessageSeq: 1,
+                lastMessagePreview: "hello",
+                lastMessageSenderIdentity: "usr_alice_42",
+                lastMessageAt: "2026-12-28T00:00:00Z"
+            ),
+            resolvedDisplayNameOverride: "Alice",
+            onSelect: {}
+        )
+    }
+
+    func testSidebarFooterPolicyShowsLeaveServerForBothGuestAndSignedIn() {
+        // Guest connected: both Sign In and Leave Server visible.
+        XCTAssertTrue(MumboSidebarFooterPolicy.showsLeaveServerButton(isConnectedToServer: true))
+        XCTAssertTrue(
+            MumboSidebarFooterPolicy.showsSignInButton(
+                isConnectedToServer: true,
+                isSignedInToServerAccount: false,
+                isCredentialStoreLocked: false
+            )
+        )
+        // Signed-in connected: Leave Server still visible, Sign In hidden.
+        XCTAssertTrue(MumboSidebarFooterPolicy.showsLeaveServerButton(isConnectedToServer: true))
+        XCTAssertFalse(
+            MumboSidebarFooterPolicy.showsSignInButton(
+                isConnectedToServer: true,
+                isSignedInToServerAccount: true,
+                isCredentialStoreLocked: false
+            )
+        )
+        // Keychain locked while connected: Leave Server still visible, Sign In hidden.
+        XCTAssertTrue(MumboSidebarFooterPolicy.showsLeaveServerButton(isConnectedToServer: true))
+        XCTAssertFalse(
+            MumboSidebarFooterPolicy.showsSignInButton(
+                isConnectedToServer: true,
+                isSignedInToServerAccount: false,
+                isCredentialStoreLocked: true
+            )
+        )
+        // Disconnected: neither visible.
+        XCTAssertFalse(MumboSidebarFooterPolicy.showsLeaveServerButton(isConnectedToServer: false))
+        XCTAssertFalse(
+            MumboSidebarFooterPolicy.showsSignInButton(
+                isConnectedToServer: false,
+                isSignedInToServerAccount: false,
+                isCredentialStoreLocked: false
+            )
+        )
+    }
+
+    func testDirectMessageDisplayLogicSuppressesUsrHandle() {
+        XCTAssertNil(MumboDirectMessageDisplayLogic.formattedHandle(for: "usr_alice_42"))
+        XCTAssertEqual(MumboDirectMessageDisplayLogic.formattedHandle(for: "guest-alice"), "guest-alice")
+        XCTAssertEqual(MumboDirectMessageDisplayLogic.formattedHandle(for: "usr_alice_42", username: "@alice"), "alice")
+        XCTAssertEqual(
+            MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+                peerIdentity: "usr_alice_42",
+                peerDisplayName: "usr_alice_42"
+            ),
+            "Member"
+        )
+        XCTAssertEqual(
+            MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+                peerIdentity: "usr_alice_42",
+                peerDisplayName: "usr_alice_42",
+                knownDisplayName: "Alice"
+            ),
+            "Alice"
+        )
+    }
+
+    @MainActor
+    func testWelcomeHubStateQuickConnectAccountModeAndSecretClearing() {
+        let suite = "com.mumbo.tests.welcome-account.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: MumboPreferencesStore(userDefaults: defaults)
+        )
+        let state = WelcomeHubState()
+        state.quickURLString = "https://voice.example.com"
+        state.quickAuthMode = .account
+        state.quickIdentity = "  Alice  "
+        state.quickDisplayName = ""
+        state.quickPassword = "ephemeral_password"
+        state.quickRememberPassword = true
+
+        let bookmark = state.makeQuickBookmark()
+        XCTAssertEqual(bookmark.authMode, .account)
+        XCTAssertEqual(bookmark.savedUsername, "alice")
+        XCTAssertEqual(bookmark.identity, "alice")
+        XCTAssertEqual(bookmark.displayName, "alice")
+        XCTAssertTrue(bookmark.rememberPassword)
+
+        let consumed = state.consumeQuickPassword()
+        XCTAssertEqual(consumed, "ephemeral_password")
+        XCTAssertEqual(state.quickPassword, "")
+
+        // Clicking an account bookmark with no stored session or password opens the password prompt sheet.
+        state.connectToBookmark(bookmark, using: store)
+        XCTAssertEqual(state.accountConnectPromptBookmark?.id, bookmark.id)
+        state.clearAccountPromptSecrets()
+        XCTAssertEqual(state.accountConnectPromptPassword, "")
+        XCTAssertFalse(state.accountConnectPromptRemember)
     }
 }

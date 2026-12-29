@@ -7,6 +7,20 @@ import UIKit
 #endif
 
 /// Adaptive stateless split-view preserved for compatibility & previews.
+public enum MumboSidebarFooterPolicy {
+    public static func showsLeaveServerButton(isConnectedToServer: Bool) -> Bool {
+        isConnectedToServer
+    }
+
+    public static func showsSignInButton(
+        isConnectedToServer: Bool,
+        isSignedInToServerAccount: Bool,
+        isCredentialStoreLocked: Bool
+    ) -> Bool {
+        isConnectedToServer && !isSignedInToServerAccount && !isCredentialStoreLocked
+    }
+}
+
 public struct MumboRootView: View {
     public let serverInfo: MumboServerInfo?
     public let channels: [MumboChannel]
@@ -1107,9 +1121,13 @@ public struct MumboWorkspaceView: View {
                     ),
                     selectedDirectPeerIdentity: directMessageTarget?.identity,
                     onSelectDirectConversation: { conversation in
+                        let resolved = resolveDirectPeerDisplayName(
+                            peerIdentity: conversation.peerIdentity,
+                            fallback: conversation.resolvedDisplayName
+                        )
                         openDirectMessage(
                             identity: conversation.peerIdentity,
-                            displayName: conversation.resolvedDisplayName
+                            displayName: resolved
                         )
                     },
                     onStartNewDirectMessage: { candidate in
@@ -1312,16 +1330,38 @@ public struct MumboWorkspaceView: View {
         }
     }
 
+    private func resolveDirectPeerDisplayName(peerIdentity: String, fallback: String) -> String {
+        let trimmedID = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let participant = store.serverParticipants.first(where: { $0.identity == trimmedID }) {
+            let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
+                return candidate
+            }
+        }
+        for participants in store.participantsByChannel.values {
+            if let participant = participants.first(where: { $0.id == trimmedID }) {
+                let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
+                    return candidate
+                }
+            }
+        }
+        return MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+            peerIdentity: trimmedID,
+            peerDisplayName: fallback
+        )
+    }
+
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty, trimmedID != store.effectiveLocalIdentity else { return }
         if directMessageTarget?.identity != trimmedID {
             store.stopOutboundTyping()
         }
-        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = resolveDirectPeerDisplayName(peerIdentity: trimmedID, fallback: displayName)
         directMessageTarget = MessagesView.DirectMessageTarget(
             identity: trimmedID,
-            displayName: trimmedName.isEmpty ? trimmedID : trimmedName
+            displayName: resolvedName
         )
         store.setFocusedDirectPeer(trimmedID)
         Task {
@@ -1741,13 +1781,21 @@ public struct MumboWorkspaceView: View {
     }
 
     private var sidebarFooter: some View {
-        VStack(spacing: 6) {
+        let showSignIn = MumboSidebarFooterPolicy.showsSignInButton(
+            isConnectedToServer: store.isConnectedToServer,
+            isSignedInToServerAccount: store.isSignedInToServerAccount,
+            isCredentialStoreLocked: store.isCredentialStoreLocked
+        )
+        let showLeaveServer = MumboSidebarFooterPolicy.showsLeaveServerButton(
+            isConnectedToServer: store.isConnectedToServer
+        )
+        return VStack(spacing: 6) {
             if let identity = store.resolvedIdentity {
                 HStack(spacing: 6) {
                     Image(systemName: store.isCredentialStoreLocked ? "lock.fill" : (identity.isGuest ? "person.crop.circle" : "checkmark.shield.fill"))
                         .font(.caption2)
                         .foregroundStyle(store.isCredentialStoreLocked ? Color.orange : (identity.isGuest ? Color.secondary : Color.accentColor))
-                    Text("\(identity.identityTypeLabel) · \(identity.userID)")
+                    Text("\(identity.identityTypeLabel) · \(identity.preferredDisplayLabel)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1758,38 +1806,37 @@ public struct MumboWorkspaceView: View {
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                    if !store.isSignedInToServerAccount && !store.isCredentialStoreLocked && store.isConnectedToServer {
+                    Spacer(minLength: 4)
+                    if showSignIn {
                         Button("Sign In") {
                             showingAccountAuth = true
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
                         .accessibilityLabel("Sign In")
-                    } else {
-                        Button {
-                            showingLogoutConfirmation = true
-                        } label: {
-                            Image(systemName: "rectangle.portrait.and.arrow.right")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Log out and clear stored credentials")
-                        .accessibilityLabel("Log out and clear stored credentials")
+                    }
+                    if showLeaveServer {
+                        leaveServerFooterButton
                     }
                 }
-            } else if store.isConnectedToServer && !store.isCredentialStoreLocked {
+            } else if store.isConnectedToServer {
                 HStack(spacing: 6) {
-                    Text("Guest")
+                    Text(store.isCredentialStoreLocked ? "Keychain locked" : "Guest")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Sign In") {
-                        showingAccountAuth = true
+                        .foregroundStyle(store.isCredentialStoreLocked ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if showSignIn {
+                        Button("Sign In") {
+                            showingAccountAuth = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .accessibilityLabel("Sign In")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .accessibilityLabel("Sign In")
+                    if showLeaveServer {
+                        leaveServerFooterButton
+                    }
                 }
             }
             if let activeChannel = store.activeChannel() {
@@ -1823,6 +1870,20 @@ public struct MumboWorkspaceView: View {
             blankAreaDismissTarget
         }
         .background(.ultraThinMaterial)
+    }
+
+    private var leaveServerFooterButton: some View {
+        Button {
+            InteractionFeedback.action()
+            Task { await store.disconnectFromServer() }
+        } label: {
+            Image(systemName: "rectangle.portrait.and.arrow.right")
+                .font(.caption2)
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.mini)
+        .help("Disconnect from Server")
+        .accessibilityLabel("Leave Server")
     }
 
     @ViewBuilder
