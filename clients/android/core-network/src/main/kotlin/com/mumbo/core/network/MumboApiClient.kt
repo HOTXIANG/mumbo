@@ -68,13 +68,25 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
             get() = statusCode == 403 && code == "account_required"
 
         val isAuthSessionInvalid: Boolean
-            get() = statusCode == 401 && code.trim().lowercase(java.util.Locale.US) in setOf(
-                "unauthorized",
-                "session_revoked",
-                "refresh_token_reused",
-                "refresh_token_expired",
-                "invalid_refresh_token",
-            )
+            get() {
+                val normalized = code.trim().lowercase(java.util.Locale.US)
+                return when (statusCode) {
+                    401 -> normalized in setOf(
+                        "unauthorized",
+                        "session_revoked",
+                        "refresh_token_reused",
+                        "refresh_token_expired",
+                        "invalid_refresh_token",
+                    )
+                    403 -> normalized in setOf(
+                        "session_revoked",
+                        "refresh_token_reused",
+                        "refresh_token_expired",
+                        "invalid_refresh_token",
+                    )
+                    else -> false
+                }
+            }
     }
 
     class DecodingError(reason: String, cause: Throwable? = null) :

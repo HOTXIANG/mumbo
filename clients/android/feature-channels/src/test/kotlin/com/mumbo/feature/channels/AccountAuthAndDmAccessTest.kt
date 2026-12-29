@@ -6,10 +6,12 @@ import com.mumbo.core.network.AuthRefreshRequest
 import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.AuthSessionResponse
 import com.mumbo.core.network.AuthUser
+import com.mumbo.core.network.BookmarkAuthMode
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectConversationListResponse
 import com.mumbo.core.network.DirectMessageListResponse
 import com.mumbo.core.network.HealthResponse
@@ -26,8 +28,10 @@ import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.StoredAuthSession
+import com.mumbo.core.network.parseIsoUtcMillis
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.feature.channels.ui.AccountAuthSheetLogic
+import com.mumbo.feature.channels.ui.AccountIdentityFooterPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -418,18 +422,415 @@ class AccountAuthAndDmAccessTest {
 
         assertEquals(1, api.logoutCount)
         assertNull(store.load("https://srv.example.test"))
+        assertNull(store.loadPassword("https://srv.example.test", "alice"))
         assertNull(vm.uiState.value.activeAuthAccount)
         assertNull(vm.uiState.value.activeJoinTokenIdentity)
         assertNull(vm.uiState.value.activeChannelId)
         assertTrue(vm.uiState.value.directConversations.isEmpty())
     }
 
+    @Test
+    fun `AccountIdentityFooterPolicy keeps Leave Server visible for Guests and Signed-In accounts with zero usr_ leak`() {
+        val guestFooter = AccountIdentityFooterPolicy.resolve(
+            effectiveLocalIdentity = "guest_jordan",
+            activeAuthAccount = null,
+            isAuthSessionLocked = false,
+            isChinese = false,
+        )
+        assertEquals("Guest", guestFooter.primaryLabel)
+        assertEquals("guest_jordan", guestFooter.secondaryHandle)
+        assertTrue(guestFooter.showsSignInButton)
+        assertTrue(guestFooter.showsLeaveServerButton)
+        assertFalse(guestFooter.showsDestructiveSignOutButton)
+
+        val opaqueAccount = ResolvedAccountSummary(
+            userId = "usr_opaque_999",
+            displayName = "usr_opaque_999",
+            username = "",
+            provider = "local",
+            authMethod = "local_login",
+        )
+        val signedInFooter = AccountIdentityFooterPolicy.resolve(
+            effectiveLocalIdentity = "usr_opaque_999",
+            activeAuthAccount = opaqueAccount,
+            isAuthSessionLocked = false,
+            isChinese = false,
+        )
+        assertEquals("Member", signedInFooter.primaryLabel)
+        assertNull(signedInFooter.secondaryHandle)
+        assertFalse(signedInFooter.showsSignInButton)
+        assertTrue(signedInFooter.showsLeaveServerButton)
+        assertFalse(signedInFooter.showsDestructiveSignOutButton)
+
+        val lockedFooter = AccountIdentityFooterPolicy.resolve(
+            effectiveLocalIdentity = "usr_opaque_999",
+            activeAuthAccount = null,
+            isAuthSessionLocked = true,
+            isChinese = false,
+        )
+        assertEquals("Session Locked", lockedFooter.primaryLabel)
+        assertNull(lockedFooter.secondaryHandle)
+        assertTrue(lockedFooter.showsSignInButton)
+        assertTrue(lockedFooter.showsLeaveServerButton)
+    }
+
+    @Test
+    fun `disconnect preserves stored session and password while sign out clears both`() = runTest {
+        val api = FakeAuthApiClient()
+        val store = InMemorySessionCredentialStore()
+        val bookmark = ServerBookmark(
+            id = "srv-1",
+            name = "Test",
+            baseUrl = "https://srv.example.test",
+            identity = "alice",
+            displayName = "Alice",
+            authMode = BookmarkAuthMode.ACCOUNT,
+            savedUsername = "alice",
+            rememberPassword = true,
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { api },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+
+        vm.connectToServer(bookmark, accountPassword = "pw-1", rememberPassword = true)
+        advanceUntilIdle()
+        assertNotNull(store.load("https://srv.example.test"))
+        assertEquals("pw-1", store.loadPassword("https://srv.example.test", "alice"))
+
+        vm.disconnectFromServer()
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.activeBookmark)
+        assertFalse(vm.uiState.value.isLoading)
+        assertNotNull(store.load("https://srv.example.test"))
+        assertEquals("pw-1", store.loadPassword("https://srv.example.test", "alice"))
+        assertTrue(vm.uiState.value.savedIdentityForUrl("https://srv.example.test")?.isSignedInAccount == true)
+
+        vm.logoutServerCredentials("https://srv.example.test")
+        advanceUntilIdle()
+        assertNull(store.load("https://srv.example.test"))
+        assertNull(store.loadPassword("https://srv.example.test", "alice"))
+        assertFalse(vm.uiState.value.bookmarks.first().rememberPassword)
+    }
+
+    @Test
+    fun `cold start hydration populates secret-free identity badges with zero network or mic activity`() = runTest {
+        var apiFactoryCalls = 0
+        val voice = FakeVoiceTransport()
+        val store = InMemorySessionCredentialStore()
+        store.save(
+            StoredAuthSession(
+                serverUrl = "https://srv.example.test",
+                user = AuthUser("usr_alice_01", "Alice", "alice", "local"),
+                accessToken = "mbs_secret_token",
+                accessExpiresAt = "2026-12-29T12:00:00Z",
+                refreshToken = "mbr_secret_refresh",
+                refreshExpiresAt = "2027-01-29T12:00:00Z",
+                familyId = "fam_1",
+                authMethod = "local_login",
+            ),
+        )
+        store.savePassword("https://srv.example.test", "alice", "pw-secret")
+        val bookmark = ServerBookmark("srv-1", "Test", "https://srv.example.test", "guest", "Guest")
+        val vm = ChannelSessionViewModel(
+            voiceTransport = voice,
+            apiClientFactory = {
+                apiFactoryCalls += 1
+                FakeAuthApiClient()
+            },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+        advanceUntilIdle()
+
+        val badge = vm.uiState.value.savedIdentityForUrl("https://srv.example.test")
+        assertNotNull(badge)
+        assertTrue(badge!!.isSignedInAccount)
+        assertEquals("Alice", badge.preferredDisplayLabel)
+        assertTrue(badge.hasRememberedPasswordFor("alice"))
+        assertFalse(badge.toString().contains("mbs_secret_token"))
+        assertFalse(badge.toString().contains("pw-secret"))
+        assertEquals(0, apiFactoryCalls)
+        assertFalse(vm.uiState.value.isAccountAuthSheetVisible)
+        assertNull(vm.uiState.value.pendingAccountPasswordPrompt)
+        assertTrue(voice.state.value.connectionState is com.mumbo.core.voice.VoiceConnectionState.Disconnected)
+    }
+
+    @Test
+    fun `proactive refresh fires within 60s of expiry and skips getAuthMe before minting token`() = runTest {
+        val baseNowMs = parseIsoUtcMillis("2026-12-29T12:00:00Z")!!
+        val api = FakeAuthApiClient()
+        val store = InMemorySessionCredentialStore()
+        // Exactly 60 s remaining -> proactive refresh MUST fire before getAuthMe.
+        store.save(
+            StoredAuthSession(
+                serverUrl = "https://srv.example.test",
+                user = AuthUser("usr_alice_01", "Alice", "alice", "local"),
+                accessToken = "mbs_near_expiry",
+                accessExpiresAt = "2026-12-29T12:01:00Z",
+                refreshToken = "mbr_old",
+                refreshExpiresAt = "2027-01-29T12:00:00Z",
+                familyId = "fam_1",
+                authMethod = "local_login",
+            ),
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { api },
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+            authWallClockMs = { baseNowMs },
+        )
+        val bookmark = ServerBookmark("srv-1", "Test", "https://srv.example.test", "guest", "Guest")
+
+        vm.connectToServer(bookmark, autoJoinChannelId = "lobby")
+        advanceUntilIdle()
+
+        assertEquals(0, api.getAuthMeCount)
+        assertEquals(1, api.refreshCount)
+        assertEquals("mbs_rotated", store.load("https://srv.example.test")?.accessToken)
+        assertEquals("mbs_rotated", api.lastListChannelsBearer)
+        assertEquals("mbs_rotated", api.lastTokenBearer)
+
+        // 61 s remaining -> getAuthMe runs without unnecessary refresh.
+        store.save(
+            store.load("https://srv.example.test")!!.copy(
+                accessToken = "mbs_fresh",
+                accessExpiresAt = "2026-12-29T12:01:01Z",
+            ),
+        )
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        assertEquals(1, api.getAuthMeCount)
+        assertEquals(1, api.refreshCount)
+    }
+
+    @Test
+    fun `revoked refresh transparently re-auths via local_login only when password owner matches`() = runTest {
+        val baseNowMs = parseIsoUtcMillis("2026-12-29T12:00:00Z")!!
+        val api = FakeAuthApiClient().apply {
+            failRefreshError = MumboApiException.HttpError(401, "session_revoked", "revoked")
+        }
+        val store = InMemorySessionCredentialStore()
+        store.save(
+            StoredAuthSession(
+                serverUrl = "https://srv.example.test",
+                user = AuthUser("usr_alice_01", "Alice", "alice", "local"),
+                accessToken = "mbs_expired",
+                accessExpiresAt = "2026-01-01T00:00:00Z",
+                refreshToken = "mbr_revoked",
+                refreshExpiresAt = "2027-01-29T12:00:00Z",
+                familyId = "fam_1",
+                authMethod = "local_login",
+            ),
+        )
+        store.savePassword("https://srv.example.test", "alice", "pw-alice")
+        val bookmark = ServerBookmark(
+            id = "srv-1",
+            name = "Test",
+            baseUrl = "https://srv.example.test",
+            identity = "alice",
+            displayName = "Alice",
+            authMode = BookmarkAuthMode.ACCOUNT,
+            savedUsername = "alice",
+            rememberPassword = true,
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { api },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+            authWallClockMs = { baseNowMs },
+        )
+
+        vm.connectToServer(bookmark, autoJoinChannelId = "lobby")
+        advanceUntilIdle()
+        assertEquals(1, api.createAuthSessionCount)
+        assertEquals("local_login", api.lastAuthSessionRequest?.mode)
+        assertEquals("alice", api.lastAuthSessionRequest?.username)
+        assertEquals("mbs_alice_access", store.load("https://srv.example.test")?.accessToken)
+        assertEquals("usr_alice_01", vm.uiState.value.activeAuthAccount?.userId)
+
+        // Missing owner metadata + single opted-in bob bookmark MUST fail closed (zero auth requests).
+        val bobBookmark = bookmark.copy(
+            id = "srv-bob",
+            identity = "bob",
+            displayName = "Bob",
+            savedUsername = "bob",
+            rememberPassword = true,
+        )
+        val orphanStore = InMemorySessionCredentialStore()
+        orphanStore.putRawPasswordRecordForTesting("https://srv.example.test", "", "pw-orphan")
+        val orphanApi = FakeAuthApiClient()
+        val orphanVm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { orphanApi },
+            initialBookmarks = listOf(bobBookmark),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = orphanStore,
+        )
+        orphanVm.connectToServer(bobBookmark, autoJoinChannelId = "lobby")
+        advanceUntilIdle()
+        assertEquals(0, orphanApi.createAuthSessionCount)
+        assertEquals(0, orphanApi.tokenMintCount)
+        assertNotNull(orphanVm.uiState.value.pendingAccountPasswordPrompt)
+        assertFalse(orphanVm.uiState.value.isLoading)
+    }
+
+    @Test
+    fun `pre-connect Account login authenticates before listChannels and token mint with zero usr_ leak`() = runTest {
+        val api = FakeAuthApiClient().apply {
+            overrideAuthUser = AuthUser("usr_opaque_1", "usr_opaque_1", "", "local")
+        }
+        val store = InMemorySessionCredentialStore()
+        val bookmark = ServerBookmark(
+            id = "srv-1",
+            name = "Test",
+            baseUrl = "https://srv.example.test",
+            identity = "alice",
+            displayName = "usr_opaque_1",
+            authMode = BookmarkAuthMode.ACCOUNT,
+            savedUsername = "alice",
+            rememberPassword = false,
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { api },
+            initialBookmarks = listOf(bookmark),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+
+        vm.connectToServer(bookmark, autoJoinChannelId = "lobby", accountPassword = "pw-1", rememberPassword = false)
+        advanceUntilIdle()
+
+        assertEquals(listOf("serverInfo", "authSession", "listChannels", "token"), api.callOrder)
+        assertEquals("mbs_alice_access", api.lastListChannelsBearer)
+        assertEquals("mbs_alice_access", api.lastTokenBearer)
+        assertEquals(1, api.tokenMintCount)
+        assertEquals("Member", api.lastTokenRequest?.displayName)
+        assertEquals("Member", vm.uiState.value.effectiveLocalDisplayName)
+        assertNull(store.loadPassword("https://srv.example.test", "alice"))
+
+        val peerState = vm.uiState.value.copy(
+            directConversations = listOf(
+                DirectConversation(
+                    peerIdentity = "usr_peer_2",
+                    peerDisplayName = "usr_peer_2",
+                    lastMessageId = "dm-1",
+                    lastMessageSeq = 1L,
+                    lastMessagePreview = "hi",
+                    lastMessageSenderIdentity = "usr_peer_2",
+                    lastMessageAt = "2026-12-29T04:00:00Z",
+                ),
+            ),
+        )
+        assertEquals("Member", peerState.resolvedDirectPeerDisplayName("usr_peer_2"))
+    }
+
+    @Test
+    fun `multi-bookmark ref-counted cleanup import orphan cleanup and Quick Connect Guest preserve passwords`() = runTest {
+        val api = FakeAuthApiClient()
+        val store = InMemorySessionCredentialStore()
+        val bm1 = ServerBookmark("bm-1", "One", "https://srv.example.test", "alice", "Alice", BookmarkAuthMode.ACCOUNT, "alice", true)
+        val bm2 = ServerBookmark("bm-2", "Two", "https://srv.example.test/", "alice", "Alice Alt", BookmarkAuthMode.ACCOUNT, "alice", true)
+        store.savePassword("https://srv.example.test", "alice", "pw-alice")
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { api },
+            initialBookmarks = listOf(bm1, bm2),
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+
+        // Quick Connect Guest mode passes rememberPassword = null -> must preserve saved password.
+        val quickGuest = ServerBookmark("qc-1", "QC", "https://srv.example.test", "guest_x", "Guest X", BookmarkAuthMode.GUEST)
+        vm.connectToServer(quickGuest, accountPassword = null, rememberPassword = null)
+        advanceUntilIdle()
+        assertEquals("pw-alice", store.loadPassword("https://srv.example.test", "alice"))
+
+        // Unchecking remember on bm1 keeps password because bm2 is still opted in.
+        vm.setBookmarkRememberPassword(bm1.id, false)
+        advanceUntilIdle()
+        assertEquals("pw-alice", store.loadPassword("https://srv.example.test", "alice"))
+
+        // Removing bm2 (last opted-in) wipes password.
+        vm.removeBookmark(bm2.id)
+        advanceUntilIdle()
+        assertNull(store.loadPassword("https://srv.example.test", "alice"))
+
+        // Import (replace) wiping last opted-in bookmark cleans orphaned password.
+        store.savePassword("https://srv.example.test", "alice", "pw-alice-2")
+        vm.addBookmark("New", "https://srv.example.test", "alice", "Alice", BookmarkAuthMode.ACCOUNT, "alice", true, "pw-alice-2")
+        advanceUntilIdle()
+        val replaceJson = ServerBookmark.exportBookmarksJson(
+            listOf(ServerBookmark("bm-9", "Other", "https://other.test", "g", "G")),
+        )
+        assertTrue(vm.importBookmarksJson(replaceJson, replaceExisting = true).isSuccess)
+        advanceUntilIdle()
+        assertNull(store.loadPassword("https://srv.example.test", "alice"))
+    }
+
+    @Test
+    fun `stale connect after disconnect resets isLoading immediately and Server B failure rolls back Server A`() = runTest {
+        val apiA = FakeAuthApiClient()
+        val slowApiB = FakeAuthApiClient().apply {
+            pendingServerInfo = CompletableDeferred()
+        }
+        val failingApiB = FakeAuthApiClient().apply {
+            failServerInfoError = MumboApiException.HttpError(500, "internal_error", "boom")
+        }
+        val store = InMemorySessionCredentialStore()
+        val bmA = ServerBookmark("a", "A", "https://a.example.test", "alice", "Alice", BookmarkAuthMode.ACCOUNT, "alice", false)
+        val bmB = ServerBookmark("b", "B", "https://b.example.test", "bob", "Bob", BookmarkAuthMode.GUEST)
+
+        val vmSlow = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { if (it.id == "a") apiA else slowApiB },
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+        vmSlow.connectToServer(bmB)
+        testScheduler.runCurrent()
+        assertTrue(vmSlow.uiState.value.isLoading)
+
+        vmSlow.disconnectFromServer()
+        assertFalse(vmSlow.uiState.value.isLoading)
+        slowApiB.pendingServerInfo?.complete(slowApiB.defaultServerInfo)
+        advanceUntilIdle()
+        assertFalse(vmSlow.uiState.value.isLoading)
+        assertNull(vmSlow.uiState.value.activeBookmark)
+
+        val vmRollback = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { if (it.id == "a") apiA else failingApiB },
+            ioDispatcher = testDispatcher,
+            sessionCredentialStore = store,
+        )
+        vmRollback.connectToServer(bmA, accountPassword = "pw-a", rememberPassword = false)
+        advanceUntilIdle()
+        assertEquals("a", vmRollback.uiState.value.activeBookmark?.id)
+        assertEquals("usr_alice_01", vmRollback.uiState.value.activeAuthAccount?.userId)
+
+        vmRollback.connectToServer(bmB)
+        advanceUntilIdle()
+        assertFalse(vmRollback.uiState.value.isLoading)
+        assertEquals("a", vmRollback.uiState.value.activeBookmark?.id)
+        assertEquals("usr_alice_01", vmRollback.uiState.value.activeAuthAccount?.userId)
+    }
+
     private fun sampleAuthSessionResponse(
         userId: String = "usr_alice_01",
         accessToken: String = "mbs_alice_access",
         refreshToken: String = "mbr_alice_refresh",
+        user: AuthUser? = null,
     ): AuthSessionResponse = AuthSessionResponse(
-        user = AuthUser(
+        user = user ?: AuthUser(
             userId = userId,
             displayName = "Alice",
             username = "alice",
@@ -450,23 +851,7 @@ class AccountAuthAndDmAccessTest {
             roomName = "r-lobby",
             createdAt = "2026-12-29T00:00:00Z",
         )
-        private val events = MutableSharedFlow<PublicEvent>()
-
-        var lastTokenBearer: String? = null
-        var lastTokenRequest: CreateTokenRequest? = null
-        var tokenMintCount: Int = 0
-        var failAuthenticatedTokenMint: Boolean = false
-        var directConversationLoads: Int = 0
-        var logoutCount: Int = 0
-        var lastChannelMessageRequest: CreateMessageRequest? = null
-        var failDirectMessageError: Throwable? = null
-        var failGetAuthMeInvalid: Boolean = false
-        var failGetAuthMeTransient: Boolean = false
-        var pendingAuthSession: CompletableDeferred<AuthSessionResponse>? = null
-
-        override suspend fun healthz(): HealthResponse = HealthResponse("ok")
-
-        override suspend fun getServerInfo(): ServerInfo = ServerInfo(
+        val defaultServerInfo = ServerInfo(
             name = "Test",
             version = "1.0",
             protocolVersion = "1",
@@ -478,9 +863,45 @@ class AccountAuthAndDmAccessTest {
             guestDirectMessages = false,
             adminApiAvailable = false,
         )
+        private val events = MutableSharedFlow<PublicEvent>()
 
-        override suspend fun listChannels(): List<Channel> = listOf(lobby)
-        override suspend fun listChannels(bearerToken: String?): List<Channel> = listOf(lobby)
+        val callOrder = mutableListOf<String>()
+        var lastTokenBearer: String? = null
+        var lastListChannelsBearer: String? = null
+        var lastTokenRequest: CreateTokenRequest? = null
+        var lastAuthSessionRequest: AuthSessionRequest? = null
+        var tokenMintCount: Int = 0
+        var getAuthMeCount: Int = 0
+        var refreshCount: Int = 0
+        var createAuthSessionCount: Int = 0
+        var failAuthenticatedTokenMint: Boolean = false
+        var directConversationLoads: Int = 0
+        var logoutCount: Int = 0
+        var lastChannelMessageRequest: CreateMessageRequest? = null
+        var failDirectMessageError: Throwable? = null
+        var failGetAuthMeInvalid: Boolean = false
+        var failGetAuthMeTransient: Boolean = false
+        var failRefreshError: Throwable? = null
+        var failServerInfoError: Throwable? = null
+        var overrideAuthUser: AuthUser? = null
+        var pendingServerInfo: CompletableDeferred<ServerInfo>? = null
+        var pendingAuthSession: CompletableDeferred<AuthSessionResponse>? = null
+
+        override suspend fun healthz(): HealthResponse = HealthResponse("ok")
+
+        override suspend fun getServerInfo(): ServerInfo {
+            callOrder += "serverInfo"
+            failServerInfoError?.let { throw it }
+            val deferred = pendingServerInfo
+            return if (deferred != null) deferred.await() else defaultServerInfo
+        }
+
+        override suspend fun listChannels(): List<Channel> = listChannels(bearerToken = null)
+        override suspend fun listChannels(bearerToken: String?): List<Channel> {
+            callOrder += "listChannels"
+            lastListChannelsBearer = bearerToken
+            return listOf(lobby)
+        }
         override suspend fun createChannel(request: CreateChannelRequest): Channel = lobby
         override suspend fun deleteChannel(id: String) {}
 
@@ -492,6 +913,7 @@ class AccountAuthAndDmAccessTest {
             request: CreateTokenRequest,
             bearerToken: String?,
         ): JoinTokenResponse {
+            callOrder += "token"
             tokenMintCount += 1
             lastTokenBearer = bearerToken
             lastTokenRequest = request
@@ -544,18 +966,29 @@ class AccountAuthAndDmAccessTest {
         ): Flow<PublicEvent> = events
 
         override suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
+            callOrder += "authSession"
+            createAuthSessionCount += 1
+            lastAuthSessionRequest = request
             val deferred = pendingAuthSession
-            return if (deferred != null) deferred.await() else sampleAuthSessionResponse()
+            return if (deferred != null) {
+                deferred.await()
+            } else {
+                sampleAuthSessionResponse(user = overrideAuthUser)
+            }
         }
 
-        override suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse =
-            sampleAuthSessionResponse(accessToken = "mbs_rotated", refreshToken = "mbr_rotated")
+        override suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse {
+            refreshCount += 1
+            failRefreshError?.let { throw it }
+            return sampleAuthSessionResponse(accessToken = "mbs_rotated", refreshToken = "mbr_rotated")
+        }
 
         override suspend fun logoutAuthSession(bearerToken: String?, refreshToken: String?) {
             logoutCount += 1
         }
 
         override suspend fun getAuthMe(bearerToken: String): AuthMeResponse {
+            getAuthMeCount += 1
             if (failGetAuthMeInvalid) {
                 throw MumboApiException.HttpError(401, "unauthorized", "expired")
             }

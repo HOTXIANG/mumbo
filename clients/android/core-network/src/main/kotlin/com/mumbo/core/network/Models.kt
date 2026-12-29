@@ -2,6 +2,14 @@ package com.mumbo.core.network
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 // Control plane DTOs aligned with protocol/openapi.yaml.
 
@@ -1568,7 +1576,98 @@ data class DirectMessageListResponse(
     override fun toString(): String = "DirectMessageListResponse(count=${messages.size}, hasMore=$hasMore, cursors=<redacted>)"
 }
 
+/**
+ * Resolves a human-readable display label that never leaks internal `usr_...` account IDs:
+ * 1. Trimmed [displayName] if non-empty and not starting with `"usr_"`;
+ * 2. Trimmed [username] (stripping leading `@`) if non-empty and not starting with `"usr_"`;
+ * 3. Trimmed [userId] strictly for Guests (or `"Guest"` when blank);
+ * 4. `"Member"` for non-guest accounts.
+ */
+fun preferredDisplayLabel(
+    displayName: String?,
+    username: String?,
+    userId: String?,
+    isGuest: Boolean,
+): String {
+    val cleanDisplay = displayName?.trim().orEmpty()
+    if (cleanDisplay.isNotEmpty() && !cleanDisplay.startsWith("usr_")) {
+        return cleanDisplay
+    }
+    val cleanUsername = normalizeHandleComponent(username)
+    if (cleanUsername != null) {
+        return cleanUsername
+    }
+    val cleanUserId = userId?.trim().orEmpty()
+    return if (isGuest) {
+        cleanUserId.ifEmpty { "Guest" }
+    } else {
+        "Member"
+    }
+}
+
+/**
+ * Resolves a human-readable handle (without leading `@`), returning `null` instead of
+ * exposing an internal `usr_...` identifier.
+ */
+fun preferredDisplayHandle(
+    username: String?,
+    userId: String?,
+): String? {
+    normalizeHandleComponent(username)?.let { return it }
+    val cleanUserId = userId?.trim().orEmpty()
+    if (cleanUserId.isEmpty() || cleanUserId.startsWith("usr_")) {
+        return null
+    }
+    return cleanUserId
+}
+
+private fun normalizeHandleComponent(raw: String?): String? {
+    var trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("@")) {
+        trimmed = trimmed.drop(1).trim()
+    }
+    if (trimmed.isEmpty() || trimmed.startsWith("usr_")) return null
+    return trimmed
+}
+
+private val STRICT_ISO_UTC_REGEX = Regex(
+    "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})$",
+)
+
+/**
+ * Parses an ISO-8601 timestamp into UTC epoch milliseconds without `java.time` (`minSdk = 24`).
+ * Returns `null` when missing, malformed, or unparseable so callers proactively refresh.
+ */
+fun parseIsoUtcMillis(raw: String?): Long? {
+    val cleaned = raw?.trim().orEmpty()
+    if (cleaned.isEmpty() || !STRICT_ISO_UTC_REGEX.matches(cleaned)) return null
+    return runCatching {
+        val normalized = cleaned
+            .replace(Regex("\\.\\d+(?=Z|[+-]\\d{2}:?\\d{2}$)"), "")
+            .replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+        val pattern = if (normalized.endsWith("Z")) {
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        } else {
+            "yyyy-MM-dd'T'HH:mm:ssZ"
+        }
+        SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.parse(normalized)?.time
+    }.getOrNull()
+}
+
 // Client-side bookmark model for saved Mumbo servers.
+
+@Serializable
+enum class BookmarkAuthMode(val wireValue: String, val displayTitle: String) {
+    @SerialName("guest")
+    GUEST("guest", "Guest"),
+
+    @SerialName("account")
+    ACCOUNT("account", "Account"),
+}
 
 @Serializable
 data class ServerBookmark(
@@ -1577,8 +1676,103 @@ data class ServerBookmark(
     val baseUrl: String,
     val identity: String,
     val displayName: String,
+    val authMode: BookmarkAuthMode = BookmarkAuthMode.GUEST,
+    val savedUsername: String? = null,
+    val rememberPassword: Boolean = false,
 ) {
+    val effectiveRememberPassword: Boolean
+        get() = authMode == BookmarkAuthMode.ACCOUNT && rememberPassword
+
+    val normalizedSavedUsername: String?
+        get() = savedUsername?.let(AccountAuthValidation::normalizedUsername)?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Returns a copy strictly free of passwords/tokens and with [rememberPassword] forced to `false`
+     * for safe bookmark JSON export and sharing.
+     */
+    fun sanitizedForExport(): ServerBookmark = copy(
+        savedUsername = savedUsername?.trim()?.takeIf { it.isNotEmpty() },
+        rememberPassword = false,
+    )
+
+    /**
+     * Ensures non-account bookmarks never carry remembered-password flags or stray usernames.
+     */
+    fun sanitizedForStorage(): ServerBookmark = if (authMode == BookmarkAuthMode.ACCOUNT) {
+        copy(
+            savedUsername = savedUsername?.let(AccountAuthValidation::normalizedUsername)?.takeIf { it.isNotEmpty() },
+            rememberPassword = rememberPassword && !savedUsername.isNullOrBlank(),
+        )
+    } else {
+        copy(
+            savedUsername = null,
+            rememberPassword = false,
+        )
+    }
+
     companion object {
+        private val FORBIDDEN_SECRET_KEYS = setOf(
+            "password",
+            "accountpassword",
+            "account_password",
+            "passphrase",
+            "serverpassphrase",
+            "server_passphrase",
+            "accesstoken",
+            "access_token",
+            "refreshtoken",
+            "refresh_token",
+            "token",
+            "secret",
+            "invitecode",
+            "invite_code",
+        )
+
+        /**
+         * Exports bookmarks as JSON with zero secrets and `rememberPassword = false` on every row.
+         */
+        fun exportBookmarksJson(
+            bookmarks: List<ServerBookmark>,
+            json: Json = MumboApiClient.defaultJson(),
+        ): String {
+            val sanitized = bookmarks.map { it.sanitizedForExport() }
+            return json.encodeToString(sanitized)
+        }
+
+        /**
+         * Imports bookmarks from JSON, rejecting any payload containing forbidden secret keys
+         * and forcing `rememberPassword = false` so imported bookmarks never assume local Keystore consent.
+         */
+        fun importBookmarksJson(
+            rawJson: String,
+            json: Json = MumboApiClient.defaultJson(),
+        ): List<ServerBookmark> {
+            val element = json.parseToJsonElement(rawJson)
+            require(element is JsonArray) { "Bookmark import JSON must be an array." }
+            rejectForbiddenSecretFields(element)
+            val decoded = json.decodeFromJsonElement(
+                kotlinx.serialization.builtins.ListSerializer(serializer()),
+                element,
+            )
+            return decoded.map { it.sanitizedForExport() }
+        }
+
+        private fun rejectForbiddenSecretFields(element: JsonElement) {
+            when (element) {
+                is JsonObject -> {
+                    for ((key, value) in element) {
+                        val normalizedKey = key.trim().lowercase(Locale.ROOT)
+                        if (normalizedKey in FORBIDDEN_SECRET_KEYS) {
+                            throw IllegalArgumentException("Bookmark import contains forbidden secret field '$key'.")
+                        }
+                        rejectForbiddenSecretFields(value)
+                    }
+                }
+                is JsonArray -> element.forEach(::rejectForbiddenSecretFields)
+                else -> Unit
+            }
+        }
+
         /**
          * Default bookmark targeting a local `mumbo-server` instance from the Android emulator
          * (`10.0.2.2` maps to host loopback `127.0.0.1`). For physical devices using

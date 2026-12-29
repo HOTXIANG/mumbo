@@ -268,6 +268,8 @@ import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.core.voice.AudioDeviceKind
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceParticipant
@@ -4832,14 +4834,19 @@ private fun ReaderInspectorRow(
 ) {
     val palette = rememberNeoMumblePalette()
     val timeText = remember(reader.readAt) { ReadReceiptPolicy.formatReadTimestamp(reader.readAt) }
-    val rowDescription = if (timeText != null) {
-        if (isChinese) {
-            "${reader.displayName}, @${reader.identity}, $timeText 已读"
-        } else {
-            "${reader.displayName}, @${reader.identity}, read at $timeText"
+    val readerLabel = preferredDisplayLabel(
+        displayName = reader.displayName,
+        username = null,
+        userId = reader.identity,
+        isGuest = !reader.identity.startsWith("usr_"),
+    )
+    val readerHandle = preferredDisplayHandle(username = null, userId = reader.identity)
+    val rowDescription = buildString {
+        append(readerLabel)
+        if (readerHandle != null) append(", @$readerHandle")
+        if (timeText != null) {
+            append(if (isChinese) ", $timeText 已读" else ", read at $timeText")
         }
-    } else {
-        "${reader.displayName}, @${reader.identity}"
     }
 
     Row(
@@ -4853,7 +4860,7 @@ private fun ReaderInspectorRow(
     ) {
         ReaderInitialAvatar(
             identity = reader.identity,
-            displayName = reader.displayName,
+            displayName = readerLabel,
             size = NeoMumbleTokens.ReadReceiptInspectorAvatarSize,
             hasAvatar = reader.hasAvatar,
             avatarEtag = reader.avatarEtag,
@@ -4864,20 +4871,22 @@ private fun ReaderInspectorRow(
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Text(
-                text = reader.displayName,
+                text = readerLabel,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = palette.labelPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "@${reader.identity}",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.labelSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (readerHandle != null) {
+                Text(
+                    text = "@$readerHandle",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (timeText != null) {
             Text(
@@ -4898,10 +4907,17 @@ private fun UnreadInspectorRow(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)?,
 ) {
     val palette = rememberNeoMumblePalette()
-    val rowDescription = if (isChinese) {
-        "${member.displayName}, @${member.identity}, 未读"
-    } else {
-        "${member.displayName}, @${member.identity}, not yet read"
+    val memberLabel = preferredDisplayLabel(
+        displayName = member.displayName,
+        username = null,
+        userId = member.identity,
+        isGuest = !member.identity.startsWith("usr_"),
+    )
+    val memberHandle = preferredDisplayHandle(username = null, userId = member.identity)
+    val rowDescription = buildString {
+        append(memberLabel)
+        if (memberHandle != null) append(", @$memberHandle")
+        append(if (isChinese) ", 未读" else ", not yet read")
     }
 
     Row(
@@ -4915,7 +4931,7 @@ private fun UnreadInspectorRow(
     ) {
         ReaderInitialAvatar(
             identity = member.identity,
-            displayName = member.displayName,
+            displayName = memberLabel,
             size = NeoMumbleTokens.ReadReceiptInspectorAvatarSize,
             loadAvatar = loadAvatar,
         )
@@ -4924,20 +4940,22 @@ private fun UnreadInspectorRow(
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Text(
-                text = member.displayName,
+                text = memberLabel,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = palette.labelPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "@${member.identity}",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.labelSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (memberHandle != null) {
+                Text(
+                    text = "@$memberHandle",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -5012,6 +5030,7 @@ fun AudioSettingsSheet(
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     activeAuthAccount: ResolvedAccountSummary? = null,
     isAuthSessionLocked: Boolean = false,
+    hasRememberedPassword: Boolean = false,
     onOpenAccountAuth: (() -> Unit)? = null,
     onSignOutAccount: (() -> Unit)? = null,
 ) {
@@ -5064,38 +5083,125 @@ fun AudioSettingsSheet(
                 SettingsSectionLabel(if (isChineseAccount) "账号" else "Account")
                 SettingsGlassGroup {
                     if (signedInAccount != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Verified,
-                                contentDescription = null,
-                                tint = palette.accentBlue,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
+                        val displayLabel = signedInAccount.preferredDisplayLabel
+                        val handleLabel = signedInAccount.preferredHandle
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Verified,
+                                    contentDescription = null,
+                                    tint = palette.accentBlue,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayLabel,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = palette.labelPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (handleLabel != null) {
+                                        Text(
+                                            text = "@$handleLabel",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.labelSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = palette.glassBorder)
+                            // Technical "User ID" row: the SOLE place raw usr_... is displayed.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = signedInAccount.displayName,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    text = if (isChineseAccount) "用户 ID" else "User ID",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.labelSecondary,
+                                )
+                                Text(
+                                    text = signedInAccount.userId,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
                                     color = palette.labelPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = signedInAccount.username.takeIf { it.isNotBlank() }?.let { "@$it" }
-                                        ?: signedInAccount.userId,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = if (isChineseAccount) "显示名称" else "Display Name",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = palette.labelSecondary,
+                                )
+                                Text(
+                                    text = displayLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.labelPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (onSignOutAccount != null) {
-                                TextButton(onClick = { showAccountSignOutConfirm = true }) {
+                            if (handleLabel != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Text(
-                                        text = if (isChineseAccount) "退出登录" else "Sign Out",
+                                        text = if (isChineseAccount) "用户名" else "Username",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.labelSecondary,
+                                    )
+                                    Text(
+                                        text = handleLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.labelPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (isChineseAccount) "已记住密码" else "Remembered Password",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.labelSecondary,
+                                )
+                                Text(
+                                    text = if (hasRememberedPassword) {
+                                        if (isChineseAccount) "已保存至 Keystore" else "Saved in Keystore"
+                                    } else {
+                                        if (isChineseAccount) "未保存" else "Not saved"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasRememberedPassword) palette.activeGreen else palette.labelSecondary,
+                                )
+                            }
+                            if (onSignOutAccount != null) {
+                                HorizontalDivider(color = palette.glassBorder)
+                                TextButton(
+                                    onClick = { showAccountSignOutConfirm = true },
+                                    modifier = Modifier.align(Alignment.End),
+                                ) {
+                                    Text(
+                                        text = if (isChineseAccount) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
                                         color = palette.dangerRed,
                                     )
                                 }
@@ -5371,16 +5477,16 @@ fun AudioSettingsSheet(
             containerColor = palette.secondaryBackground,
             title = {
                 Text(
-                    text = if (isChineseConfirm) "退出登录？" else "Sign Out?",
+                    text = if (isChineseConfirm) "退出登录并清除凭据？" else "Log Out & Clear Credentials?",
                     color = palette.labelPrimary,
                 )
             },
             text = {
                 Text(
                     text = if (isChineseConfirm) {
-                        "将撤销当前会话并清除本机加密保存的登录凭据。"
+                        "这将在服务器上吊销当前刷新令牌，并清除此服务器在 Keystore 中保存的所有凭据（包括已记住的密码）。"
                     } else {
-                        "This revokes your active session and clears stored credentials on this device."
+                        "This revokes your active refresh token on the server and removes all stored Keystore credentials (including any remembered password) for this server."
                     },
                     color = palette.labelSecondary,
                 )
@@ -5393,7 +5499,7 @@ fun AudioSettingsSheet(
                     },
                 ) {
                     Text(
-                        text = if (isChineseConfirm) "退出登录" else "Sign Out",
+                        text = if (isChineseConfirm) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
                         color = palette.dangerRed,
                     )
                 }

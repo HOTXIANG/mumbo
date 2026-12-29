@@ -19,7 +19,11 @@ import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
+import androidx.compose.material3.Button
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabelDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -215,7 +219,16 @@ private fun UserProfileInspectorContent(
         }
     }
 
-    val displayName = profile?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: target.displayName
+    val displayName = preferredDisplayLabel(
+        displayName = profile?.displayName ?: target.displayName,
+        username = null,
+        userId = target.identity,
+        isGuest = !target.identity.startsWith("usr_"),
+    )
+    val handle = preferredDisplayHandle(
+        username = null,
+        userId = target.identity,
+    )
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -247,13 +260,15 @@ private fun UserProfileInspectorContent(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = "@${target.identity}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.labelSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (handle != null) {
+                    Text(
+                        text = "@$handle",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (isSelf || isOnline || isIgnored) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (isSelf) ProfileBadge(if (isChinese) "你" else "You", palette.selfAccent)

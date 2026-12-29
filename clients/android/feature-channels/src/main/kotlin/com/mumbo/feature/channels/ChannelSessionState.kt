@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.BookmarkAuthMode
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelLiveResponse
 import com.mumbo.core.network.ChannelNode
@@ -17,12 +18,16 @@ import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.ReadCursorDto
+import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
+import com.mumbo.core.network.canonicalAuthServerUrl
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.network.formatSplitNodeBadgeLabel
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.LiveVideoTrackInfo
 import com.mumbo.core.voice.ScreenSharePreset
@@ -265,6 +270,20 @@ data class ResolvedAccountSummary(
 
     val isSignedInAccount: Boolean
         get() = !isGuest && userId.isNotBlank()
+
+    val preferredDisplayLabel: String
+        get() = preferredDisplayLabel(
+            displayName = displayName,
+            username = username,
+            userId = userId,
+            isGuest = isGuest,
+        )
+
+    val preferredHandle: String?
+        get() = preferredDisplayHandle(
+            username = username,
+            userId = userId,
+        )
 }
 
 /**
@@ -801,10 +820,36 @@ data class ChannelSessionUiState(
     val isAuthenticatingAccount: Boolean = false,
     val accountAuthError: String? = null,
     val directMessageRequiresAccount: Boolean = false,
+    // Secret-free saved identity badges hydrated on cold start (keyed by canonical server URL).
+    val savedIdentitiesByUrl: Map<String, SavedIdentitySummary> = emptyMap(),
+    val pendingAccountPasswordPrompt: ServerBookmark? = null,
+    val accountPasswordPromptError: String? = null,
 ) {
     /** True when the user has an authenticated non-guest account on the active server. */
     val isSignedInAccount: Boolean
         get() = activeAuthAccount?.isSignedInAccount == true
+
+    /** Looks up a secret-free hydrated identity badge for [rawUrl]. */
+    fun savedIdentityForUrl(rawUrl: String): SavedIdentitySummary? =
+        canonicalAuthServerUrl(rawUrl)?.let { savedIdentitiesByUrl[it] }
+
+    /** Primary secret-free saved identity summary shown in the Welcome Hub sidebar footer. */
+    val primarySavedIdentity: SavedIdentitySummary?
+        get() = savedIdentitiesByUrl.values.firstOrNull { it.isSignedInAccount }
+            ?: savedIdentitiesByUrl.values.firstOrNull { it.isCredentialStoreLocked }
+            ?: savedIdentitiesByUrl.values.firstOrNull { it.hasRememberedPassword }
+
+    /**
+     * True only when the active server has a remembered password bound strictly to the
+     * active signed-in account's normalized username (never leaks across accounts).
+     */
+    val hasMatchingRememberedPassword: Boolean
+        get() {
+            val key = activeBookmark?.baseUrl?.let(::canonicalAuthServerUrl) ?: return false
+            val summary = savedIdentitiesByUrl[key] ?: return false
+            val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount } ?: return false
+            return summary.hasRememberedPasswordFor(signedIn.username)
+        }
 
     /** True only when the server explicitly advertises `guest_direct_messages: false`. */
     val isGuestDirectMessagesExplicitlyDisabled: Boolean
@@ -830,11 +875,21 @@ data class ChannelSessionUiState(
             ?: activeAuthAccount?.takeIf { it.isSignedInAccount }?.userId?.trim()?.takeIf { it.isNotEmpty() }
             ?: activeBookmark?.identity?.trim()?.takeIf { it.isNotEmpty() }
 
-    /** Display name paired with [effectiveLocalIdentity]. */
+    /** Human-readable display name paired with [effectiveLocalIdentity]; never leaks raw `usr_...`. */
     val effectiveLocalDisplayName: String
-        get() = activeAuthAccount?.takeIf { it.isSignedInAccount }?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: activeBookmark?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "You"
+        get() {
+            val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount }
+            if (signedIn != null) {
+                return signedIn.preferredDisplayLabel
+            }
+            val bookmark = activeBookmark ?: return "You"
+            return preferredDisplayLabel(
+                displayName = bookmark.displayName,
+                username = bookmark.savedUsername,
+                userId = bookmark.identity,
+                isGuest = bookmark.authMode != BookmarkAuthMode.ACCOUNT,
+            )
+        }
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
             val merged = LinkedHashMap<String, MutableList<VoiceParticipant>>()
@@ -993,19 +1048,22 @@ data class ChannelSessionUiState(
             }
         }
 
-    /** Display name for the currently active DM peer. */
+    /** Display name for the currently active DM peer; never leaks raw `usr_...`. */
     fun resolvedDirectPeerDisplayName(peerIdentity: String): String {
         val clean = peerIdentity.trim()
         if (clean.isEmpty()) return ""
-        activeDirectPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() && activeDirectPeer == clean }
-            ?.let { return it }
-        directConversations.firstOrNull { it.peerIdentity == clean }
-            ?.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        presenceParticipants.firstOrNull { it.identity == clean }
-            ?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        return clean
+        val candidateDisplay = activeDirectPeerDisplayName?.trim()
+            ?.takeIf { it.isNotEmpty() && activeDirectPeer == clean && !it.startsWith("usr_") }
+            ?: directConversations.firstOrNull { it.peerIdentity == clean }
+                ?.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+            ?: presenceParticipants.firstOrNull { it.identity == clean }
+                ?.displayName?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+        return preferredDisplayLabel(
+            displayName = candidateDisplay,
+            username = null,
+            userId = clean,
+            isGuest = !clean.startsWith("usr_"),
+        )
     }
 
     /** Whether [peerIdentity] currently appears in live server presence. */

@@ -323,4 +323,137 @@ class AccountAuthApiAndStoreTest {
         store.clear("https://example.test/")
         assertNull(store.load("https://example.test"))
     }
+
+    @Test
+    fun `preferredDisplayLabel and preferredDisplayHandle never leak usr_ IDs`() {
+        assertEquals(
+            "Alice",
+            preferredDisplayLabel("  Alice ", "alice", "usr_alice_01", isGuest = false),
+        )
+        assertEquals(
+            "alice",
+            preferredDisplayLabel("usr_alice_01", "@alice", "usr_alice_01", isGuest = false),
+        )
+        assertEquals(
+            "Member",
+            preferredDisplayLabel("usr_alice_01", "usr_other", "usr_alice_01", isGuest = false),
+        )
+        assertEquals(
+            "Member",
+            preferredDisplayLabel("", "", "usr_alice_01", isGuest = false),
+        )
+        assertEquals(
+            "guest_jordan",
+            preferredDisplayLabel("", "", "guest_jordan", isGuest = true),
+        )
+        assertEquals(
+            "Guest",
+            preferredDisplayLabel("", "", "", isGuest = true),
+        )
+
+        assertEquals("alice", preferredDisplayHandle("@alice", "usr_alice_01"))
+        assertNull(preferredDisplayHandle("", "usr_alice_01"))
+        assertNull(preferredDisplayHandle("usr_bad", "usr_alice_01"))
+        assertEquals("guest_jordan", preferredDisplayHandle("", "guest_jordan"))
+    }
+
+    @Test
+    fun `parseIsoUtcMillis parses valid RFC3339 timestamps and rejects malformed input`() {
+        val base = parseIsoUtcMillis("2026-12-29T12:00:00Z")
+        assertNotNull(base)
+        assertEquals(base, parseIsoUtcMillis("2026-12-29T12:00:00.123456Z"))
+        assertEquals(base, parseIsoUtcMillis("2026-12-29T14:00:00+02:00"))
+        assertNull(parseIsoUtcMillis(""))
+        assertNull(parseIsoUtcMillis("not-a-timestamp"))
+        assertNull(parseIsoUtcMillis("2026-12-29T12:00:00Z extra"))
+    }
+
+    @Test
+    fun `ServerBookmark JSON export strips secrets and import rejects forbidden fields`() {
+        val accountBookmark = ServerBookmark(
+            id = "bm-1",
+            name = "Prod",
+            baseUrl = "https://prod.example.test",
+            identity = "alice",
+            displayName = "Alice",
+            authMode = BookmarkAuthMode.ACCOUNT,
+            savedUsername = "alice",
+            rememberPassword = true,
+        )
+        val guestBookmark = ServerBookmark(
+            id = "bm-2",
+            name = "Guest",
+            baseUrl = "https://guest.example.test",
+            identity = "guest_1",
+            displayName = "Guest One",
+            authMode = BookmarkAuthMode.GUEST,
+            savedUsername = "stray",
+            rememberPassword = true,
+        )
+        assertFalse(guestBookmark.sanitizedForStorage().rememberPassword)
+        assertNull(guestBookmark.sanitizedForStorage().savedUsername)
+
+        val exported = ServerBookmark.exportBookmarksJson(listOf(accountBookmark))
+        assertFalse(exported.contains("password\""))
+        assertFalse(exported.contains("\"rememberPassword\":true"))
+        val reimported = ServerBookmark.importBookmarksJson(exported)
+        assertEquals(1, reimported.size)
+        assertEquals(BookmarkAuthMode.ACCOUNT, reimported[0].authMode)
+        assertEquals("alice", reimported[0].savedUsername)
+        assertFalse(reimported[0].rememberPassword)
+
+        // Importing rememberPassword=true still resets it to false.
+        val rawWithRemember = """[{"id":"bm-3","name":"S","baseUrl":"https://s.test","identity":"bob","displayName":"Bob","authMode":"account","savedUsername":"bob","rememberPassword":true}]"""
+        assertFalse(ServerBookmark.importBookmarksJson(rawWithRemember)[0].rememberPassword)
+
+        // Forbidden secret keys must be rejected without echoing their values.
+        val forbiddenKeys = listOf("password", "access_token", "refresh_token", "passphrase", "invite_code", "token")
+        for (key in forbiddenKeys) {
+            val payload = """[{"id":"bm-x","name":"S","baseUrl":"https://s.test","identity":"bob","displayName":"Bob","$key":"top-secret-value"}]"""
+            try {
+                ServerBookmark.importBookmarksJson(payload)
+                fail("Expected IllegalArgumentException for forbidden key $key")
+            } catch (err: IllegalArgumentException) {
+                assertFalse(err.message.orEmpty().contains("top-secret-value"))
+            }
+        }
+    }
+
+    @Test
+    fun `InMemorySessionCredentialStore binds passwords to normalized username and fails closed`() {
+        val store = InMemorySessionCredentialStore()
+        store.savePassword("HTTPS://Example.TEST:443/", "Alice", "pw-alice")
+        assertEquals("alice", store.loadSavedPasswordUsername("https://example.test"))
+        assertEquals("pw-alice", store.loadPassword("https://example.test", "ALICE"))
+        assertNull(store.loadPassword("https://example.test", "bob"))
+        assertNull(store.loadPassword("https://example.test", ""))
+
+        // Ownerless corrupt record must fail closed.
+        store.putRawPasswordRecordForTesting("https://legacy.test", "", "pw-orphan")
+        assertNull(store.loadSavedPasswordUsername("https://legacy.test"))
+        assertNull(store.loadPassword("https://legacy.test", "bob"))
+
+        val summaries = store.loadSavedIdentitySummaries(listOf("https://example.test", "https://legacy.test"))
+        val aliceSummary = summaries["https://example.test"]
+        assertNotNull(aliceSummary)
+        assertTrue(aliceSummary!!.hasRememberedPasswordFor("alice"))
+        assertFalse(aliceSummary.hasRememberedPasswordFor("bob"))
+        assertFalse(aliceSummary.toString().contains("pw-alice"))
+        assertNull(summaries["https://legacy.test"])
+
+        // Locked store produces locked summary without throwing.
+        store.isLocked = true
+        val lockedSummary = store.loadSavedIdentitySummaries(listOf("https://example.test"))["https://example.test"]
+        assertNotNull(lockedSummary)
+        assertTrue(lockedSummary!!.isCredentialStoreLocked)
+    }
+
+    @Test
+    fun `HttpError isAuthSessionInvalid handles 401 and explicit 403 revocation codes only`() {
+        assertTrue(MumboApiException.HttpError(401, "unauthorized", "").isAuthSessionInvalid)
+        assertTrue(MumboApiException.HttpError(403, "session_revoked", "").isAuthSessionInvalid)
+        assertTrue(MumboApiException.HttpError(403, "refresh_token_expired", "").isAuthSessionInvalid)
+        assertFalse(MumboApiException.HttpError(403, "account_required", "").isAuthSessionInvalid)
+        assertFalse(MumboApiException.HttpError(403, "forbidden", "").isAuthSessionInvalid)
+    }
 }
