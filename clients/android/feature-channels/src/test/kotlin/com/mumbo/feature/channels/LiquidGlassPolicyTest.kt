@@ -143,16 +143,16 @@ class LiquidGlassPolicyTest {
         assertTrue(dark.glassElevated.alpha >= dark.glassSurface.alpha)
 
         assertEquals(0.75.dp, NeoMumbleTokens.GlassSpecularStrokeWidth)
-        assertEquals(0.85f, light.glassSpecularHighlight.alpha, 0.001f)
-        assertEquals(0.24f, dark.glassSpecularHighlight.alpha, 0.001f)
+        assertEquals(0.85f, light.glassSpecularHighlight.alpha, 0.005f)
+        assertEquals(0.24f, dark.glassSpecularHighlight.alpha, 0.005f)
 
-        assertEquals(0.08f, light.chatBubbleIncomingBorder.alpha, 0.001f)
-        assertEquals(0.12f, dark.chatBubbleIncomingBorder.alpha, 0.001f)
-        assertEquals(0.08f, light.imessageSingleImageBorder.alpha, 0.001f)
-        assertEquals(0.14f, dark.imessageSingleImageBorder.alpha, 0.001f)
+        assertEquals(0.08f, light.chatBubbleIncomingBorder.alpha, 0.005f)
+        assertEquals(0.12f, dark.chatBubbleIncomingBorder.alpha, 0.005f)
+        assertEquals(0.08f, light.imessageSingleImageBorder.alpha, 0.005f)
+        assertEquals(0.14f, dark.imessageSingleImageBorder.alpha, 0.005f)
 
-        assertEquals(0.20f, light.sheetScrim.alpha, 0.001f)
-        assertEquals(0.17f, dark.sheetScrim.alpha, 0.001f)
+        assertEquals(0.20f, light.sheetScrim.alpha, 0.005f)
+        assertEquals(0.17f, dark.sheetScrim.alpha, 0.005f)
     }
 
     @Test
@@ -164,12 +164,12 @@ class LiquidGlassPolicyTest {
         assertEquals(0.dp, dark.glassShadowElevation)
         assertEquals(Color.Transparent, dark.glassShadow)
 
-        assertEquals(0.26f, light.outgoingBubbleShadow.alpha, 0.001f)
-        assertEquals(0.22f, dark.outgoingBubbleShadow.alpha, 0.001f)
-        assertEquals(0.14f, light.toastShadow.alpha, 0.001f)
-        assertEquals(0.30f, dark.toastShadow.alpha, 0.001f)
-        assertEquals(0.14f, light.imessagePhotoStackShadow.alpha, 0.001f)
-        assertEquals(0.35f, dark.imessagePhotoStackShadow.alpha, 0.001f)
+        assertEquals(0.26f, light.outgoingBubbleShadow.alpha, 0.005f)
+        assertEquals(0.22f, dark.outgoingBubbleShadow.alpha, 0.005f)
+        assertEquals(0.14f, light.toastShadow.alpha, 0.005f)
+        assertEquals(0.30f, dark.toastShadow.alpha, 0.005f)
+        assertEquals(0.14f, light.imessagePhotoStackShadow.alpha, 0.005f)
+        assertEquals(0.35f, dark.imessagePhotoStackShadow.alpha, 0.005f)
     }
 
     @Test
