@@ -168,6 +168,220 @@ impl SwitchStageSignal {
     }
 }
 
+/// Rounds a clamped `[0.0, 1.0]` channel-switch progress fraction to an integer percent.
+#[inline]
+pub fn quantized_switch_progress_pct(progress: f32) -> u8 {
+    (progress.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Returns `true` when two [`ChannelSwitchStatus`] values match on every UI-visible
+/// field (ignoring sub-percent float noise and `updated_at_ms`).
+pub fn switch_status_materially_equal(a: &ChannelSwitchStatus, b: &ChannelSwitchStatus) -> bool {
+    a.phase == b.phase
+        && a.switch_generation == b.switch_generation
+        && a.target_channel_id == b.target_channel_id
+        && a.target_room_name == b.target_room_name
+        && a.warm_audio_retained == b.warm_audio_retained
+        && a.same_server == b.same_server
+        && a.error == b.error
+        && quantized_switch_progress_pct(a.progress) == quantized_switch_progress_pct(b.progress)
+}
+
+/// Returns `true` when a switch-status delta only advances progress or phase
+/// within the same active in-flight switch generation, target, and error state.
+pub fn is_switch_progress_only_change(
+    prev: &ChannelSwitchStatus,
+    next: &ChannelSwitchStatus,
+) -> bool {
+    prev.phase.is_in_flight()
+        && next.phase.is_in_flight()
+        && prev.switch_generation == next.switch_generation
+        && prev.target_channel_id == next.target_channel_id
+        && prev.target_room_name == next.target_room_name
+        && prev.warm_audio_retained == next.warm_audio_retained
+        && prev.same_server == next.same_server
+        && prev.error == next.error
+        && (prev.phase != next.phase
+            || quantized_switch_progress_pct(prev.progress)
+                != quantized_switch_progress_pct(next.progress))
+}
+
+/// Deferral window for non-critical HTTP refreshes after channel join/switch.
+/// Keeps the join frame free of competing network/snapshot churn while staying
+/// responsive for unread badges, live counts, DM inbox, and secondary presence.
+pub const POST_JOIN_DEFERRED_REFRESH_DELAY_MS: u64 = 280;
+
+/// Generation-scoped guard captured when scheduling deferred post-join refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredPostJoinScope {
+    pub switch_generation: u64,
+    pub connection_epoch: u64,
+    pub session_scope_generation: u64,
+}
+
+impl DeferredPostJoinScope {
+    /// Returns `true` when all three generations still match the active session.
+    pub fn matches(
+        self,
+        switch_generation: u64,
+        connection_epoch: u64,
+        session_scope_generation: u64,
+    ) -> bool {
+        self.switch_generation == switch_generation
+            && self.connection_epoch == connection_epoch
+            && self.session_scope_generation == session_scope_generation
+    }
+}
+
+/// Kind of non-critical HTTP refresh deferred past the join/switch frame.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeferredPostJoinTask {
+    LiveStreams { channel_id: String },
+    ReadCursors { channel_id: String },
+    DirectConversations,
+    PresenceRefresh,
+}
+
+/// Pending generation-guarded post-join refresh batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledPostJoinBatch {
+    pub scope: DeferredPostJoinScope,
+    pub deadline_ms: u64,
+    pub tasks: Vec<DeferredPostJoinTask>,
+}
+
+/// Pure headless scheduler/guard model for deferred post-join refreshes.
+///
+/// Enforces a single pending batch per active `(switch_generation,
+/// connection_epoch, session_scope_generation)` so superseded switches and
+/// disconnects cancel stale work deterministically.
+#[derive(Debug, Clone, Default)]
+pub struct DeferredPostJoinQueue {
+    pending: Option<ScheduledPostJoinBatch>,
+    next_cancel_epoch: u64,
+}
+
+impl DeferredPostJoinQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn pending_deadline_ms(&self) -> Option<u64> {
+        self.pending.as_ref().map(|b| b.deadline_ms)
+    }
+
+    pub fn pending_scope(&self) -> Option<DeferredPostJoinScope> {
+        self.pending.as_ref().map(|b| b.scope)
+    }
+
+    pub fn has_pending_task(
+        &self,
+        scope: DeferredPostJoinScope,
+        task: &DeferredPostJoinTask,
+    ) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|b| b.scope == scope && b.tasks.contains(task))
+    }
+
+    /// Schedules (or replaces) the pending post-join refresh batch.
+    ///
+    /// Deduplicates identical tasks within the same batch and cancels any
+    /// earlier batch if the scope changed. Returns `true` when the caller
+    /// should arm/re-arm its timer handle.
+    pub fn schedule(
+        &mut self,
+        scope: DeferredPostJoinScope,
+        now_ms: u64,
+        delay_ms: u64,
+        tasks: Vec<DeferredPostJoinTask>,
+    ) -> bool {
+        if tasks.is_empty() {
+            return false;
+        }
+        let mut deduped = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if !deduped.contains(&task) {
+                deduped.push(task);
+            }
+        }
+        if let Some(existing) = self.pending.as_mut() {
+            if existing.scope == scope {
+                for task in deduped {
+                    if !existing.tasks.contains(&task) {
+                        existing.tasks.push(task);
+                    }
+                }
+                return false;
+            }
+        }
+        self.next_cancel_epoch = self.next_cancel_epoch.wrapping_add(1).max(1);
+        self.pending = Some(ScheduledPostJoinBatch {
+            scope,
+            deadline_ms: now_ms.saturating_add(delay_ms),
+            tasks: deduped,
+        });
+        true
+    }
+
+    /// Cancels any pending batch unconditionally (e.g., on disconnect or supersede).
+    /// Returns `true` if a pending batch was dropped.
+    pub fn cancel_all(&mut self) -> bool {
+        let had = self.pending.take().is_some();
+        if had {
+            self.next_cancel_epoch = self.next_cancel_epoch.wrapping_add(1).max(1);
+        }
+        had
+    }
+
+    /// Cancels the pending batch if its scope no longer matches `current_scope`.
+    pub fn cancel_if_stale(&mut self, current_scope: DeferredPostJoinScope) -> bool {
+        let stale = self
+            .pending
+            .as_ref()
+            .is_some_and(|b| b.scope != current_scope);
+        if stale {
+            self.cancel_all()
+        } else {
+            false
+        }
+    }
+
+    /// Releases ready tasks iff `now_ms >= deadline_ms` and `current_scope`
+    /// still matches the scheduled batch. Stale batches are dropped and
+    /// return an empty `Vec`.
+    pub fn take_ready(
+        &mut self,
+        now_ms: u64,
+        current_scope: DeferredPostJoinScope,
+    ) -> Vec<DeferredPostJoinTask> {
+        let Some(batch) = self.pending.as_ref() else {
+            return Vec::new();
+        };
+        if batch.scope != current_scope {
+            let _ = self.cancel_all();
+            return Vec::new();
+        }
+        if now_ms < batch.deadline_ms {
+            return Vec::new();
+        }
+        self.pending.take().map(|b| b.tasks).unwrap_or_default()
+    }
+
+    /// Returns `true` when an async response captured with `captured` may commit
+    /// into `current_scope`.
+    pub fn can_commit_response(
+        captured: DeferredPostJoinScope,
+        current_scope: DeferredPostJoinScope,
+    ) -> bool {
+        captured == current_scope
+    }
+}
+
 /// Track strip descriptor for the standalone Audio Mixer workspace page
 /// matching `docs/ui-reference/audio-mixer-local-mic/README.md`.
 #[derive(Debug, Clone, PartialEq)]
@@ -4380,16 +4594,21 @@ impl MumboSessionState {
             .active_direct_target
             .as_ref()
             .map(|t| t.identity.as_str());
-        self.direct_unread_counts.clear();
+        let mut next_unread_counts = HashMap::new();
         for conv in &mut conversations {
             if active_peer == Some(conv.peer_identity.as_str()) {
                 conv.unread_count = 0;
             } else if conv.unread_count > 0 {
-                self.direct_unread_counts
-                    .insert(conv.peer_identity.clone(), conv.unread_count as u64);
+                next_unread_counts.insert(conv.peer_identity.clone(), conv.unread_count as u64);
             }
         }
         sort_direct_conversations(&mut conversations);
+        if self.direct_unread_counts == next_unread_counts
+            && self.direct_conversations == conversations
+        {
+            return false;
+        }
+        self.direct_unread_counts = next_unread_counts;
         self.direct_conversations = conversations;
         self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
         true
@@ -7903,6 +8122,19 @@ impl MumboSessionState {
         self.presence = presence;
     }
 
+    /// Commits refreshed presence only when it differs from the current list.
+    /// Returns `true` when state changed.
+    pub fn apply_refreshed_presence_if_changed(
+        &mut self,
+        presence: Vec<PresenceParticipant>,
+    ) -> bool {
+        if self.presence == presence {
+            return false;
+        }
+        self.presence = presence;
+        true
+    }
+
     /// Updates the non-blocking background refresh indicator.
     pub fn set_refreshing(&mut self, refreshing: bool) {
         self.is_refreshing = refreshing;
@@ -7921,6 +8153,15 @@ impl MumboSessionState {
     /// Returns the current strictly redacted channel switch status.
     pub fn switch_status(&self) -> &ChannelSwitchStatus {
         &self.switch_status
+    }
+
+    /// Captures the current generation-scoped guard for deferred post-join refreshes.
+    pub fn deferred_post_join_scope(&self) -> DeferredPostJoinScope {
+        DeferredPostJoinScope {
+            switch_generation: self.switch_generation,
+            connection_epoch: self.connection_epoch,
+            session_scope_generation: self.session_scope_generation,
+        }
     }
 
     /// Returns whether `generation` matches the currently active in-flight switch.
@@ -7955,6 +8196,19 @@ impl MumboSessionState {
                 .active_voice_url
                 .as_deref()
                 .is_some_and(|cur| is_same_server_origin(cur, server_url));
+        let target_room_opt =
+            (!target_room_name.trim().is_empty()).then_some(target_room_name.clone());
+        if self.switch_status.phase == ChannelSwitchPhase::RequestingToken
+            && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
+            && self.switch_status.target_room_name == target_room_opt
+            && self.switch_status.warm_audio_retained == same_server
+            && self.switch_status.same_server == same_server
+            && self.switch_status.error.is_none()
+            && quantized_switch_progress_pct(self.switch_status.progress)
+                == quantized_switch_progress_pct(SWITCH_PROGRESS_REQUESTED)
+        {
+            return self.switch_generation;
+        }
         let transport_gen =
             self.voice
                 .begin_channel_switch(channel_id, &target_room_name, server_url);
@@ -7972,7 +8226,7 @@ impl MumboSessionState {
             switch_generation: gen,
             progress: SWITCH_PROGRESS_REQUESTED,
             target_channel_id: Some(channel_id.to_string()),
-            target_room_name: (!target_room_name.trim().is_empty()).then_some(target_room_name),
+            target_room_name: target_room_opt,
             warm_audio_retained: same_server,
             same_server,
             error: None,
@@ -8535,17 +8789,27 @@ impl MumboSessionState {
             if transport_status.switch_generation == self.active_switch_transport_gen
                 && transport_status.phase.is_in_flight()
             {
-                self.switch_status.phase = transport_status.phase;
-                self.switch_status.progress = transport_status.progress;
-                self.switch_status.warm_audio_retained = transport_status.warm_audio_retained;
-                self.switch_status.same_server = transport_status.same_server;
-                self.switch_status.updated_at_ms = transport_status.updated_at_ms;
+                let next_pct = quantized_switch_progress_pct(transport_status.progress);
+                let prev_pct = quantized_switch_progress_pct(self.switch_status.progress);
+                if self.switch_status.phase != transport_status.phase
+                    || prev_pct != next_pct
+                    || self.switch_status.warm_audio_retained
+                        != transport_status.warm_audio_retained
+                    || self.switch_status.same_server != transport_status.same_server
+                {
+                    self.switch_status.phase = transport_status.phase;
+                    self.switch_status.progress = transport_status.progress;
+                    self.switch_status.warm_audio_retained = transport_status.warm_audio_retained;
+                    self.switch_status.same_server = transport_status.same_server;
+                    self.switch_status.updated_at_ms = transport_status.updated_at_ms;
+                }
             }
         }
     }
 
     /// Applies a sanitized `GET /api/v1/channels/{id}/live` response.
-    pub fn apply_channel_live_response(&mut self, resp: ChannelLiveResponse) {
+    /// Returns `true` when the channel's live config or stream list changed.
+    pub fn apply_channel_live_response(&mut self, resp: ChannelLiveResponse) -> bool {
         let cfg = ChannelLiveConfig {
             e2ee_enabled: resp.e2ee_enabled,
             whip_available: resp.whip_available && !resp.e2ee_enabled,
@@ -8556,10 +8820,17 @@ impl MumboSessionState {
             stream_node_region: resp.stream_node_region,
             stream_split: resp.stream_split,
         };
+        let cfg_same = self.live_config_by_channel.get(&resp.channel_id) == Some(&cfg);
+        let streams_same =
+            self.live_streams_by_channel.get(&resp.channel_id) == Some(&resp.streams);
+        if cfg_same && streams_same {
+            return false;
+        }
         self.live_config_by_channel
             .insert(resp.channel_id.clone(), cfg);
         self.live_streams_by_channel
             .insert(resp.channel_id, resp.streams);
+        true
     }
 
     /// Stores a newly minted one-time WHIP session strictly in memory.
@@ -8984,11 +9255,18 @@ impl MumboSessionState {
                 .active_voice_url
                 .as_deref()
                 .is_some_and(|cur| is_same_server_origin(cur, &token.url));
-        self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
-        self.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
-        self.switch_status.same_server = same_server;
-        self.switch_status.warm_audio_retained = same_server;
-        self.switch_status.updated_at_ms = current_unix_ms();
+        if self.switch_status.phase != ChannelSwitchPhase::ConnectingMedia
+            || quantized_switch_progress_pct(self.switch_status.progress)
+                != quantized_switch_progress_pct(SWITCH_PROGRESS_CONNECTING)
+            || self.switch_status.same_server != same_server
+            || self.switch_status.warm_audio_retained != same_server
+        {
+            self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
+            self.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
+            self.switch_status.same_server = same_server;
+            self.switch_status.warm_audio_retained = same_server;
+            self.switch_status.updated_at_ms = current_unix_ms();
+        }
 
         let prev_channel = self.voice.active_channel_id().map(str::to_string);
         self.voice.set_join_node_routing(&normalized_routing);
@@ -9680,6 +9958,7 @@ pub enum VoicePollDelta {
         local_speaking: bool,
         participants: Vec<ParticipantSpeakingState>,
     },
+    SwitchProgressOnly(ChannelSwitchStatus),
     SnapshotRequired,
 }
 
@@ -9735,6 +10014,11 @@ impl VoicePollTelemetry {
     }
 
     pub fn diff(&self, next: &Self) -> VoicePollDelta {
+        let switch_changed =
+            !switch_status_materially_equal(&self.switch_status, &next.switch_status);
+        let switch_progress_only = switch_changed
+            && is_switch_progress_only_change(&self.switch_status, &next.switch_status);
+        let switch_structural_changed = switch_changed && !switch_progress_only;
         let structural_changed = self.voice_state != next.voice_state
             || self.active_channel_id != next.active_channel_id
             || self.is_transmitting != next.is_transmitting
@@ -9744,7 +10028,7 @@ impl VoicePollTelemetry {
             || self.meter.mic_preview_error != next.meter.mic_preview_error
             || self.meter.loopback_mode != next.meter.loopback_mode
             || self.loopback_uplink_paused != next.loopback_uplink_paused
-            || self.switch_status != next.switch_status
+            || switch_structural_changed
             || self.is_refreshing != next.is_refreshing
             || self.live_streams_by_channel != next.live_streams_by_channel
             || self.live_config_by_channel != next.live_config_by_channel
@@ -9761,6 +10045,9 @@ impl VoicePollTelemetry {
         }
         let speaking_changed =
             self.local_speaking != next.local_speaking || self.participants != next.participants;
+        if speaking_changed && switch_progress_only {
+            return VoicePollDelta::SnapshotRequired;
+        }
         if speaking_changed {
             return VoicePollDelta::SpeakingOnly {
                 meter: next.meter.clone(),
@@ -9768,6 +10055,9 @@ impl VoicePollTelemetry {
                 local_speaking: next.local_speaking,
                 participants: next.participants.clone(),
             };
+        }
+        if switch_progress_only {
+            return VoicePollDelta::SwitchProgressOnly(next.switch_status.clone());
         }
         if self.meter.level_changed(&next.meter) {
             return VoicePollDelta::MeterOnly(next.meter.clone());
@@ -11355,6 +11645,206 @@ mod tests {
         let toast = session.take_latest_toast().expect("toast");
         assert!(toast.message.contains("Voice Lounge"));
         assert!(!toast.message.contains("mumbo-voice-lounge"));
+    }
+
+    #[test]
+    fn voice_poll_delta_returns_switch_progress_only_and_skips_noop_writes() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo Switch","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"ch-a","channel_count":2}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"ch-a","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-lobby","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"ch-b","parent_id":"ch-a","name":"Studio A","description":"","position":1,"max_users":0,"room_name":"mumbo-studio-a","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+
+        // Duplicate begin_channel_switch on the same RequestingToken target is a no-op.
+        let gen1 = session.begin_channel_switch("ch-b");
+        let ts1 = session.switch_status().updated_at_ms;
+        let gen1_dup = session.begin_channel_switch("ch-b");
+        assert_eq!(gen1_dup, gen1);
+        assert_eq!(session.switch_status().updated_at_ms, ts1);
+
+        let base = session.voice_poll_telemetry();
+
+        // Sub-percent noise or updated_at_ms-only changes emit Unchanged.
+        let mut noop_next = base.clone();
+        noop_next.switch_status.progress += 0.001;
+        noop_next.switch_status.updated_at_ms = ts1.saturating_add(50);
+        assert_eq!(base.diff(&noop_next), VoicePollDelta::Unchanged);
+
+        // Quantized progress milestone change stays strictly SwitchProgressOnly.
+        let mut pct_next = base.clone();
+        pct_next.switch_status.progress = SWITCH_PROGRESS_TOKEN_RECEIVED;
+        assert!(matches!(
+            base.diff(&pct_next),
+            VoicePollDelta::SwitchProgressOnly(ref st)
+                if st.phase == ChannelSwitchPhase::RequestingToken
+                    && quantized_switch_progress_pct(st.progress) == 28
+        ));
+
+        // In-flight phase transition on the same generation/target is SwitchProgressOnly.
+        let mut phase_next = base.clone();
+        phase_next.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
+        phase_next.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
+        assert!(matches!(
+            base.diff(&phase_next),
+            VoicePollDelta::SwitchProgressOnly(ref st)
+                if st.phase == ChannelSwitchPhase::ConnectingMedia
+        ));
+
+        // Simultaneous speaking + progress falls back to SnapshotRequired so neither drops.
+        let mut both_next = pct_next.clone();
+        both_next.local_speaking = true;
+        assert_eq!(base.diff(&both_next), VoicePollDelta::SnapshotRequired);
+
+        // Structural switch transitions still require a snapshot.
+        let mut ready_next = phase_next.clone();
+        ready_next.switch_status.phase = ChannelSwitchPhase::Ready;
+        ready_next.switch_status.progress = 1.0;
+        assert_eq!(base.diff(&ready_next), VoicePollDelta::SnapshotRequired);
+
+        let mut failed_next = phase_next.clone();
+        failed_next.switch_status.phase = ChannelSwitchPhase::Failed;
+        failed_next.switch_status.error = Some("network timeout".to_string());
+        assert_eq!(base.diff(&failed_next), VoicePollDelta::SnapshotRequired);
+
+        let mut superseded_next = pct_next.clone();
+        superseded_next.switch_status.switch_generation = gen1 + 1;
+        assert_eq!(
+            base.diff(&superseded_next),
+            VoicePollDelta::SnapshotRequired
+        );
+
+        // Silent no-op live, presence, and DM conversation refreshes return false
+        // without bumping event_sequence_applied.
+        let live_resp = ChannelLiveResponse {
+            channel_id: "ch-a".to_string(),
+            room_name: "mumbo-lobby".to_string(),
+            e2ee_enabled: false,
+            whip_available: true,
+            max_concurrent_streams: 2,
+            active_count: 0,
+            streams: Vec::new(),
+            voice_node_id: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
+        };
+        assert!(session.apply_channel_live_response(live_resp.clone()));
+        assert!(!session.apply_channel_live_response(live_resp));
+
+        assert!(!session.apply_refreshed_presence_if_changed(Vec::new()));
+        let seq_before = session.event_sequence_applied();
+        let dm_gen = session.direct_conversations_mutation_generation();
+        assert!(!session.apply_direct_conversations_snapshot(Vec::new(), dm_gen));
+        assert_eq!(session.event_sequence_applied(), seq_before);
+    }
+
+    #[test]
+    fn deferred_post_join_queue_waits_for_deadline_and_cancels_on_supersede_or_disconnect() {
+        assert!((250..=300).contains(&POST_JOIN_DEFERRED_REFRESH_DELAY_MS));
+        let mut queue = DeferredPostJoinQueue::new();
+        let scope_a = DeferredPostJoinScope {
+            switch_generation: 1,
+            connection_epoch: 10,
+            session_scope_generation: 20,
+        };
+
+        assert!(queue.schedule(
+            scope_a,
+            1_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![
+                DeferredPostJoinTask::LiveStreams {
+                    channel_id: "ch-a".to_string(),
+                },
+                DeferredPostJoinTask::ReadCursors {
+                    channel_id: "ch-a".to_string(),
+                },
+            ],
+        ));
+        // Merging additional unique tasks under the same scope reuses the armed timer.
+        assert!(!queue.schedule(
+            scope_a,
+            1_020,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![
+                DeferredPostJoinTask::ReadCursors {
+                    channel_id: "ch-a".to_string(),
+                },
+                DeferredPostJoinTask::DirectConversations,
+                DeferredPostJoinTask::PresenceRefresh,
+            ],
+        ));
+        assert!(queue.take_ready(1_100, scope_a).is_empty());
+        assert!(queue
+            .take_ready(1_000 + POST_JOIN_DEFERRED_REFRESH_DELAY_MS - 1, scope_a)
+            .is_empty());
+        assert!(queue.has_pending());
+
+        let ready = queue.take_ready(1_000 + POST_JOIN_DEFERRED_REFRESH_DELAY_MS, scope_a);
+        assert_eq!(ready.len(), 4);
+        assert!(!queue.has_pending());
+
+        // Superseding switch_generation drops pending work and rejects response commit.
+        assert!(queue.schedule(
+            scope_a,
+            2_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::PresenceRefresh],
+        ));
+        let scope_b = DeferredPostJoinScope {
+            switch_generation: 2,
+            ..scope_a
+        };
+        assert!(!DeferredPostJoinQueue::can_commit_response(
+            scope_a, scope_b
+        ));
+        assert!(queue.take_ready(3_000, scope_b).is_empty());
+        assert!(!queue.has_pending());
+
+        // Disconnect (epoch/scope bump) rejects stale work and cancel_all clears queue.
+        assert!(queue.schedule(
+            scope_b,
+            3_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::DirectConversations],
+        ));
+        let scope_disconnected = DeferredPostJoinScope {
+            connection_epoch: 11,
+            session_scope_generation: 21,
+            ..scope_b
+        };
+        assert!(!DeferredPostJoinQueue::can_commit_response(
+            scope_b,
+            scope_disconnected
+        ));
+        assert!(queue.cancel_if_stale(scope_disconnected));
+        assert!(!queue.has_pending());
+
+        assert!(queue.schedule(
+            scope_disconnected,
+            4_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::LiveStreams {
+                channel_id: "ch-b".to_string(),
+            }],
+        ));
+        assert!(queue.cancel_all());
+        assert!(!queue.has_pending());
     }
 
     #[test]

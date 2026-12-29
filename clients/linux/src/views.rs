@@ -143,18 +143,21 @@ use crate::state::{
     format_user_count, format_volume_percent, is_stream_not_split_error, map_live_api_error,
     move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
     participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
-    probe_health_url_with_transport, probe_server_url_with_transport, resolve_channel_row_tap,
-    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
-    system_default_display_label, toggle_channel_collapsed, visible_channel_entries,
-    AppearanceMode, AudioMeterSnapshot, ChannelMessage, ChannelPresentationKind,
-    ChannelRowPresentation, ChannelRowTapAction, CreateChannelWithNodesRequest, DraggedParticipant,
-    LiveStreamTokenRole, MediaNode, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
-    ParticipantSpeakingState, PreConnectAuthError, PreferencesTab, ServerBookmark,
-    ServerProbeSnapshot, SessionError, SessionSnapshot, SidebarSearchState, SwitchStage,
-    SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity, TrayVoiceStatus,
-    UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS,
-    SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
-    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    probe_health_url_with_transport, probe_server_url_with_transport,
+    quantized_switch_progress_pct, resolve_channel_row_tap, resolve_participant_move_action,
+    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
+    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
+    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
+    CreateChannelWithNodesRequest, DeferredPostJoinQueue, DeferredPostJoinScope,
+    DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard,
+    MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState, PreConnectAuthError,
+    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
+    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
+    MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
+    SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS, SYSTEM_DEFAULT_DEVICE_ID,
+    USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
@@ -2519,6 +2522,32 @@ struct ChannelTreeWidgetCache {
     participants: HashMap<(String, String), ParticipantRowHandles>,
 }
 
+/// Cached leaf widget values for the channel-switch progress bar and status capsule
+/// so unchanged ticks skip GTK writes, CSS mutations, and ATK property churn.
+#[derive(Debug, Default)]
+struct SwitchProgressLeafCache {
+    generation: Option<u64>,
+    bar_visible: Option<bool>,
+    progress_visible: Option<bool>,
+    progress_failed_css: Option<bool>,
+    pill_visible: Option<bool>,
+    pill_failed_css: Option<bool>,
+    spinner_visible: Option<bool>,
+    spinner_running: Option<bool>,
+    dot_visible: Option<bool>,
+    icon_visible: Option<bool>,
+    label_is_error_css: Option<bool>,
+    label_text: Option<String>,
+    phase_visible: Option<bool>,
+    phase_text: Option<String>,
+    pct_visible: Option<bool>,
+    pct: Option<u32>,
+    fraction: f64,
+    retry_visible: Option<bool>,
+    dismiss_visible: Option<bool>,
+    pill_a11y: Option<String>,
+}
+
 struct TimelineRowHandles {
     /// Time separator or system pill mounted directly in `messages_box`.
     leading: Option<gtk::Widget>,
@@ -2544,6 +2573,7 @@ struct UiContext {
     live_stage: RefCell<Option<LiveStageWidgets>>,
     go_live_dialog: RefCell<Option<GoLiveDialog>>,
     last_live_fetch_channel: RefCell<Option<String>>,
+    last_history_channel: RefCell<Option<String>>,
     last_sse_epoch: Cell<u64>,
     last_sse_scope_gen: Cell<u64>,
     read_cursor_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
@@ -2553,6 +2583,7 @@ struct UiContext {
     last_history_scope_gen: Cell<u64>,
     last_cursor_refresh_token: RefCell<Option<String>>,
     last_cursor_refresh_channel: RefCell<Option<String>>,
+    last_dm_history_token: RefCell<Option<String>>,
     was_joined: Cell<bool>,
     reader_locale: ReaderLocale,
     avatar_cache: Arc<AvatarCache>,
@@ -2595,6 +2626,11 @@ struct UiContext {
     jumping_to_bottom: Cell<bool>,
     switch_stage: Arc<SwitchStageSignal>,
     switch_ticker_generation: Cell<Option<u64>>,
+    switch_progress_timer: RefCell<Option<glib::SourceId>>,
+    switch_leaf_cache: RefCell<SwitchProgressLeafCache>,
+    deferred_post_join_queue: RefCell<DeferredPostJoinQueue>,
+    deferred_post_join_timer: RefCell<Option<glib::SourceId>>,
+    last_deferred_channel: RefCell<Option<String>>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
     last_cache_channel_id: RefCell<Option<String>>,
@@ -3924,6 +3960,7 @@ pub fn build_main_window(app: &adw::Application) {
         live_stage: RefCell::new(None),
         go_live_dialog: RefCell::new(None),
         last_live_fetch_channel: RefCell::new(None),
+        last_history_channel: RefCell::new(None),
         last_sse_epoch: Cell::new(0),
         last_sse_scope_gen: Cell::new(0),
         read_cursor_debounce_source: Rc::new(RefCell::new(None)),
@@ -3933,6 +3970,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_history_scope_gen: Cell::new(0),
         last_cursor_refresh_token: RefCell::new(None),
         last_cursor_refresh_channel: RefCell::new(None),
+        last_dm_history_token: RefCell::new(None),
         was_joined: Cell::new(false),
         reader_locale,
         avatar_cache: Arc::new(AvatarCache::new()),
@@ -3976,6 +4014,11 @@ pub fn build_main_window(app: &adw::Application) {
         jumping_to_bottom: Cell::new(false),
         switch_stage: Arc::new(SwitchStageSignal::default()),
         switch_ticker_generation: Cell::new(None),
+        switch_progress_timer: RefCell::new(None),
+        switch_leaf_cache: RefCell::new(SwitchProgressLeafCache::default()),
+        deferred_post_join_queue: RefCell::new(DeferredPostJoinQueue::new()),
+        deferred_post_join_timer: RefCell::new(None),
+        last_deferred_channel: RefCell::new(None),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
         last_cache_channel_id: RefCell::new(None),
@@ -4194,6 +4237,8 @@ pub fn build_main_window(app: &adw::Application) {
         ctx_close.widgets.quick_password_entry.set_text("");
         cancel_welcome_probe_timers(&ctx_close);
         cancel_in_channel_health_timer(&ctx_close);
+        cancel_deferred_post_join_refreshes(&ctx_close);
+        cancel_switch_progress_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
@@ -4357,6 +4402,14 @@ pub fn build_main_window(app: &adw::Application) {
                                 participants,
                             }))
                         }
+                        VoicePollDelta::SwitchProgressOnly(status) => {
+                            if let Some(prev_mut) =
+                                ctx_poll.voice_poll_telemetry.borrow_mut().as_mut()
+                            {
+                                prev_mut.switch_status = status.clone();
+                            }
+                            Some(Ok(VoicePollDelta::SwitchProgressOnly(status)))
+                        }
                         VoicePollDelta::SnapshotRequired => {
                             *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
                             Some(Err(guard.snapshot()))
@@ -4390,6 +4443,9 @@ pub fn build_main_window(app: &adw::Application) {
                     local_speaking,
                     &participants,
                 );
+            }
+            Some(Ok(VoicePollDelta::SwitchProgressOnly(status))) => {
+                sync_switch_progress_leaf(&ctx_poll, &status);
             }
             Some(Err(snapshot)) => {
                 schedule_coalesced_snapshot(&ctx_poll, snapshot);
@@ -4778,6 +4834,11 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
             {
                 return;
             }
+            if guard.switch_status().phase.is_in_flight()
+                && guard.switch_status().target_channel_id.as_deref() == Some(channel_id.as_str())
+            {
+                return;
+            }
             let gen = guard.begin_channel_switch(&channel_id);
             let epoch = guard.connection_epoch();
             let snapshot = guard.snapshot();
@@ -4786,6 +4847,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
         Err(_) => return,
     };
     let (gen, epoch, snapshot) = optimistic;
+    cancel_deferred_post_join_refreshes(ctx);
     ctx.attachment_cache.clear_for_channel_switch();
     ctx.texture_cache.clear_for_channel_switch();
     clear_corner_tail_cache();
@@ -5031,6 +5093,8 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     let app_q = app.clone();
     quit_action.connect_activate(move |_, _| {
         ctx_q.quitting.set(true);
+        cancel_deferred_post_join_refreshes(&ctx_q);
+        cancel_switch_progress_timer(&ctx_q);
         stop_active_sse(&ctx_q.sse_stop);
         cancel_typing_timers(&ctx_q);
         ctx_q.typing_emitter.borrow_mut().on_disconnect();
@@ -5781,7 +5845,7 @@ fn wire_signals(
                 .selected_channel_id
                 .clone();
             if let Some(ch) = ch_id {
-                fetch_channel_live_streams_async(&ctx_pstr, ch);
+                fetch_channel_live_streams_async(&ctx_pstr, ch, None);
             }
             open_go_live_dialog(&ctx_pstr);
         });
@@ -6453,6 +6517,8 @@ fn perform_disconnect_from_ui(ctx: &Rc<UiContext>) {
     ctx.welcome_connect_in_flight
         .store(false, Ordering::Release);
     cancel_in_channel_health_timer(ctx);
+    cancel_deferred_post_join_refreshes(ctx);
+    cancel_switch_progress_timer(ctx);
     stop_active_sse(&ctx.sse_stop);
     cancel_typing_timers(ctx);
     ctx.typing_emitter.borrow_mut().on_disconnect();
@@ -9921,6 +9987,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
         sync_sidebar_search_visibility(ctx);
         ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
+        cancel_deferred_post_join_refreshes(ctx);
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
             th.in_flight = None;
@@ -9933,6 +10001,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         rebuild_mention_popover(ctx);
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -10093,16 +10162,26 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             .set_text("Microphone is idle on cold start. Right-click a channel to Join Voice.");
     }
 
-    let (epoch, server_url, identity) = match ctx.session.lock() {
+    let (epoch, server_url, identity, current_switch_gen) = match ctx.session.lock() {
         Ok(guard) => {
             let url = guard
                 .active_bookmark()
                 .map(|b| b.base_url.clone())
                 .unwrap_or_default();
             let id = guard.effective_local_identity().unwrap_or("").to_string();
-            (guard.connection_epoch(), url, id)
+            (guard.connection_epoch(), url, id, guard.switch_generation())
         }
-        Err(_) => (ctx.last_cache_epoch.get(), String::new(), String::new()),
+        Err(_) => (
+            ctx.last_cache_epoch.get(),
+            String::new(),
+            String::new(),
+            snapshot.switch_status.switch_generation,
+        ),
+    };
+    let current_scope = DeferredPostJoinScope {
+        switch_generation: current_switch_gen,
+        connection_epoch: epoch,
+        session_scope_generation: snapshot.session_scope_generation,
     };
     let scope = (server_url, identity);
     let channel_changed_for_cache =
@@ -10111,6 +10190,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         || epoch != ctx.last_cache_epoch.get()
         || scope != *ctx.last_cache_scope.borrow()
     {
+        cancel_deferred_post_join_refreshes(ctx);
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
             th.in_flight = None;
@@ -10121,8 +10201,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         cancel_editing_message(ctx, false);
         ctx.mention_state.borrow_mut().reset();
         rebuild_mention_popover(ctx);
+        ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -10167,16 +10250,34 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         gl.sync_from_session(&snapshot, &ctx.session);
     }
     restart_sse_if_scope_changed(ctx, epoch, &snapshot);
-    let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    cancel_deferred_post_join_if_stale(ctx, current_scope);
+    let live_ch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    let history_ch_changed = snapshot.selected_channel_id != *ctx.last_history_channel.borrow();
     let scope_changed_for_history =
         ctx.last_history_scope_gen.get() != snapshot.session_scope_generation;
-    if ch_fetch_changed {
-        *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
+    let mut deferred_tasks = Vec::new();
+    if live_ch_changed {
+        let pending_ch_mismatch = ctx.last_deferred_channel.borrow().as_deref()
+            != snapshot.selected_channel_id.as_deref();
+        let carry_presence = if pending_ch_mismatch {
+            ctx.deferred_post_join_queue
+                .borrow()
+                .has_pending_task(current_scope, &DeferredPostJoinTask::PresenceRefresh)
+        } else {
+            false
+        };
+        if pending_ch_mismatch {
+            cancel_deferred_post_join_refreshes(ctx);
+        }
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
-            fetch_channel_live_streams_async(ctx, ch_id.clone());
+            deferred_tasks.push(DeferredPostJoinTask::LiveStreams { channel_id: ch_id });
+        }
+        if carry_presence {
+            deferred_tasks.push(DeferredPostJoinTask::PresenceRefresh);
         }
     }
-    if ch_fetch_changed || scope_changed_for_history {
+    if history_ch_changed || scope_changed_for_history {
+        *ctx.last_history_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         ctx.last_history_scope_gen
             .set(snapshot.session_scope_generation);
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
@@ -10192,33 +10293,44 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     let is_joined_now = join_token_now.is_some();
     let joined_transition = !ctx.was_joined.get() && is_joined_now;
     let token_changed = join_token_now != *ctx.last_cursor_refresh_token.borrow();
+    let dm_token_changed = join_token_now != *ctx.last_dm_history_token.borrow();
     let cursor_ch_changed =
         snapshot.selected_channel_id != *ctx.last_cursor_refresh_channel.borrow();
     ctx.was_joined.set(is_joined_now);
 
-    if is_joined_now
-        && (ch_fetch_changed || cursor_ch_changed || joined_transition || token_changed)
+    if is_joined_now && (joined_transition || dm_token_changed) {
+        *ctx.last_dm_history_token.borrow_mut() = join_token_now;
+        ctx.last_dm_history_peer.borrow_mut().take();
+    }
+    if is_joined_now && (live_ch_changed || cursor_ch_changed || joined_transition || token_changed)
     {
-        if joined_transition || token_changed {
-            ctx.last_dm_history_peer.borrow_mut().take();
-        }
-        *ctx.last_cursor_refresh_token.borrow_mut() = join_token_now;
-        *ctx.last_cursor_refresh_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
-            fetch_channel_read_cursors_async(ctx, ch_id);
+            deferred_tasks.push(DeferredPostJoinTask::ReadCursors { channel_id: ch_id });
         }
         if let Some(active_ch) = snapshot.active_channel_id.clone() {
             if snapshot.selected_channel_id.as_deref() != Some(active_ch.as_str()) {
-                fetch_channel_read_cursors_async(ctx, active_ch);
+                deferred_tasks.push(DeferredPostJoinTask::ReadCursors {
+                    channel_id: active_ch,
+                });
             }
         }
         if ctx.last_dm_refresh_scope_gen.get() != snapshot.session_scope_generation {
-            ctx.last_dm_refresh_scope_gen
-                .set(snapshot.session_scope_generation);
-            fetch_direct_conversations_async(ctx);
+            deferred_tasks.push(DeferredPostJoinTask::DirectConversations);
+        }
+        if joined_transition || token_changed {
+            deferred_tasks.push(DeferredPostJoinTask::PresenceRefresh);
         }
     } else if !is_joined_now {
         ctx.last_cursor_refresh_token.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
+    }
+    if !deferred_tasks.is_empty() {
+        schedule_deferred_post_join_refreshes(
+            ctx,
+            current_scope,
+            snapshot.selected_channel_id.clone(),
+            deferred_tasks,
+        );
     }
 
     if let Some(ref dm_target) = snapshot.active_direct_target {
@@ -11350,66 +11462,253 @@ fn build_bookmark_row(
     (row, status_handles)
 }
 
-/// Glides the switch progress bar through its milestones for one switch generation.
-///
-/// Runs on the frame clock and reads only [`SwitchStageSignal`], because the join
-/// worker holds the session lock for the whole media handshake.
-fn start_switch_progress_ticker(ctx: &Rc<UiContext>, generation: u64, initial: f32) {
-    if ctx.switch_ticker_generation.replace(Some(generation)) == Some(generation) {
+fn set_css_class_if_changed<W: WidgetExt>(widget: &W, class: &str, want: bool) {
+    if widget.has_css_class(class) != want {
+        if want {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+}
+
+fn set_visible_if_changed<W: WidgetExt>(widget: &W, want: bool) {
+    if widget.is_visible() != want {
+        widget.set_visible(want);
+    }
+}
+
+fn cancel_switch_progress_timer(ctx: &Rc<UiContext>) {
+    ctx.switch_ticker_generation.set(None);
+    if let Some(src_id) = ctx.switch_progress_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+}
+
+/// Patches only the target channel row's switching indicator accessibility value
+/// without rebuilding the channel tree or touching sibling badges/labels.
+fn patch_channel_tree_switch_pct_leaf(
+    ctx: &Rc<UiContext>,
+    target_channel_id: Option<&str>,
+    pct: u32,
+) {
+    let Some(ch_id) = target_channel_id else {
+        return;
+    };
+    let mut cache_opt = ctx.channel_tree_cache.borrow_mut();
+    let Some(cache) = cache_opt.as_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for (ch_s, ch_l, _) in &mut cache.key.channels {
+        if ch_s.channel_id == ch_id {
+            if ch_s.is_switching && ch_l.switch_progress_pct != pct {
+                ch_l.switch_progress_pct = pct;
+                changed = true;
+            }
+            break;
+        }
+    }
+    if !changed {
         return;
     }
-    const EASE_TIME_CONSTANT_SECS: f64 = 0.12;
-    let shown = Cell::new(f64::from(initial.clamp(0.0, 1.0)));
-    show_switch_progress(ctx, SwitchStage::Requested, shown.get());
-    let stage = Cell::new(SwitchStage::Requested);
-    let stage_since: Cell<Option<i64>> = Cell::new(None);
-    let last_frame: Cell<Option<i64>> = Cell::new(None);
-    let last_pct = Cell::new(u32::MAX);
-    let ctx_tick = Rc::clone(ctx);
-    ctx.widgets
-        .switch_progress_bar
-        .add_tick_callback(move |_, clock| {
-            if ctx_tick.switch_ticker_generation.get() != Some(generation) {
+    if let Some(handles) = cache.channels.get(ch_id) {
+        if let Some(ref sw) = handles.switch_indicator {
+            sw.update_property(&[
+                gtk::accessible::Property::Label("Switching channel"),
+                gtk::accessible::Property::Description(&format!("{pct} percent")),
+            ]);
+        }
+    }
+}
+
+/// Steps the switch progress bar on coarse `SWITCH_PROGRESS_STEP_MS` milestones
+/// (zero display-rate `add_tick_callback` polling or ATK storms).
+///
+/// When Reduce Motion is active (`!animations_enabled()`), snaps directly to
+/// the current phase milestone without installing a repeating timer.
+fn start_switch_progress_ticker(ctx: &Rc<UiContext>, generation: u64, initial: f32) {
+    let already_same_gen = ctx.switch_ticker_generation.get() == Some(generation);
+    let anim_on = animations_enabled();
+    if already_same_gen {
+        if !anim_on {
+            if let Some(src_id) = ctx.switch_progress_timer.borrow_mut().take() {
+                src_id.remove();
+            }
+            return;
+        }
+        if ctx.switch_progress_timer.borrow().is_some() {
+            return;
+        }
+    }
+    cancel_switch_progress_timer(ctx);
+    ctx.switch_ticker_generation.set(Some(generation));
+
+    let current = ctx.switch_stage.stage(generation);
+    let init_fraction = f64::from(initial.max(current.progress(0)).clamp(0.0, 1.0));
+    let init_pct = u32::from(quantized_switch_progress_pct(init_fraction as f32));
+    let init_phase = if current == SwitchStage::ConnectingMedia {
+        "Connecting…"
+    } else {
+        "Preparing…"
+    };
+    show_switch_progress_leaf(ctx, Some(generation), init_phase, init_fraction, init_pct);
+    if !anim_on {
+        return;
+    }
+
+    let stage = Cell::new(current);
+    let stage_since = Cell::new(Instant::now());
+    let plateau_ms =
+        SWITCH_PROGRESS_STEP_MS.saturating_mul(SWITCH_PROGRESS_CONNECT_STEPS.len() as u64);
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id =
+        glib::timeout_add_local(Duration::from_millis(SWITCH_PROGRESS_STEP_MS), move || {
+            let Some(ctx_tick) = ctx_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if ctx_tick.switch_ticker_generation.get() != Some(generation) || !animations_enabled()
+            {
+                let _ = ctx_tick.switch_progress_timer.borrow_mut().take();
                 return glib::ControlFlow::Break;
             }
-            let now = clock.frame_time();
-            let current = ctx_tick.switch_stage.stage(generation);
-            if stage.replace(current) != current || stage_since.get().is_none() {
-                stage_since.set(Some(now));
+            let now_stage = ctx_tick.switch_stage.stage(generation);
+            if stage.replace(now_stage) != now_stage {
+                stage_since.set(Instant::now());
             }
-            let elapsed_us = now - stage_since.get().unwrap_or(now);
-            let target = f64::from(current.progress(elapsed_us.max(0) as u64 / 1_000));
-            let dt_us = now - last_frame.replace(Some(now)).unwrap_or(now);
-            let blend = if animations_enabled() {
-                1.0 - (-(dt_us.max(0) as f64 / 1_000_000.0) / EASE_TIME_CONSTANT_SECS).exp()
-            } else {
-                1.0
+            let elapsed_ms = stage_since.get().elapsed().as_millis() as u64;
+            let target = now_stage.progress(elapsed_ms);
+            let target_pct = u32::from(quantized_switch_progress_pct(target));
+            let (phase_snap, target_channel_id) = {
+                let snap = ctx_tick.latest_snapshot.borrow();
+                (
+                    snap.switch_status.phase,
+                    snap.switch_status.target_channel_id.clone(),
+                )
             };
-            // Never move backwards, even if a later snapshot reports less.
-            shown.set(shown.get() + (target - shown.get()).max(0.0) * blend);
-            let pct = (shown.get() * 100.0).round() as u32;
-            if last_pct.replace(pct) != pct {
-                show_switch_progress(&ctx_tick, current, shown.get());
+            let phase_text = if phase_snap == ChannelSwitchPhase::Finalizing {
+                "Finalizing…"
+            } else if now_stage == SwitchStage::ConnectingMedia {
+                "Connecting…"
+            } else {
+                "Preparing…"
+            };
+            if show_switch_progress_leaf(
+                &ctx_tick,
+                Some(generation),
+                phase_text,
+                f64::from(target),
+                target_pct,
+            ) {
+                patch_channel_tree_switch_pct_leaf(
+                    &ctx_tick,
+                    target_channel_id.as_deref(),
+                    target_pct,
+                );
+            }
+            if now_stage == SwitchStage::ConnectingMedia && elapsed_ms >= plateau_ms {
+                let _ = ctx_tick.switch_progress_timer.borrow_mut().take();
+                return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
+    *ctx.switch_progress_timer.borrow_mut() = Some(src_id);
 }
 
-fn show_switch_progress(ctx: &Rc<UiContext>, stage: SwitchStage, fraction: f64) {
+/// Applies leaf-only progress/phase updates to the switch bar and status pill,
+/// skipping every GTK/ATK write whose value has not changed. Returns `true`
+/// when the integer percent milestone changed.
+fn show_switch_progress_leaf(
+    ctx: &Rc<UiContext>,
+    generation: Option<u64>,
+    phase_text: &str,
+    fraction: f64,
+    pct: u32,
+) -> bool {
+    let clamped_fraction = fraction.clamp(0.0, 1.0);
+    let clamped_pct = pct.min(100);
+    let (write_progress, write_phase, write_a11y) = {
+        let mut cache = ctx.switch_leaf_cache.borrow_mut();
+        if generation.is_some() && cache.generation != generation {
+            cache.generation = generation;
+            cache.pct = None;
+            cache.fraction = 0.0;
+            cache.phase_text = None;
+            cache.pill_a11y = None;
+        }
+        // Never move backwards within the same active switch generation.
+        let prev_pct = cache.pct;
+        let effective_pct = prev_pct.map_or(clamped_pct, |p| p.max(clamped_pct));
+        let effective_fraction = clamped_fraction.max(cache.fraction);
+        let pct_changed = prev_pct != Some(effective_pct);
+        if pct_changed {
+            cache.pct = Some(effective_pct);
+            cache.fraction = effective_fraction;
+        }
+        let phase_changed = cache.phase_text.as_deref() != Some(phase_text);
+        if phase_changed {
+            cache.phase_text = Some(phase_text.to_string());
+        }
+        let next_a11y = cache
+            .label_text
+            .as_deref()
+            .map(|name| format!("{phase_text} to {name} ({effective_pct}%)"));
+        let a11y_to_write = match next_a11y {
+            Some(a11y) if cache.pill_a11y.as_deref() != Some(a11y.as_str()) => {
+                cache.pill_a11y = Some(a11y.clone());
+                Some(a11y)
+            }
+            _ => None,
+        };
+        (
+            pct_changed.then_some((effective_fraction, effective_pct)),
+            phase_changed.then_some(phase_text),
+            a11y_to_write,
+        )
+    };
+
     let w = &ctx.widgets;
-    let pct = (fraction * 100.0).round() as u32;
-    w.switch_progress_bar.set_fraction(fraction);
-    w.switch_progress_bar.update_property(&[
-        gtk::accessible::Property::Label("Channel switch progress"),
-        gtk::accessible::Property::Description(&format!("{pct} percent")),
-    ]);
-    w.switch_status_pct_label.set_text(&format!("{pct}%"));
-    w.switch_status_phase_label
-        .set_text(if stage == SwitchStage::ConnectingMedia {
-            "Connecting…"
-        } else {
-            "Preparing…"
-        });
+    if let Some((next_fraction, next_pct)) = write_progress {
+        w.switch_progress_bar.set_fraction(next_fraction);
+        w.switch_progress_bar.update_property(&[
+            gtk::accessible::Property::Label("Channel switch progress"),
+            gtk::accessible::Property::Description(&format!("{next_pct} percent")),
+        ]);
+        w.switch_status_pct_label.set_text(&format!("{next_pct}%"));
+    }
+    if let Some(next_phase) = write_phase {
+        w.switch_status_phase_label.set_text(next_phase);
+    }
+    if let Some(a11y) = write_a11y {
+        w.switch_status_pill
+            .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+    }
+    write_progress.is_some()
+}
+
+/// Leaf-only handler for [`VoicePollDelta::SwitchProgressOnly`].
+/// Never calls `schedule_coalesced_snapshot`, `apply_snapshot`,
+/// `rebuild_channel_tree`, `rebuild_dm_inbox_section`, or `sync_mixer_widgets`.
+fn sync_switch_progress_leaf(ctx: &Rc<UiContext>, status: &crate::voice::ChannelSwitchStatus) {
+    let phase_text = match status.phase {
+        ChannelSwitchPhase::RequestingToken => "Preparing…",
+        ChannelSwitchPhase::ConnectingMedia => "Connecting…",
+        ChannelSwitchPhase::Finalizing => "Finalizing…",
+        _ => return,
+    };
+    ctx.latest_snapshot.borrow_mut().switch_status = status.clone();
+    let pct = u32::from(quantized_switch_progress_pct(status.progress));
+    let fraction = f64::from(status.progress.clamp(0.0, 1.0));
+    if show_switch_progress_leaf(
+        ctx,
+        Some(status.switch_generation),
+        phase_text,
+        fraction,
+        pct,
+    ) {
+        let target_id = status.target_channel_id.clone();
+        patch_channel_tree_switch_pct_leaf(ctx, target_id.as_deref(), pct);
+    }
 }
 
 fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
@@ -11423,42 +11722,147 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
                 | ChannelSwitchPhase::Finalizing
         )
     {
-        ctx.switch_ticker_generation.set(None);
+        cancel_switch_progress_timer(ctx);
     }
     if !snapshot.is_connected {
-        w.switch_progress_bar.set_visible(false);
-        w.switch_status_pill.set_visible(false);
-        if let Some(bar) = w.switch_status_pill.parent() {
-            bar.set_visible(false);
+        let (stop_spinner, hide_bar, hide_progress, hide_pill) = {
+            let mut cache = ctx.switch_leaf_cache.borrow_mut();
+            let stop_sp = cache.spinner_running != Some(false);
+            let hide_b = cache.bar_visible != Some(false);
+            let hide_pr = cache.progress_visible != Some(false);
+            let hide_pi = cache.pill_visible != Some(false);
+            *cache = SwitchProgressLeafCache {
+                bar_visible: Some(false),
+                progress_visible: Some(false),
+                pill_visible: Some(false),
+                spinner_running: Some(false),
+                ..SwitchProgressLeafCache::default()
+            };
+            (stop_sp, hide_b, hide_pr, hide_pi)
+        };
+        if hide_progress {
+            set_visible_if_changed(&w.switch_progress_bar, false);
         }
-        w.switch_status_spinner.stop();
+        if hide_pill {
+            set_visible_if_changed(&w.switch_status_pill, false);
+        }
+        if hide_bar {
+            if let Some(bar) = w.switch_status_pill.parent() {
+                set_visible_if_changed(&bar, false);
+            }
+        }
+        if stop_spinner {
+            w.switch_status_spinner.stop();
+        }
         return;
     }
-    if let Some(bar) = w.switch_status_pill.parent() {
-        bar.set_visible(!matches!(
-            status.phase,
-            ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready
-        ));
+
+    let want_bar_visible = !matches!(
+        status.phase,
+        ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready
+    );
+    let update_bar = {
+        let mut cache = ctx.switch_leaf_cache.borrow_mut();
+        if cache.bar_visible != Some(want_bar_visible) {
+            cache.bar_visible = Some(want_bar_visible);
+            true
+        } else {
+            false
+        }
+    };
+    if update_bar {
+        if let Some(bar) = w.switch_status_pill.parent() {
+            set_visible_if_changed(&bar, want_bar_visible);
+        }
     }
 
-    let pct = (status.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let pct = u32::from(quantized_switch_progress_pct(status.progress));
     let target_name = snapshot.switch_target_display_name().unwrap_or("Channel");
 
     match status.phase {
         ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready => {
-            w.switch_progress_bar
-                .remove_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar.set_fraction(0.0);
-            w.switch_progress_bar.set_visible(false);
-            w.switch_status_pill
-                .remove_css_class("mumbo-switch-pill-failed");
-            w.switch_status_spinner.stop();
-            w.switch_status_spinner.set_visible(false);
-            w.switch_status_dot.set_visible(false);
-            w.switch_status_icon.set_visible(false);
-            w.switch_retry_button.set_visible(false);
-            w.switch_dismiss_button.set_visible(false);
-            w.switch_status_pill.set_visible(false);
+            let (
+                write_progress_css,
+                write_fraction,
+                write_progress_vis,
+                write_pill_css,
+                stop_spinner,
+                write_spinner_vis,
+                write_dot_vis,
+                write_icon_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                let res = (
+                    cache.progress_failed_css != Some(false),
+                    cache.pct != Some(0) || cache.fraction != 0.0,
+                    cache.progress_visible != Some(false),
+                    cache.pill_failed_css != Some(false),
+                    cache.spinner_running != Some(false),
+                    cache.spinner_visible != Some(false),
+                    cache.dot_visible != Some(false),
+                    cache.icon_visible != Some(false),
+                    cache.retry_visible != Some(false),
+                    cache.dismiss_visible != Some(false),
+                    cache.pill_visible != Some(false),
+                );
+                *cache = SwitchProgressLeafCache {
+                    bar_visible: Some(false),
+                    progress_visible: Some(false),
+                    progress_failed_css: Some(false),
+                    pill_visible: Some(false),
+                    pill_failed_css: Some(false),
+                    spinner_visible: Some(false),
+                    spinner_running: Some(false),
+                    dot_visible: Some(false),
+                    icon_visible: Some(false),
+                    retry_visible: Some(false),
+                    dismiss_visible: Some(false),
+                    pct: Some(0),
+                    fraction: 0.0,
+                    ..SwitchProgressLeafCache::default()
+                };
+                res
+            };
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    false,
+                );
+            }
+            if write_fraction {
+                w.switch_progress_bar.set_fraction(0.0);
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, false);
+            }
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", false);
+            }
+            if stop_spinner {
+                w.switch_status_spinner.stop();
+            }
+            if write_spinner_vis {
+                set_visible_if_changed(&w.switch_status_spinner, false);
+            }
+            if write_dot_vis {
+                set_visible_if_changed(&w.switch_status_dot, false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, false);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, false);
+            }
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, false);
+            }
         }
         ChannelSwitchPhase::RequestingToken
         | ChannelSwitchPhase::ConnectingMedia
@@ -11469,39 +11873,135 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
                 ChannelSwitchPhase::Finalizing => "Finalizing…",
                 _ => "Switching…",
             };
-            w.switch_progress_bar
-                .remove_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar.set_visible(true);
+            let (
+                write_progress_css,
+                write_progress_vis,
+                write_pill_css,
+                write_icon_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_dot_vis,
+                write_spinner_vis,
+                write_spinner_run,
+                write_label_css,
+                write_label_text,
+                write_phase_vis,
+                write_pct_vis,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                if cache.generation != Some(status.switch_generation) {
+                    cache.generation = Some(status.switch_generation);
+                    cache.pct = None;
+                    cache.fraction = 0.0;
+                    cache.phase_text = None;
+                    cache.pill_a11y = None;
+                }
+                let res = (
+                    cache.progress_failed_css != Some(false),
+                    cache.progress_visible != Some(true),
+                    cache.pill_failed_css != Some(false),
+                    cache.icon_visible != Some(false),
+                    cache.retry_visible != Some(false),
+                    cache.dismiss_visible != Some(false),
+                    cache.dot_visible != Some(!anim_on),
+                    cache.spinner_visible != Some(anim_on),
+                    cache.spinner_running != Some(anim_on),
+                    cache.label_is_error_css != Some(false),
+                    cache.label_text.as_deref() != Some(target_name),
+                    cache.phase_visible != Some(true),
+                    cache.pct_visible != Some(true),
+                    cache.pill_visible != Some(true),
+                );
+                cache.progress_failed_css = Some(false);
+                cache.progress_visible = Some(true);
+                cache.pill_failed_css = Some(false);
+                cache.icon_visible = Some(false);
+                cache.retry_visible = Some(false);
+                cache.dismiss_visible = Some(false);
+                cache.dot_visible = Some(!anim_on);
+                cache.spinner_visible = Some(anim_on);
+                cache.spinner_running = Some(anim_on);
+                cache.label_is_error_css = Some(false);
+                if res.10 {
+                    cache.label_text = Some(target_name.to_string());
+                }
+                cache.phase_visible = Some(true);
+                cache.pct_visible = Some(true);
+                cache.pill_visible = Some(true);
+                res
+            };
+
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    false,
+                );
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, true);
+            }
             start_switch_progress_ticker(ctx, status.switch_generation, status.progress);
 
-            w.switch_status_pill
-                .remove_css_class("mumbo-switch-pill-failed");
-            w.switch_status_icon.set_visible(false);
-            w.switch_retry_button.set_visible(false);
-            w.switch_dismiss_button.set_visible(false);
-
-            if anim_on {
-                w.switch_status_dot.set_visible(false);
-                w.switch_status_spinner.set_visible(true);
-                w.switch_status_spinner.start();
-            } else {
-                w.switch_status_spinner.stop();
-                w.switch_status_spinner.set_visible(false);
-                w.switch_status_dot.set_visible(true);
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, false);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, false);
             }
 
-            w.switch_status_label
-                .remove_css_class("mumbo-switch-pill-error");
-            w.switch_status_label
-                .add_css_class("mumbo-switch-pill-name");
-            w.switch_status_label.set_text(target_name);
-            w.switch_status_phase_label.set_visible(true);
-            w.switch_status_pct_label.set_visible(true);
+            if anim_on {
+                if write_dot_vis {
+                    set_visible_if_changed(&w.switch_status_dot, false);
+                }
+                if write_spinner_vis {
+                    set_visible_if_changed(&w.switch_status_spinner, true);
+                }
+                if write_spinner_run {
+                    w.switch_status_spinner.start();
+                }
+            } else {
+                if write_spinner_run {
+                    w.switch_status_spinner.stop();
+                }
+                if write_spinner_vis {
+                    set_visible_if_changed(&w.switch_status_spinner, false);
+                }
+                if write_dot_vis {
+                    set_visible_if_changed(&w.switch_status_dot, true);
+                }
+            }
 
-            let a11y = format!("{phase_text} to {target_name} ({pct}%)");
-            w.switch_status_pill
-                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
-            w.switch_status_pill.set_visible(true);
+            if write_label_css {
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-error", false);
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-name", true);
+            }
+            if write_label_text {
+                w.switch_status_label.set_text(target_name);
+            }
+            if write_phase_vis {
+                set_visible_if_changed(&w.switch_status_phase_label, true);
+            }
+            if write_pct_vis {
+                set_visible_if_changed(&w.switch_status_pct_label, true);
+            }
+            show_switch_progress_leaf(
+                ctx,
+                Some(status.switch_generation),
+                phase_text,
+                f64::from(status.progress.clamp(0.0, 1.0)),
+                pct,
+            );
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, true);
+            }
         }
         ChannelSwitchPhase::Failed => {
             let reason = status
@@ -11509,34 +12009,123 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
                 .as_deref()
                 .map(sanitize_switch_error)
                 .unwrap_or_else(|| "Channel switch failed. Please retry.".to_string());
-            w.switch_progress_bar
-                .add_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar
-                .set_fraction(f64::from(status.progress.clamp(0.15, 1.0)));
-            w.switch_progress_bar.set_visible(true);
-
-            w.switch_status_pill
-                .add_css_class("mumbo-switch-pill-failed");
-            w.switch_status_spinner.stop();
-            w.switch_status_spinner.set_visible(false);
-            w.switch_status_dot.set_visible(false);
-            w.switch_status_icon.set_visible(true);
-
-            w.switch_status_label
-                .remove_css_class("mumbo-switch-pill-name");
-            w.switch_status_label
-                .add_css_class("mumbo-switch-pill-error");
-            w.switch_status_label.set_text(&reason);
-            w.switch_status_phase_label.set_visible(false);
-            w.switch_status_pct_label.set_visible(false);
-            w.switch_retry_button
-                .set_visible(status.target_channel_id.is_some());
-            w.switch_dismiss_button.set_visible(true);
-
+            let fail_fraction = f64::from(status.progress.clamp(0.15, 1.0));
+            let fail_pct = u32::from(quantized_switch_progress_pct(fail_fraction as f32));
+            let want_retry = status.target_channel_id.is_some();
             let a11y = format!("Channel switch to {target_name} failed: {reason}");
-            w.switch_status_pill
-                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
-            w.switch_status_pill.set_visible(true);
+
+            let (
+                write_progress_css,
+                write_fraction,
+                write_progress_vis,
+                write_pill_css,
+                stop_spinner,
+                write_spinner_vis,
+                write_dot_vis,
+                write_icon_vis,
+                write_label_css,
+                write_label_text,
+                write_phase_vis,
+                write_pct_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_a11y,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                let res = (
+                    cache.progress_failed_css != Some(true),
+                    cache.pct != Some(fail_pct) || (cache.fraction - fail_fraction).abs() > 0.005,
+                    cache.progress_visible != Some(true),
+                    cache.pill_failed_css != Some(true),
+                    cache.spinner_running != Some(false),
+                    cache.spinner_visible != Some(false),
+                    cache.dot_visible != Some(false),
+                    cache.icon_visible != Some(true),
+                    cache.label_is_error_css != Some(true),
+                    cache.label_text.as_deref() != Some(reason.as_str()),
+                    cache.phase_visible != Some(false),
+                    cache.pct_visible != Some(false),
+                    cache.retry_visible != Some(want_retry),
+                    cache.dismiss_visible != Some(true),
+                    cache.pill_a11y.as_deref() != Some(a11y.as_str()),
+                    cache.pill_visible != Some(true),
+                );
+                cache.generation = Some(status.switch_generation);
+                cache.progress_failed_css = Some(true);
+                cache.pct = Some(fail_pct);
+                cache.fraction = fail_fraction;
+                cache.progress_visible = Some(true);
+                cache.pill_failed_css = Some(true);
+                cache.spinner_running = Some(false);
+                cache.spinner_visible = Some(false);
+                cache.dot_visible = Some(false);
+                cache.icon_visible = Some(true);
+                cache.label_is_error_css = Some(true);
+                cache.label_text = Some(reason.clone());
+                cache.phase_visible = Some(false);
+                cache.pct_visible = Some(false);
+                cache.retry_visible = Some(want_retry);
+                cache.dismiss_visible = Some(true);
+                cache.pill_a11y = Some(a11y.clone());
+                cache.pill_visible = Some(true);
+                res
+            };
+
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    true,
+                );
+            }
+            if write_fraction {
+                w.switch_progress_bar.set_fraction(fail_fraction);
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, true);
+            }
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", true);
+            }
+            if stop_spinner {
+                w.switch_status_spinner.stop();
+            }
+            if write_spinner_vis {
+                set_visible_if_changed(&w.switch_status_spinner, false);
+            }
+            if write_dot_vis {
+                set_visible_if_changed(&w.switch_status_dot, false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, true);
+            }
+            if write_label_css {
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-name", false);
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-error", true);
+            }
+            if write_label_text {
+                w.switch_status_label.set_text(&reason);
+            }
+            if write_phase_vis {
+                set_visible_if_changed(&w.switch_status_phase_label, false);
+            }
+            if write_pct_vis {
+                set_visible_if_changed(&w.switch_status_pct_label, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, want_retry);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, true);
+            }
+            if write_a11y {
+                w.switch_status_pill
+                    .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+            }
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, true);
+            }
         }
     }
 }
@@ -11681,70 +12270,76 @@ fn build_channel_tree_snapshot_key(
 
 fn apply_channel_leaf_handles(
     handles: &ChannelRowHandles,
+    prev: Option<&ChannelRowLeafKey>,
     leaf: &ChannelRowLeafKey,
     locale: ReaderLocale,
 ) {
-    if let Some(ref sw) = handles.switch_indicator {
-        sw.update_property(&[
-            gtk::accessible::Property::Label("Switching channel"),
-            gtk::accessible::Property::Description(&format!(
-                "{} percent",
-                leaf.switch_progress_pct
-            )),
-        ]);
+    if prev.is_none_or(|p| p.switch_progress_pct != leaf.switch_progress_pct) {
+        if let Some(ref sw) = handles.switch_indicator {
+            sw.update_property(&[
+                gtk::accessible::Property::Label("Switching channel"),
+                gtk::accessible::Property::Description(&format!(
+                    "{} percent",
+                    leaf.switch_progress_pct
+                )),
+            ]);
+        }
     }
-    if leaf.live_count > 0 {
-        let live_text = if leaf.live_count > 1 {
-            format!("LIVE {}", leaf.live_count)
-        } else {
-            "LIVE".to_string()
-        };
-        handles.live_lbl.set_text(&live_text);
-        handles
-            .live_pill
-            .update_property(&[gtk::accessible::Property::Label(&if leaf.live_count > 1 {
-                format!("{} live streams active", leaf.live_count)
+    if prev.is_none_or(|p| p.live_count != leaf.live_count) {
+        if leaf.live_count > 0 {
+            let live_text = if leaf.live_count > 1 {
+                format!("LIVE {}", leaf.live_count)
             } else {
-                "1 live stream active".to_string()
-            })]);
-        handles.live_pill.set_visible(true);
-    } else {
-        handles.live_pill.set_visible(false);
+                "LIVE".to_string()
+            };
+            handles.live_lbl.set_text(&live_text);
+            handles
+                .live_pill
+                .update_property(&[gtk::accessible::Property::Label(&if leaf.live_count > 1 {
+                    format!("{} live streams active", leaf.live_count)
+                } else {
+                    "1 live stream active".to_string()
+                })]);
+            set_visible_if_changed(&handles.live_pill, true);
+        } else {
+            set_visible_if_changed(&handles.live_pill, false);
+        }
     }
-    if leaf.mention_count > 0 {
-        handles
-            .mention_lbl
-            .update_property(
-                &[gtk::accessible::Property::Label(&mention_badge_a11y_label(
-                    leaf.mention_count,
-                    locale,
-                ))],
-            );
-        handles.mention_lbl.set_visible(true);
-    } else {
-        handles.mention_lbl.set_visible(false);
+    if prev.is_none_or(|p| p.mention_count != leaf.mention_count) {
+        if leaf.mention_count > 0 {
+            handles
+                .mention_lbl
+                .update_property(
+                    &[gtk::accessible::Property::Label(&mention_badge_a11y_label(
+                        leaf.mention_count,
+                        locale,
+                    ))],
+                );
+            set_visible_if_changed(&handles.mention_lbl, true);
+        } else {
+            set_visible_if_changed(&handles.mention_lbl, false);
+        }
     }
-    if let Some(badge_text) = format_unread_badge(leaf.unread_count) {
-        handles.unread_lbl.set_text(&badge_text);
-        handles
-            .unread_lbl
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} unread messages",
-                leaf.unread_count
-            ))]);
-        handles.unread_lbl.set_visible(true);
-    } else {
-        handles.unread_lbl.set_visible(false);
+    if prev.is_none_or(|p| p.unread_count != leaf.unread_count) {
+        if let Some(badge_text) = format_unread_badge(leaf.unread_count) {
+            handles.unread_lbl.set_text(&badge_text);
+            handles
+                .unread_lbl
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{} unread messages",
+                    leaf.unread_count
+                ))]);
+            set_visible_if_changed(&handles.unread_lbl, true);
+        } else {
+            set_visible_if_changed(&handles.unread_lbl, false);
+        }
     }
-    let (count_text, is_full) = format_user_count(leaf.participant_count, handles.max_users);
-    handles.count_lbl.set_text(&count_text);
-    handles.count_lbl.remove_css_class("mumbo-count-full");
-    handles.count_lbl.remove_css_class("mumbo-count-pill");
-    handles.count_lbl.add_css_class(if is_full {
-        "mumbo-count-full"
-    } else {
-        "mumbo-count-pill"
-    });
+    if prev.is_none_or(|p| p.participant_count != leaf.participant_count) {
+        let (count_text, is_full) = format_user_count(leaf.participant_count, handles.max_users);
+        handles.count_lbl.set_text(&count_text);
+        set_css_class_if_changed(&handles.count_lbl, "mumbo-count-full", is_full);
+        set_css_class_if_changed(&handles.count_lbl, "mumbo-count-pill", !is_full);
+    }
 }
 
 fn apply_participant_leaf_handles(handles: &ParticipantRowHandles, leaf: &ParticipantRowLeafKey) {
@@ -11788,6 +12383,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         } => {
             if let Some(cache) = ctx.channel_tree_cache.borrow_mut().as_mut() {
                 for ch_id in &channel_ids {
+                    let prev_leaf = cache
+                        .key
+                        .channels
+                        .iter()
+                        .find(|(cs, _, _)| &cs.channel_id == ch_id)
+                        .map(|(_, leaf, _)| leaf.clone());
                     if let (Some(handles), Some((_, leaf, _))) = (
                         cache.channels.get(ch_id),
                         next_key
@@ -11795,7 +12396,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                             .iter()
                             .find(|(cs, _, _)| &cs.channel_id == ch_id),
                     ) {
-                        apply_channel_leaf_handles(handles, leaf, ctx.reader_locale);
+                        apply_channel_leaf_handles(
+                            handles,
+                            prev_leaf.as_ref(),
+                            leaf,
+                            ctx.reader_locale,
+                        );
                     }
                 }
                 for (ch_id, identity) in &participants {
@@ -12032,7 +12638,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 0
             },
         };
-        apply_channel_leaf_handles(&ch_handles, &init_leaf, ctx.reader_locale);
+        apply_channel_leaf_handles(&ch_handles, None, &init_leaf, ctx.reader_locale);
         channel_handles.insert(ch.id.clone(), ch_handles);
 
         row_btn.set_child(Some(&row_box));
@@ -16349,12 +16955,186 @@ fn fetch_channel_history_async(ctx: &Rc<UiContext>, channel_id: String) {
     });
 }
 
-fn fetch_channel_read_cursors_async(ctx: &Rc<UiContext>, channel_id: String) {
+fn cancel_deferred_post_join_refreshes(ctx: &Rc<UiContext>) {
+    if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+    let _ = ctx.deferred_post_join_queue.borrow_mut().cancel_all();
+    ctx.last_deferred_channel.borrow_mut().take();
+}
+
+fn cancel_deferred_post_join_if_stale(ctx: &Rc<UiContext>, current_scope: DeferredPostJoinScope) {
+    if ctx
+        .deferred_post_join_queue
+        .borrow_mut()
+        .cancel_if_stale(current_scope)
+    {
+        if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+            src_id.remove();
+        }
+        ctx.last_deferred_channel.borrow_mut().take();
+    }
+}
+
+fn arm_deferred_post_join_timer(ctx: &Rc<UiContext>, delay_ms: u64) {
+    if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(Duration::from_millis(delay_ms.max(1)), move || {
+        let Some(ctx) = ctx_weak.upgrade() else {
+            return;
+        };
+        let _ = ctx.deferred_post_join_timer.borrow_mut().take();
+        let (current_scope, join_token_now, selected_ch_now) = match ctx.session.lock() {
+            Ok(guard) => {
+                if !guard.is_connected() {
+                    let _ = ctx.deferred_post_join_queue.borrow_mut().cancel_all();
+                    ctx.last_deferred_channel.borrow_mut().take();
+                    return;
+                }
+                (
+                    guard.deferred_post_join_scope(),
+                    guard.active_join_token().map(str::to_string),
+                    guard.selected_channel_id().map(str::to_string),
+                )
+            }
+            Err(_) => return,
+        };
+        let now_ms = ctx.search_clock_origin.elapsed().as_millis() as u64;
+        let ready = ctx
+            .deferred_post_join_queue
+            .borrow_mut()
+            .take_ready(now_ms, current_scope);
+        if ready.is_empty() {
+            let remaining = ctx
+                .deferred_post_join_queue
+                .borrow()
+                .pending_deadline_ms()
+                .map(|deadline| deadline.saturating_sub(now_ms));
+            if let Some(rem) = remaining {
+                arm_deferred_post_join_timer(&ctx, rem.max(1));
+            } else {
+                ctx.last_deferred_channel.borrow_mut().take();
+            }
+            return;
+        }
+        ctx.last_deferred_channel.borrow_mut().take();
+        // Commit refresh-dedup markers only when the deferred batch actually fires
+        // so cancelling a superseded batch never permanently drops pending refreshes.
+        for task in ready {
+            match task {
+                DeferredPostJoinTask::LiveStreams { channel_id } => {
+                    *ctx.last_live_fetch_channel.borrow_mut() = Some(channel_id.clone());
+                    fetch_channel_live_streams_async(&ctx, channel_id, Some(current_scope));
+                }
+                DeferredPostJoinTask::ReadCursors { channel_id } => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                        *ctx.last_cursor_refresh_channel.borrow_mut() = selected_ch_now.clone();
+                    }
+                    fetch_channel_read_cursors_async(&ctx, channel_id, Some(current_scope));
+                }
+                DeferredPostJoinTask::DirectConversations => {
+                    ctx.last_dm_refresh_scope_gen
+                        .set(current_scope.session_scope_generation);
+                    fetch_direct_conversations_async(&ctx, Some(current_scope));
+                }
+                DeferredPostJoinTask::PresenceRefresh => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                    }
+                    fetch_presence_refresh_async(&ctx, current_scope);
+                }
+            }
+        }
+    });
+    *ctx.deferred_post_join_timer.borrow_mut() = Some(src_id);
+}
+
+fn schedule_deferred_post_join_refreshes(
+    ctx: &Rc<UiContext>,
+    scope: DeferredPostJoinScope,
+    selected_channel_id: Option<String>,
+    tasks: Vec<DeferredPostJoinTask>,
+) {
+    let now_ms = ctx.search_clock_origin.elapsed().as_millis() as u64;
+    let should_arm = ctx.deferred_post_join_queue.borrow_mut().schedule(
+        scope,
+        now_ms,
+        POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+        tasks,
+    );
+    *ctx.last_deferred_channel.borrow_mut() = selected_channel_id;
+    if should_arm || ctx.deferred_post_join_timer.borrow().is_none() {
+        arm_deferred_post_join_timer(ctx, POST_JOIN_DEFERRED_REFRESH_DELAY_MS);
+    }
+}
+
+fn fetch_presence_refresh_async(ctx: &Rc<UiContext>, expected_scope: DeferredPostJoinScope) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, server_key, identity, token) = match session.lock() {
+            Ok(guard) => {
+                if !guard.is_connected() || guard.deferred_post_join_scope() != expected_scope {
+                    return;
+                }
+                let Some(client) = guard.api_client() else {
+                    return;
+                };
+                (
+                    client,
+                    guard.server_key(),
+                    guard.local_identity().map(str::to_string),
+                    guard.active_join_token().map(str::to_string),
+                )
+            }
+            Err(_) => return,
+        };
+        let Ok(presence) = client.list_presence() else {
+            return;
+        };
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if !guard.is_connected()
+                    || !DeferredPostJoinQueue::can_commit_response(
+                        expected_scope,
+                        guard.deferred_post_join_scope(),
+                    )
+                    || guard.server_key() != server_key
+                    || guard.local_identity().map(str::to_string) != identity
+                    || guard.active_join_token().map(str::to_string) != token
+                {
+                    return;
+                }
+                if !guard.apply_refreshed_presence_if_changed(presence) {
+                    return;
+                }
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
+}
+
+fn fetch_channel_read_cursors_async(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
         let (client, epoch, scope_gen, server_key, identity, token) = match session.lock() {
             Ok(guard) => {
+                if expected_scope.is_some_and(|s| guard.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let Some(client) = guard.api_client() else {
                     return;
                 };
@@ -16377,7 +17157,9 @@ fn fetch_channel_read_cursors_async(ctx: &Rc<UiContext>, channel_id: String) {
         };
         let snapshot = match session.lock() {
             Ok(mut guard) => {
-                if guard.connection_epoch() != epoch
+                if expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                }) || guard.connection_epoch() != epoch
                     || guard.session_scope_generation() != scope_gen
                     || guard.server_key() != server_key
                     || guard.local_identity().map(str::to_string) != identity
@@ -17745,12 +18527,19 @@ fn fallback_poll_sync(
     });
 }
 
-fn fetch_channel_live_streams_async(ctx: &Rc<UiContext>, channel_id: String) {
+fn fetch_channel_live_streams_async(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
         let (client, epoch, token) = match session.lock() {
             Ok(guard) => {
+                if expected_scope.is_some_and(|s| guard.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let Some(client) = guard.api_client() else {
                     return;
                 };
@@ -17767,10 +18556,15 @@ fn fetch_channel_live_streams_async(ctx: &Rc<UiContext>, channel_id: String) {
         };
         let snapshot = match session.lock() {
             Ok(mut guard) => {
-                if guard.connection_epoch() != epoch {
+                if expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                }) || guard.connection_epoch() != epoch
+                {
                     return;
                 }
-                guard.apply_channel_live_response(resp);
+                if !guard.apply_channel_live_response(resp) {
+                    return;
+                }
                 guard.snapshot()
             }
             Err(_) => return,
@@ -18901,10 +19695,16 @@ fn attach_sender_dm_context_menu(
     anchor.add_controller(right_click);
 }
 
-fn fetch_direct_conversations_async(ctx: &Rc<UiContext>) {
+fn fetch_direct_conversations_async(
+    ctx: &Rc<UiContext>,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let (client, token, epoch, scope_gen, server_key, identity, request_gen) =
         match ctx.session.lock() {
             Ok(g) => {
+                if expected_scope.is_some_and(|s| g.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let (Some(c), Some(tok)) =
                     (g.api_client(), g.active_join_token().map(str::to_string))
                 else {
@@ -18925,11 +19725,21 @@ fn fetch_direct_conversations_async(ctx: &Rc<UiContext>) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
+        if let Some(s) = expected_scope {
+            if let Ok(guard) = session.lock() {
+                if !guard.is_connected() || guard.deferred_post_join_scope() != s {
+                    return;
+                }
+            }
+        }
         let Ok(resp) = client.list_direct_conversations(&token, Some(50)) else {
             return;
         };
         if let Ok(mut guard) = session.lock() {
             if !guard.is_connected()
+                || expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                })
                 || guard.connection_epoch() != epoch
                 || guard.session_scope_generation() != scope_gen
                 || guard.server_key() != server_key
