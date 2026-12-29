@@ -364,6 +364,8 @@ public struct MessagesView: View {
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingIOSPhotosPicker: Bool = false
+    @State private var showingIOSCamera: Bool = false
+    @State private var iosCameraTargetChannelID: String?
     @State private var quickLookSession: NativeQuickLookSession?
     @State private var quickLookState = MumboQuickLookStateMachine()
     @State private var openingAttachmentID: String?
@@ -1383,6 +1385,10 @@ public struct MessagesView: View {
                 activeUploadTasks.removeValue(forKey: id)
             }
             dismissQuickLookForChannelSwitch()
+            #if os(iOS)
+            showingIOSCamera = false
+            iosCameraTargetChannelID = nil
+            #endif
             uploadNotice = nil
             previewNotice = nil
             let channelMessages = visibleMessages.filter { $0.channelID == newChannelID }
@@ -1436,6 +1442,30 @@ public struct MessagesView: View {
             preferredItemEncoding: .current,
             photoLibrary: .shared()
         )
+        .fullScreenCover(isPresented: $showingIOSCamera) {
+            MobileCameraCaptureView(
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                isChannelE2EE: (directMessageTarget == nil) && isChannelE2EE,
+                isDirectMessage: directMessageTarget != nil,
+                onUsePhoto: { payload in
+                    let targetChannelID = iosCameraTargetChannelID
+                    showingIOSCamera = false
+                    iosCameraTargetChannelID = nil
+                    guard let targetChannelID, channel.id == targetChannelID else { return }
+                    enqueueAndUploadImage(
+                        data: payload.stillData,
+                        filename: payload.filename,
+                        liveVideoData: payload.liveVideoData,
+                        liveVideoMIMEType: payload.liveVideoMIMEType
+                    )
+                },
+                onCancel: {
+                    showingIOSCamera = false
+                    iosCameraTargetChannelID = nil
+                }
+            )
+        }
         .fullScreenCover(item: $fullscreenLivePhotoAttachment) { att in
             MumboLivePhotoFullscreenOverlay(
                 attachment: att,
@@ -3031,6 +3061,16 @@ public struct MessagesView: View {
                 if onUploadImage != nil {
                     Divider()
                     #if os(iOS)
+                    if LivePhotoCameraPolicy.showsTakePhotoMenuItem(isIOS: true, hasUploadImage: true) {
+                        Button {
+                            iosCameraTargetChannelID = channel.id
+                            showingIOSCamera = true
+                        } label: {
+                            Label("Take Photo", systemImage: "camera")
+                        }
+                        .disabled(!canAttach)
+                    }
+
                     Button {
                         showingIOSPhotosPicker = true
                     } label: {
@@ -3133,6 +3173,16 @@ public struct MessagesView: View {
                 } else if !isInFlight && !isFailed {
                     Image(systemName: "photo")
                         .foregroundStyle(.secondary)
+                }
+
+                if LivePhotoCameraPolicy.shouldShowStagedLiveBadge(
+                    isQueuedLivePhoto: item.isLivePhoto,
+                    uploadedAttachment: item.status.uploadedAttachment
+                ) {
+                    MumboLiveBadgePill(isPlaying: false, isCompact: true)
+                        .padding(LivePhotoCameraTokens.stagedBadgeInset)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .allowsHitTesting(false)
                 }
 
                 switch item.status {
@@ -3974,10 +4024,12 @@ public struct MessagesView: View {
         liveVideoMIMEType: String = "video/quicktime"
     ) {
         guard onUploadImage != nil else { return }
+        let isLivePhoto = (liveVideoData?.isEmpty == false) && !(directMessageTarget == nil && isChannelE2EE)
         guard let item = attachmentQueue.enqueue(
             channelID: channel.id,
             filename: filename,
-            sourceData: data
+            sourceData: data,
+            isLivePhoto: isLivePhoto
         ) else {
             uploadNotice = maxAttachmentNotice
             return
