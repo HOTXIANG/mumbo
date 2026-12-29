@@ -13,6 +13,7 @@ import com.mumbo.core.network.PublicStatusResponse
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.voice.FakeVoiceTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -802,6 +803,99 @@ class ServerStatusProbeTest {
         runCurrent()
         assertEquals(5, statusCalls)
         assertEquals(5, vm.uiState.value.serverStatusForUrl(bookmark.baseUrl)?.activeUsers)
+        vm.setServerHubForeground(false)
+    }
+
+    @Test
+    fun `cancelling in-flight healthz probe via removeBookmark or Quick Connect edit keeps remaining URLs polling`() = runTest {
+        val bookmarkA = ServerBookmark("srv-a", "A", "https://a.example.org", "alice", "Alice")
+        val bookmarkB = ServerBookmark("srv-b", "B", "https://b.example.org", "alice", "Alice")
+        val gateA = CompletableDeferred<HealthResponse>()
+        val gateQcOld = CompletableDeferred<HealthResponse>()
+        val healthzCalls = mutableMapOf<String, Int>()
+        val cancelledUrls = mutableListOf<String>()
+        var fakeNano = 1_000_000_000L
+
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { target ->
+                FakeStatusApiClient(
+                    onStatus = {
+                        fakeNano += 10_000_000L
+                        statusResponse(activeUsers = 2, maxUsers = 10)
+                    },
+                    onHealthz = {
+                        val url = target.baseUrl
+                        healthzCalls[url] = (healthzCalls[url] ?: 0) + 1
+                        when (url) {
+                            "https://a.example.org" -> try {
+                                gateA.await()
+                            } catch (cancel: CancellationException) {
+                                cancelledUrls += url
+                                throw cancel
+                            }
+                            "https://qc-old.example.org" -> try {
+                                gateQcOld.await()
+                            } catch (cancel: CancellationException) {
+                                cancelledUrls += url
+                                throw cancel
+                            }
+                            else -> {
+                                fakeNano += 12_000_000L
+                                HealthResponse("ok")
+                            }
+                        }
+                    },
+                )
+            },
+            initialBookmarks = listOf(bookmarkA, bookmarkB),
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+
+        vm.setServerHubForeground(true)
+        runCurrent()
+        assertEquals(0, healthzCalls["https://a.example.org"] ?: 0)
+        assertEquals(0, healthzCalls["https://b.example.org"] ?: 0)
+
+        // First 1s /healthz tick: A hangs in-flight while B succeeds.
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(1, healthzCalls["https://a.example.org"])
+        assertEquals(1, healthzCalls["https://b.example.org"])
+
+        // Removing bookmark A cancels only A's child probe; the 1s loop stays alive for B.
+        vm.removeBookmark(bookmarkA.id)
+        runCurrent()
+        assertTrue("https://a.example.org" in cancelledUrls)
+        assertNull(vm.uiState.value.serverStatusForUrl(bookmarkA.baseUrl))
+
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, healthzCalls["https://b.example.org"])
+        assertEquals(1, healthzCalls["https://a.example.org"])
+
+        // Quick Connect URL edit mid-flight cancels qc-old while B and qc-new continue polling.
+        vm.probeQuickConnectUrl("https://qc-old.example.org")
+        advanceTimeBy(ChannelSessionViewModel.QUICK_CONNECT_DEBOUNCE_MS)
+        runCurrent()
+
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        val bCallsBeforeQcEdit = healthzCalls["https://b.example.org"] ?: 0
+        assertEquals(1, healthzCalls["https://qc-old.example.org"])
+
+        vm.probeQuickConnectUrl("https://qc-new.example.org")
+        runCurrent()
+        assertTrue("https://qc-old.example.org" in cancelledUrls)
+        assertNull(vm.uiState.value.serverStatusForUrl("https://qc-old.example.org"))
+
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertTrue((healthzCalls["https://b.example.org"] ?: 0) > bCallsBeforeQcEdit)
+        assertTrue((healthzCalls["https://qc-new.example.org"] ?: 0) >= 1)
+        assertEquals(1, healthzCalls["https://qc-old.example.org"])
+
         vm.setServerHubForeground(false)
     }
 }

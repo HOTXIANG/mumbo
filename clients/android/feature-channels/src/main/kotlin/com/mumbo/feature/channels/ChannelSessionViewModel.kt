@@ -69,10 +69,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -645,10 +645,10 @@ class ChannelSessionViewModel(
         if (urls.isEmpty()) return
         coroutineScope {
             urls.map { url ->
-                async {
+                launch {
                     probeSingleServerHealth(url, hubGen)
                 }
-            }.awaitAll()
+            }.joinAll()
         }
     }
 
