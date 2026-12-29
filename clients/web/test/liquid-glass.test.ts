@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   LIQUID_GLASS_FILTER_IDS,
+  LIQUID_GLASS_ROLE_PRESETS,
   LIQUID_GLASS_SURFACE_ROLES,
   buildAllLiquidGlassFilterConfigs,
   buildLiquidGlassFilterConfig,
@@ -352,6 +353,141 @@ test("theme.css forbids backdrop-filter and SVG url(#...) refraction on #670 scr
   assert.ok(appSrc.includes('data-glass-role="toolbar"'));
   assert.ok(appSrc.includes('data-glass-role="popover"'));
   assert.equal(/https?:\/\//i.test(appSrc), false, "App.tsx must be zero-CDN");
+});
+
+test("PreferencesModal, AudioMixerPage, and ChatPane tag static glass chrome and cover all fallback modes", () => {
+  const prefsSrc = readFileSync(join(WEB_ROOT, "src/app/PreferencesModal.tsx"), "utf8");
+  const mixerSrc = readFileSync(join(WEB_ROOT, "src/app/AudioMixerPage.tsx"), "utf8");
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  const css = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  const rules = parseCssRules(css);
+
+  const expectedTags = [
+    {
+      label: ".prefs-modal",
+      src: prefsSrc,
+      tagPattern: /class="prefs-modal"[\s\S]{0,160}data-glass-surface="static-chrome"[\s\S]{0,80}data-glass-role="modal"/,
+      filterId: LIQUID_GLASS_FILTER_IDS.modal,
+      solidBg: "--glass-solid-bg-elevated",
+    },
+    {
+      label: ".mixer-header",
+      src: mixerSrc,
+      tagPattern: /class="mixer-header"[\s\S]{0,160}data-glass-surface="static-chrome"[\s\S]{0,80}data-glass-role="toolbar"/,
+      filterId: LIQUID_GLASS_FILTER_IDS.toolbar,
+      solidBg: "--glass-solid-bg",
+    },
+    {
+      label: ".chat-scroll-to-bottom",
+      src: chatSrc,
+      tagPattern: /class="chat-scroll-to-bottom"[\s\S]{0,160}data-glass-surface="static-chrome"[\s\S]{0,80}data-glass-role="popover"/,
+      filterId: LIQUID_GLASS_FILTER_IDS.popover,
+      solidBg: "--glass-solid-bg-elevated",
+    },
+  ] as const;
+
+  for (const item of expectedTags) {
+    assert.match(item.src, item.tagPattern, `Missing static-chrome attributes on ${item.label}`);
+    assert.equal(/https?:\/\//i.test(item.src), false, `${item.label} source must remain zero-CDN`);
+
+    const svgRule = rules.find(
+      (r) =>
+        r.context === "root" &&
+        r.selector.includes('data-liquid-glass="svg-refraction"') &&
+        r.selector.endsWith(item.label) &&
+        r.body.includes(`url(#${item.filterId})`),
+    );
+    assert.ok(svgRule, `Missing svg-refraction rule for ${item.label} using #${item.filterId}`);
+
+    const solidBgRule = rules.find(
+      (r) =>
+        r.context === "root" &&
+        r.selector.includes('data-liquid-glass="solid-fallback"') &&
+        r.selector.endsWith(item.label) &&
+        r.body.includes(`var(${item.solidBg})`),
+    );
+    assert.ok(solidBgRule, `Missing solid-fallback background (${item.solidBg}) for ${item.label}`);
+
+    const supportsBgRule = rules.find(
+      (r) =>
+        r.context.startsWith("@supports not") &&
+        r.selector.endsWith(item.label) &&
+        r.body.includes(`var(${item.solidBg})`),
+    );
+    assert.ok(supportsBgRule, `Missing @supports not background (${item.solidBg}) for ${item.label}`);
+
+    const reducedTxBgRule = rules.find(
+      (r) =>
+        r.context.includes("prefers-reduced-transparency: reduce") &&
+        r.selector.endsWith(item.label) &&
+        r.body.includes(`var(${item.solidBg})`),
+    );
+    assert.ok(
+      reducedTxBgRule,
+      `Missing prefers-reduced-transparency background (${item.solidBg}) for ${item.label}`,
+    );
+
+    const baseRule = rules.find((r) => r.context === "root" && r.selector === item.label);
+    assert.ok(baseRule, `Missing base rule for ${item.label}`);
+    const baseSpec = computeSpecificity(baseRule.selector);
+    for (const check of [
+      {
+        name: "solid-fallback",
+        pred: (r: ParsedCssRule) =>
+          r.context === "root" && r.selector.includes('data-liquid-glass="solid-fallback"'),
+      },
+      {
+        name: "@supports not",
+        pred: (r: ParsedCssRule) => r.context.startsWith("@supports not"),
+      },
+      {
+        name: "prefers-reduced-transparency",
+        pred: (r: ParsedCssRule) => r.context.includes("prefers-reduced-transparency: reduce"),
+      },
+    ]) {
+      const fb = rules.find(
+        (r) =>
+          check.pred(r) &&
+          r.selector.endsWith(item.label) &&
+          /backdrop-filter\s*:\s*none\b/i.test(r.body),
+      );
+      assert.ok(fb, `Missing ${check.name} backdrop-filter: none rule for ${item.label}`);
+      const fbSpec = computeSpecificity(fb.selector);
+      assert.ok(
+        compareSpecificity(fbSpec, baseSpec) > 0,
+        `Fallback "${fb.selector}" [${fbSpec}] must outrank base "${baseRule.selector}" [${baseSpec}]`,
+      );
+    }
+  }
+
+  // Verify focused #942 role presets and CSS token alignment.
+  assert.equal(LIQUID_GLASS_ROLE_PRESETS.toolbar.backdropBlurPx, 22);
+  assert.equal(LIQUID_GLASS_ROLE_PRESETS.toolbar.saturationPercent, 180);
+  assert.equal(LIQUID_GLASS_ROLE_PRESETS.modal.backdropBlurPx, 22);
+  assert.equal(LIQUID_GLASS_ROLE_PRESETS.modal.saturationPercent, 180);
+  assert.ok(LIQUID_GLASS_ROLE_PRESETS.composer.backdropBlurPx >= 18);
+  assert.ok(LIQUID_GLASS_ROLE_PRESETS.composer.scale <= 5);
+  assert.ok(css.includes("--self-accent: #0070b8;"));
+  assert.ok(css.includes("--self-accent: #64d2ff;"));
+  assert.ok(css.includes("--glass-bg: rgba(255, 255, 255, 0.76);"));
+  assert.ok(css.includes("--glass-bg: rgba(44, 44, 46, 0.72);"));
+  assert.ok(css.includes("--dm-header-bg: rgba(255, 255, 255, 0.76);"));
+  assert.ok(css.includes("--modal-scrim-bg: rgba(0, 0, 0, 0.20);"));
+  assert.ok(css.includes("--modal-scrim-bg: rgba(0, 0, 0, 0.17);"));
+  assert.ok(css.includes("--channel-selected-bg: #aed3f4;"));
+  assert.ok(css.includes("--channel-selected-bg: #246ba1;"));
+  assert.ok(css.includes("--hangup-icon-color: #f32e31;"));
+  assert.ok(css.includes("--hangup-icon-color: #ff7272;"));
+  assert.ok(css.includes("--chat-glass-blur: blur(20px) saturate(170%);"));
+
+  // Neutral Dark cards use top specular rim + hairline instead of outer drop shadow halos.
+  const darkRootRule = rules.find(
+    (r) => r.context === "root" && r.selector === ':root[data-theme="dark"]',
+  );
+  assert.ok(darkRootRule, "Expected :root[data-theme=\"dark\"] rule");
+  const darkCardShadowMatch = darkRootRule.body.match(/--glass-shadow-card\s*:\s*([^;]+);/);
+  assert.ok(darkCardShadowMatch, "Expected --glass-shadow-card in Dark theme");
+  assert.equal(/rgba\(0,\s*0,\s*0/.test(darkCardShadowMatch[1]), false);
 });
 
 test("theme.css avoids nested Backdrop Roots and ensures fallbacks outrank refraction specificity", () => {

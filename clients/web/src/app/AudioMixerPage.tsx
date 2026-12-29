@@ -113,7 +113,11 @@ export function AudioMixerPage({
   return (
     <main class="mixer-page" aria-label="Audio Plugin Mixer">
       {!wideLayout && (
-        <header class="mixer-header">
+        <header
+          class="mixer-header"
+          data-glass-surface="static-chrome"
+          data-glass-role="toolbar"
+        >
           <div class="mixer-header-left">
             <button
               type="button"
