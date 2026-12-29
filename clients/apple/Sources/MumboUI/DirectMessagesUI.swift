@@ -33,6 +33,17 @@ public enum MumboDirectMessageUIStyle {
     public static let backButtonHeight: CGFloat = 28
     public static let backButtonHorizontalPadding: CGFloat = 11
     public static let emptyStateAvatarSize: CGFloat = 56
+    public static let guestBannerCornerRadius: CGFloat = 12
+    public static let guestBannerHorizontalPadding: CGFloat = 12
+    public static let guestBannerVerticalPadding: CGFloat = 8
+
+    public static func guestBannerBackground(for colorScheme: ColorScheme) -> Color {
+        backButtonForeground(for: colorScheme).opacity(colorScheme == .dark ? 0.14 : 0.08)
+    }
+
+    public static func guestBannerBorder(for colorScheme: ColorScheme) -> Color {
+        backButtonForeground(for: colorScheme).opacity(colorScheme == .dark ? 0.34 : 0.24)
+    }
 
     /// Accessible Apple red (`#D70015`, `rgb(215, 0, 21)`) with pure white text = **5.38:1**
     /// WCAG AA contrast in Light & Dark modes, matching channel unread badges.
@@ -906,5 +917,62 @@ public struct MumboDirectMessageEmptyStateView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Static inline banner rendered above the DM composer when a guest cannot send direct messages
+/// (`guest_direct_messages == false` or after HTTP `403 account_required`).
+public struct MumboGuestDirectMessageBannerView: View {
+    public let onSignIn: (() -> Void)?
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(onSignIn: (() -> Void)? = nil) {
+        self.onSignIn = onSignIn
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(MumboDirectMessageUIStyle.backButtonForeground(for: colorScheme))
+
+            Text(l10n(MumboAccountAuthCopy.directMessagesRequireAccount))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 8)
+
+            if let onSignIn {
+                Button(l10n("Sign In")) {
+                    onSignIn()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityLabel(l10n("Sign In"))
+            }
+        }
+        .padding(.horizontal, MumboDirectMessageUIStyle.guestBannerHorizontalPadding)
+        .padding(.vertical, MumboDirectMessageUIStyle.guestBannerVerticalPadding)
+        .background(
+            RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.guestBannerCornerRadius, style: .continuous)
+                .fill(MumboDirectMessageUIStyle.guestBannerBackground(for: colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.guestBannerCornerRadius, style: .continuous)
+                .strokeBorder(MumboDirectMessageUIStyle.guestBannerBorder(for: colorScheme), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func l10n(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
     }
 }

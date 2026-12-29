@@ -310,6 +310,9 @@ public struct MessagesView: View {
     public let onToggleReaction: ((MumboChatMessage, String) async -> Bool)?
     public let onSendMessageWithReply: ((String, [String], [String], Bool, String?) async -> Bool)?
     public let onSendDirectMessageWithReply: ((DirectMessageTarget, String, [String], [String], String?) async -> Bool)?
+    public let guestDirectMessagesAllowed: Bool?
+    public let isSignedInAccount: Bool
+    public let onOpenAccountAuth: (() -> Void)?
 
     @State private var draftText: String = ""
     @State private var isSending: Bool = false
@@ -383,6 +386,18 @@ public struct MessagesView: View {
         "Maximum \(attachmentQueue.maxItems) attachments per message."
     }
 
+    private var shouldShowGuestDirectMessageBanner: Bool {
+        guard directMessageTarget != nil, !isSignedInAccount else { return false }
+        if guestDirectMessagesAllowed == false {
+            return true
+        }
+        return messages.contains {
+            $0.kind == .directMessage
+                && $0.deliveryState == .failed
+                && $0.failureReason == MumboAccountAuthCopy.directMessageFailureReasonSignInRequired
+        }
+    }
+
     public init(
         channel: MumboChannel,
         messages: [MumboChatMessage],
@@ -451,7 +466,10 @@ public struct MessagesView: View {
         onDeleteMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onToggleReaction: ((MumboChatMessage, String) async -> Bool)? = nil,
         onSendMessageWithReply: ((String, [String], [String], Bool, String?) async -> Bool)? = nil,
-        onSendDirectMessageWithReply: ((DirectMessageTarget, String, [String], [String], String?) async -> Bool)? = nil
+        onSendDirectMessageWithReply: ((DirectMessageTarget, String, [String], [String], String?) async -> Bool)? = nil,
+        guestDirectMessagesAllowed: Bool? = nil,
+        isSignedInAccount: Bool = false,
+        onOpenAccountAuth: (() -> Void)? = nil
     ) {
         self.channel = channel
         self.messages = messages
@@ -521,6 +539,9 @@ public struct MessagesView: View {
         self.onToggleReaction = onToggleReaction
         self.onSendMessageWithReply = onSendMessageWithReply
         self.onSendDirectMessageWithReply = onSendDirectMessageWithReply
+        self.guestDirectMessagesAllowed = guestDirectMessagesAllowed
+        self.isSignedInAccount = isSignedInAccount
+        self.onOpenAccountAuth = onOpenAccountAuth
         #if os(macOS)
         self._macQuickLookController = StateObject(
             wrappedValue: MacQuickLookPanelController(prefetchCache: prefetchCache)
@@ -2691,6 +2712,15 @@ public struct MessagesView: View {
                         ? .opacity
                         : .move(edge: .bottom).combined(with: .opacity)
                 )
+            }
+
+            if shouldShowGuestDirectMessageBanner {
+                MumboGuestDirectMessageBannerView(onSignIn: onOpenAccountAuth)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity)
+                    )
             }
 
             if let editing = editingMessage {

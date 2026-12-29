@@ -361,6 +361,7 @@ public struct MumboWorkspaceView: View {
     @State private var preferencesTab: MumboPreferencesTab = .profile
     @State private var showingStreamsPanel = false
     @State private var showingAdminAuth = false
+    @State private var showingAccountAuth = false
     @State private var showingBanList = false
     @State private var showingRegisteredUsers = false
     @State private var moderationTarget: ParticipantModerationTarget?
@@ -457,12 +458,17 @@ public struct MumboWorkspaceView: View {
             #endif
 
             if let toast = store.toast {
-                ToastView(toast: toast)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(100)
-                    .onTapGesture {
-                        store.toast = nil
+                ToastView(toast: toast) { action in
+                    store.toast = nil
+                    if action == .openAccountAuth {
+                        showingAccountAuth = true
                     }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(100)
+                .onTapGesture {
+                    store.toast = nil
+                }
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
@@ -619,6 +625,9 @@ public struct MumboWorkspaceView: View {
         }
         .sheet(isPresented: $showingAdminAuth) {
             AdminAuthSheet(store: store)
+        }
+        .sheet(isPresented: $showingAccountAuth) {
+            AccountAuthSheet(store: store)
         }
         .sheet(isPresented: $showingBanList) {
             BanListSheet(store: store)
@@ -1074,7 +1083,7 @@ public struct MumboWorkspaceView: View {
                         presenceParticipants: store.serverParticipants,
                         channelParticipants: store.participantsByChannel.values.flatMap { $0 },
                         existingConversations: store.directConversations,
-                        localIdentity: store.activeBookmark?.identity,
+                        localIdentity: store.effectiveLocalIdentity,
                         ignoredIDs: store.ignoredParticipantIDs
                     ),
                     selectedDirectPeerIdentity: directMessageTarget?.identity,
@@ -1127,7 +1136,7 @@ public struct MumboWorkspaceView: View {
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     audioTelemetry: store.audioTelemetry,
                     avatarServerKey: store.currentServerKey ?? "",
-                    avatarIdentity: store.activeBookmark?.identity ?? "",
+                    avatarIdentity: store.effectiveLocalIdentity ?? "",
                     sessionScopeGeneration: store.sessionScopeGeneration,
                     userProfilesByID: store.userProfilesByID,
                     avatarVersionsByID: store.avatarVersionsByID,
@@ -1279,7 +1288,7 @@ public struct MumboWorkspaceView: View {
 
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty, trimmedID != store.activeBookmark?.identity else { return }
+        guard !trimmedID.isEmpty, trimmedID != store.effectiveLocalIdentity else { return }
         if directMessageTarget?.identity != trimmedID {
             store.stopOutboundTyping()
         }
@@ -1415,8 +1424,14 @@ public struct MumboWorkspaceView: View {
                         Label(
                             store.isAdminAuthenticated
                                 ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
-                                : "Operator Sign In…",
-                            systemImage: store.isAdminAuthenticated ? "person.badge.shield.checkmark" : "key.fill"
+                                : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
+                                    ? "Operator Sign In (Unavailable)…"
+                                    : "Operator Sign In…"),
+                            systemImage: store.isAdminAuthenticated
+                                ? "person.badge.shield.checkmark"
+                                : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
+                                    ? "exclamationmark.shield"
+                                    : "key.fill")
                         )
                     }
                     if store.isAdminAuthenticated {
@@ -1709,15 +1724,37 @@ public struct MumboWorkspaceView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button {
-                        showingLogoutConfirmation = true
-                    } label: {
-                        Image(systemName: "rectangle.portrait.and.arrow.right")
-                            .font(.caption2)
+                    if !store.isSignedInToServerAccount && !store.isCredentialStoreLocked && store.isConnectedToServer {
+                        Button("Sign In") {
+                            showingAccountAuth = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .accessibilityLabel("Sign In")
+                    } else {
+                        Button {
+                            showingLogoutConfirmation = true
+                        } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Log out and clear stored credentials")
+                        .accessibilityLabel("Log out and clear stored credentials")
                     }
-                    .buttonStyle(.borderless)
-                    .help("Log out and clear stored credentials")
-                    .accessibilityLabel("Log out and clear stored credentials")
+                }
+            } else if store.isConnectedToServer && !store.isCredentialStoreLocked {
+                HStack(spacing: 6) {
+                    Text("Guest")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Sign In") {
+                        showingAccountAuth = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .accessibilityLabel("Sign In")
                 }
             }
             if let activeChannel = store.activeChannel() {
@@ -1863,7 +1900,7 @@ public struct MumboWorkspaceView: View {
                     messages: directMessageTarget.map { store.directMessages(for: $0.identity) }
                         ?? store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
-                    localIdentity: store.activeBookmark?.identity,
+                    localIdentity: store.effectiveLocalIdentity,
                     socialPreferences: store.participantSocialPreferences,
                     hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
@@ -1882,7 +1919,7 @@ public struct MumboWorkspaceView: View {
                         allDisplayName: MumboMentionUIStyle.localizedAllTokenLabel
                     ),
                     avatarServerKey: store.currentServerKey ?? "",
-                    avatarIdentity: store.activeBookmark?.identity ?? "",
+                    avatarIdentity: store.effectiveLocalIdentity ?? "",
                     sessionScopeGeneration: store.sessionScopeGeneration,
                     avatarVersionsByID: store.avatarVersionsByID,
                     prefetchCache: AttachmentPrefetchCache.shared,
@@ -2115,6 +2152,11 @@ public struct MumboWorkspaceView: View {
                             mentionIdentities: mentionIdentities,
                             replyToID: replyToID
                         )
+                    },
+                    guestDirectMessagesAllowed: store.serverInfo?.guestDirectMessages,
+                    isSignedInAccount: store.isSignedInToServerAccount,
+                    onOpenAccountAuth: {
+                        showingAccountAuth = true
                     }
                 )
                 .task(id: channel.id) {

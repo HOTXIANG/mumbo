@@ -339,6 +339,11 @@ public final class MumboSessionStore: ObservableObject {
     /// In-memory only join JWT for authenticated messaging & attachment endpoints.
     /// Never persisted to disk, logged, or exposed in descriptions.
     private var activeJoinToken: String?
+    /// Server-confirmed identity bound to `activeJoinToken` (populated from `JoinTokenResponse.identity`).
+    @Published public private(set) var activeJoinTokenIdentity: String?
+    /// Set to `true` when sending a DM fails with HTTP `403 account_required`.
+    /// Cleared upon signing in or disconnecting; never stores peer IDs or message contents.
+    @Published public private(set) var directMessageRequiresAccount: Bool = false
     private var mediaOperationGeneration: UInt64 = 0
     @Published public private(set) var e2eeStatus: MumboE2EEStatus = .disabled
     @Published public private(set) var channelMediaACL: ChannelMediaACL = .audioOnly
@@ -436,6 +441,90 @@ public final class MumboSessionStore: ObservableObject {
 
     public var hasStoredAuthSession: Bool {
         resolvedIdentity?.hasStoredCredentials ?? false
+    }
+
+    /// The stored auth session scoped strictly to the currently connected canonical server URL.
+    private var activeServerScopedAuthSession: MumboStoredAuthSession? {
+        guard let session = activeAuthSession,
+              let activeBookmark,
+              let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+              session.canonicalServerURL == canonical else {
+            return nil
+        }
+        return session
+    }
+
+    /// `true` when the active server has a non-guest server-issued account session.
+    public var isSignedInToServerAccount: Bool {
+        if let session = activeServerScopedAuthSession {
+            return !session.isGuest
+        }
+        guard let resolved = resolvedIdentity,
+              let activeBookmark,
+              let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+              resolved.canonicalServerURL == canonical else {
+            return false
+        }
+        return !resolved.isGuest
+    }
+
+    /// Authoritative local identity for outbound sends, edits/deletes, reactions, typing,
+    /// read cursors, mention self-filtering, and `isFromSelf`:
+    /// 1. Server-confirmed `activeJoinTokenIdentity` (bound to `activeJoinToken`)
+    /// 2. Signed-in `activeAuthSession?.user.userID` (or non-guest `resolvedIdentity?.userID`) scoped to active server
+    /// 3. Guest fallback `activeBookmark?.identity`
+    public var effectiveLocalIdentity: String? {
+        if activeJoinToken != nil,
+           let tokenIdentity = activeJoinTokenIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tokenIdentity.isEmpty {
+            return tokenIdentity
+        }
+        if let session = activeServerScopedAuthSession {
+            let userID = session.user.userID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !userID.isEmpty {
+                return userID
+            }
+        }
+        if let resolved = resolvedIdentity,
+           !resolved.isGuest,
+           let activeBookmark,
+           let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+           resolved.canonicalServerURL == canonical {
+            let userID = resolved.userID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !userID.isEmpty {
+                return userID
+            }
+        }
+        if let guestIdentity = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines),
+           !guestIdentity.isEmpty {
+            return guestIdentity
+        }
+        return nil
+    }
+
+    /// Authoritative display name matching `effectiveLocalIdentity`.
+    public var effectiveLocalDisplayName: String? {
+        if let session = activeServerScopedAuthSession, !session.isGuest {
+            let name = session.user.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+        if let resolved = resolvedIdentity,
+           !resolved.isGuest,
+           let activeBookmark,
+           let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+           resolved.canonicalServerURL == canonical {
+            let name = resolved.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+        if let bookmarkName = activeBookmark?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bookmarkName.isEmpty {
+            return bookmarkName
+        }
+        return effectiveLocalIdentity
     }
 
     public var activeServerLatencyTier: MumboLatencyTier {
@@ -888,6 +977,7 @@ public final class MumboSessionStore: ObservableObject {
         let channelID: String
         let bookmarkBaseURL: String
         let identity: String
+        let hasBearerToken: Bool
         let task: Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never>
     }
 
@@ -1227,7 +1317,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public var participantsByChannel: [String: [MumboParticipant]] {
         var grouped: [String: [MumboParticipant]] = [:]
-        let localIdentity = activeBookmark?.identity
+        let localIdentity = effectiveLocalIdentity
 
         let hasLiveRoom: Bool = {
             if case .connected = connectionState, activeChannelID != nil {
@@ -1479,7 +1569,7 @@ public final class MumboSessionStore: ObservableObject {
         isDirectMessage: Bool,
         allDisplayName: String = "All"
     ) -> [MumboMentionCandidate] {
-        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
         var rawCandidates: [MumboMentionCandidate] = []
 
         func makeCandidate(
@@ -1733,7 +1823,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func setParticipantIgnored(id: String, ignored: Bool) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        guard !trimmed.isEmpty, trimmed != effectiveLocalIdentity else { return }
         let effectiveMuted: Bool
         if let serverKey = currentServerKey {
             preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, isIgnored: ignored)
@@ -1770,11 +1860,19 @@ public final class MumboSessionStore: ObservableObject {
     /// Injects or updates the in-memory session join token (used for authenticated messaging/attachments).
     /// Restarts the SSE stream via `Authorization: Bearer` header when the token changes while connected.
     /// Never logged or persisted.
-    public func setActiveJoinToken(_ token: String?) {
+    public func setActiveJoinToken(_ token: String?, identity: String? = nil) {
         let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
         let didChange = (activeJoinToken != normalized)
         activeJoinToken = normalized
+        if normalized == nil {
+            activeJoinTokenIdentity = nil
+        } else if let identity {
+            let trimmedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            activeJoinTokenIdentity = trimmedIdentity.isEmpty ? nil : trimmedIdentity
+        } else if didChange {
+            activeJoinTokenIdentity = nil
+        }
         if didChange, supportsAuthenticatedEventStream, let apiClient, activeEventStreamToken != normalized {
             startEventStream(for: apiClient)
         }
@@ -1799,7 +1897,7 @@ public final class MumboSessionStore: ObservableObject {
         guard let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response = try await apiClient.listChannelReadCursors(
                 channelID: channelID,
@@ -1807,7 +1905,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -1819,7 +1917,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -1837,7 +1935,7 @@ public final class MumboSessionStore: ObservableObject {
         guard !peer.isEmpty, let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response = try await apiClient.getDirectReadCursor(
                 peerIdentity: peer,
@@ -1845,7 +1943,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -1861,7 +1959,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -1895,7 +1993,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         let debounce = readCursorDebounceDuration
 
@@ -1938,7 +2036,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         guard sessionScopeGeneration == expectedScope,
               currentServerKey == expectedServerKey,
-              activeBookmark?.identity == expectedIdentity,
+              effectiveLocalIdentity == expectedIdentity,
               let token = activeJoinToken,
               token == expectedToken,
               let apiClient else {
@@ -1961,7 +2059,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return
             }
@@ -2004,7 +2102,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         let debounce = readCursorDebounceDuration
 
@@ -2047,7 +2145,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         guard sessionScopeGeneration == expectedScope,
               currentServerKey == expectedServerKey,
-              activeBookmark?.identity == expectedIdentity,
+              effectiveLocalIdentity == expectedIdentity,
               let token = activeJoinToken,
               token == expectedToken,
               let apiClient else {
@@ -2070,7 +2168,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return
             }
@@ -2192,7 +2290,7 @@ public final class MumboSessionStore: ObservableObject {
                 return lhs.identity < rhs.identity
             }
         }
-        if let localID = activeBookmark?.identity, let selfCursor = map[localID] {
+        if let localID = effectiveLocalIdentity, let selfCursor = map[localID] {
             let cur = lastReportedChannelCursorByChannel[channelID]
             if MumboReadReceiptPolicy.shouldAdvance(
                 currentMessageID: cur?.id,
@@ -2361,7 +2459,7 @@ public final class MumboSessionStore: ObservableObject {
     public func shouldSuppressMessage(from senderIdentity: String) -> Bool {
         let trimmed = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if let localIdentity = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let localIdentity = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
            !localIdentity.isEmpty,
            trimmed == localIdentity {
             return false
@@ -2380,7 +2478,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func setParticipantFriend(id: String, isFriend: Bool) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        guard !trimmed.isEmpty, trimmed != effectiveLocalIdentity else { return }
         if let serverKey = currentServerKey {
             preferences.setParticipantFriend(serverKey: serverKey, identity: trimmed, isFriend: isFriend)
             participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
@@ -2396,7 +2494,7 @@ public final class MumboSessionStore: ObservableObject {
     /// un-ignoring restores the participant's persisted non-ignore local audio mute state.
     public func setParticipantIgnored(id: String, isIgnored: Bool) async {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        guard !trimmed.isEmpty, trimmed != effectiveLocalIdentity else { return }
 
         let effectiveMuted: Bool
         if let serverKey = currentServerKey {
@@ -2620,8 +2718,8 @@ public final class MumboSessionStore: ObservableObject {
                 return token
             }()
             let request = JoinTokenRequest(
-                identity: normalizedBookmark.identity,
-                displayName: normalizedBookmark.displayName,
+                identity: speculativeBearer != nil ? (activeAuthSession?.user.userID ?? normalizedBookmark.identity) : normalizedBookmark.identity,
+                displayName: speculativeBearer != nil ? (activeAuthSession?.user.displayName ?? normalizedBookmark.displayName) : normalizedBookmark.displayName,
                 password: nil
             )
             let task = Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never> {
@@ -2635,6 +2733,7 @@ public final class MumboSessionStore: ObservableObject {
                 channelID: targetChannelID,
                 bookmarkBaseURL: normalizedBookmark.baseURLString,
                 identity: normalizedBookmark.identity,
+                hasBearerToken: speculativeBearer != nil,
                 task: task
             )
         }()
@@ -2755,7 +2854,7 @@ public final class MumboSessionStore: ObservableObject {
         let startEventSeq = eventSequenceApplied
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         do {
             async let channelsTask = apiClient.listChannels(bearerToken: expectedToken)
@@ -2764,7 +2863,7 @@ public final class MumboSessionStore: ObservableObject {
             guard self.apiClient?.baseURL == apiClient.baseURL,
                   sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return
             }
@@ -2879,6 +2978,8 @@ public final class MumboSessionStore: ObservableObject {
         sessionScopeGeneration &+= 1
         hasLoadedInitialPresence = false
         activeJoinToken = nil
+        activeJoinTokenIdentity = nil
+        directMessageRequiresAccount = false
         textStreamEventsByChannel = [:]
         byteStreamsByChannel = [:]
         byteTransferProgress = []
@@ -3110,25 +3211,36 @@ public final class MumboSessionStore: ObservableObject {
             }
             do {
                 let tokenResult: (response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)
+                let requestIdentity: String = {
+                    if activeBearer != nil,
+                       let userID = self.activeServerScopedAuthSession?.user.userID.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !userID.isEmpty {
+                        return userID
+                    }
+                    return activeBookmark.identity
+                }()
+                let requestDisplayName = self.effectiveLocalDisplayName ?? activeBookmark.displayName
                 if trimmedPassword == nil,
                    let attempt = speculativeAttempt,
                    attempt.channelID == channel.id,
                    attempt.bookmarkBaseURL == activeBookmark.baseURLString,
                    attempt.identity == activeBookmark.identity,
+                   attempt.hasBearerToken == (activeBearer != nil),
                    let speculativeResult = await attempt.task.value,
                    !Task.isCancelled,
                    self.channelSwitchGeneration == generation,
                    self.sessionScopeGeneration == expectedScope,
                    self.activeBookmark?.baseURLString == activeBookmark.baseURLString,
-                   self.activeBookmark?.identity == activeBookmark.identity {
+                   self.activeBookmark?.identity == activeBookmark.identity,
+                   self.activeServerScopedAuthSession?.accessToken == activeBearer {
                     tokenResult = speculativeResult
                 } else {
                     speculativeAttempt?.task.cancel()
                     tokenResult = try await apiClient.requestJoinTokenWithTiming(
                         channelID: channel.id,
                         request: JoinTokenRequest(
-                            identity: activeBookmark.identity,
-                            displayName: activeBookmark.displayName,
+                            identity: requestIdentity,
+                            displayName: requestDisplayName,
                             password: trimmedPassword
                         ),
                         bearerToken: activeBearer
@@ -3160,8 +3272,11 @@ public final class MumboSessionStore: ObservableObject {
                     }
                 }
 
+                let previousJoinTokenIdentity = self.activeJoinTokenIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nextJoinTokenIdentity = tokenResponse.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+                let identityChanged = (previousJoinTokenIdentity != nil && !nextJoinTokenIdentity.isEmpty && previousJoinTokenIdentity != nextJoinTokenIdentity)
                 let canUseWarmSwitch: Bool = {
-                    guard !hadLoopback else { return false }
+                    guard !hadLoopback, !identityChanged else { return false }
                     switch self.voiceTransport.connectionState {
                     case .connected, .connecting:
                         break
@@ -3278,6 +3393,8 @@ public final class MumboSessionStore: ObservableObject {
                 let previousJoinToken = self.activeJoinToken
                 self.activeChannelID = channel.id
                 self.activeJoinToken = tokenResponse.token
+                let trimmedTokenIdentity = tokenResponse.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.activeJoinTokenIdentity = trimmedTokenIdentity.isEmpty ? nil : trimmedTokenIdentity
                 self.activeVoiceNodeURL = tokenResponse.url
                 if supportsAuthenticatedEventStream, let client = self.apiClient, previousJoinToken != tokenResponse.token {
                     self.startEventStream(for: client)
@@ -4090,13 +4207,13 @@ public final class MumboSessionStore: ObservableObject {
         let cursor = loadMore ? chatHistoryCursorByChannel[channelID] : nil
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         isLoadingChatHistoryByChannel.insert(channelID)
         defer {
             if sessionScopeGeneration == expectedScope,
                currentServerKey == expectedServerKey,
-               activeBookmark?.identity == expectedIdentity {
+               effectiveLocalIdentity == expectedIdentity {
                 isLoadingChatHistoryByChannel.remove(channelID)
             }
         }
@@ -4110,7 +4227,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
@@ -4190,8 +4307,8 @@ public final class MumboSessionStore: ObservableObject {
 
         let clientUUID = UUID()
         let clientMsgID = clientUUID.uuidString.lowercased()
-        let senderID = activeBookmark?.identity ?? "local"
-        let senderName = activeBookmark?.displayName ?? senderID
+        let senderID = effectiveLocalIdentity ?? "local"
+        let senderName = effectiveLocalDisplayName ?? senderID
         let sanitizedMentions = MumboMentionParser.sanitizeIdentities(mentionIdentities)
         let normalizedReplyToID = (replyToID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
@@ -4331,7 +4448,7 @@ public final class MumboSessionStore: ObservableObject {
               message.serverMessageID != nil else {
             return false
         }
-        if message.senderID == activeBookmark?.identity {
+        if message.senderID == effectiveLocalIdentity {
             return true
         }
         return channels.first(where: { $0.id == channelID })?.myPermissions?.manageMessages == true
@@ -4357,7 +4474,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let previous = list[idx]
         guard !previous.isDeleted,
-              previous.senderID == activeBookmark?.identity else {
+              previous.senderID == effectiveLocalIdentity else {
             showToast("Only the author can edit this message.", type: .error)
             return false
         }
@@ -4373,7 +4490,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let request = UpdateMessageRequest(
             body: trimmedBody,
             format: format,
@@ -4389,7 +4506,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4398,7 +4515,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4430,7 +4547,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response = try await apiClient.deleteChannelMessage(
                 channelID: channelID,
@@ -4439,7 +4556,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4448,7 +4565,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4484,7 +4601,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response: MessageReactionResponse
             if isAdding {
@@ -4504,7 +4621,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4517,7 +4634,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4548,7 +4665,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let previous = list[idx]
         guard !previous.isDeleted,
-              previous.senderID == activeBookmark?.identity else {
+              previous.senderID == effectiveLocalIdentity else {
             showToast("Only the author can edit this message.", type: .error)
             return false
         }
@@ -4565,7 +4682,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let request = UpdateMessageRequest(
             body: trimmedBody,
             format: format,
@@ -4581,7 +4698,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4590,7 +4707,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4617,7 +4734,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let previous = list[idx]
         guard !previous.isDeleted,
-              previous.senderID == activeBookmark?.identity else {
+              previous.senderID == effectiveLocalIdentity else {
             showToast("Only the author can delete this direct message.", type: .error)
             return false
         }
@@ -4626,7 +4743,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response = try await apiClient.deleteDirectMessage(
                 peerIdentity: peer,
@@ -4635,7 +4752,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4644,7 +4761,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4682,7 +4799,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response: MessageReactionResponse
             if isAdding {
@@ -4702,7 +4819,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4715,7 +4832,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4810,7 +4927,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func applyReactionUpdatedEvent(_ event: MumboServerEvent) {
         guard let payload = event.reaction else { return }
-        let localID = activeBookmark?.identity
+        let localID = effectiveLocalIdentity
         if payload.scope == "channel" {
             let channelID = (payload.channelID ?? event.channelID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !channelID.isEmpty,
@@ -4864,7 +4981,7 @@ public final class MumboSessionStore: ObservableObject {
         guard let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedMutationGen = directConversationsMutationGeneration
         do {
             let response = try await apiClient.listDirectConversations(
@@ -4873,7 +4990,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4919,7 +5036,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -4940,7 +5057,7 @@ public final class MumboSessionStore: ObservableObject {
         let cursor = loadMore ? directHistoryCursorByPeer[peer] : nil
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         do {
             let response = try await apiClient.listDirectMessages(
                 peerIdentity: peer,
@@ -4950,7 +5067,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == token else {
                 return false
             }
@@ -5001,8 +5118,8 @@ public final class MumboSessionStore: ObservableObject {
         }
         let clientUUID = UUID()
         let clientMsgID = clientUUID.uuidString.lowercased()
-        let senderID = activeBookmark?.identity ?? "local"
-        let senderName = activeBookmark?.displayName ?? senderID
+        let senderID = effectiveLocalIdentity ?? "local"
+        let senderName = effectiveLocalDisplayName ?? senderID
         let peerLabel = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
         } ?? trimmedPeer
@@ -5057,7 +5174,7 @@ public final class MumboSessionStore: ObservableObject {
     ) async -> Bool {
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let req = CreateMessageRequest(
             clientMsgID: optimistic.clientMsgID,
             senderIdentity: optimistic.senderID,
@@ -5077,7 +5194,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == bearerToken else {
                 return false
             }
@@ -5091,8 +5208,26 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == bearerToken else {
+                return false
+            }
+            if MumboAccountAuthCopy.isDirectMessageAccountRequiredError(error) {
+                directMessageRequiresAccount = true
+                if var list = directMessagesByPeer[peerIdentity],
+                   let idx = list.firstIndex(where: { $0.clientMsgID == optimistic.clientMsgID }) {
+                    list[idx] = list[idx].withDeliveryState(
+                        .failed,
+                        failureReason: MumboAccountAuthCopy.directMessageFailureReasonSignInRequired
+                    )
+                    directMessagesByPeer[peerIdentity] = list
+                }
+                showToast(
+                    MumboAccountAuthCopy.directMessagesRequireAccount,
+                    type: .error,
+                    actionLabel: "Sign In",
+                    action: .openAccountAuth
+                )
                 return false
             }
             if var list = directMessagesByPeer[peerIdentity],
@@ -5150,7 +5285,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let attachment = try await apiClient.uploadAttachment(
             data: data,
             mimeType: mimeType,
@@ -5161,7 +5296,7 @@ public final class MumboSessionStore: ObservableObject {
         )
         if sessionScopeGeneration == expectedScope,
            currentServerKey == expectedServerKey,
-           activeBookmark?.identity == expectedIdentity,
+           effectiveLocalIdentity == expectedIdentity,
            activeJoinToken == token {
             attachmentsByID[attachment.id] = attachment
         }
@@ -5201,7 +5336,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let cacheServerKey = expectedServerKey ?? ""
         let cacheIdentity = expectedIdentity ?? ""
         do {
@@ -5214,7 +5349,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             if sessionScopeGeneration == expectedScope,
                currentServerKey == expectedServerKey,
-               activeBookmark?.identity == expectedIdentity,
+               effectiveLocalIdentity == expectedIdentity,
                activeJoinToken == token {
                 attachmentsByID[updated.id] = updated
             }
@@ -5222,7 +5357,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch let error as MumboAPIError where error.isAttachmentExpired {
             if sessionScopeGeneration == expectedScope,
                currentServerKey == expectedServerKey,
-               activeBookmark?.identity == expectedIdentity,
+               effectiveLocalIdentity == expectedIdentity,
                activeJoinToken == token {
                 attachmentCache.removeAllVariants(id: attachmentID, serverKey: cacheServerKey, identity: cacheIdentity)
             }
@@ -5247,7 +5382,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let serverKey = expectedServerKey ?? ""
         let identity = expectedIdentity ?? ""
         let cached = attachmentCache.get(id: id, variant: variant, serverKey: serverKey, identity: identity)
@@ -5262,7 +5397,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch let error as MumboAPIError where error.isAttachmentExpired {
             if sessionScopeGeneration == expectedScope,
                currentServerKey == expectedServerKey,
-               activeBookmark?.identity == expectedIdentity,
+               effectiveLocalIdentity == expectedIdentity,
                activeJoinToken == token {
                 attachmentCache.removeAllVariants(id: id, serverKey: serverKey, identity: identity)
             }
@@ -5275,7 +5410,7 @@ public final class MumboSessionStore: ObservableObject {
         case let .data(data, mimeType, eTag):
             if sessionScopeGeneration == expectedScope,
                currentServerKey == expectedServerKey,
-               activeBookmark?.identity == expectedIdentity,
+               effectiveLocalIdentity == expectedIdentity,
                activeJoinToken == token {
                 attachmentCache.set(
                     id: id,
@@ -5316,11 +5451,11 @@ public final class MumboSessionStore: ObservableObject {
             )
         }
         let serverKey = currentServerKey ?? ""
-        let identity = activeBookmark?.identity ?? ""
+        let identity = effectiveLocalIdentity ?? ""
         let profile = try await apiClient.fetchUserProfile(userID: validatedID, bearerToken: token)
 
         guard currentServerKey ?? "" == serverKey,
-              activeBookmark?.identity ?? "" == identity,
+              effectiveLocalIdentity ?? "" == identity,
               activeJoinToken == token else {
             return profile
         }
@@ -5339,7 +5474,7 @@ public final class MumboSessionStore: ObservableObject {
         displayName: String? = nil,
         bio: String? = nil
     ) async throws -> MumboUserProfile {
-        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+        guard let apiClient, let token = activeJoinToken, let selfID = effectiveLocalIdentity, !selfID.isEmpty else {
             throw MumboAPIError.httpError(
                 statusCode: 401,
                 code: "unauthorized",
@@ -5358,7 +5493,7 @@ public final class MumboSessionStore: ObservableObject {
             bearerToken: token
         )
         guard currentServerKey ?? "" == serverKey,
-              activeBookmark?.identity ?? "" == selfID,
+              effectiveLocalIdentity ?? "" == selfID,
               activeJoinToken == token else {
             return updated
         }
@@ -5372,7 +5507,7 @@ public final class MumboSessionStore: ObservableObject {
         data: Data,
         contentType: String
     ) async throws -> MumboAvatarUploadResponse {
-        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+        guard let apiClient, let token = activeJoinToken, let selfID = effectiveLocalIdentity, !selfID.isEmpty else {
             throw MumboAPIError.httpError(
                 statusCode: 401,
                 code: "unauthorized",
@@ -5388,7 +5523,7 @@ public final class MumboSessionStore: ObservableObject {
             bearerToken: token
         )
         guard currentServerKey ?? "" == serverKey,
-              activeBookmark?.identity ?? "" == selfID,
+              effectiveLocalIdentity ?? "" == selfID,
               activeJoinToken == token else {
             return response
         }
@@ -5407,7 +5542,7 @@ public final class MumboSessionStore: ObservableObject {
         let existing = userProfilesByID[selfID]
         userProfilesByID[selfID] = MumboUserProfile(
             userID: selfID,
-            displayName: existing?.displayName ?? activeBookmark?.displayName,
+            displayName: existing?.displayName ?? effectiveLocalDisplayName,
             bio: existing?.bio ?? "",
             hasAvatar: true,
             avatarETag: MumboAvatarCache.normalizeETag(response.eTag),
@@ -5421,7 +5556,7 @@ public final class MumboSessionStore: ObservableObject {
 
     /// Deletes the signed-in user's own avatar and clears its scoped cache entry.
     public func deleteSelfAvatar() async throws {
-        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+        guard let apiClient, let token = activeJoinToken, let selfID = effectiveLocalIdentity, !selfID.isEmpty else {
             throw MumboAPIError.httpError(
                 statusCode: 401,
                 code: "unauthorized",
@@ -5431,7 +5566,7 @@ public final class MumboSessionStore: ObservableObject {
         let serverKey = currentServerKey ?? ""
         try await apiClient.deleteUserAvatar(userID: selfID, bearerToken: token)
         guard currentServerKey ?? "" == serverKey,
-              activeBookmark?.identity ?? "" == selfID,
+              effectiveLocalIdentity ?? "" == selfID,
               activeJoinToken == token else {
             return
         }
@@ -5467,7 +5602,7 @@ public final class MumboSessionStore: ObservableObject {
             )
         }
         let serverKey = currentServerKey ?? ""
-        let identity = activeBookmark?.identity ?? ""
+        let identity = effectiveLocalIdentity ?? ""
         let cached = avatarCache.get(targetUserID: validatedID, serverKey: serverKey, identity: identity)
         if let cached,
            let knownETag,
@@ -5483,7 +5618,7 @@ public final class MumboSessionStore: ObservableObject {
             switch result {
             case .notModified:
                 guard currentServerKey ?? "" == serverKey,
-                      activeBookmark?.identity ?? "" == identity,
+                      effectiveLocalIdentity ?? "" == identity,
                       activeJoinToken == token else {
                     return nil
                 }
@@ -5491,7 +5626,7 @@ public final class MumboSessionStore: ObservableObject {
                 throw MumboAPIError.invalidResponse
             case let .data(data, mimeType, eTag):
                 guard currentServerKey ?? "" == serverKey,
-                      activeBookmark?.identity ?? "" == identity,
+                      effectiveLocalIdentity ?? "" == identity,
                       activeJoinToken == token else {
                     return nil
                 }
@@ -5511,7 +5646,7 @@ public final class MumboSessionStore: ObservableObject {
             }
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
             if currentServerKey ?? "" == serverKey,
-               activeBookmark?.identity ?? "" == identity,
+               effectiveLocalIdentity ?? "" == identity,
                activeJoinToken == token {
                 avatarCache.invalidate(targetUserID: validatedID, serverKey: serverKey, identity: identity)
                 avatarVersionsByID.removeValue(forKey: validatedID)
@@ -5537,14 +5672,14 @@ public final class MumboSessionStore: ObservableObject {
             )
         }
         let serverKey = currentServerKey ?? ""
-        let identity = activeBookmark?.identity ?? ""
+        let identity = effectiveLocalIdentity ?? ""
         let response = try await apiClient.adminResetUserBio(
             userID: validatedID,
             reason: reason,
             adminBearerToken: adminBearerToken
         )
         if currentServerKey ?? "" == serverKey,
-           activeBookmark?.identity ?? "" == identity {
+           effectiveLocalIdentity ?? "" == identity {
             userProfilesByID[validatedID] = response.profile
         }
         showToast("Reset bio for \(validatedID)", type: .info)
@@ -6681,13 +6816,13 @@ public final class MumboSessionStore: ObservableObject {
 
         if !fromHistory && !isReplayed && message.kind != .systemEvent {
             clearTypingParticipant(channelID: targetChannelID, identity: message.senderID)
-            let isFromSelf = (message.senderID == activeBookmark?.identity)
+            let isFromSelf = (message.senderID == effectiveLocalIdentity)
             let isFocused = isChannelFocusedForNotifications(targetChannelID)
             let isReadFocused = isFocusedChannelEligibleForAutoRead(targetChannelID)
             let isIgnored = isParticipantIgnored(message.senderID)
             let isMentioningMe = MumboMentionParser.isMentioning(
                 message: message,
-                localIdentity: activeBookmark?.identity
+                localIdentity: effectiveLocalIdentity
             )
             unreadTracker.recordChannelMessage(
                 channelID: targetChannelID,
@@ -6885,7 +7020,7 @@ public final class MumboSessionStore: ObservableObject {
 
         if !fromHistory {
             clearDirectTypingParticipant(peerIdentity: peerIdentity, identity: message.senderID)
-            let isFromSelf = (message.senderID == activeBookmark?.identity)
+            let isFromSelf = (message.senderID == effectiveLocalIdentity)
             let isFocused = isDirectPeerFocusedForNotifications(peerIdentity)
             let isReadFocused = isFocusedDirectPeerEligibleForAutoRead(peerIdentity)
             let isIgnored = isParticipantIgnored(message.senderID)
@@ -6927,7 +7062,7 @@ public final class MumboSessionStore: ObservableObject {
             previous: previous,
             next: next,
             channelsByID: channelsByID,
-            localIdentity: activeBookmark?.identity
+            localIdentity: effectiveLocalIdentity
         )
         for event in events {
             upsertChannelMessage(event, fromHistory: false)
@@ -6954,7 +7089,7 @@ public final class MumboSessionStore: ObservableObject {
             return
         }
         byteStreamsByChannel[targetChannelID, default: []].append(message)
-        let isLocalEcho = message.senderID == (activeBookmark?.identity ?? "local")
+        let isLocalEcho = message.senderID == (effectiveLocalIdentity ?? "local")
         if !isLocalEcho {
             upsertTransferProgress(
                 MumboByteTransferProgress(
@@ -7110,7 +7245,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func selfServerModerationFromPresence() -> (muted: Bool, deafened: Bool) {
-        guard let localIdentity = activeBookmark?.identity else { return (false, false) }
+        guard let localIdentity = effectiveLocalIdentity else { return (false, false) }
         let match: PresenceParticipant? = {
             if let activeChannelID {
                 return serverParticipants.first { $0.identity == localIdentity && $0.channelID == activeChannelID }
@@ -7273,7 +7408,7 @@ public final class MumboSessionStore: ObservableObject {
             return
         }
 
-        let localIdentity = activeBookmark?.identity
+        let localIdentity = effectiveLocalIdentity
         let remoteParticipants = liveParticipants.filter { !$0.isSelf && $0.id != localIdentity }
         let currentIDs = Set(remoteParticipants.map(\.id))
         var currentNames: [String: String] = [:]
@@ -7334,21 +7469,166 @@ public final class MumboSessionStore: ObservableObject {
         return summary
     }
 
-    /// Creates an auth session on the connected control plane and persists credentials in Keychain.
+    /// Creates an auth session on the connected control plane, persists credentials in Keychain,
+    /// immediately re-mints the active channel join token with `Authorization: Bearer <access_token>`,
+    /// restarts SSE / rebinds voice transport, and reloads DM conversations & any open DM thread.
+    /// Guards every async boundary against server switches and disconnects.
     @discardableResult
     public func authenticateSession(
         request: AuthSessionRequest,
         roles: [String] = []
     ) async throws -> MumboResolvedIdentitySummary {
-        guard let apiClient, let activeBookmark else {
+        guard let initialClient = apiClient, let initialBookmark = activeBookmark else {
             throw MumboAPIError.invalidURL("Not connected to a Mumbo server.")
         }
-        let response = try await apiClient.createAuthSession(request)
-        return try saveAuthenticatedSession(
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedBookmarkURL = initialBookmark.baseURLString
+        let expectedBaseURL = initialClient.baseURL
+
+        let response = try await initialClient.createAuthSession(request)
+        guard sessionScopeGeneration == expectedScope,
+              currentServerKey == expectedServerKey,
+              activeBookmark?.baseURLString == expectedBookmarkURL,
+              apiClient?.baseURL == expectedBaseURL else {
+            throw CancellationError()
+        }
+
+        let summary = try saveAuthenticatedSession(
             response,
-            forServerURL: activeBookmark.baseURLString,
+            forServerURL: expectedBookmarkURL,
             roles: roles
         )
+        directMessageRequiresAccount = false
+
+        var reminted = false
+        if let activeID = activeChannelID,
+           let channel = channels.first(where: { $0.id == activeID }) {
+            reminted = await performJoinChannel(
+                channel,
+                password: nil,
+                isUserInitiated: false,
+                speculativeAttempt: nil
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.baseURLString == expectedBookmarkURL,
+                  apiClient?.baseURL == expectedBaseURL else {
+                throw CancellationError()
+            }
+            if !reminted {
+                // Never leave a stale Guest join token bound or use it for SSE/DM after signing in.
+                await voiceTransport.disconnect()
+                guard sessionScopeGeneration == expectedScope,
+                      currentServerKey == expectedServerKey,
+                      activeBookmark?.baseURLString == expectedBookmarkURL,
+                      apiClient?.baseURL == expectedBaseURL else {
+                    throw CancellationError()
+                }
+                activeChannelID = nil
+                activeJoinToken = nil
+                activeJoinTokenIdentity = nil
+                if supportsAuthenticatedEventStream, let currentClient = apiClient {
+                    startEventStream(for: currentClient)
+                }
+                showToast(
+                    "Signed in. Rejoin the channel to refresh your channel session.",
+                    type: .info
+                )
+            }
+        }
+
+        if reminted, activeJoinToken != nil {
+            _ = await refreshDirectConversations()
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.baseURLString == expectedBookmarkURL,
+                  apiClient?.baseURL == expectedBaseURL else {
+                throw CancellationError()
+            }
+            if let peer = focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !peer.isEmpty {
+                _ = await loadDirectMessages(peerIdentity: peer, loadMore: false)
+            }
+        }
+        return summary
+    }
+
+    /// Validates the active stored session via `GET /api/v1/auth/me` and hydrates
+    /// `activeAuthSession` and `resolvedIdentity` without exposing tokens or downgrading locked sessions.
+    /// Guards every async boundary so concurrent logouts or server switches never resurrect cleared sessions.
+    @discardableResult
+    public func validateAuthenticatedSession(
+        serverURL: String? = nil
+    ) async -> MumboIdentityResolutionOutcome {
+        guard let targetURL = serverURL ?? activeBookmark?.baseURLString ?? resolvedIdentity?.canonicalServerURL else {
+            return .none
+        }
+        let initial = restoreSessionForReconnect(serverURL: targetURL)
+        guard case let .resolved(session, summary) = initial else {
+            return initial
+        }
+        guard let initialClient = apiClient, let accessToken = session.accessToken, !accessToken.isEmpty else {
+            return .preservedCachedIdentity(summary)
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedCanonicalURL = session.canonicalServerURL
+        let expectedAccessToken = accessToken
+
+        func isSameActiveSession() -> Bool {
+            sessionScopeGeneration == expectedScope
+                && currentServerKey == expectedServerKey
+                && activeAuthSession?.canonicalServerURL == expectedCanonicalURL
+                && activeAuthSession?.accessToken == expectedAccessToken
+        }
+
+        do {
+            let me = try await initialClient.fetchAuthMe(accessToken: accessToken)
+            guard isSameActiveSession() else {
+                return .none
+            }
+            let updated = MumboStoredAuthSession(
+                canonicalServerURL: session.canonicalServerURL,
+                user: me.user,
+                refreshToken: session.refreshToken,
+                refreshExpiresAt: session.refreshExpiresAt,
+                accessToken: accessToken,
+                accessExpiresAt: me.accessExpiresAt,
+                familyID: me.familyID,
+                authMethod: me.authMethod,
+                roles: session.roles
+            )
+            try credentialStore.saveAuthSession(updated)
+            let updatedSummary = updated.redactedSummary(
+                hasStoredCredentials: true,
+                isCredentialStoreLocked: false
+            )
+            identityCache.store(updatedSummary)
+            activeAuthSession = updated
+            resolvedIdentity = updatedSummary
+            isCredentialStoreLocked = false
+            return .resolved(session: updated, summary: updatedSummary)
+        } catch let error as MumboCredentialStoreError where error.isTransientLock {
+            guard isSameActiveSession() else {
+                return .none
+            }
+            identityCache.markCredentialStoreLocked(forServerURL: session.canonicalServerURL, locked: true)
+            isCredentialStoreLocked = true
+            let lockedSummary = summary.withCredentialStoreLocked(true)
+            resolvedIdentity = lockedSummary
+            return .deferredKeychainLocked(cachedIdentity: lockedSummary)
+        } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 401 {
+            guard isSameActiveSession() else {
+                return .none
+            }
+            return await refreshAuthenticatedSessionForReconnect(serverURL: session.canonicalServerURL)
+        } catch {
+            guard isSameActiveSession() else {
+                return .none
+            }
+            return .preservedCachedIdentity(summary)
+        }
     }
 
     /// Stores a server passphrase strictly in platform secure storage scoped by canonical URL.
@@ -7451,10 +7731,13 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     /// Revokes the active refresh token on the server (best-effort), wipes platform secure
-    /// storage entries for the canonical server URL, and clears the in-memory identity cache.
+    /// storage entries for the canonical server URL, clears the in-memory identity cache
+    /// and `activeJoinTokenIdentity`, and either re-mints a Guest token (only when
+    /// `keepConnectedAsGuest` is `true` on an `optional` server) or disconnects cleanly.
     public func logoutAndClearCredentials(
         forServerURL serverURL: String? = nil,
-        includePassphrase: Bool = true
+        includePassphrase: Bool = true,
+        keepConnectedAsGuest: Bool = false
     ) async {
         let targetURL = serverURL
             ?? activeAuthSession?.canonicalServerURL
@@ -7509,18 +7792,59 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         isCredentialStoreLocked = wipedLocked
+        directMessageRequiresAccount = false
 
-        if let activeURL = activeBookmark?.baseURLString,
-           let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeURL),
-           canonicalTarget == nil || activeCanonical == canonicalTarget {
-            stopServerLatencyPolling()
-            latencyStore.reset()
-            if isConnectedToServer {
-                await disconnectFromServer()
+        let isTargetingActiveServer: Bool = {
+            guard let activeURL = activeBookmark?.baseURLString,
+                  let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeURL) else {
+                return canonicalTarget == nil && apiClient != nil
             }
-        } else if canonicalTarget == nil && apiClient != nil {
-            stopServerLatencyPolling()
-            latencyStore.reset()
+            return canonicalTarget == nil || activeCanonical == canonicalTarget
+        }()
+
+        if isTargetingActiveServer {
+            activeJoinToken = nil
+            activeJoinTokenIdentity = nil
+
+            let canStayAsGuest = keepConnectedAsGuest
+                && !wipedLocked
+                && isConnectedToServer
+                && serverInfo?.normalizedAuthMode == "optional"
+                && activeBookmark != nil
+
+            if canStayAsGuest, let bookmark = activeBookmark,
+               let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: bookmark.baseURLString) {
+                let guest = MumboResolvedIdentitySummary.guestFallback(
+                    canonicalServerURL: activeCanonical,
+                    identity: bookmark.identity,
+                    displayName: bookmark.displayName
+                )
+                identityCache.store(guest)
+                resolvedIdentity = guest
+                if let activeID = activeChannelID,
+                   let channel = channels.first(where: { $0.id == activeID }) {
+                    // Disconnect the signed-in voice session first so rejoining as Guest cannot warm-switch.
+                    await voiceTransport.disconnect()
+                    let rejoinedAsGuest = await performJoinChannel(
+                        channel,
+                        password: nil,
+                        isUserInitiated: false,
+                        speculativeAttempt: nil
+                    )
+                    if !rejoinedAsGuest {
+                        await voiceTransport.disconnect()
+                        activeChannelID = nil
+                        activeJoinToken = nil
+                        activeJoinTokenIdentity = nil
+                    }
+                }
+            } else {
+                stopServerLatencyPolling()
+                latencyStore.reset()
+                if isConnectedToServer {
+                    await disconnectFromServer()
+                }
+            }
         }
         if wipedLocked {
             showToast("Signed out on server; local credential wipe pending unlock", type: .info)
@@ -7812,15 +8136,21 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Toast
 
-    public func showToast(_ message: String, type: MumboToastType = .info, cooldownKey: String? = nil) {
+    public func showToast(
+        _ message: String,
+        type: MumboToastType = .info,
+        cooldownKey: String? = nil,
+        actionLabel: String? = nil,
+        action: MumboToastAction? = nil
+    ) {
         if let cooldownKey, !toastCooldown.shouldEmit(key: cooldownKey, now: Date()) {
             return
         }
         toastDismissTask?.cancel()
-        let next = MumboToast(type: type, message: message)
+        let next = MumboToast(type: type, message: message, actionLabel: actionLabel, action: action)
         toast = next
         toastDismissTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(3500))
+            try? await Task.sleep(for: .milliseconds(action == nil ? 3500 : 6000))
             guard !Task.isCancelled else { return }
             if self?.toast?.id == next.id {
                 self?.toast = nil
@@ -8000,7 +8330,7 @@ public final class MumboSessionStore: ObservableObject {
             }
         case "direct_message_created":
             guard let message = event.message,
-                  let localID = activeBookmark?.identity,
+                  let localID = effectiveLocalIdentity,
                   MumboDirectMessagePolicy.isAuthorizedDirectMessageEvent(message, localIdentity: localID),
                   let peer = MumboDirectMessagePolicy.peerIdentity(for: message, localIdentity: localID) else {
                 return
@@ -8018,7 +8348,7 @@ public final class MumboSessionStore: ObservableObject {
             }
         case "direct_message_updated", "direct_message_edited", "direct_message_deleted":
             guard let message = event.message,
-                  let localID = activeBookmark?.identity,
+                  let localID = effectiveLocalIdentity,
                   MumboDirectMessagePolicy.isAuthorizedDirectMessageEvent(message, localIdentity: localID),
                   let peer = MumboDirectMessagePolicy.peerIdentity(for: message, localIdentity: localID) else {
                 return
@@ -8061,8 +8391,8 @@ public final class MumboSessionStore: ObservableObject {
             mergeChannelReadCursors([cursor], for: channelID)
         } else if payload.scope == "direct" {
             // Fail closed: reject any DM read cursor event unless localIdentity is a participant.
-            guard MumboReadReceiptPolicy.isAuthorizedDirectEvent(payload, localIdentity: activeBookmark?.identity),
-                  let localID = activeBookmark?.identity,
+            guard MumboReadReceiptPolicy.isAuthorizedDirectEvent(payload, localIdentity: effectiveLocalIdentity),
+                  let localID = effectiveLocalIdentity,
                   let peerField = payload.peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !peerField.isEmpty else {
                 return
@@ -8104,7 +8434,7 @@ public final class MumboSessionStore: ObservableObject {
         let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedChannel.isEmpty else { return [] }
         let now = typingClock()
-        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entries = (typingParticipantsByChannel[trimmedChannel] ?? []).filter { entry in
             guard entry.expiresAt > now else { return false }
             if let localID, !localID.isEmpty, entry.identity == localID { return false }
@@ -8119,7 +8449,7 @@ public final class MumboSessionStore: ObservableObject {
         let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !peer.isEmpty else { return [] }
         let now = typingClock()
-        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entries = (directTypingParticipantsByPeer[peer] ?? []).filter { entry in
             guard entry.expiresAt > now else { return false }
             if let localID, !localID.isEmpty, entry.identity == localID { return false }
@@ -8157,7 +8487,7 @@ public final class MumboSessionStore: ObservableObject {
         guard let target = activeOutboundTypingTarget else { return }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         outboundTypingHeartbeatTask?.cancel()
         outboundTypingHeartbeatTask = nil
@@ -8184,7 +8514,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         guard apiClient != nil, activeJoinToken != nil else { return }
         if case let .direct(peer) = target {
-            let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            let localID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let localID, !localID.isEmpty, peer == localID {
                 return
             }
@@ -8195,7 +8525,7 @@ public final class MumboSessionStore: ObservableObject {
 
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
 
         if activeOutboundTypingTarget != target {
@@ -8224,7 +8554,7 @@ public final class MumboSessionStore: ObservableObject {
                           self.activeOutboundTypingTarget == target,
                           self.sessionScopeGeneration == expectedScope,
                           self.currentServerKey == expectedServerKey,
-                          self.activeBookmark?.identity == expectedIdentity,
+                          self.effectiveLocalIdentity == expectedIdentity,
                           let token = self.activeJoinToken,
                           token == expectedToken,
                           let apiClient = self.apiClient else {
@@ -8252,7 +8582,7 @@ public final class MumboSessionStore: ObservableObject {
                   self.activeOutboundTypingTarget == target,
                   self.sessionScopeGeneration == expectedScope,
                   self.currentServerKey == expectedServerKey,
-                  self.activeBookmark?.identity == expectedIdentity else {
+                  self.effectiveLocalIdentity == expectedIdentity else {
                 return
             }
             self.stopOutboundTyping()
@@ -8269,7 +8599,7 @@ public final class MumboSessionStore: ObservableObject {
     ) {
         guard sessionScopeGeneration == expectedScope,
               currentServerKey == expectedServerKey,
-              activeBookmark?.identity == expectedIdentity,
+              effectiveLocalIdentity == expectedIdentity,
               let token = activeJoinToken,
               token == expectedToken,
               let apiClient else {
@@ -8315,7 +8645,7 @@ public final class MumboSessionStore: ObservableObject {
         guard let payload = event.typing else { return }
         let senderID = payload.identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !senderID.isEmpty else { return }
-        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let localID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !localID.isEmpty && senderID == localID {
             return
         }
@@ -8645,8 +8975,22 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Moderation, Bans, Registered Users & Channel Role/ACL
 
+    private static func redactedAdminAuthErrorMessage(for error: Error) -> String {
+        guard case let MumboAPIError.httpError(statusCode, _, _) = error else {
+            return "Operator authentication failed. Check server connectivity and try again."
+        }
+        if statusCode == 404 {
+            return MumboAccountAuthCopy.adminAPINotFoundMessage
+        }
+        if statusCode == 401 || statusCode == 403 {
+            return "Operator token was rejected (HTTP \(statusCode))."
+        }
+        return "Operator authentication failed (HTTP \(statusCode))."
+    }
+
     /// Authenticates an operator session against `/api/v1/admin/auth/login` (cookie + CSRF)
-    /// or falls back to bearer authentication via `/api/v1/admin/auth/me`.
+    /// or falls back to bearer authentication via `/api/v1/admin/auth/me` (never on HTTP `404`).
+    /// Pre-flights `serverInfo?.adminAPIAvailable == false` without performing network I/O.
     /// Credentials are kept strictly in memory and cleared on disconnect or sign-out.
     @discardableResult
     public func authenticateAdmin(token: String) async -> Bool {
@@ -8654,9 +8998,13 @@ public final class MumboSessionStore: ObservableObject {
             moderationError = "Not connected to a server."
             return false
         }
+        if serverInfo?.adminAPIAvailable == false {
+            moderationError = MumboAccountAuthCopy.adminAPIUnavailableMessage
+            return false
+        }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            moderationError = "Admin token cannot be empty."
+            moderationError = "Operator token cannot be empty."
             return false
         }
         do {
@@ -8666,6 +9014,9 @@ public final class MumboSessionStore: ObservableObject {
             moderationError = nil
             showToast("Signed in as \(session.role.displayName)", type: .success)
             return true
+        } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
+            moderationError = MumboAccountAuthCopy.adminAPINotFoundMessage
+            return false
         } catch {
             do {
                 let session = try await apiClient.adminSessionMe(bearerToken: trimmed)
@@ -8675,7 +9026,7 @@ public final class MumboSessionStore: ObservableObject {
                 showToast("Signed in as \(session.role.displayName)", type: .success)
                 return true
             } catch let fallbackError {
-                moderationError = "Operator authentication failed: \(fallbackError.localizedDescription)"
+                moderationError = Self.redactedAdminAuthErrorMessage(for: fallbackError)
                 return false
             }
         }
@@ -8838,7 +9189,7 @@ public final class MumboSessionStore: ObservableObject {
     /// - For self (`participant.isSelf`), delegates directly to `joinChannel`.
     /// - For other participants, calls `POST /api/v1/channels/{id}/participants/{identity}/move`
     ///   with `Authorization: Bearer <activeJoinToken>` and validates
-    ///   `(sessionScopeGeneration, currentServerKey, activeBookmark?.identity, activeJoinToken)`
+    ///   `(sessionScopeGeneration, currentServerKey, effectiveLocalIdentity, activeJoinToken)`
     ///   before updating any local state. Never logs passwords or tokens.
     @discardableResult
     public func moveParticipant(
@@ -8871,7 +9222,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         let sourceChannelID = participant.channelID
         do {
@@ -8885,7 +9236,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
@@ -8897,7 +9248,7 @@ public final class MumboSessionStore: ObservableObject {
             await refreshChannelsAndPresence()
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
@@ -8906,7 +9257,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
@@ -8974,7 +9325,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
-        let expectedIdentity = activeBookmark?.identity
+        let expectedIdentity = effectiveLocalIdentity
         let expectedToken = activeJoinToken
         do {
             _ = try await apiClient.adminMoveParticipant(
@@ -8987,14 +9338,14 @@ public final class MumboSessionStore: ObservableObject {
             )
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
             await refreshChannelsAndPresence()
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }
@@ -9003,7 +9354,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch {
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity,
+                  effectiveLocalIdentity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
             }

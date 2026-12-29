@@ -15,13 +15,17 @@ public struct AdminAuthSheet: View {
         self.store = store
     }
 
+    private var isAdminAPIUnavailable: Bool {
+        store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
+    }
+
     public var body: some View {
         NavigationStack {
             Form {
                 if let session = store.adminSession {
-                    Section("Active Operator Session") {
-                        LabeledContent("Subject", value: session.subject)
-                        LabeledContent("Role") {
+                    Section(l10n("Active Operator Session")) {
+                        LabeledContent(l10n("Subject"), value: session.subject)
+                        LabeledContent(l10n("Role")) {
                             Text(session.role.displayName)
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 8)
@@ -29,9 +33,9 @@ public struct AdminAuthSheet: View {
                                 .background(roleTint(session.role).opacity(0.16), in: Capsule())
                                 .foregroundStyle(roleTint(session.role))
                         }
-                        LabeledContent("Auth Method", value: session.authMethod)
+                        LabeledContent(l10n("Auth Method"), value: session.authMethod)
                         if let expiresAt = session.expiresAt, !expiresAt.isEmpty {
-                            LabeledContent("Expires", value: expiresAt)
+                            LabeledContent(l10n("Expires"), value: expiresAt)
                                 .font(.caption)
                         }
                     }
@@ -43,49 +47,79 @@ public struct AdminAuthSheet: View {
                                 dismiss()
                             }
                         } label: {
-                            Label("Sign Out Operator Session", systemImage: "rectangle.portrait.and.arrow.right")
+                            Label(l10n("Sign Out Operator Session"), systemImage: "rectangle.portrait.and.arrow.right")
                         }
                     }
                 } else {
-                    if let localError {
-                        Section {
-                            Label(localError, systemImage: "exclamationmark.triangle.fill")
+                    Section {
+                        Label {
+                            Text(l10n("An Operator Token (MUMBO_ADMIN_BOOTSTRAP_TOKEN) is for server administration and is separate from a normal user account password."))
                                 .font(.caption)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(.secondary)
+                        } icon: {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .foregroundStyle(Color.accentColor)
                         }
+                    } header: {
+                        Text(l10n("About Operator Tokens"))
                     }
 
-                    Section {
-                        SecureField("Operator bootstrap or bearer token", text: $tokenInput)
-                            .accessibilityLabel("Operator Token")
-                    } header: {
-                        Text("Operator Credentials")
-                    } footer: {
-                        Text("Tokens are kept in memory for this connection only and are never written to disk or logs.")
-                            .font(.caption2)
+                    if isAdminAPIUnavailable {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(l10n("Admin API Unavailable on This Listener"), systemImage: "exclamationmark.shield.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Text(l10n(MumboAccountAuthCopy.adminAPIUnavailableMessage))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 4)
+                            .accessibilityElement(children: .combine)
+                        }
+                    } else {
+                        if let localError {
+                            Section {
+                                Label(localError, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .accessibilityLabel(localError)
+                            }
+                        }
+
+                        Section {
+                            SecureField(l10n("Operator bootstrap or bearer token"), text: $tokenInput)
+                                .accessibilityLabel(l10n("Operator Token"))
+                        } header: {
+                            Text(l10n("Operator Credentials"))
+                        } footer: {
+                            Text(l10n("Tokens are kept in memory for this connection only and are never written to disk or logs."))
+                                .font(.caption2)
+                        }
                     }
                 }
             }
             #if os(macOS)
             .formStyle(.grouped)
-            .frame(minWidth: 420, minHeight: 260)
+            .frame(minWidth: 440, minHeight: 300)
             #endif
-            .navigationTitle("Moderation Console")
+            .navigationTitle(l10n("Moderation Console"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
+                    Button(l10n("Close")) {
                         tokenInput = ""
                         InteractionFeedback.cancel()
                         dismiss()
                     }
                     .disabled(isSubmitting)
                 }
-                if !store.isAdminAuthenticated {
+                if !store.isAdminAuthenticated && !isAdminAPIUnavailable {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Sign In") {
+                        Button(l10n("Sign In")) {
                             submit()
                         }
                         .disabled(isSubmitting || tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -110,9 +144,19 @@ public struct AdminAuthSheet: View {
                 InteractionFeedback.action()
                 dismiss()
             } else {
-                localError = store.moderationError ?? "Authentication failed."
+                localError = store.moderationError.map(l10n) ?? l10n("Authentication failed.")
             }
         }
+    }
+
+    private func l10n(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
     }
 
     private func roleTint(_ role: MumboAdminRole) -> Color {
