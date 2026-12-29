@@ -2536,6 +2536,8 @@ export function ChatPane({
         <button
           type="button"
           class="chat-scroll-to-bottom"
+          data-glass-surface="static-chrome"
+          data-glass-role="popover"
           onClick={scrollToBottom}
           aria-label={
             unseenCount > 0

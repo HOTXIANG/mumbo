@@ -308,7 +308,12 @@ export function PreferencesModal({
       aria-label="Preferences"
       onClick={onClose}
     >
-      <div class="prefs-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        class="prefs-modal"
+        data-glass-surface="static-chrome"
+        data-glass-role="modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <header class="prefs-header">
           <div class="prefs-title">
             <IconSettings size={16} />
