@@ -271,6 +271,7 @@ interface SpeculativeTokenEntry {
 }
 
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
+export const CHANNEL_SWITCH_IDLE_RESET_MS = 280;
 export const POST_JOIN_REFRESH_DEFER_MS = 280;
 export const PRECONNECT_STATUS_DEBOUNCE_MS = 350;
 export const PRECONNECT_STATUS_POLL_INTERVAL_MS = 30_000;
@@ -8487,7 +8488,7 @@ export class MumboWebClientController {
           generation,
         });
       }
-    }, 280);
+    }, CHANNEL_SWITCH_IDLE_RESET_MS);
   }
 
   private raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

@@ -12,7 +12,11 @@ import type {
   LiveKitRoomLike,
   OriginalDownloadState,
 } from "../src/index.ts";
-import { MumboWebClientController, POST_JOIN_REFRESH_DEFER_MS } from "../src/app/client-controller.ts";
+import {
+  CHANNEL_SWITCH_IDLE_RESET_MS,
+  MumboWebClientController,
+  POST_JOIN_REFRESH_DEFER_MS,
+} from "../src/app/client-controller.ts";
 import { LocalMicPreviewController } from "../src/app/local-mic-preview.ts";
 import type {
   MicPreviewAnalyserLike,
@@ -856,6 +860,27 @@ test("Issue #970: channelSwitch progress ticks emit 0 top-level subscribe update
       assert.ok(tickProgress[i] > tickProgress[i - 1], "tick progress must strictly increase");
     }
 
+    // Stub immediate history load, SSE stream start, and deferred post-join HTTP refreshes
+    // BEFORE completing connect so no unrelated microtask races the ready -> idle assertion.
+    const internals = controller as unknown as {
+      patch: (p: Partial<WebAppViewState>) => void;
+      setChannelSwitchState: (sw: ChannelSwitchState) => void;
+      startEventStream: () => void;
+      stopEventStream: () => void;
+      loadChannelHistory: (channelId: string) => Promise<void>;
+      refreshChannelLive: (channelId?: string) => Promise<void>;
+      refreshChannelReadCursors: (channelId: string) => Promise<boolean>;
+      refreshDirectConversations: () => Promise<boolean>;
+      reportLatestReadForChannel: (channelId: string) => void;
+    };
+    internals.startEventStream = () => {};
+    internals.stopEventStream();
+    internals.loadChannelHistory = async () => {};
+    internals.refreshChannelLive = async () => {};
+    internals.refreshChannelReadCursors = async () => true;
+    internals.refreshDirectConversations = async () => true;
+    internals.reportLatestReadForChannel = () => {};
+
     // Complete connection and verify idle reset also emits 0 top-level updates.
     const finish = releaseConnect as unknown as () => void;
     finish();
@@ -864,26 +889,10 @@ test("Issue #970: channelSwitch progress ticks emit 0 top-level subscribe update
     assert.equal(controller.getChannelSwitchState().progress, CHANNEL_SWITCH_PROGRESS.ready);
     assert.equal(getActiveSwitchingChannelId(controller.getChannelSwitchState()), null);
 
-    // Flush pending post-join microtasks and isolate the ready -> idle settle timer
-    // from unrelated SSE reconnect / background refresh updates.
-    const internals = controller as unknown as {
-      patch: (p: Partial<WebAppViewState>) => void;
-      setChannelSwitchState: (sw: ChannelSwitchState) => void;
-      stopEventStream: () => void;
-      refreshChannelLive: (channelId?: string) => Promise<void>;
-      refreshChannelReadCursors: (channelId: string) => Promise<boolean>;
-      refreshDirectConversations: () => Promise<boolean>;
-      reportLatestReadForChannel: (channelId: string) => void;
-    };
-    internals.stopEventStream();
-    internals.refreshChannelLive = async () => {};
-    internals.refreshChannelReadCursors = async () => true;
-    internals.refreshDirectConversations = async () => true;
-    internals.reportLatestReadForChannel = () => {};
     await flushMicrotasks();
     const mainBeforeIdleReset = topLevelUpdates;
 
-    t.mock.timers.tick(POST_JOIN_REFRESH_DEFER_MS);
+    t.mock.timers.tick(CHANNEL_SWITCH_IDLE_RESET_MS);
     await flushMicrotasks();
     assert.equal(controller.getChannelSwitchState().phase, "idle");
     assert.equal(
