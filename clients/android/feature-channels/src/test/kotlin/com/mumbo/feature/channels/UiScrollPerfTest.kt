@@ -412,6 +412,7 @@ class UiScrollPerfTest {
         var directConversationsCalls: Int = 0
         val tokenGates = mutableMapOf<String, CompletableDeferred<Unit>>()
         var directConversationsResponseOverride: DirectConversationListResponse? = null
+        var returnHistoryMessages: Boolean = true
 
         override suspend fun healthz(): HealthResponse = HealthResponse("ok")
         override suspend fun getServerInfo(): ServerInfo = ServerInfo(
@@ -467,6 +468,9 @@ class UiScrollPerfTest {
             joinToken: String?,
         ): MessageListResponse {
             historyCalls += channelId
+            if (!returnHistoryMessages) {
+                return MessageListResponse(messages = emptyList())
+            }
             return MessageListResponse(
                 messages = listOf(
                     MessageDto(
@@ -751,6 +755,9 @@ class UiScrollPerfTest {
         advanceUntilIdle()
 
         // 1. Superseded joinChannel(beta) cancels alpha's deferred refresh AND prior ticks when superseded back.
+        // Disable history messages so immediate loadChannelHistory("alpha") does not schedule a separate
+        // source-room read-cursor PUT while beta is still connecting (alpha remains active until beta commits).
+        fakeApi.returnHistoryMessages = false
         vm.joinChannel(alpha)
         runCurrent()
         val listChannelsBeforeSupersede = fakeApi.listChannelsCalls
@@ -788,6 +795,7 @@ class UiScrollPerfTest {
         advanceUntilIdle()
 
         // 2. leaveChannel cancels deferred post-join refresh with 0 stale cursor/DM/live calls.
+        fakeApi.returnHistoryMessages = true
         fakeApi.getChannelCursorsCalls.clear()
         fakeApi.putChannelCursorCalls.clear()
         fakeApi.directConversationsCalls = 0
