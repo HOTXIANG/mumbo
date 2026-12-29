@@ -19,11 +19,9 @@ import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import com.mumbo.core.network.preferredDisplayHandle
 import com.mumbo.core.network.preferredDisplayLabel
-import androidx.compose.material3.Button
-import com.mumbo.core.network.preferredDisplayHandle
-import com.mumbo.core.network.preferredDisplayLabelDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider

@@ -1754,7 +1754,7 @@ data class ServerBookmark(
                 kotlinx.serialization.builtins.ListSerializer(serializer()),
                 element,
             )
-            return decoded.map { it.sanitizedForExport() }
+            return decoded.map { it.sanitizedForStorage().copy(rememberPassword = false) }
         }
 
         private fun rejectForbiddenSecretFields(element: JsonElement) {

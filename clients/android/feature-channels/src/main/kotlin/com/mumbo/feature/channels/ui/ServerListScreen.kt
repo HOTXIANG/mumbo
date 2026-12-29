@@ -1063,9 +1063,14 @@ private fun QuickConnectCard(
                 onClick = {
                     val bookmark = form.toUnsavedBookmark()
                     val isAccount = form.authMode == BookmarkAuthMode.ACCOUNT
-                    // Quick Connect Guest mode passes null so stored account passwords are never wiped.
+                    // Quick Connect Guest mode (or empty-password Account submit without opting in)
+                    // passes null so stored opted-in account passwords are never accidentally wiped.
                     val pw = if (isAccount) form.password.takeIf { it.isNotEmpty() } else null
-                    val rememberOpt = if (isAccount) form.rememberPassword else null
+                    val rememberOpt = if (isAccount && (pw != null || form.rememberPassword)) {
+                        form.rememberPassword
+                    } else {
+                        null
+                    }
                     form.clearPassword(resetRemember = false)
                     onConnectServerWithAuth(bookmark, pw, rememberOpt)
                 },

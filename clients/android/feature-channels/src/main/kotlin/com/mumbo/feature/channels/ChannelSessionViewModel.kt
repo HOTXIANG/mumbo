@@ -39,6 +39,7 @@ import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.PeerReadReceipt
+import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
