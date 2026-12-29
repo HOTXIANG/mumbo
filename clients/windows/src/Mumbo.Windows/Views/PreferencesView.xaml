@@ -399,6 +399,8 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0"
@@ -414,8 +416,9 @@
                                        FontWeight="SemiBold"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
-                            <TextBlock Grid.Row="1" Grid.Column="0"
-                                       Text="Identity:"
+                            <TextBlock x:Name="AccountUserIdLabel"
+                                       Grid.Row="1" Grid.Column="0"
+                                       Text="User ID:"
                                        FontSize="12"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
@@ -425,6 +428,7 @@
                                        Text="—"
                                        FontSize="12"
                                        FontFamily="Consolas"
+                                       IsTextSelectionEnabled="True"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
                             <TextBlock Grid.Row="2" Grid.Column="0"
@@ -439,14 +443,51 @@
                                        FontSize="12"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
-                            <TextBlock Grid.Row="3" Grid.Column="0"
+                            <TextBlock x:Name="AccountUsernameLabel"
+                                       Grid.Row="3" Grid.Column="0"
+                                       Text="Username:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountUsernameText"
+                                       Grid.Row="3" Grid.Column="1"
+                                       Text="—"
+                                       FontSize="12"
+                                       FontFamily="Consolas"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <TextBlock x:Name="AccountRememberedPasswordLabel"
+                                       Grid.Row="4" Grid.Column="0"
+                                       Text="Remembered Password:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <StackPanel Grid.Row="4" Grid.Column="1"
+                                        Orientation="Horizontal"
+                                        Spacing="6"
+                                        VerticalAlignment="Center">
+                                <FontIcon x:Name="AccountRememberedPasswordIcon"
+                                          Glyph="&#xE8D7;"
+                                          FontSize="12"
+                                          Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                          VerticalAlignment="Center" />
+                                <TextBlock x:Name="AccountRememberedPasswordText"
+                                           Text="Not saved"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="5" Grid.Column="0"
                                        Text="Server Scope:"
                                        FontSize="12"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefSecondaryTextBrush}" />
                             <TextBlock x:Name="AccountServerUrlText"
-                                       Grid.Row="3" Grid.Column="1"
+                                       Grid.Row="5" Grid.Column="1"
                                        Text="Not connected"
                                        FontSize="11"
                                        FontFamily="Consolas"
@@ -495,7 +536,7 @@
                                         Click="AccountSignOutButton_Click">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                         <FontIcon Glyph="&#xF3B1;" FontSize="13" Foreground="{ThemeResource PrefRedBrush}" />
-                                        <TextBlock x:Name="AccountSignOutButtonText" Text="Sign Out" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource PrefRedBrush}" />
+                                        <TextBlock x:Name="AccountSignOutButtonText" Text="Sign Out &amp; Clear Credentials" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource PrefRedBrush}" />
                                     </StackPanel>
                                 </Button>
                             </StackPanel>

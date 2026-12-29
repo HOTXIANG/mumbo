@@ -339,14 +339,55 @@ public sealed record FlatChannelEntry(
     [property: JsonPropertyName("channel")] Channel Channel,
     [property: JsonPropertyName("depth")] int Depth);
 
-/// <summary>Saved Mumbo server bookmark persisted locally on Windows.</summary>
+/// <summary>Canonical bookmark authentication modes persisted in non-secret bookmark JSON.</summary>
+public static class BookmarkAuthModes
+{
+    public const string Guest = "guest";
+    public const string Account = "account";
+
+    public static string Normalize(string? raw) =>
+        string.Equals(raw?.Trim(), Account, StringComparison.OrdinalIgnoreCase)
+            ? Account
+            : Guest;
+}
+
+/// <summary>Saved Mumbo server bookmark persisted locally on Windows (strictly non-secret).</summary>
 public sealed record ServerBookmark(
     string Id,
     string Name,
     string BaseUrl,
     string Identity,
-    string DisplayName)
+    string DisplayName,
+    string AuthMode = BookmarkAuthModes.Guest,
+    string? SavedUsername = null,
+    bool RememberPassword = false)
 {
+    [JsonIgnore]
+    public bool IsAccountMode =>
+        string.Equals(BookmarkAuthModes.Normalize(AuthMode), BookmarkAuthModes.Account, StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public string PreferredDisplayLabel =>
+        ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+            DisplayName,
+            SavedUsername,
+            Identity,
+            isGuest: !IsAccountMode);
+
+    public ServerBookmark NormalizedForPersistence()
+    {
+        bool isAccount = IsAccountMode;
+        string? normalizedUser = isAccount && !string.IsNullOrWhiteSpace(SavedUsername)
+            ? AccountAuthValidation.NormalizeUsername(SavedUsername)
+            : null;
+        return this with
+        {
+            AuthMode = isAccount ? BookmarkAuthModes.Account : BookmarkAuthModes.Guest,
+            SavedUsername = string.IsNullOrEmpty(normalizedUser) ? null : normalizedUser,
+            RememberPassword = isAccount && RememberPassword,
+        };
+    }
+
     public static ServerBookmark CreateDefault() =>
         new(
             Id: "local-dev",
@@ -354,6 +395,197 @@ public sealed record ServerBookmark(
             BaseUrl: "http://127.0.0.1:8080",
             Identity: Environment.UserName,
             DisplayName: Environment.UserName);
+}
+
+/// <summary>Strictly non-secret bookmark export entry; <see cref="RememberPassword"/> is always <see langword="false"/>.</summary>
+public sealed record BookmarkExportItem(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("baseUrl")] string BaseUrl,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("authMode")] string AuthMode,
+    [property: JsonPropertyName("savedUsername"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SavedUsername,
+    [property: JsonPropertyName("rememberPassword")] bool RememberPassword);
+
+/// <summary>Versioned, strictly secret-free bookmark export envelope.</summary>
+public sealed record BookmarkExportEnvelope(
+    [property: JsonPropertyName("version")] int Version,
+    [property: JsonPropertyName("bookmarks")] IReadOnlyList<BookmarkExportItem> Bookmarks);
+
+/// <summary>
+/// Helpers guaranteeing exported bookmark payloads never carry passwords, tokens,
+/// passphrases, or invite codes, and always emit <c>rememberPassword: false</c>.
+/// </summary>
+public static class BookmarkExportHelper
+{
+    private static readonly JsonSerializerOptions ExportJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+
+    private static readonly HashSet<string> ForbiddenSecretKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password",
+        "accountPassword",
+        "account_password",
+        "accessToken",
+        "access_token",
+        "refreshToken",
+        "refresh_token",
+        "passphrase",
+        "serverPassphrase",
+        "server_passphrase",
+        "token",
+        "secret",
+        "inviteCode",
+        "invite_code",
+    };
+
+    public static ServerBookmark StripSecretsForExport(ServerBookmark bookmark)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        ServerBookmark normalized = bookmark.NormalizedForPersistence();
+        return normalized with { RememberPassword = false };
+    }
+
+    public static BookmarkExportEnvelope CreateExportEnvelope(IEnumerable<ServerBookmark> bookmarks)
+    {
+        ArgumentNullException.ThrowIfNull(bookmarks);
+        List<BookmarkExportItem> items = [];
+        foreach (ServerBookmark bookmark in bookmarks)
+        {
+            ServerBookmark clean = StripSecretsForExport(bookmark);
+            items.Add(new BookmarkExportItem(
+                Id: clean.Id,
+                Name: clean.Name,
+                BaseUrl: clean.BaseUrl,
+                Identity: clean.Identity,
+                DisplayName: clean.DisplayName,
+                AuthMode: clean.AuthMode,
+                SavedUsername: clean.SavedUsername,
+                RememberPassword: false));
+        }
+
+        return new BookmarkExportEnvelope(Version: 1, Bookmarks: items);
+    }
+
+    public static string SerializeForExport(IEnumerable<ServerBookmark> bookmarks) =>
+        JsonSerializer.Serialize(CreateExportEnvelope(bookmarks), ExportJsonOptions);
+
+    /// <summary>
+    /// Parses arbitrary bookmark JSON (either an envelope <c>{ "bookmarks": [...] }</c> or a JSON array),
+    /// drops all unknown and secret-bearing keys, and re-emits a clean envelope with <c>rememberPassword: false</c>.
+    /// </summary>
+    public static string StripSecretsFromRawJson(string rawJson)
+    {
+        using JsonDocument doc = JsonDocument.Parse(rawJson);
+        JsonElement arrayElement;
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            arrayElement = doc.RootElement;
+        }
+        else if (doc.RootElement.ValueKind == JsonValueKind.Object
+                 && TryGetPropertyIgnoreCase(doc.RootElement, "bookmarks", out JsonElement nested)
+                 && nested.ValueKind == JsonValueKind.Array)
+        {
+            arrayElement = nested;
+        }
+        else
+        {
+            throw new JsonException("Expected a bookmark array or an object with a 'bookmarks' array.");
+        }
+
+        List<ServerBookmark> cleaned = [];
+        foreach (JsonElement item in arrayElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string id = ReadStringIgnoreCase(item, "id") ?? string.Empty;
+            string name = ReadStringIgnoreCase(item, "name") ?? string.Empty;
+            string baseUrl = ReadStringIgnoreCase(item, "baseUrl") ?? ReadStringIgnoreCase(item, "base_url") ?? string.Empty;
+            string identity = ReadStringIgnoreCase(item, "identity") ?? string.Empty;
+            string displayName = ReadStringIgnoreCase(item, "displayName") ?? ReadStringIgnoreCase(item, "display_name") ?? string.Empty;
+            string authMode = BookmarkAuthModes.Normalize(
+                ReadStringIgnoreCase(item, "authMode") ?? ReadStringIgnoreCase(item, "auth_mode"));
+            string? savedUsername = ReadStringIgnoreCase(item, "savedUsername") ?? ReadStringIgnoreCase(item, "saved_username");
+
+            cleaned.Add(new ServerBookmark(
+                Id: id,
+                Name: name,
+                BaseUrl: baseUrl,
+                Identity: identity,
+                DisplayName: displayName,
+                AuthMode: authMode,
+                SavedUsername: savedUsername,
+                RememberPassword: false).NormalizedForPersistence() with { RememberPassword = false });
+        }
+
+        return SerializeForExport(cleaned);
+    }
+
+    public static bool ContainsForbiddenSecretKey(string rawJson, out string? keyName)
+    {
+        keyName = null;
+        using JsonDocument doc = JsonDocument.Parse(rawJson);
+        return FindForbiddenKey(doc.RootElement, out keyName);
+    }
+
+    private static bool FindForbiddenKey(JsonElement element, out string? keyName)
+    {
+        keyName = null;
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                if (ForbiddenSecretKeys.Contains(prop.Name))
+                {
+                    keyName = prop.Name;
+                    return true;
+                }
+
+                if (FindForbiddenKey(prop.Value, out keyName))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (FindForbiddenKey(item, out keyName))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static string? ReadStringIgnoreCase(JsonElement obj, string name) =>
+        TryGetPropertyIgnoreCase(obj, name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
 }
 
 /// <summary>Voice participant state surfaced by <see cref="Services.IVoiceTransport"/>.</summary>

@@ -35,7 +35,10 @@ public sealed class JsonBookmarkStore : IBookmarkStore
             }
 
             string json = File.ReadAllText(_filePath);
-            return JsonSerializer.Deserialize<List<ServerBookmark>>(json, JsonOptions) ?? [];
+            List<ServerBookmark>? loaded = JsonSerializer.Deserialize<List<ServerBookmark>>(json, JsonOptions);
+            return loaded is null
+                ? []
+                : loaded.Select(b => b.NormalizedForPersistence()).ToList();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -52,7 +55,29 @@ public sealed class JsonBookmarkStore : IBookmarkStore
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(bookmarks, JsonOptions);
-        File.WriteAllText(_filePath, json);
+        List<ServerBookmark> normalized = bookmarks.Select(b => b.NormalizedForPersistence()).ToList();
+        string json = JsonSerializer.Serialize(normalized, JsonOptions);
+        string tempPath = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, _filePath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup.
+            }
+
+            throw;
+        }
     }
 }

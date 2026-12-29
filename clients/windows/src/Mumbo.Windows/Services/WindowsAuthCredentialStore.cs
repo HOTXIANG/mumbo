@@ -29,6 +29,7 @@ public sealed class WindowsAuthCredentialStore : IAuthCredentialStore
 
     private static readonly byte[] SessionPurposePrefix = Encoding.UTF8.GetBytes("mumbo-auth-session-v1:");
     private static readonly byte[] PassphrasePurposePrefix = Encoding.UTF8.GetBytes("mumbo-server-passphrase-v1:");
+    private static readonly byte[] AccountPasswordPurposePrefix = Encoding.UTF8.GetBytes("mumbo-account-password-v1:");
 
     private readonly string _vaultDirectory;
     private readonly object _sync = new();
@@ -127,6 +128,128 @@ public sealed class WindowsAuthCredentialStore : IAuthCredentialStore
     {
         string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
         DeleteEntry(BuildEntryPath(canonical, "passphrase"));
+    }
+
+    public string? LoadAccountPassword(string serverUrl)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        string path = BuildEntryPath(canonical, "password");
+        byte[]? plain = ReadProtectedBytes(path, BuildEntropy(AccountPasswordPurposePrefix, canonical));
+        if (plain is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            try
+            {
+                StoredAccountPassword? record = JsonSerializer.Deserialize<StoredAccountPassword>(plain, JsonOptions);
+                if (record is not null)
+                {
+                    return record.Password;
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to raw UTF-8 only for legacy low-level callers; LoadAccountPasswordRecord fails closed.
+            }
+
+            return Encoding.UTF8.GetString(plain);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    public void SaveAccountPassword(string serverUrl, string password)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        SaveAccountPasswordEnvelope(new StoredAccountPassword(canonical, string.Empty, password ?? string.Empty));
+    }
+
+    public void DeleteAccountPassword(string serverUrl)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        DeleteEntry(BuildEntryPath(canonical, "password"));
+    }
+
+    public bool HasAccountPassword(string serverUrl)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        string path = BuildEntryPath(canonical, "password");
+        lock (_sync)
+        {
+            return File.Exists(path);
+        }
+    }
+
+    public StoredAccountPassword? LoadAccountPasswordRecord(string serverUrl)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        string path = BuildEntryPath(canonical, "password");
+        byte[]? plain = ReadProtectedBytes(path, BuildEntropy(AccountPasswordPurposePrefix, canonical));
+        if (plain is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            StoredAccountPassword? record = JsonSerializer.Deserialize<StoredAccountPassword>(plain, JsonOptions);
+            if (record is null)
+            {
+                return null;
+            }
+
+            if (!ServerUrlNormalizer.TryCredentialScopeKey(record.CanonicalServerUrl, out string recordCanonical)
+                || !string.Equals(recordCanonical, canonical, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            return record with
+            {
+                CanonicalServerUrl = canonical,
+                NormalizedUsername = AccountAuthValidation.NormalizeUsername(record.NormalizedUsername),
+            };
+        }
+        catch (JsonException)
+        {
+            // Missing or corrupted owner metadata strictly fails closed.
+            return null;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    public void SaveAccountPasswordRecord(string serverUrl, string normalizedUsername, string password)
+    {
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        string owner = AccountAuthValidation.NormalizeUsername(normalizedUsername);
+        if (owner.Length == 0)
+        {
+            throw new ArgumentException("Owner username is required when saving an account password.", nameof(normalizedUsername));
+        }
+
+        SaveAccountPasswordEnvelope(new StoredAccountPassword(canonical, owner, password ?? string.Empty));
+    }
+
+    private void SaveAccountPasswordEnvelope(StoredAccountPassword record)
+    {
+        string path = BuildEntryPath(record.CanonicalServerUrl, "password");
+        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
+        try
+        {
+            WriteProtectedBytes(path, plain, BuildEntropy(AccountPasswordPurposePrefix, record.CanonicalServerUrl));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
     }
 
     private string BuildEntryPath(string canonicalServerUrl, string kind)

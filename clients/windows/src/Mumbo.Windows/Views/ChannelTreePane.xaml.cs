@@ -1063,7 +1063,10 @@ public sealed partial class ChannelTreePane : UserControl
             ? _directConversations.ToList()
             : _directConversations
                 .Where(c =>
-                    c.PeerIdentity.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    DirectMessageDisplayHelper.ResolveTitle(c.PeerDisplayName, username: null, c.PeerIdentity)
+                        .Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || (!ResolvedIdentitySummary.IsAccountUserId(c.PeerIdentity)
+                        && c.PeerIdentity.Contains(query, StringComparison.OrdinalIgnoreCase))
                     || (!string.IsNullOrWhiteSpace(c.PeerDisplayName)
                         && c.PeerDisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
                 .ToList();
@@ -1213,7 +1216,7 @@ public sealed partial class ChannelTreePane : UserControl
             && string.Equals(conv.PeerIdentity, _focusedDirectPeerIdentity, StringComparison.Ordinal);
         bool isOnline = _onlineIdentities.Contains(conv.PeerIdentity);
         bool isIgnored = _ignoredIdentities.Contains(conv.PeerIdentity);
-        string displayName = ReadReceiptPolicy.NonEmptyTrimmed(conv.PeerDisplayName) ?? conv.PeerIdentity;
+        string displayName = DirectMessageDisplayHelper.ResolveTitle(conv.PeerDisplayName, username: null, conv.PeerIdentity);
         string preview = DirectMessageFormatter.FormatPreview(conv.LastMessagePreview, conv.LastMessageSenderIdentity, _localIdentity);
         string timeText = DirectMessageFormatter.FormatRelativeTimestamp(conv.LastMessageAt, now);
 
@@ -1477,16 +1480,30 @@ public sealed partial class ChannelTreePane : UserControl
                 Grid.SetColumn(avatarHost, 0);
                 rowGrid.Children.Add(avatarHost);
 
+                string personDisplayName = DirectMessageDisplayHelper.ResolveTitle(person.DisplayName, username: null, person.Identity);
+                string? personHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, person.Identity);
                 var infoStack = new StackPanel
                 {
                     VerticalAlignment = VerticalAlignment.Center,
                     Spacing = 1,
-                    Children =
-                    {
-                        new TextBlock { Text = person.DisplayName, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = BrushPrimaryText, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = $"@{person.Identity}", FontSize = 11, Foreground = BrushMuted },
-                    },
                 };
+                infoStack.Children.Add(new TextBlock
+                {
+                    Text = personDisplayName,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = BrushPrimaryText,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+                if (personHandle is not null)
+                {
+                    infoStack.Children.Add(new TextBlock
+                    {
+                        Text = $"@{personHandle}",
+                        FontSize = 11,
+                        Foreground = BrushMuted,
+                    });
+                }
                 Grid.SetColumn(infoStack, 1);
                 rowGrid.Children.Add(infoStack);
 

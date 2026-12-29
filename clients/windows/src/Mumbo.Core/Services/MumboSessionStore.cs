@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -125,6 +126,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     internal static readonly TimeSpan DefaultServerLatencyPollInterval = TimeSpan.FromSeconds(1);
     internal static readonly TimeSpan DefaultServerLatencyProbeTimeout = TimeSpan.FromMilliseconds(2500);
     internal static readonly TimeSpan SpeculativeTokenTtl = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan AccessTokenRefreshLeeway = TimeSpan.FromSeconds(60);
     internal const int MaxChatMessagesPerChannel = 200;
 
     private sealed record SpeculativeTokenResult(
@@ -166,6 +168,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAuthCredentialStore? _authCredentialStore;
+    private readonly Func<DateTimeOffset> _nowProvider;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
     private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
     private readonly ISocialListStore? _socialListStore;
@@ -208,6 +211,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private StoredAuthSession? _activeAuthSession;
     private ResolvedIdentitySummary? _resolvedIdentity;
     private readonly Dictionary<string, ResolvedIdentitySummary> _identityCache = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _rememberedPasswordServerUrls = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _lockedServerUrls = new(StringComparer.Ordinal);
     private bool _isCredentialStoreLocked;
     private bool _directMessageRequiresAccount;
     private ulong _authOperationGeneration;
@@ -447,11 +452,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TimeSpan? serverLatencyProbeTimeout = null,
         Func<MumboApiClient, CancellationToken, Task<long>>? serverLatencyProbe = null,
         Func<TimeSpan, CancellationToken, Task>? serverLatencyDelay = null,
-        IAuthCredentialStore? authCredentialStore = null)
+        IAuthCredentialStore? authCredentialStore = null,
+        Func<DateTimeOffset>? nowProvider = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _authCredentialStore = authCredentialStore;
+        _nowProvider = nowProvider ?? (() => DateTimeOffset.UtcNow);
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
         _socialListStore = socialListStore;
@@ -495,7 +502,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IReadOnlyList<ServerBookmark>? loaded = _bookmarkStore?.Load();
         if (loaded is { Count: > 0 })
         {
-            _bookmarks.AddRange(loaded);
+            _bookmarks.AddRange(loaded.Select(b => b.NormalizedForPersistence()));
         }
         else
         {
@@ -702,29 +709,47 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         StoredAuthSession? session = GetActiveServerScopedAuthSessionUnderLock();
         if (session is not null && !session.IsGuest)
         {
-            string name = session.User.DisplayName?.Trim() ?? string.Empty;
-            if (name.Length > 0)
-            {
-                return name;
-            }
+            return ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+                session.User.DisplayName,
+                session.User.Username,
+                session.User.UserId,
+                isGuest: false);
         }
 
         if (_resolvedIdentity is not null
             && _resolvedIdentity.IsSignedInAccount
             && _activeBookmark is not null
             && ServerUrlNormalizer.TryCredentialScopeKey(_activeBookmark.BaseUrl, out string canonical)
-            && string.Equals(_resolvedIdentity.CanonicalServerUrl, canonical, StringComparison.Ordinal)
-            && !string.IsNullOrWhiteSpace(_resolvedIdentity.DisplayName))
+            && string.Equals(_resolvedIdentity.CanonicalServerUrl, canonical, StringComparison.Ordinal))
         {
-            return _resolvedIdentity.DisplayName.Trim();
+            return _resolvedIdentity.PreferredDisplayLabel;
         }
 
-        if (!string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName))
+        if (_activeBookmark is not null)
         {
-            return _activeBookmark.DisplayName.Trim();
+            if (_activeBookmark.IsAccountMode)
+            {
+                return ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+                    _activeBookmark.DisplayName,
+                    _activeBookmark.SavedUsername,
+                    _activeBookmark.Identity,
+                    isGuest: false);
+            }
+
+            string displayName = (_activeBookmark.DisplayName ?? string.Empty).Trim();
+            if (displayName.Length > 0 && !ResolvedIdentitySummary.IsAccountUserId(displayName))
+            {
+                return displayName;
+            }
         }
 
-        return GetEffectiveLocalIdentityUnderLock();
+        string? fallbackIdentity = GetEffectiveLocalIdentityUnderLock();
+        if (!string.IsNullOrWhiteSpace(fallbackIdentity) && !ResolvedIdentitySummary.IsAccountUserId(fallbackIdentity))
+        {
+            return fallbackIdentity.Trim();
+        }
+
+        return IsSignedInToServerAccountUnderLock() ? "Member" : null;
     }
 
     private string? GetActiveServerAccessTokenUnderLock()
@@ -738,6 +763,174 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return session.AccessToken.Trim();
     }
 
+    /// <summary>Canonical server URLs currently known to have a remembered account password in secure storage.</summary>
+    public IReadOnlyCollection<string> RememberedPasswordServerUrls
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _rememberedPasswordServerUrls.ToArray();
+            }
+        }
+    }
+
+    /// <summary>Whether the active (or resolved identity) server has a remembered account password.</summary>
+    public bool HasRememberedPasswordForActiveServer
+    {
+        get
+        {
+            string? url;
+            lock (_stateSync)
+            {
+                url = _activeBookmark?.BaseUrl ?? _resolvedIdentity?.CanonicalServerUrl;
+            }
+
+            return HasRememberedPassword(url);
+        }
+    }
+
+    /// <summary>Returns <see langword="true"/> when a remembered account password is recorded for <paramref name="serverUrl"/>.</summary>
+    public bool HasRememberedPassword(string? serverUrl)
+    {
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            if (_rememberedPasswordServerUrls.Contains(canonical))
+            {
+                return true;
+            }
+        }
+
+        if (_authCredentialStore is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            bool exists = _authCredentialStore.HasAccountPassword(canonical);
+            if (exists)
+            {
+                lock (_stateSync)
+                {
+                    _rememberedPasswordServerUrls.Add(canonical);
+                }
+            }
+
+            return exists;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Returns <see langword="true"/> when passive hydration observed a transiently locked vault for <paramref name="serverUrl"/>.</summary>
+    public bool IsServerCredentialStoreLocked(string? serverUrl)
+    {
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            return _lockedServerUrls.Contains(canonical);
+        }
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> if connecting to <paramref name="bookmark"/> can proceed without
+    /// prompting for a password (Guest mode, transiently locked vault, matching cached non-guest session,
+    /// or remembered password strictly matching <c>(canonicalUrl, normalizedUsername)</c>).
+    /// Fails closed when the password owner metadata is missing or mismatches.
+    /// </summary>
+    public bool CanReconnectAccountWithoutPrompt(ServerBookmark bookmark)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        if (!bookmark.IsAccountMode)
+        {
+            return true;
+        }
+
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(bookmark.BaseUrl, out string canonical))
+        {
+            return false;
+        }
+
+        string expectedUsername = AccountAuthValidation.NormalizeUsername(bookmark.SavedUsername);
+
+        if (_authCredentialStore is null)
+        {
+            lock (_stateSync)
+            {
+                if (_activeAuthSession is { IsGuest: false } active
+                    && string.Equals(active.CanonicalServerUrl, canonical, StringComparison.Ordinal))
+                {
+                    string sessionUser = AccountAuthValidation.NormalizeUsername(active.User.Username);
+                    if (expectedUsername.Length == 0 || string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        try
+        {
+            StoredAuthSession? session = _authCredentialStore.LoadAuthSession(canonical);
+            if (session is { IsGuest: false })
+            {
+                string sessionUser = AccountAuthValidation.NormalizeUsername(session.User.Username);
+                if (expectedUsername.Length == 0 || string.Equals(sessionUser, expectedUsername, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            // Never prompt for a password when DPAPI is transiently locked; preserve vault-lock non-downgrade.
+            return true;
+        }
+        catch
+        {
+            // Fall through to remembered-password check.
+        }
+
+        try
+        {
+            StoredAccountPassword? record = _authCredentialStore.LoadAccountPasswordRecord(canonical);
+            if (record is null || string.IsNullOrEmpty(record.Password))
+            {
+                return false;
+            }
+
+            string owner = AccountAuthValidation.NormalizeUsername(record.NormalizedUsername);
+            if (owner.Length == 0)
+            {
+                return false;
+            }
+
+            return expectedUsername.Length == 0 || string.Equals(owner, expectedUsername, StringComparison.Ordinal);
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void RaiseAuthIdentityPropertiesChanged()
     {
         OnPropertyChanged(nameof(ActiveJoinTokenIdentity));
@@ -748,6 +941,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(IsDirectMessageGuestRestricted));
         OnPropertyChanged(nameof(EffectiveLocalIdentity));
         OnPropertyChanged(nameof(EffectiveLocalDisplayName));
+        OnPropertyChanged(nameof(HasRememberedPasswordForActiveServer));
+        OnPropertyChanged(nameof(RememberedPasswordServerUrls));
     }
 
     public ServerInfo? ServerInfo
@@ -5112,106 +5307,1022 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public void AddOrUpdateBookmark(ServerBookmark bookmark)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
-        int index = _bookmarks.FindIndex(b => b.Id == bookmark.Id);
-        if (index >= 0)
+        ServerBookmark normalized = bookmark.NormalizedForPersistence();
+        ServerBookmark? previous = null;
+        lock (_stateSync)
         {
-            _bookmarks[index] = bookmark;
-        }
-        else
-        {
-            _bookmarks.Add(bookmark);
+            int index = _bookmarks.FindIndex(b => b.Id == normalized.Id);
+            if (index >= 0)
+            {
+                previous = _bookmarks[index];
+                _bookmarks[index] = normalized;
+            }
+            else
+            {
+                _bookmarks.Add(normalized);
+            }
         }
 
         _bookmarkStore?.Save(_bookmarks);
+        if (previous is not null && previous.IsAccountMode && previous.RememberPassword)
+        {
+            bool movedUrl = !SameCanonicalUrl(previous.BaseUrl, normalized.BaseUrl);
+            bool disabledRemember = !normalized.IsAccountMode || !normalized.RememberPassword;
+            bool changedUsername = !string.Equals(
+                AccountAuthValidation.NormalizeUsername(previous.SavedUsername),
+                AccountAuthValidation.NormalizeUsername(normalized.SavedUsername),
+                StringComparison.Ordinal);
+
+            if ((movedUrl || disabledRemember || changedUsername)
+                && ServerUrlNormalizer.TryCredentialScopeKey(previous.BaseUrl, out string prevCanonical))
+            {
+                DeleteAccountPasswordIfUnreferenced(
+                    prevCanonical,
+                    excludingBookmarkId: null,
+                    targetNormalizedUsername: AccountAuthValidation.NormalizeUsername(previous.SavedUsername));
+            }
+        }
+
         OnPropertyChanged(nameof(Bookmarks));
+    }
+
+    /// <summary>
+    /// Saves a bookmark together with an optional remembered account password change.
+    /// Turning <paramref name="rememberPassword"/> off cleans up the vault only when no other
+    /// opted-in bookmark for the same canonical URL and owner references it (ref-counted cleanup).
+    /// Leaving <paramref name="accountPassword"/> blank while keeping <c>RememberPassword == true</c>
+    /// preserves the existing saved password (unless the username changed).
+    /// </summary>
+    public void SaveBookmarkWithPassword(
+        ServerBookmark bookmark,
+        string? accountPassword,
+        bool? rememberPassword)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        ServerBookmark normalized = bookmark.NormalizedForPersistence();
+        bool hasPasswordInput = !string.IsNullOrEmpty(accountPassword);
+        ServerBookmark? previous;
+        lock (_stateSync)
+        {
+            previous = _bookmarks.FirstOrDefault(b => string.Equals(b.Id, normalized.Id, StringComparison.Ordinal));
+        }
+
+        bool usernameChanged = previous is not null
+            && !string.Equals(
+                AccountAuthValidation.NormalizeUsername(previous.SavedUsername),
+                AccountAuthValidation.NormalizeUsername(normalized.SavedUsername),
+                StringComparison.Ordinal);
+        bool urlChanged = previous is not null && !SameCanonicalUrl(previous.BaseUrl, normalized.BaseUrl);
+
+        if (normalized.IsAccountMode
+            && rememberPassword == true
+            && !hasPasswordInput
+            && (usernameChanged || urlChanged || previous?.RememberPassword != true)
+            && !HasMatchingRememberedPasswordForUser(normalized.BaseUrl, normalized.SavedUsername))
+        {
+            normalized = normalized with { RememberPassword = false };
+        }
+        else if (rememberPassword.HasValue)
+        {
+            normalized = normalized with { RememberPassword = normalized.IsAccountMode && rememberPassword.Value };
+        }
+
+        AddOrUpdateBookmark(normalized);
+
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(normalized.BaseUrl, out string canonical))
+        {
+            return;
+        }
+
+        if (normalized.IsAccountMode && rememberPassword == true && hasPasswordInput)
+        {
+            string owner = AccountAuthValidation.NormalizeUsername(normalized.SavedUsername);
+            if (owner.Length > 0)
+            {
+                SaveRememberedAccountPassword(canonical, owner, accountPassword!, activeBookmarkId: normalized.Id);
+            }
+        }
+        else if (!normalized.IsAccountMode || rememberPassword == false)
+        {
+            DeleteAccountPasswordIfUnreferenced(
+                canonical,
+                excludingBookmarkId: null,
+                targetNormalizedUsername: AccountAuthValidation.NormalizeUsername(normalized.SavedUsername));
+        }
     }
 
     public void RemoveBookmark(string bookmarkId)
     {
-        int removed = _bookmarks.RemoveAll(b => b.Id == bookmarkId);
-        if (removed > 0)
+        List<ServerBookmark> removed;
+        lock (_stateSync)
+        {
+            removed = _bookmarks.Where(b => b.Id == bookmarkId).ToList();
+            _bookmarks.RemoveAll(b => b.Id == bookmarkId);
+        }
+
+        if (removed.Count == 0)
+        {
+            return;
+        }
+
+        _bookmarkStore?.Save(_bookmarks);
+        foreach (ServerBookmark item in removed)
+        {
+            if (item.IsAccountMode
+                && item.RememberPassword
+                && ServerUrlNormalizer.TryCredentialScopeKey(item.BaseUrl, out string canonical))
+            {
+                DeleteAccountPasswordIfUnreferenced(
+                    canonical,
+                    excludingBookmarkId: null,
+                    targetNormalizedUsername: AccountAuthValidation.NormalizeUsername(item.SavedUsername));
+            }
+        }
+
+        OnPropertyChanged(nameof(Bookmarks));
+    }
+
+    private static bool SameCanonicalUrl(string? first, string? second) =>
+        ServerUrlNormalizer.TryCredentialScopeKey(first, out string a)
+        && ServerUrlNormalizer.TryCredentialScopeKey(second, out string b)
+        && string.Equals(a, b, StringComparison.Ordinal);
+
+    private bool HasMatchingRememberedPasswordForUser(string serverUrl, string? username)
+    {
+        if (_authCredentialStore is null
+            || !ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return false;
+        }
+
+        string expected = AccountAuthValidation.NormalizeUsername(username);
+        if (expected.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            StoredAccountPassword? record = _authCredentialStore.LoadAccountPasswordRecord(canonical);
+            return record is not null
+                && !string.IsNullOrEmpty(record.Password)
+                && string.Equals(AccountAuthValidation.NormalizeUsername(record.NormalizedUsername), expected, StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool HasOtherOptedInBookmarkForServerUnderLock(
+        string canonicalUrl,
+        string? excludingBookmarkId,
+        string? targetNormalizedUsername)
+    {
+        string normalizedTarget = AccountAuthValidation.NormalizeUsername(targetNormalizedUsername);
+        foreach (ServerBookmark b in _bookmarks)
+        {
+            if (excludingBookmarkId is not null && string.Equals(b.Id, excludingBookmarkId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!b.IsAccountMode || !b.RememberPassword)
+            {
+                continue;
+            }
+
+            if (!ServerUrlNormalizer.TryCredentialScopeKey(b.BaseUrl, out string bCanon)
+                || !string.Equals(bCanon, canonicalUrl, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (normalizedTarget.Length == 0)
+            {
+                return true;
+            }
+
+            string bOwner = AccountAuthValidation.NormalizeUsername(b.SavedUsername);
+            if (bOwner.Length == 0 || string.Equals(bOwner, normalizedTarget, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void SaveRememberedAccountPassword(
+        string canonicalUrl,
+        string normalizedOwner,
+        string password,
+        string? activeBookmarkId)
+    {
+        if (_authCredentialStore is null || normalizedOwner.Length == 0 || string.IsNullOrEmpty(password))
+        {
+            return;
+        }
+
+        _authCredentialStore.SaveAccountPasswordRecord(canonicalUrl, normalizedOwner, password);
+
+        bool bookmarksMutated = false;
+        lock (_stateSync)
+        {
+            _rememberedPasswordServerUrls.Add(canonicalUrl);
+            for (int i = 0; i < _bookmarks.Count; i++)
+            {
+                ServerBookmark bm = _bookmarks[i];
+                if (!ServerUrlNormalizer.TryCredentialScopeKey(bm.BaseUrl, out string bCanon)
+                    || !string.Equals(bCanon, canonicalUrl, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (activeBookmarkId is not null && string.Equals(bm.Id, activeBookmarkId, StringComparison.Ordinal))
+                {
+                    if (!bm.RememberPassword || !string.Equals(bm.SavedUsername, normalizedOwner, StringComparison.Ordinal))
+                    {
+                        _bookmarks[i] = bm with
+                        {
+                            AuthMode = BookmarkAuthModes.Account,
+                            SavedUsername = normalizedOwner,
+                            RememberPassword = true,
+                        };
+                        bookmarksMutated = true;
+                    }
+
+                    continue;
+                }
+
+                string bmUser = AccountAuthValidation.NormalizeUsername(bm.SavedUsername);
+                if (bm.RememberPassword && bmUser.Length > 0 && !string.Equals(bmUser, normalizedOwner, StringComparison.Ordinal))
+                {
+                    // Single vault slot per canonical URL: keep other accounts' bookmarks honest.
+                    _bookmarks[i] = bm with { RememberPassword = false };
+                    bookmarksMutated = true;
+                }
+            }
+        }
+
+        if (bookmarksMutated)
         {
             _bookmarkStore?.Save(_bookmarks);
             OnPropertyChanged(nameof(Bookmarks));
         }
+
+        RaiseAuthIdentityPropertiesChanged();
+    }
+
+    private void ClearBookmarkRememberPassword(string bookmarkId, string canonicalUrl, string? normalizedUsername)
+    {
+        bool mutated = false;
+        lock (_stateSync)
+        {
+            int idx = _bookmarks.FindIndex(b => string.Equals(b.Id, bookmarkId, StringComparison.Ordinal));
+            if (idx >= 0 && _bookmarks[idx].RememberPassword)
+            {
+                _bookmarks[idx] = _bookmarks[idx] with { RememberPassword = false };
+                mutated = true;
+            }
+        }
+
+        if (mutated)
+        {
+            _bookmarkStore?.Save(_bookmarks);
+            OnPropertyChanged(nameof(Bookmarks));
+        }
+
+        DeleteAccountPasswordIfUnreferenced(canonicalUrl, excludingBookmarkId: bookmarkId, normalizedUsername);
+    }
+
+    private void DeleteAccountPasswordIfUnreferenced(
+        string canonicalUrl,
+        string? excludingBookmarkId,
+        string? targetNormalizedUsername)
+    {
+        string? ownerToProtect = AccountAuthValidation.NormalizeUsername(targetNormalizedUsername);
+        if (_authCredentialStore is not null)
+        {
+            try
+            {
+                StoredAccountPassword? record = _authCredentialStore.LoadAccountPasswordRecord(canonicalUrl);
+                if (record is not null && !string.IsNullOrWhiteSpace(record.NormalizedUsername))
+                {
+                    ownerToProtect = AccountAuthValidation.NormalizeUsername(record.NormalizedUsername);
+                }
+            }
+            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+            {
+                return;
+            }
+            catch
+            {
+                // Keep ownerToProtect from caller when metadata cannot be loaded.
+            }
+        }
+
+        bool protectedByAnother;
+        lock (_stateSync)
+        {
+            protectedByAnother = HasOtherOptedInBookmarkForServerUnderLock(
+                canonicalUrl,
+                excludingBookmarkId,
+                ownerToProtect);
+        }
+
+        if (protectedByAnother)
+        {
+            return;
+        }
+
+        if (_authCredentialStore is not null)
+        {
+            try
+            {
+                _authCredentialStore.DeleteAccountPassword(canonicalUrl);
+            }
+            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+            {
+                return;
+            }
+            catch
+            {
+                // Ignore unexpected delete failures.
+            }
+        }
+
+        lock (_stateSync)
+        {
+            _rememberedPasswordServerUrls.Remove(canonicalUrl);
+        }
+
+        RaiseAuthIdentityPropertiesChanged();
+    }
+
+    internal bool NeedsAccessTokenRefresh(StoredAuthSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (string.IsNullOrWhiteSpace(session.AccessToken) || string.IsNullOrWhiteSpace(session.AccessExpiresAt))
+        {
+            return true;
+        }
+
+        if (!DateTimeOffset.TryParse(
+                session.AccessExpiresAt,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind,
+                out DateTimeOffset expiresAt))
+        {
+            return true;
+        }
+
+        return expiresAt - _nowProvider() <= AccessTokenRefreshLeeway;
+    }
+
+    private static bool IsRefreshAuthRejectedError(Exception ex)
+    {
+        if (ex is not MumboApiException apiEx)
+        {
+            return false;
+        }
+
+        if (apiEx.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            return true;
+        }
+
+        string code = (apiEx.ErrorCode ?? string.Empty).Trim().ToLowerInvariant();
+        return code.Contains("expired", StringComparison.Ordinal)
+            || code.Contains("revoked", StringComparison.Ordinal)
+            || code is "invalid_token" or "invalid_refresh_token" or "unauthorized";
+    }
+
+    /// <summary>
+    /// Passively hydrates secret-free saved identity summaries and remembered-password boolean flags
+    /// for bookmarks and <paramref name="additionalServerUrls"/> with zero auth prompts, zero network calls,
+    /// and zero audio/microphone initialization.
+    /// </summary>
+    public IReadOnlyList<ResolvedIdentitySummary> HydrateSavedIdentities(
+        IEnumerable<string>? additionalServerUrls = null)
+    {
+        List<string> canonicalUrls = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+
+        void AddUrl(string? raw)
+        {
+            if (ServerUrlNormalizer.TryCredentialScopeKey(raw, out string canonical)
+                && seen.Add(canonical))
+            {
+                canonicalUrls.Add(canonical);
+            }
+        }
+
+        lock (_stateSync)
+        {
+            foreach (ServerBookmark bm in _bookmarks)
+            {
+                AddUrl(bm.BaseUrl);
+            }
+        }
+
+        if (additionalServerUrls is not null)
+        {
+            foreach (string raw in additionalServerUrls)
+            {
+                AddUrl(raw);
+            }
+        }
+
+        List<ResolvedIdentitySummary> hydrated = [];
+        HashSet<string> updatedRemembered = new(StringComparer.Ordinal);
+        HashSet<string> updatedLocked = new(StringComparer.Ordinal);
+
+        if (_authCredentialStore is not null)
+        {
+            foreach (string canonical in canonicalUrls)
+            {
+                try
+                {
+                    if (_authCredentialStore.HasAccountPassword(canonical))
+                    {
+                        updatedRemembered.Add(canonical);
+                    }
+                }
+                catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                {
+                    updatedLocked.Add(canonical);
+                }
+                catch
+                {
+                    // Skip unreadable metadata during passive startup hydration.
+                }
+
+                try
+                {
+                    StoredAuthSession? session = _authCredentialStore.LoadAuthSession(canonical);
+                    if (session is not null)
+                    {
+                        ResolvedIdentitySummary summary = session.ToRedactedSummary(
+                            hasStoredCredentials: true,
+                            isCredentialStoreLocked: false);
+                        hydrated.Add(summary);
+                    }
+                }
+                catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                {
+                    updatedLocked.Add(canonical);
+                }
+                catch
+                {
+                    // Skip corrupt/unreadable session entries during passive startup hydration.
+                }
+            }
+        }
+
+        lock (_stateSync)
+        {
+            _rememberedPasswordServerUrls.Clear();
+            foreach (string url in updatedRemembered)
+            {
+                _rememberedPasswordServerUrls.Add(url);
+            }
+
+            _lockedServerUrls.Clear();
+            foreach (string url in updatedLocked)
+            {
+                _lockedServerUrls.Add(url);
+            }
+
+            foreach (ResolvedIdentitySummary summary in hydrated)
+            {
+                _identityCache[summary.CanonicalServerUrl] = summary;
+            }
+
+            foreach (string lockedUrl in updatedLocked)
+            {
+                if (_identityCache.TryGetValue(lockedUrl, out ResolvedIdentitySummary? existing))
+                {
+                    _identityCache[lockedUrl] = existing.WithCredentialStoreLocked(true);
+                }
+            }
+        }
+
+        RaiseAuthIdentityPropertiesChanged();
+        return hydrated;
+    }
+
+    /// <summary>
+    /// Returns the secret-free saved identity summary for <paramref name="serverUrl"/> without
+    /// triggering auth prompts, network calls, or microphone/audio initialization.
+    /// </summary>
+    public ResolvedIdentitySummary? GetSavedIdentitySummaryForServer(string serverUrl)
+    {
+        if (!ServerUrlNormalizer.TryCredentialScopeKey(serverUrl, out string canonical))
+        {
+            return null;
+        }
+
+        ResolvedIdentitySummary? cached;
+        lock (_stateSync)
+        {
+            cached = _identityCache.GetValueOrDefault(canonical);
+        }
+
+        if (_authCredentialStore is null)
+        {
+            return cached;
+        }
+
+        try
+        {
+            StoredAuthSession? loaded = _authCredentialStore.LoadAuthSession(canonical);
+            if (loaded is null)
+            {
+                return cached;
+            }
+
+            ResolvedIdentitySummary summary = loaded.ToRedactedSummary(
+                hasStoredCredentials: true,
+                isCredentialStoreLocked: false);
+            lock (_stateSync)
+            {
+                _identityCache[canonical] = summary;
+                _lockedServerUrls.Remove(canonical);
+            }
+
+            return summary;
+        }
+        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+        {
+            lock (_stateSync)
+            {
+                _lockedServerUrls.Add(canonical);
+            }
+
+            return cached?.WithCredentialStoreLocked(true);
+        }
+        catch
+        {
+            return cached;
+        }
     }
 
     public Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default) =>
-        ConnectAsync(bookmark, autoJoinChannelId: null, cancellationToken);
+        ConnectAsync(bookmark, autoJoinChannelId: null, accountPassword: null, rememberPassword: null, cancellationToken);
+
+    public Task ConnectAsync(
+        ServerBookmark bookmark,
+        string? autoJoinChannelId,
+        CancellationToken cancellationToken = default) =>
+        ConnectAsync(bookmark, autoJoinChannelId, accountPassword: null, rememberPassword: null, cancellationToken);
 
     /// <summary>
-    /// Connects to the control plane by executing <c>GetHealthAsync</c>, <c>GetServerInfoAsync</c>,
-    /// <c>ListChannelsAsync</c>, and <c>TryListPresenceAsync</c> concurrently, triggering best-effort
-    /// SFU DNS/TLS pre-warming as soon as <c>info.LiveKitUrl</c> is returned.
-    /// When an explicit <paramref name="autoJoinChannelId"/> is supplied, speculatively fetches its
-    /// join token in parallel without touching microphone/audio hardware while idle.
+    /// Connects to the control plane by resolving/refreshing auth credentials FIRST (pre-connect
+    /// <c>Account</c> <c>local_login</c>, <c>&lt;= 60 s</c> <c>POST /api/v1/auth/refresh</c>, and
+    /// owner-bound remembered-password re-auth fallback), then executing <c>GetHealthAsync</c>,
+    /// <c>GetServerInfoAsync</c>, <c>ListChannelsAsync</c>, and <c>TryListPresenceAsync</c> concurrently
+    /// alongside an optional speculative join token fetch (zero Guest flash, zero double-join).
+    /// Protects active Server A auth/connection state on Server B failure and guards every async
+    /// boundary with <c>_authOperationGeneration</c> against concurrent disconnects, sign-outs, or switches.
     /// </summary>
     public async Task ConnectAsync(
         ServerBookmark bookmark,
         string? autoJoinChannelId,
+        string? accountPassword,
+        bool? rememberPassword,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
+        ServerBookmark normalizedBookmark = bookmark.NormalizedForPersistence();
+        bool isAccountMode = normalizedBookmark.IsAccountMode;
+        string? normalizedSavedUsername = isAccountMode && !string.IsNullOrWhiteSpace(normalizedBookmark.SavedUsername)
+            ? AccountAuthValidation.NormalizeUsername(normalizedBookmark.SavedUsername)
+            : null;
+        // Guest mode must NEVER pass rememberPassword: false or wipe any saved account password.
+        bool? effectiveRememberFlag = isAccountMode ? rememberPassword : null;
+        bool resolvedRememberPassword = isAccountMode && (rememberPassword ?? normalizedBookmark.RememberPassword);
+        string? explicitPassword = !string.IsNullOrEmpty(accountPassword) ? accountPassword : null;
+        normalizedBookmark = normalizedBookmark with { RememberPassword = resolvedRememberPassword };
+
+        bool hasCanonicalUrl = ServerUrlNormalizer.TryCredentialScopeKey(normalizedBookmark.BaseUrl, out string canonicalUrl);
+
         bool switchingServerOrIdentity;
         ulong connectAuthGen;
+        ServerBookmark? previousActiveBookmark;
+        StoredAuthSession? previousAuthSession;
+        ResolvedIdentitySummary? previousResolvedIdentity;
+        bool previousVaultLocked;
+        bool previousDmRequiresAccount;
+        string? previousJoinTokenIdentity;
         lock (_stateSync)
         {
+            previousActiveBookmark = _activeBookmark;
+            previousAuthSession = _activeAuthSession;
+            previousResolvedIdentity = _resolvedIdentity;
+            previousVaultLocked = _isCredentialStoreLocked;
+            previousDmRequiresAccount = _directMessageRequiresAccount;
+            previousJoinTokenIdentity = _activeJoinTokenIdentity;
+
             switchingServerOrIdentity = _activeBookmark is not null
-                && (!string.Equals(_activeBookmark.BaseUrl, bookmark.BaseUrl, StringComparison.OrdinalIgnoreCase)
-                    || !string.Equals(_activeBookmark.Identity, bookmark.Identity, StringComparison.Ordinal));
+                && (!string.Equals(_activeBookmark.BaseUrl, normalizedBookmark.BaseUrl, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(_activeBookmark.Identity, normalizedBookmark.Identity, StringComparison.Ordinal));
             connectAuthGen = ++_authOperationGeneration;
-            _activeAuthSession = null;
-            _resolvedIdentity = null;
-            _isCredentialStoreLocked = false;
-            _directMessageRequiresAccount = false;
-            _activeJoinTokenIdentity = null;
         }
 
-        RaiseAuthIdentityPropertiesChanged();
-
-        CancelActiveSwitch();
-        CancelPrewarm();
-        CancelAndClearSpeculativeJoinToken();
-        WipeEphemeralWhipSession();
-        ResetLiveStageLocalState(clearChannelStreams: true);
-        await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
-        ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: switchingServerOrIdentity);
-        ClearModeratorSession();
-        _activeVoiceServerUrl = null;
-        await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
-        await StopServerLatencyPollingAsync().ConfigureAwait(false);
-        if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
+        bool IsConnectStillCurrent()
         {
-            await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            lock (_stateSync)
+            {
+                return !_disposed
+                    && _authOperationGeneration == connectAuthGen
+                    && !cancellationToken.IsCancellationRequested;
+            }
         }
 
-        IdentityResolutionOutcome restoredAuth = RestoreSessionForReconnect(bookmark.BaseUrl);
-        bool skipSpeculativeForLockedVault = restoredAuth.Kind == IdentityResolutionKind.DeferredVaultLocked;
-        string? initialBearerAccessToken = restoredAuth.Kind == IdentityResolutionKind.Resolved
-            ? restoredAuth.Session?.AccessToken
-            : null;
-        string? initialEffectiveIdentity = restoredAuth.Kind == IdentityResolutionKind.Resolved
-            && restoredAuth.Session is { IsGuest: false } resolvedSession
-            ? resolvedSession.User.UserId
-            : bookmark.Identity;
-        string? initialEffectiveDisplayName = restoredAuth.Kind == IdentityResolutionKind.Resolved
-            && restoredAuth.Session is { IsGuest: false } resolvedNameSession
-            && !string.IsNullOrWhiteSpace(resolvedNameSession.User.DisplayName)
-            ? resolvedNameSession.User.DisplayName
-            : bookmark.DisplayName;
+        bool didMutateSameServerSession = false;
+        void RestorePreviousAuthContextIfCurrent()
+        {
+            if (didMutateSameServerSession)
+            {
+                return;
+            }
 
-        string? normalizedAutoJoinTarget = string.IsNullOrWhiteSpace(autoJoinChannelId)
-            ? null
-            : autoJoinChannelId.Trim();
+            lock (_stateSync)
+            {
+                if (_disposed || _authOperationGeneration != connectAuthGen)
+                {
+                    return;
+                }
+
+                _activeAuthSession = previousAuthSession;
+                _resolvedIdentity = previousResolvedIdentity;
+                _isCredentialStoreLocked = previousVaultLocked;
+                _directMessageRequiresAccount = previousDmRequiresAccount;
+                _activeJoinTokenIdentity = previousJoinTokenIdentity;
+            }
+
+            RaiseAuthIdentityPropertiesChanged();
+        }
+
         CancellationTokenSource? speculativeCts = null;
         Task<SpeculativeTokenResult?>? speculativeTask = null;
+        bool prewarmStarted = false;
 
         IsBusy = true;
         try
         {
-            MumboApiClient client = _clientFactory(bookmark.BaseUrl);
-            var connectStopwatch = Stopwatch.StartNew();
+            MumboApiClient client = _clientFactory(normalizedBookmark.BaseUrl);
 
+            // Step 1: Load stored session passively (never clobbering Server A's active context yet).
+            StoredAuthSession? preConnectSession = null;
+            bool preConnectLocked = false;
+            if (hasCanonicalUrl)
+            {
+                if (previousAuthSession is not null
+                    && string.Equals(previousAuthSession.CanonicalServerUrl, canonicalUrl, StringComparison.Ordinal)
+                    && !previousVaultLocked)
+                {
+                    preConnectSession = previousAuthSession;
+                }
+                else if (_authCredentialStore is not null)
+                {
+                    try
+                    {
+                        preConnectSession = _authCredentialStore.LoadAuthSession(canonicalUrl);
+                    }
+                    catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                    {
+                        preConnectLocked = true;
+                    }
+                    catch
+                    {
+                        preConnectSession = null;
+                    }
+                }
+            }
+
+            if (!IsConnectStillCurrent())
+            {
+                return;
+            }
+
+            // Step 2: Pre-connect Account local_login, <= 60s refresh, or owner-bound remembered-password re-auth
+            // BEFORE launching speculative join token fetch or tearing down Server A.
+            StoredAuthSession? resolvedSession = null;
+            bool sessionMatchesBookmarkUser = preConnectSession is { IsGuest: false }
+                && (string.IsNullOrEmpty(normalizedSavedUsername)
+                    || string.Equals(
+                        AccountAuthValidation.NormalizeUsername(preConnectSession.User.Username),
+                        normalizedSavedUsername,
+                        StringComparison.Ordinal));
+
+            if (isAccountMode && explicitPassword is not null && !string.IsNullOrEmpty(normalizedSavedUsername))
+            {
+                string? optionalDisplayName = string.IsNullOrWhiteSpace(normalizedBookmark.DisplayName)
+                    || ResolvedIdentitySummary.IsAccountUserId(normalizedBookmark.DisplayName)
+                    ? null
+                    : normalizedBookmark.DisplayName.Trim();
+                AuthSessionResponse loginResponse = await client
+                    .CreateAuthSessionAsync(
+                        new AuthSessionRequest(
+                            Mode: AccountAuthMode.LocalLogin.ToWireValue(),
+                            DisplayName: optionalDisplayName,
+                            Username: normalizedSavedUsername,
+                            Password: explicitPassword),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!IsConnectStillCurrent())
+                {
+                    return;
+                }
+
+                StoredAuthSession stored = StoredAuthSession.FromResponse(
+                    hasCanonicalUrl ? canonicalUrl : normalizedBookmark.BaseUrl,
+                    loginResponse);
+                if (hasCanonicalUrl)
+                {
+                    try
+                    {
+                        _authCredentialStore?.SaveAuthSession(stored);
+                    }
+                    catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                    {
+                        preConnectLocked = true;
+                    }
+
+                    didMutateSameServerSession = previousActiveBookmark is not null
+                        && SameCanonicalUrl(previousActiveBookmark.BaseUrl, canonicalUrl);
+                    if (effectiveRememberFlag == true && !preConnectLocked)
+                    {
+                        string owner = AccountAuthValidation.NormalizeUsername(loginResponse.User.Username ?? normalizedSavedUsername);
+                        if (owner.Length > 0)
+                        {
+                            try
+                            {
+                                SaveRememberedAccountPassword(canonicalUrl, owner, explicitPassword, activeBookmarkId: normalizedBookmark.Id);
+                            }
+                            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                            {
+                                preConnectLocked = true;
+                            }
+                        }
+                    }
+                    else if (effectiveRememberFlag == false)
+                    {
+                        ClearBookmarkRememberPassword(normalizedBookmark.Id, canonicalUrl, normalizedSavedUsername);
+                    }
+                }
+
+                resolvedSession = stored;
+            }
+            else if (preConnectLocked)
+            {
+                // Vault transiently locked: never downgrade to Guest or clear passwords.
+                resolvedSession = null;
+            }
+            else if (preConnectSession is { IsGuest: false } && (!isAccountMode || sessionMatchesBookmarkUser))
+            {
+                resolvedSession = preConnectSession;
+                if (NeedsAccessTokenRefresh(preConnectSession))
+                {
+                    try
+                    {
+                        AuthSessionResponse refreshed = await client
+                            .RefreshAuthSessionAsync(
+                                new AuthRefreshRequest(preConnectSession.RefreshToken),
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (!IsConnectStillCurrent())
+                        {
+                            return;
+                        }
+
+                        StoredAuthSession rotated = StoredAuthSession.FromResponse(
+                            canonicalUrl,
+                            refreshed,
+                            preConnectSession.Roles);
+                        try
+                        {
+                            _authCredentialStore?.SaveAuthSession(rotated);
+                        }
+                        catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                        {
+                            preConnectLocked = true;
+                        }
+
+                        didMutateSameServerSession = previousActiveBookmark is not null
+                            && SameCanonicalUrl(previousActiveBookmark.BaseUrl, canonicalUrl);
+                        resolvedSession = rotated;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception refreshEx) when (IsRefreshAuthRejectedError(refreshEx))
+                    {
+                        if (!IsConnectStillCurrent())
+                        {
+                            return;
+                        }
+
+                        string sessionUsername = AccountAuthValidation.NormalizeUsername(preConnectSession.User.Username);
+                        bool optedIn;
+                        lock (_stateSync)
+                        {
+                            optedIn = rememberPassword == true
+                                || (isAccountMode
+                                    && normalizedBookmark.RememberPassword
+                                    && string.Equals(normalizedSavedUsername, sessionUsername, StringComparison.Ordinal))
+                                || HasOtherOptedInBookmarkForServerUnderLock(canonicalUrl, excludingBookmarkId: null, sessionUsername);
+                        }
+
+                        StoredAccountPassword? pwRecord = null;
+                        if (optedIn && sessionUsername.Length > 0 && _authCredentialStore is not null)
+                        {
+                            try
+                            {
+                                pwRecord = _authCredentialStore.LoadAccountPasswordRecord(canonicalUrl);
+                            }
+                            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                            {
+                                preConnectLocked = true;
+                            }
+                            catch
+                            {
+                                pwRecord = null;
+                            }
+                        }
+
+                        // Strict fail-closed owner binding: owner metadata must be non-empty and match sessionUsername.
+                        bool ownerMatches = pwRecord is not null
+                            && !string.IsNullOrEmpty(pwRecord.Password)
+                            && sessionUsername.Length > 0
+                            && string.Equals(AccountAuthValidation.NormalizeUsername(pwRecord.NormalizedUsername), sessionUsername, StringComparison.Ordinal);
+
+                        if (preConnectLocked)
+                        {
+                            resolvedSession = null;
+                        }
+                        else if (optedIn && ownerMatches && pwRecord is not null)
+                        {
+                            AuthSessionResponse reauthResponse = await client
+                                .CreateAuthSessionAsync(
+                                    new AuthSessionRequest(
+                                        Mode: AccountAuthMode.LocalLogin.ToWireValue(),
+                                        Username: sessionUsername,
+                                        Password: pwRecord.Password),
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (!IsConnectStillCurrent())
+                            {
+                                return;
+                            }
+
+                            StoredAuthSession reauthed = StoredAuthSession.FromResponse(
+                                canonicalUrl,
+                                reauthResponse,
+                                preConnectSession.Roles);
+                            try
+                            {
+                                _authCredentialStore?.SaveAuthSession(reauthed);
+                            }
+                            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                            {
+                                preConnectLocked = true;
+                            }
+
+                            didMutateSameServerSession = previousActiveBookmark is not null
+                                && SameCanonicalUrl(previousActiveBookmark.BaseUrl, canonicalUrl);
+                            resolvedSession = reauthed;
+                        }
+                        else
+                        {
+                            RestorePreviousAuthContextIfCurrent();
+                            throw new InvalidOperationException(AccountAuthCopy.SessionExpiredToast, refreshEx);
+                        }
+                    }
+                    catch
+                    {
+                        if (!IsConnectStillCurrent())
+                        {
+                            return;
+                        }
+
+                        // Non-401/403 transient refresh failures preserve the existing cached session.
+                        resolvedSession = preConnectSession;
+                    }
+                }
+
+                if (isAccountMode && effectiveRememberFlag == false && !preConnectLocked && hasCanonicalUrl && IsConnectStillCurrent())
+                {
+                    ClearBookmarkRememberPassword(normalizedBookmark.Id, canonicalUrl, normalizedSavedUsername);
+                }
+            }
+            else if (isAccountMode)
+            {
+                if (effectiveRememberFlag == false && hasCanonicalUrl)
+                {
+                    ClearBookmarkRememberPassword(normalizedBookmark.Id, canonicalUrl, normalizedSavedUsername);
+                }
+
+                StoredAccountPassword? pwRecord = null;
+                if (resolvedRememberPassword && !string.IsNullOrEmpty(normalizedSavedUsername) && hasCanonicalUrl && _authCredentialStore is not null)
+                {
+                    try
+                    {
+                        pwRecord = _authCredentialStore.LoadAccountPasswordRecord(canonicalUrl);
+                    }
+                    catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                    {
+                        preConnectLocked = true;
+                    }
+                    catch
+                    {
+                        pwRecord = null;
+                    }
+                }
+
+                if (!preConnectLocked)
+                {
+                    // Strict fail-closed owner binding: missing or mismatched owner refuses to use stored password.
+                    bool ownerMatches = pwRecord is not null
+                        && !string.IsNullOrEmpty(pwRecord.Password)
+                        && !string.IsNullOrEmpty(normalizedSavedUsername)
+                        && string.Equals(AccountAuthValidation.NormalizeUsername(pwRecord.NormalizedUsername), normalizedSavedUsername, StringComparison.Ordinal);
+
+                    if (!resolvedRememberPassword || !ownerMatches || pwRecord is null)
+                    {
+                        RestorePreviousAuthContextIfCurrent();
+                        throw new InvalidOperationException(AccountAuthCopy.PasswordRequiredToast);
+                    }
+
+                    string? optionalDisplayName = string.IsNullOrWhiteSpace(normalizedBookmark.DisplayName)
+                        || ResolvedIdentitySummary.IsAccountUserId(normalizedBookmark.DisplayName)
+                        ? null
+                        : normalizedBookmark.DisplayName.Trim();
+                    AuthSessionResponse loginResponse = await client
+                        .CreateAuthSessionAsync(
+                            new AuthSessionRequest(
+                                Mode: AccountAuthMode.LocalLogin.ToWireValue(),
+                                DisplayName: optionalDisplayName,
+                                Username: normalizedSavedUsername,
+                                Password: pwRecord.Password),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!IsConnectStillCurrent())
+                    {
+                        return;
+                    }
+
+                    StoredAuthSession stored = StoredAuthSession.FromResponse(canonicalUrl, loginResponse);
+                    try
+                    {
+                        _authCredentialStore?.SaveAuthSession(stored);
+                    }
+                    catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+                    {
+                        preConnectLocked = true;
+                    }
+
+                    didMutateSameServerSession = previousActiveBookmark is not null
+                        && SameCanonicalUrl(previousActiveBookmark.BaseUrl, canonicalUrl);
+                    resolvedSession = stored;
+                }
+            }
+            else if (preConnectSession is not null)
+            {
+                resolvedSession = preConnectSession;
+            }
+
+            if (!IsConnectStillCurrent())
+            {
+                return;
+            }
+
+            bool skipSpeculativeForLockedVault = preConnectLocked;
+            string? initialBearerAccessToken = !preConnectLocked ? resolvedSession?.AccessToken : null;
+            string? initialEffectiveIdentity = !preConnectLocked && resolvedSession is { IsGuest: false } resolvedAccount
+                ? resolvedAccount.User.UserId
+                : normalizedBookmark.Identity;
+            string? initialEffectiveDisplayName = !preConnectLocked && resolvedSession is { IsGuest: false } resolvedNameSession
+                ? ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+                    resolvedNameSession.User.DisplayName,
+                    resolvedNameSession.User.Username,
+                    resolvedNameSession.User.UserId,
+                    isGuest: false)
+                : normalizedBookmark.PreferredDisplayLabel;
+
+            string? normalizedAutoJoinTarget = string.IsNullOrWhiteSpace(autoJoinChannelId)
+                ? null
+                : autoJoinChannelId.Trim();
+
+            var connectStopwatch = Stopwatch.StartNew();
+            prewarmStarted = true;
             CancellationTokenSource prewarmCts = ResetPrewarmCts(cancellationToken);
             Task<long> healthTask = MeasureHealthAsync(client, cancellationToken);
             Task<ServerInfo> infoTask = FetchServerInfoAndPrewarmAsync(client, prewarmCts.Token, cancellationToken);
@@ -5223,7 +6334,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 speculativeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 speculativeTask = TryFetchSpeculativeJoinTokenAsync(
                     client,
-                    bookmark,
+                    normalizedBookmark,
                     normalizedAutoJoinTarget,
                     speculativeCts.Token,
                     initialBearerAccessToken,
@@ -5234,38 +6345,125 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await Task.WhenAll(healthTask, infoTask, channelsTask, presenceTask).ConfigureAwait(false);
             connectStopwatch.Stop();
 
+            if (!IsConnectStillCurrent())
+            {
+                if (speculativeCts is not null)
+                {
+                    TryCancel(speculativeCts);
+                    speculativeCts.Dispose();
+                    speculativeCts = null;
+                }
+
+                return;
+            }
+
             long healthLatencyMs = await healthTask.ConfigureAwait(false);
             ServerInfo info = await infoTask.ConfigureAwait(false);
             IReadOnlyList<Channel> channels = await channelsTask.ConfigureAwait(false);
             IReadOnlyList<PresenceParticipant>? presence = await presenceTask.ConfigureAwait(false);
             double serverConnectMs = connectStopwatch.Elapsed.TotalMilliseconds;
 
+            // Tear down previous server resources only AFTER target auth + initial fetch succeeded.
+            CancelActiveSwitch();
+            CancelAndClearSpeculativeJoinToken();
+            WipeEphemeralWhipSession();
+            ResetLiveStageLocalState(clearChannelStreams: true);
+            await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
+            ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: switchingServerOrIdentity);
+            ClearModeratorSession();
+            _activeVoiceServerUrl = null;
+            await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+            await StopServerLatencyPollingAsync().ConfigureAwait(false);
+            if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
+            {
+                await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await StopEventStreamAsync().ConfigureAwait(false);
+
+            if (!IsConnectStillCurrent())
+            {
+                if (speculativeCts is not null)
+                {
+                    TryCancel(speculativeCts);
+                    speculativeCts.Dispose();
+                    speculativeCts = null;
+                }
+
+                return;
+            }
 
             ResetChatHistoryTracking();
             ClearReadReceiptAndDirectState(bumpScopeGeneration: true, clearFocusedDirectPeer: switchingServerOrIdentity);
             ulong connectedScopeGen;
             lock (_stateSync)
             {
+                if (_disposed || _authOperationGeneration != connectAuthGen)
+                {
+                    if (speculativeCts is not null)
+                    {
+                        TryCancel(speculativeCts);
+                        speculativeCts.Dispose();
+                        speculativeCts = null;
+                    }
+
+                    return;
+                }
+
                 connectedScopeGen = _sessionScopeGeneration;
                 _lastServerConnectMs = serverConnectMs;
-            }
 
-            _apiClient = client;
-            _lastEventId = null;
-            ActiveBookmark = bookmark;
-            ServerInfo = info;
-            LatencyMs = healthLatencyMs;
-            IsConnected = true;
-            lock (_stateSync)
-            {
-                if (_authOperationGeneration != connectAuthGen)
+                if (preConnectLocked)
+                {
+                    _activeAuthSession = null;
+                    _isCredentialStoreLocked = true;
+                    _directMessageRequiresAccount = false;
+                    if (hasCanonicalUrl)
+                    {
+                        _lockedServerUrls.Add(canonicalUrl);
+                        if (_identityCache.TryGetValue(canonicalUrl, out ResolvedIdentitySummary? cachedLocked))
+                        {
+                            ResolvedIdentitySummary lockedSummary = cachedLocked.WithCredentialStoreLocked(true);
+                            _identityCache[canonicalUrl] = lockedSummary;
+                            _resolvedIdentity = lockedSummary;
+                        }
+                        else
+                        {
+                            _resolvedIdentity = null;
+                        }
+                    }
+                }
+                else if (resolvedSession is not null)
+                {
+                    ResolvedIdentitySummary summary = resolvedSession.ToRedactedSummary(
+                        hasStoredCredentials: _authCredentialStore is not null,
+                        isCredentialStoreLocked: false);
+                    _identityCache[resolvedSession.CanonicalServerUrl] = summary;
+                    _lockedServerUrls.Remove(resolvedSession.CanonicalServerUrl);
+                    _activeAuthSession = resolvedSession;
+                    _resolvedIdentity = summary;
+                    _isCredentialStoreLocked = false;
+                    _directMessageRequiresAccount = false;
+                }
+                else
                 {
                     _activeAuthSession = null;
                     _resolvedIdentity = null;
                     _isCredentialStoreLocked = false;
+                    _directMessageRequiresAccount = false;
+                    if (hasCanonicalUrl)
+                    {
+                        _lockedServerUrls.Remove(canonicalUrl);
+                    }
                 }
             }
+
+            _apiClient = client;
+            _lastEventId = null;
+            ActiveBookmark = normalizedBookmark;
+            ServerInfo = info;
+            LatencyMs = healthLatencyMs;
+            IsConnected = true;
 
             RaiseAuthIdentityPropertiesChanged();
 
@@ -5310,7 +6508,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            CancelPrewarm();
+            if (prewarmStarted)
+            {
+                CancelPrewarm();
+            }
+
             if (speculativeCts is not null)
             {
                 TryCancel(speculativeCts);
@@ -5318,25 +6520,24 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 speculativeCts = null;
             }
 
-            IsConnected = false;
-            lock (_stateSync)
+            if (IsConnectStillCurrent())
             {
-                if (_authOperationGeneration == connectAuthGen)
-                {
-                    _activeAuthSession = null;
-                    _resolvedIdentity = null;
-                    _isCredentialStoreLocked = false;
-                    _directMessageRequiresAccount = false;
-                }
+                RestorePreviousAuthContextIfCurrent();
+                string message = ex is MumboApiException
+                    ? AccountAuthErrorMapper.UserMessage(ex)
+                    : ex.Message;
+                PushToast("Connection failed", message, ToastSeverity.Error);
             }
 
-            RaiseAuthIdentityPropertiesChanged();
-            PushToast("Connection failed", ex.Message, ToastSeverity.Error);
             throw;
         }
         catch
         {
-            CancelPrewarm();
+            if (prewarmStarted)
+            {
+                CancelPrewarm();
+            }
+
             if (speculativeCts is not null)
             {
                 TryCancel(speculativeCts);
@@ -5344,11 +6545,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 speculativeCts = null;
             }
 
+            RestorePreviousAuthContextIfCurrent();
             throw;
         }
         finally
         {
-            IsBusy = false;
+            bool shouldResetBusy;
+            lock (_stateSync)
+            {
+                shouldResetBusy = _authOperationGeneration == connectAuthGen;
+            }
+
+            if (shouldResetBusy)
+            {
+                IsBusy = false;
+            }
         }
     }
 
@@ -5548,6 +6759,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        // Immediately bump generation and unlock busy state so concurrent connects cannot write back
+        // and UI controls never remain stuck disabled while transport teardown completes.
+        lock (_stateSync)
+        {
+            _authOperationGeneration++;
+        }
+
+        IsBusy = false;
         CancelActiveSwitch();
         CancelPrewarm();
         CancelAndClearSpeculativeJoinToken();
@@ -5576,7 +6795,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         SetLocalAudioLevel(0f);
         lock (_stateSync)
         {
-            _authOperationGeneration++;
             _activeAuthSession = null;
             _resolvedIdentity = null;
             _isCredentialStoreLocked = false;
@@ -6274,6 +7492,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             logoutAuthGen = ++_authOperationGeneration;
         }
 
+        IsBusy = false;
+
         string? canonicalTarget = null;
         if (ServerUrlNormalizer.TryCredentialScopeKey(rawTargetUrl, out string parsedCanonical))
         {
@@ -6332,6 +7552,55 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             catch
             {
                 // Ignore unexpected store wipe errors; in-memory credentials are already cleared.
+            }
+
+            try
+            {
+                // Always clear remembered account password on explicit Sign Out (even when includePassphrase == false).
+                _authCredentialStore.DeleteAccountPassword(canonicalTarget);
+            }
+            catch (AuthCredentialStoreException ex) when (ex.IsTransientLock)
+            {
+                wipedLocked = true;
+            }
+            catch
+            {
+                // Ignore unexpected store wipe errors; in-memory credentials are already cleared.
+            }
+        }
+
+        bool bookmarksMutated = false;
+        if (canonicalTarget is not null)
+        {
+            lock (_stateSync)
+            {
+                _rememberedPasswordServerUrls.Remove(canonicalTarget);
+                if (wipedLocked)
+                {
+                    _lockedServerUrls.Add(canonicalTarget);
+                }
+                else
+                {
+                    _lockedServerUrls.Remove(canonicalTarget);
+                }
+
+                for (int i = 0; i < _bookmarks.Count; i++)
+                {
+                    ServerBookmark bm = _bookmarks[i];
+                    if (bm.RememberPassword
+                        && ServerUrlNormalizer.TryCredentialScopeKey(bm.BaseUrl, out string bmCanon)
+                        && string.Equals(bmCanon, canonicalTarget, StringComparison.Ordinal))
+                    {
+                        _bookmarks[i] = bm with { RememberPassword = false };
+                        bookmarksMutated = true;
+                    }
+                }
+            }
+
+            if (bookmarksMutated)
+            {
+                _bookmarkStore?.Save(_bookmarks);
+                OnPropertyChanged(nameof(Bookmarks));
             }
         }
 

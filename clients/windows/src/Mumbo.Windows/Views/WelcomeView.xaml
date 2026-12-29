@@ -74,13 +74,35 @@
                     </Button>
                 </StackPanel>
             </ScrollViewer>
-            <Grid Grid.Row="2" Padding="8" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <FontIcon Glyph="&#xE77B;" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock Text="Not signed in" FontSize="12" VerticalAlignment="Center"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                </StackPanel>
-                <Button HorizontalAlignment="Right" Click="OnPreferencesClicked" Background="Transparent" BorderThickness="0"
+            <Grid Grid.Row="2" Padding="8" ColumnSpacing="4" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" ColumnSpacing="8" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon x:Name="WelcomeFooterIdentityIcon" Glyph="&#xE77B;" FontSize="16"
+                              Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock x:Name="WelcomeFooterIdentityText" Text="Not signed in" FontSize="12"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="WelcomeFooterIdentityTypeText" Visibility="Collapsed" FontSize="10"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                    </StackPanel>
+                </Grid>
+                <Button x:Name="WelcomeFooterSignOutButton" Grid.Column="1" Visibility="Collapsed"
+                        Click="OnFooterSignOutClicked" Background="Transparent" BorderThickness="0" Padding="6"
+                        ToolTipService.ToolTip="Sign Out &amp; Clear Credentials"
+                        AutomationProperties.Name="Sign Out &amp; Clear Credentials">
+                    <FontIcon Glyph="&#xF3B1;" FontSize="14" Foreground="{ThemeResource NeoSemanticRedBrush}" />
+                </Button>
+                <Button Grid.Column="2" HorizontalAlignment="Right" Click="OnPreferencesClicked" Background="Transparent" BorderThickness="0" Padding="6"
                         ToolTipService.ToolTip="Preferences" AutomationProperties.Name="Preferences">
                     <FontIcon Glyph="&#xE713;" FontSize="16" />
                 </Button>
@@ -170,6 +192,62 @@
                         </Button>
                     </Grid>
                 </Border>
+                <!-- Secret-free hydrated saved account summary card (zero auth prompts, zero mic init) -->
+                <Border
+                    x:Name="WelcomeIdentitySummaryCard"
+                    Visibility="Collapsed"
+                    CornerRadius="18"
+                    Padding="16,12"
+                    Background="{ThemeResource NeoLiquidGlassStaticFallbackBrush}"
+                    BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
+                    BorderThickness="1">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon
+                            Grid.Column="0"
+                            Glyph="&#xEA18;"
+                            FontSize="20"
+                            Foreground="{ThemeResource NeoSemanticBlueBrush}"
+                            VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <TextBlock
+                                    x:Name="WelcomeIdentityTitleText"
+                                    FontSize="14"
+                                    FontWeight="SemiBold"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    x:Name="WelcomeIdentityHandleText"
+                                    Visibility="Collapsed"
+                                    FontSize="12"
+                                    FontFamily="{StaticResource NeoMonoFontFamily}"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock
+                                x:Name="WelcomeIdentityMetaText"
+                                FontSize="11"
+                                TextTrimming="CharacterEllipsis"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <Button
+                            x:Name="WelcomeIdentitySignOutButton"
+                            Grid.Column="2"
+                            CornerRadius="8"
+                            Padding="10,5"
+                            FontSize="12"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center"
+                            Foreground="{ThemeResource NeoSemanticRedBrush}"
+                            Content="Sign Out &amp; Clear Credentials"
+                            AutomationProperties.Name="Sign Out &amp; Clear Credentials"
+                            Click="OnFooterSignOutClicked" />
+                    </Grid>
+                </Border>
                 <Border
                     x:Name="QuickConnectCard"
                     CornerRadius="27"
@@ -242,7 +320,44 @@
                                 TextChanged="OnQuickConnectInputChanged" />
                         </StackPanel>
 
-                        <StackPanel Spacing="4">
+                        <Border
+                            CornerRadius="10"
+                            Padding="3"
+                            Background="#1A8E8E93"
+                            BorderBrush="#2E8E8E93"
+                            BorderThickness="1"
+                            AutomationProperties.Name="Connection Mode">
+                            <Grid ColumnSpacing="2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="QuickModeGuestButton"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="7"
+                                    Padding="8,5"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    BorderThickness="0"
+                                    Content="Guest"
+                                    Click="OnQuickModeGuestClicked" />
+                                <Button
+                                    x:Name="QuickModeAccountButton"
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="7"
+                                    Padding="8,5"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    BorderThickness="0"
+                                    Content="Account"
+                                    Click="OnQuickModeAccountClicked" />
+                            </Grid>
+                        </Border>
+
+                        <StackPanel x:Name="QuickConnectGuestFieldsPanel" Spacing="4">
                             <TextBlock
                                 Text="Username / Display Name"
                                 FontSize="12"
@@ -254,6 +369,68 @@
                                 CornerRadius="10"
                                 KeyDown="OnQuickConnectKeyDown"
                                 TextChanged="OnQuickConnectInputChanged" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="QuickConnectAccountFieldsPanel" Visibility="Collapsed" Spacing="10">
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="QuickConnectAccountUsernameLabel"
+                                    Text="Username"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBox
+                                    x:Name="QuickConnectAccountUsernameBox"
+                                    PlaceholderText="alice"
+                                    CornerRadius="10"
+                                    AutomationProperties.Name="Username"
+                                    KeyDown="OnQuickConnectKeyDown"
+                                    TextChanged="OnQuickConnectInputChanged" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="QuickConnectPasswordLabel"
+                                    Text="Password"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <PasswordBox
+                                    x:Name="QuickConnectPasswordBox"
+                                    PasswordRevealMode="Peek"
+                                    CornerRadius="10"
+                                    AutomationProperties.Name="Password"
+                                    KeyDown="OnQuickConnectKeyDown"
+                                    PasswordChanged="OnQuickConnectPasswordChanged" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="QuickConnectAccountDisplayNameLabel"
+                                    Text="Display Name (Optional)"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBox
+                                    x:Name="QuickConnectAccountDisplayNameBox"
+                                    PlaceholderText="Optional display name"
+                                    CornerRadius="10"
+                                    AutomationProperties.Name="Display Name (Optional)"
+                                    KeyDown="OnQuickConnectKeyDown"
+                                    TextChanged="OnQuickConnectInputChanged" />
+                            </StackPanel>
+
+                            <CheckBox
+                                x:Name="QuickConnectRememberPasswordCheckBox"
+                                Content="Remember account &amp; password"
+                                FontSize="12" />
+
+                            <TextBlock
+                                x:Name="QuickConnectPasswordNoteText"
+                                Text="Passwords are stored only in Windows DPAPI (CurrentUser) when enabled and are never included in bookmarks or exports."
+                                FontSize="11"
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
 
                         <Button

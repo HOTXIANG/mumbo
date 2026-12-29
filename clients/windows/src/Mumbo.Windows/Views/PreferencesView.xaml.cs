@@ -800,7 +800,7 @@ public sealed partial class PreferencesView : UserControl
         AdvancedLogPathText.Text = path;
     }
 
-    /// <summary>Updates the Account tab identity, auth state, vault lock status, and server scope summary.</summary>
+    /// <summary>Updates the Account tab identity, auth state, vault lock status, remembered-password flag, and server scope summary.</summary>
     public void SetAccountContext(
         string? identity,
         string? displayName,
@@ -808,7 +808,9 @@ public sealed partial class PreferencesView : UserControl
         bool isConnected,
         bool isSignedInToServerAccount = false,
         bool isCredentialStoreLocked = false,
-        string? authMethod = null)
+        string? authMethod = null,
+        string? username = null,
+        bool hasRememberedPassword = false)
     {
         if (!isConnected)
         {
@@ -829,12 +831,40 @@ public sealed partial class PreferencesView : UserControl
             AccountStatusText.Text = "Connected (Guest)";
         }
 
+        // Technical raw usr_... ID is intentionally reserved strictly for the User ID row.
+        AccountUserIdLabel.Text = AccountAuthLocalization.Get("AuthUserIdLabel");
+        AccountUsernameLabel.Text = AccountAuthLocalization.Get("AuthUsernameLabel");
+        AccountRememberedPasswordLabel.Text = AccountAuthLocalization.Get("AuthRememberedPasswordLabel");
+
         AccountIdentityText.Text = string.IsNullOrWhiteSpace(identity) ? "—" : identity.Trim();
-        AccountDisplayNameText.Text = string.IsNullOrWhiteSpace(displayName) ? "—" : displayName.Trim();
+        string preferredDisplay = Mumbo.Core.Models.ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+            displayName,
+            username,
+            identity,
+            isGuest: !isSignedInToServerAccount);
+        AccountDisplayNameText.Text = string.IsNullOrWhiteSpace(identity) && string.IsNullOrWhiteSpace(displayName) && string.IsNullOrWhiteSpace(username)
+            ? "—"
+            : preferredDisplay;
+        string? cleanHandle = Mumbo.Core.Models.ResolvedIdentitySummary.ResolvePreferredHandle(username, isSignedInToServerAccount ? null : identity);
+        AccountUsernameText.Text = cleanHandle is null ? "—" : $"@{cleanHandle}";
+
+        bool isLight = ActualTheme == ElementTheme.Light;
+        Brush savedBrush = new SolidColorBrush(hasRememberedPassword
+            ? (isLight
+                ? global::Windows.UI.Color.FromArgb(0xFF, 0x34, 0xC7, 0x59)
+                : global::Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58))
+            : (isLight
+                ? global::Windows.UI.Color.FromArgb(0xFF, 0x5A, 0x5A, 0x5F)
+                : global::Windows.UI.Color.FromArgb(0xFF, 0xA6, 0xA6, 0xAA)));
+        AccountRememberedPasswordIcon.Foreground = savedBrush;
+        AccountRememberedPasswordText.Foreground = savedBrush;
+        AccountRememberedPasswordText.Text = AccountAuthLocalization.Get(
+            hasRememberedPassword ? "AuthSavedInVault" : "AuthNotSaved");
+
         AccountServerUrlText.Text = string.IsNullOrWhiteSpace(serverUrl) ? "Not connected" : serverUrl.Trim();
 
         AccountSignInButtonText.Text = AccountAuthLocalization.Get("AuthSignInOrRegister");
-        AccountSignOutButtonText.Text = AccountAuthLocalization.Get("AuthSignOut");
+        AccountSignOutButtonText.Text = AccountAuthLocalization.Get("AuthSignOutAndClear");
         AccountConnectRequiredText.Text = AccountAuthLocalization.Get("AuthConnectRequired");
         AccountVaultLockedText.Text = AccountAuthLocalization.Get("AuthVaultLocked");
 
