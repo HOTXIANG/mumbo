@@ -347,23 +347,41 @@ function readPersistedAuthStore(storage: StorageLike | null): PersistedAuthSessi
     return { version: 1, sessions: {} };
   }
   if (!raw || raw.trim().length === 0) return { version: 1, sessions: {} };
+  let dirty = false;
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedAuthSessionStore>;
     if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
       return { version: 1, sessions: {} };
     }
     if (!parsed.sessions || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions)) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
       return { version: 1, sessions: {} };
     }
     const clean: Record<string, PersistedAuthSessionRecord> = {};
     for (const [key, value] of Object.entries(parsed.sessions)) {
       const canonical = canonicalizeAuthSessionServerUrl(key);
-      if (!canonical) continue;
+      if (!canonical) {
+        dirty = true;
+        continue;
+      }
+      if (canonical !== key) {
+        dirty = true;
+      }
       const sanitized = sanitizePersistedSessionRecord(value, canonical);
-      if (sanitized) clean[canonical] = sanitized;
+      if (sanitized) {
+        clean[canonical] = sanitized;
+      } else {
+        dirty = true;
+      }
     }
-    return { version: 1, sessions: clean };
+    const result = { version: 1 as const, sessions: clean };
+    if (dirty) {
+      writePersistedAuthStore(result, storage);
+    }
+    return result;
   } catch {
+    writePersistedAuthStore({ version: 1, sessions: {} }, storage);
     return { version: 1, sessions: {} };
   }
 }

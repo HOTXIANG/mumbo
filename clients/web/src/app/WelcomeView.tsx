@@ -434,6 +434,9 @@ export function WelcomeView({
 
           <p class="welcome-hint">
             Microphone stays inactive until you explicitly join a voice channel.{" "}
+            {hasRestoredSession && authMode === "guest"
+              ? `Connecting will resume ${restoredDisplayLabel}; click Sign Out & Clear Session above to join as Guest. `
+              : ""}
             {authMode === "account" || hasRestoredSession ? WEB_SESSION_MEMORY_NOTICE : ""}
           </p>
         </form>

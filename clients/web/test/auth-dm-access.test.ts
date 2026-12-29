@@ -1272,7 +1272,7 @@ test("sessionStorage auth persistence scopes by canonical URL, strips/rejects se
     false,
   );
 
-  // Records tampered with forbidden secret fields are ignored on load.
+  // Records tampered with forbidden secret fields are ignored AND scrubbed immediately on load.
   sessionStore.setItem(
     SESSION_AUTH_STORAGE_KEY,
     JSON.stringify({
@@ -1293,6 +1293,56 @@ test("sessionStorage auth persistence scopes by canonical URL, strips/rejects se
     }),
   );
   assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  // Invalid JSON and wrong version are also scrubbed immediately on load.
+  sessionStore.setItem(SESSION_AUTH_STORAGE_KEY, "{not-valid-json");
+  assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  sessionStore.setItem(SESSION_AUTH_STORAGE_KEY, JSON.stringify({ version: 2, sessions: {} }));
+  assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  // Server A valid + Server B tampered: B is scrubbed immediately while A is preserved.
+  sessionStore.setItem(
+    SESSION_AUTH_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        "http://127.0.0.1:8080": {
+          version: 1,
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: authRes.user,
+          access_token: authRes.access_token,
+          access_expires_at: authRes.access_expires_at,
+          refresh_token: authRes.refresh_token,
+          refresh_expires_at: authRes.refresh_expires_at,
+          family_id: authRes.family_id,
+          auth_method: authRes.auth_method,
+        },
+        "http://127.0.0.1:9099": {
+          version: 1,
+          canonical_server_url: "http://127.0.0.1:9099",
+          user: { ...authRes.user, password: "tampered-b-password" },
+          access_token: "at_b",
+          access_expires_at: authRes.access_expires_at,
+          refresh_token: "rt_b",
+          refresh_expires_at: authRes.refresh_expires_at,
+          family_id: "fam_b",
+          auth_method: "local_login",
+        },
+      },
+    }),
+  );
+  clearPersistedAuthSession("http://127.0.0.1:9099", sessionStore);
+  const afterScrubRaw = sessionStore.getItem(SESSION_AUTH_STORAGE_KEY) ?? "";
+  assert.equal(afterScrubRaw.includes("tampered-b-password"), false);
+  assert.equal(afterScrubRaw.includes("127.0.0.1:9099"), false);
+  assert.equal(
+    loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore)?.user.user_id,
+    "usr_alice01",
+  );
 
   // Token expiry helper checks <= 60s leeway and invalid timestamps.
   const now = Date.parse("2026-12-29T00:00:00Z");
@@ -1543,88 +1593,207 @@ test("Pre-connect Account login, Disconnect preserving sessionStorage, proactive
       sessionStorage: sessionStorageSpy,
       nowMs: () => fakeNowMs,
     });
-    reloaded.setServerUrl("http://127.0.0.1:8080");
-    assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
-    assert.equal(reloaded.getState().keepSignedInThisSession, true);
-    assert.equal(callOrder.length, reloadedCallsStart);
+    try {
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      assert.equal(reloaded.getState().keepSignedInThisSession, true);
+      assert.equal(callOrder.length, reloadedCallsStart);
 
-    // 5. Reconnect with <=60s access token triggers proactive refresh BEFORE join token.
-    callOrder.length = 0;
-    tokenCalls.length = 0;
-    const reconnOk = await reloaded.connectToServer("http://127.0.0.1:8080", {
-      autoJoinChannelId: "ch-1",
-    });
-    assert.equal(reconnOk, true);
-    assert.equal(refreshCount, 1);
-    assert.ok(callOrder.indexOf("auth_refresh") < callOrder.indexOf("join_token"));
-    assert.equal(tokenCalls[0]?.auth, `Bearer ${rotatedAuth.access_token}`);
-    assert.ok(
-      (sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY) ?? "").includes(rotatedAuth.refresh_token),
-    );
+      // 5. Reconnect with <=60s access token triggers proactive refresh BEFORE join token.
+      callOrder.length = 0;
+      tokenCalls.length = 0;
+      const reconnOk = await reloaded.connectToServer("http://127.0.0.1:8080", {
+        autoJoinChannelId: "ch-1",
+      });
+      assert.equal(reconnOk, true);
+      assert.equal(refreshCount, 1);
+      assert.ok(callOrder.indexOf("auth_refresh") < callOrder.indexOf("join_token"));
+      assert.equal(tokenCalls[0]?.auth, `Bearer ${rotatedAuth.access_token}`);
+      assert.ok(
+        (sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY) ?? "").includes(rotatedAuth.refresh_token),
+      );
 
-    // Fresh token (>60s remaining) skips refresh on next reconnect.
-    await reloaded.disconnectServer();
-    await reloaded.connectToServer("http://127.0.0.1:8080");
-    assert.equal(refreshCount, 1);
+      // Fresh token (>60s remaining) skips refresh on next reconnect.
+      await reloaded.disconnectServer();
+      await reloaded.connectToServer("http://127.0.0.1:8080");
+      assert.equal(refreshCount, 1);
 
-    // 6. Stale refresh response after disconnectServer cannot resurrect session or overwrite storage.
-    await reloaded.disconnectServer();
-    fakeNowMs = Date.parse("2026-12-29T00:59:30Z"); // 30s left on rotated token
-    refreshMode = "deferred";
-    deferredRefresh = createDeferred<Response>();
-    const inflightConnect = reloaded.connectToServer("http://127.0.0.1:8080");
-    await waitFor(() => refreshCount === 2);
-    await reloaded.disconnectServer();
-    reloaded.setKeepSignedInThisSession(false);
-    deferredRefresh.resolve(
-      makeJsonResponse(makeAuthResponse({ access_token: "at_resurrected", refresh_token: "rt_resurrected" })),
-    );
-    assert.equal(await inflightConnect, false);
-    assert.equal(reloaded.getState().accountSummary, null);
-    assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      // 6. Stale refresh response after disconnectServer cannot resurrect session or overwrite storage.
+      await reloaded.disconnectServer();
+      fakeNowMs = Date.parse("2026-12-29T00:59:30Z"); // 30s left on rotated token
+      refreshMode = "deferred";
+      deferredRefresh = createDeferred<Response>();
+      const inflightConnect = reloaded.connectToServer("http://127.0.0.1:8080");
+      await waitFor(() => refreshCount === 2);
+      await reloaded.disconnectServer();
+      reloaded.setKeepSignedInThisSession(false);
+      deferredRefresh.resolve(
+        makeJsonResponse(makeAuthResponse({ access_token: "at_resurrected", refresh_token: "rt_resurrected" })),
+      );
+      assert.equal(await inflightConnect, false);
+      assert.equal(reloaded.getState().accountSummary, null);
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
 
-    // 7. Expired/revoked refresh (401) clears sessionStorage, stays on WelcomeView, no Guest fallback.
-    savePersistedAuthSession(
-      {
-        canonical_server_url: "http://127.0.0.1:8080",
-        user: initialAuth.user,
-        access_token: "at_expired",
-        access_expires_at: "2026-12-29T00:00:00Z",
-        refresh_token: "rt_revoked",
-        refresh_expires_at: "2027-01-29T00:00:00Z",
-        family_id: "fam_01",
-        auth_method: "local_login",
-      },
-      sessionStorageSpy,
-    );
-    refreshMode = "401";
-    const expiredOk = await reloaded.connectToServer("http://127.0.0.1:8080");
-    assert.equal(expiredOk, false);
-    assert.equal(reloaded.getState().serverConnected, false);
-    assert.equal(reloaded.getState().preconnectAuthMode, "account");
-    assert.equal(reloaded.getState().serverError, "Your session expired. Please sign in again.");
-    assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      // 7. Expired/revoked refresh (401) clears sessionStorage, stays on WelcomeView, no Guest fallback.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: "at_expired",
+          access_expires_at: "2026-12-29T00:00:00Z",
+          refresh_token: "rt_revoked",
+          refresh_expires_at: "2027-01-29T00:00:00Z",
+          family_id: "fam_01",
+          auth_method: "local_login",
+        },
+        sessionStorageSpy,
+      );
+      refreshMode = "401";
+      const expiredOk = await reloaded.connectToServer("http://127.0.0.1:8080");
+      assert.equal(expiredOk, false);
+      assert.equal(reloaded.getState().serverConnected, false);
+      assert.equal(reloaded.getState().preconnectAuthMode, "account");
+      assert.equal(reloaded.getState().serverError, "Your session expired. Please sign in again.");
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
 
-    // 8. Sign Out from disconnected WelcomeView clears sessionStorage and revokes server session best-effort.
-    savePersistedAuthSession(
-      {
-        canonical_server_url: "http://127.0.0.1:8080",
-        user: initialAuth.user,
-        access_token: rotatedAuth.access_token,
-        access_expires_at: rotatedAuth.access_expires_at,
-        refresh_token: rotatedAuth.refresh_token,
-        refresh_expires_at: rotatedAuth.refresh_expires_at,
-        family_id: rotatedAuth.family_id,
-        auth_method: rotatedAuth.auth_method,
-      },
-      sessionStorageSpy,
-    );
-    await reloaded.logoutAuthSession();
-    assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
-    assert.equal(reloaded.getState().restoredAccountSummary, null);
-    assert.equal(logoutCalls, 1);
+      // 8. Sign Out from disconnected WelcomeView clears sessionStorage and revokes server session best-effort.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: rotatedAuth.access_token,
+          access_expires_at: rotatedAuth.access_expires_at,
+          refresh_token: rotatedAuth.refresh_token,
+          refresh_expires_at: rotatedAuth.refresh_expires_at,
+          family_id: rotatedAuth.family_id,
+          auth_method: rotatedAuth.auth_method,
+        },
+        sessionStorageSpy,
+      );
+      await reloaded.logoutAuthSession();
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(logoutCalls, 1);
 
-    reloaded.dispose();
+      // 9. logoutAuthSession during an in-flight pre-connect refresh unlocks serverConnecting immediately
+      //    and suppresses late rejection/resolution (no stuck UI, no stale error toast, no resurrection).
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: "at_expiring",
+          access_expires_at: "2026-12-29T00:00:00Z",
+          refresh_token: "rt_inflight",
+          refresh_expires_at: "2027-01-29T00:00:00Z",
+          family_id: "fam_01",
+          auth_method: "local_login",
+        },
+        sessionStorageSpy,
+      );
+      refreshMode = "deferred";
+      deferredRefresh = createDeferred<Response>();
+      const prevRefreshCount = refreshCount;
+      const prevErrorToasts = reloaded.getState().toasts.filter((t) => t.tone === "error").length;
+      const abortedConnect = reloaded.connectToServer("http://127.0.0.1:8080");
+      await waitFor(() => refreshCount === prevRefreshCount + 1);
+      assert.equal(reloaded.getState().serverConnecting, true);
+      await reloaded.logoutAuthSession();
+      assert.equal(reloaded.getState().serverConnecting, false);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      deferredRefresh.reject(new Error("late network failure after logout"));
+      assert.equal(await abortedConnect, false);
+      assert.equal(reloaded.getState().serverConnecting, false);
+      assert.equal(reloaded.getState().accountSummary, null);
+      assert.equal(reloaded.getState().serverError, null);
+      assert.equal(
+        reloaded.getState().toasts.filter((t) => t.tone === "error").length,
+        prevErrorToasts,
+      );
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+      // 10. Server A has a saved session -> direct connectToServer / connectWithAccount to Server B
+      //     failing MUST clear A's restoredAccountSummary & keepSignedInThisSession from B's state,
+      //     and Sign Out on B MUST leave A's sessionStorage record untouched.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: rotatedAuth.access_token,
+          access_expires_at: rotatedAuth.access_expires_at,
+          refresh_token: rotatedAuth.refresh_token,
+          refresh_expires_at: rotatedAuth.refresh_expires_at,
+          family_id: rotatedAuth.family_id,
+          auth_method: rotatedAuth.auth_method,
+        },
+        sessionStorageSpy,
+      );
+      reloaded.setServerUrl("http://127.0.0.1:9099");
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      assert.equal(reloaded.getState().keepSignedInThisSession, true);
+
+      authFailNext = true;
+      const bAccountFail = await reloaded.connectWithAccount(
+        { username: "bob", password: "wrong-b-password", keepSignedIn: true },
+        "http://127.0.0.1:9099",
+      );
+      assert.equal(bAccountFail, false);
+      assert.equal(reloaded.getState().serverUrl, "http://127.0.0.1:9099");
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(reloaded.getState().keepSignedInThisSession, false);
+      await reloaded.logoutAuthSession();
+      assert.equal(
+        loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+        rotatedAuth.refresh_token,
+      );
+
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      const bEmptyFail = await reloaded.connectWithAccount(
+        { username: "", password: "", keepSignedIn: true },
+        "http://127.0.0.1:9099",
+      );
+      assert.equal(bEmptyFail, false);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(reloaded.getState().keepSignedInThisSession, false);
+      assert.equal(
+        loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+        rotatedAuth.refresh_token,
+      );
+
+      // Also test non-account connectToServer("http://127.0.0.1:9099") failing on unreachable B.
+      const failingBFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.startsWith("http://127.0.0.1:9099")) {
+          throw new Error("server B unreachable");
+        }
+        return fetchImpl(input);
+      };
+      const iso = new MumboWebClientController({
+        transport: new LiveKitWebVoiceTransport({ roomFactory }),
+        roomFactory,
+        fetchImpl: failingBFetch,
+        storage: localStorageSpy,
+        sessionStorage: sessionStorageSpy,
+        nowMs: () => fakeNowMs,
+      });
+      try {
+        iso.setServerUrl("http://127.0.0.1:8080");
+        assert.equal(iso.getState().restoredAccountSummary?.display_name, "alice");
+        assert.equal(await iso.connectToServer("http://127.0.0.1:9099"), false);
+        assert.equal(iso.getState().restoredAccountSummary, null);
+        assert.equal(iso.getState().keepSignedInThisSession, false);
+        assert.equal(
+          loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+          rotatedAuth.refresh_token,
+        );
+      } finally {
+        iso.dispose();
+      }
+    } finally {
+      reloaded.dispose();
+    }
   } finally {
     controller.dispose();
   }

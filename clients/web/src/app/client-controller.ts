@@ -1341,7 +1341,7 @@ export class MumboWebClientController {
       ) {
         return null;
       }
-      if (err instanceof MumboAPIError && err.status === 401) {
+      if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
         clearPersistedAuthSession(session.canonicalServerUrl, this.sessionStorage);
         this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
         this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
@@ -1403,7 +1403,7 @@ export class MumboWebClientController {
       ) {
         return null;
       }
-      if (err instanceof MumboAPIError && err.status === 401) {
+      if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
         clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
         this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
         this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
@@ -1428,9 +1428,13 @@ export class MumboWebClientController {
     const session = this.activeAuthSession ?? storedSession;
     const hadVoiceChannel = this.state.joinedChannelId !== null;
     const wasServerConnected = this.state.serverConnected;
+    const wasServerConnecting = this.state.serverConnecting;
     const expectedAuthGen = ++this.authOperationGeneration;
     this.sessionPersistenceGen += 1;
     this.sessionScopeGeneration += 1;
+    if (wasServerConnecting) {
+      this.serverConnectGen += 1;
+    }
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
     this.channelSwitchGen += 1;
@@ -1442,6 +1446,10 @@ export class MumboWebClientController {
       clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
     }
 
+    if (wasServerConnecting && !wasServerConnected) {
+      this.api = null;
+    }
+
     this.stopEventStream();
     this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(false);
@@ -1451,7 +1459,11 @@ export class MumboWebClientController {
     this.patch({
       restoredAccountSummary: null,
       keepSignedInThisSession: false,
+      ...(wasServerConnecting ? { serverConnecting: false } : {}),
     });
+    if (wasServerConnecting && !wasServerConnected) {
+      this.startPreconnectStatusPolling({ immediate: false });
+    }
 
     if (hadVoiceChannel) {
       await this.stopLoopback();
@@ -2965,17 +2977,12 @@ export class MumboWebClientController {
       canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
-      ...(accountCredentials
-        ? { keepSignedInThisSession: Boolean(accountCredentials.keepSignedIn) }
-        : savedSession
-          ? {
-              restoredAccountSummary: buildAccountSummary(
-                savedSession.user,
-                savedSession.authMethod,
-              ),
-              keepSignedInThisSession: true,
-            }
-          : {}),
+      restoredAccountSummary: savedSession
+        ? buildAccountSummary(savedSession.user, savedSession.authMethod)
+        : null,
+      keepSignedInThisSession: accountCredentials
+        ? Boolean(accountCredentials.keepSignedIn)
+        : savedSession !== null,
     });
 
     const isConnectStillCurrent = () =>
@@ -2992,10 +2999,15 @@ export class MumboWebClientController {
       const cleanDisplayName = accountCredentials.displayName?.trim() ?? "";
       if (!cleanUsername || !cleanPassword) {
         this.api = null;
+        const persistedForTarget = this.loadPersistedSessionForUrl(canonicalServerUrl);
         this.patch({
           serverConnected: false,
           serverConnecting: false,
           serverError: "Enter your username and password to sign in.",
+          restoredAccountSummary: persistedForTarget
+            ? buildAccountSummary(persistedForTarget.user, persistedForTarget.authMethod)
+            : null,
+          keepSignedInThisSession: persistedForTarget !== null,
         });
         this.startPreconnectStatusPolling({ immediate: false });
         return false;
@@ -3037,11 +3049,16 @@ export class MumboWebClientController {
       } catch (err) {
         if (!isConnectStillCurrent()) return false;
         this.api = null;
+        const persistedForTarget = this.loadPersistedSessionForUrl(canonicalServerUrl);
         const message = mapAccountAuthErrorMessage(err);
         this.patch({
           serverConnected: false,
           serverConnecting: false,
           serverError: message,
+          restoredAccountSummary: persistedForTarget
+            ? buildAccountSummary(persistedForTarget.user, persistedForTarget.authMethod)
+            : null,
+          keepSignedInThisSession: persistedForTarget !== null,
         });
         this.startPreconnectStatusPolling({ immediate: false });
         this.pushToast("error", "Sign-in failed", message);
@@ -3251,7 +3268,14 @@ export class MumboWebClientController {
       // Cold-start never activates the microphone until the user clicks Join.
       return true;
     } catch (err) {
-      if (gen !== this.serverConnectGen || this.disposed) return false;
+      if (
+        gen !== this.serverConnectGen ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        this.disposed
+      ) {
+        return false;
+      }
       const message = err instanceof Error ? err.message : "Failed to reach Mumbo server";
       const persistedAfterFail = this.loadPersistedSessionForUrl(canonicalServerUrl);
       this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
@@ -3654,12 +3678,13 @@ export class MumboWebClientController {
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
+    this.serverConnectGen += 1;
+    this.sessionScopeGeneration += 1;
+    this.authOperationGeneration += 1;
+    this.speculativeToken = null;
     await this.stopLoopback();
     await this.localMicPreview.stopAll();
     this.stopServerRttPolling();
-    this.serverConnectGen += 1;
-    this.sessionScopeGeneration += 1;
-    this.speculativeToken = null;
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     await this.teardownSplitStreamRoom();

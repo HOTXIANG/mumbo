@@ -2256,7 +2256,9 @@ export function ChatPane({
   const displayNameByIdentity = useMemo<Record<string, string>>(() => {
     const map: Record<string, string> = { ...historySenderNames };
     for (const p of state.participants) {
-      if (p.display_name) map[p.identity] = p.display_name;
+      if (p.display_name && !isInternalUserId(p.display_name)) {
+        map[p.identity] = p.display_name;
+      }
     }
     for (const c of state.directConversations) {
       if (c.peer_display_name && !isInternalUserId(c.peer_display_name)) {
@@ -2268,8 +2270,13 @@ export function ChatPane({
         if (alias.trim()) map[id] = alias.trim();
       }
     }
-    if (selfIdentity && (state.accountSummary?.display_name || state.displayName)) {
-      map[selfIdentity] = state.accountSummary?.display_name || state.displayName;
+    const selfDisplayCandidate =
+      (!isInternalUserId(state.accountSummary?.display_name)
+        ? state.accountSummary?.display_name?.trim()
+        : "") ||
+      (!isInternalUserId(state.displayName) ? state.displayName.trim() : "");
+    if (selfIdentity && selfDisplayCandidate) {
+      map[selfIdentity] = selfDisplayCandidate;
     }
     return map;
   }, [
