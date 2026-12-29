@@ -29,6 +29,8 @@ import {
   formattedDbfs,
   getMentionLabels,
   isSignedInToAccount,
+  preferredDisplayLabel,
+  preferredHandle,
   systemDefaultDeviceLabel,
 } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
@@ -74,6 +76,7 @@ interface PreferencesModalProps {
   onOpenMixer: () => void;
   onOpenAccountAuth?: () => void;
   onSignOutAccount?: () => void;
+  onKeepSignedInChange?: (enabled: boolean) => void;
   onCheckForUpdates?: () => void;
   onUpdateChannelChange?: (channel: UpdateChannel) => void;
   onCustomManifestUrlApply?: (
@@ -159,6 +162,7 @@ export function PreferencesModal({
   onOpenMixer,
   onOpenAccountAuth,
   onSignOutAccount,
+  onKeepSignedInChange,
   onCheckForUpdates,
   onUpdateChannelChange,
   onCustomManifestUrlApply,
@@ -468,7 +472,15 @@ export function PreferencesModal({
             <div class="prefs-section-stack" role="tabpanel" aria-label="Account preferences">
               <section class="prefs-card">
                 <h3 class="prefs-card-title">Server Account</h3>
-                {signedInAccount ? (
+                {signedInAccount ? (() => {
+                  const accountDisplayLabel = preferredDisplayLabel({
+                    displayName: signedInAccount.display_name,
+                    username: signedInAccount.username,
+                    userId: signedInAccount.user_id,
+                    isGuest: false,
+                  });
+                  const accountHandle = preferredHandle(signedInAccount.username);
+                  return (
                   <>
                     <div class="prefs-kv-row">
                       <span>Status</span>
@@ -478,12 +490,12 @@ export function PreferencesModal({
                     </div>
                     <div class="prefs-kv-row">
                       <span>Display Name</span>
-                      <strong>{signedInAccount.display_name}</strong>
+                      <strong>{accountDisplayLabel}</strong>
                     </div>
-                    {signedInAccount.username && (
+                    {accountHandle && (
                       <div class="prefs-kv-row">
                         <span>Username</span>
-                        <span class="mono-val">@{signedInAccount.username}</span>
+                        <span class="mono-val">@{accountHandle}</span>
                       </div>
                     )}
                     <div class="prefs-kv-row">
@@ -494,6 +506,24 @@ export function PreferencesModal({
                       <span>Method</span>
                       <span class="mono-val">{signedInAccount.auth_method}</span>
                     </div>
+                    <label class="prefs-toggle-row prefs-switch-row" for="prefs-keep-signed-in">
+                      <span>Keep me signed in (this session)</span>
+                      <span class="apple-switch">
+                        <input
+                          id="prefs-keep-signed-in"
+                          type="checkbox"
+                          role="switch"
+                          checked={state.keepSignedInThisSession}
+                          aria-checked={state.keepSignedInThisSession}
+                          onChange={(e) =>
+                            onKeepSignedInChange?.((e.currentTarget as HTMLInputElement).checked)
+                          }
+                        />
+                        <span class="apple-switch-track" aria-hidden="true">
+                          <span class="apple-switch-thumb" />
+                        </span>
+                      </span>
+                    </label>
                     <p class="prefs-caption">{WEB_SESSION_MEMORY_NOTICE}</p>
                     {confirmingSignOut ? (
                       <div class="account-signout-confirm" role="alertdialog" aria-label="Confirm sign out">
@@ -531,7 +561,8 @@ export function PreferencesModal({
                       </div>
                     )}
                   </>
-                ) : (
+                  );
+                })() : (
                   <>
                     <div class="prefs-kv-row">
                       <span>Status</span>

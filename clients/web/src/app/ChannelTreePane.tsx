@@ -23,7 +23,10 @@ import {
   getChannelRowPresentation,
   getDirectMessageLabels,
   getMentionLabels,
+  isInternalUserId,
   isSignedInToAccount,
+  preferredDisplayLabel,
+  preferredHandle,
   reduceSidebarSearchState,
   resolveChannelRowAction,
   resolveParticipantDragMove,
@@ -54,6 +57,7 @@ import {
   IconHash,
   IconLink,
   IconLock,
+  IconLogOut,
   IconMessage,
   IconMicOff,
   IconPhone,
@@ -447,6 +451,7 @@ interface ChannelTreePaneProps {
   onToggleDirectSection?: () => void;
   onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
   onOpenAccountAuth?: () => void;
+  onDisconnectServer?: () => void;
   getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
   onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
 }
@@ -471,6 +476,7 @@ export function ChannelTreePane({
   onToggleDirectSection,
   onToggleIgnoreUser,
   onOpenAccountAuth,
+  onDisconnectServer,
   getCachedUserAvatarUrl,
   onLoadUserAvatarUrl,
 }: ChannelTreePaneProps) {
@@ -791,7 +797,11 @@ export function ChannelTreePane({
       if (!id || id === selfId) continue;
       seen.set(id, {
         identity: id,
-        displayName: p.display_name?.trim() || id,
+        displayName: preferredDisplayLabel({
+          displayName: p.display_name,
+          userId: id,
+          isGuest: !isInternalUserId(id),
+        }),
         isOnline: true,
         isIgnored: ignoredSet.has(id),
         ...(p.avatar_url ? { avatarUrl: p.avatar_url } : {}),
@@ -804,13 +814,23 @@ export function ChannelTreePane({
       if (existing) {
         if (conv.peer_has_avatar !== undefined) existing.hasAvatar = conv.peer_has_avatar;
         if (conv.peer_avatar_etag) existing.avatarETag = conv.peer_avatar_etag;
-        if (conv.peer_display_name && existing.displayName === id) {
-          existing.displayName = conv.peer_display_name;
+        if (
+          conv.peer_display_name &&
+          !isInternalUserId(conv.peer_display_name) &&
+          (existing.displayName === id ||
+            existing.displayName === "Member" ||
+            isInternalUserId(existing.displayName))
+        ) {
+          existing.displayName = conv.peer_display_name.trim();
         }
       } else {
         seen.set(id, {
           identity: id,
-          displayName: conv.peer_display_name?.trim() || id,
+          displayName: preferredDisplayLabel({
+            displayName: conv.peer_display_name,
+            userId: id,
+            isGuest: !isInternalUserId(id),
+          }),
           isOnline: onlineParticipantById.has(id),
           isIgnored: ignoredSet.has(id),
           hasAvatar: conv.peer_has_avatar,
@@ -1190,8 +1210,13 @@ export function ChannelTreePane({
                   const isActiveDm = state.activeDirectPeer === conv.peer_identity;
                   const livePeer = onlineParticipantById.get(conv.peer_identity);
                   const isOnline = Boolean(livePeer);
-                  const peerName =
-                    conv.peer_display_name || livePeer?.display_name || conv.peer_identity;
+                  const peerName = preferredDisplayLabel({
+                    displayName:
+                      (!isInternalUserId(conv.peer_display_name) ? conv.peer_display_name : "") ||
+                      (!isInternalUserId(livePeer?.display_name) ? livePeer?.display_name : ""),
+                    userId: conv.peer_identity,
+                    isGuest: !isInternalUserId(conv.peer_identity),
+                  });
                   const unreadCount = Math.max(
                     0,
                     isActiveDm
@@ -1328,7 +1353,10 @@ export function ChannelTreePane({
                   </span>
                   <span class="dm-picker-row-text">
                     <span class="dm-picker-name">{user.displayName}</span>
-                    <span class="dm-picker-handle">@{user.identity}</span>
+                    {(() => {
+                      const handle = preferredHandle(undefined, user.identity);
+                      return handle ? <span class="dm-picker-handle">@{handle}</span> : null;
+                    })()}
                   </span>
                   {user.isIgnored && (
                     <span class="dm-ignored-pill">{dmLabels.ignored}</span>
@@ -1342,32 +1370,58 @@ export function ChannelTreePane({
 
       <footer class="channels-footer">
         <div class="channels-footer-account">
-          {signedInAccount ? (
-            <span
-              class="account-badge-signed-in"
-              title={signedInAccount.username ? `@${signedInAccount.username}` : signedInAccount.user_id}
-            >
-              <IconShieldCheck size={12} />
-              <span class="account-footer-name">{signedInAccount.display_name}</span>
-            </span>
-          ) : (
-            <>
-              <span class="account-badge-guest" title={selfIdentity || "Guest"}>
-                <IconUser size={12} />
-                <span class="account-footer-name">{selfIdentity || "Guest"}</span>
+          {signedInAccount ? (() => {
+            const footerSignedInLabel = preferredDisplayLabel({
+              displayName: signedInAccount.display_name,
+              username: signedInAccount.username,
+              isGuest: false,
+            });
+            const footerSignedInHandle = preferredHandle(signedInAccount.username);
+            return (
+              <span
+                class="account-badge-signed-in"
+                title={footerSignedInHandle ? `@${footerSignedInHandle}` : footerSignedInLabel}
+              >
+                <IconShieldCheck size={12} />
+                <span class="account-footer-name">{footerSignedInLabel}</span>
               </span>
-              {onOpenAccountAuth && (
-                <button
-                  type="button"
-                  class="btn-signin-mini"
-                  onClick={onOpenAccountAuth}
-                  aria-label="Sign In"
-                >
-                  Sign In
-                </button>
-              )}
-            </>
-          )}
+            );
+          })() : (() => {
+            const footerGuestLabel = preferredDisplayLabel({
+              displayName: state.displayName,
+              userId: selfIdentity,
+              isGuest: true,
+            });
+            return (
+              <span class="account-badge-guest" title={footerGuestLabel}>
+                <IconUser size={12} />
+                <span class="account-footer-name">{footerGuestLabel}</span>
+              </span>
+            );
+          })()}
+          <div class="channels-footer-actions">
+            {!signedInAccount && onOpenAccountAuth && (
+              <button
+                type="button"
+                class="btn-signin-mini"
+                onClick={onOpenAccountAuth}
+                aria-label="Sign In"
+              >
+                Sign In
+              </button>
+            )}
+            {onDisconnectServer && (
+              <button
+                type="button"
+                class="btn-leave-server-mini"
+                onClick={onDisconnectServer}
+                aria-label="Leave Server"
+                title="Disconnect from Server"
+              >
+                <IconLogOut size={12} />
+              </button>
+            )}
+          </div>
         </div>
         <div class="channels-footer-meta">
           <span>

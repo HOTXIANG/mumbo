@@ -50,9 +50,11 @@ import {
   getReadReceiptLabels,
   groupChatMessages,
   hasInFlightPendingAttachments,
+  isInternalUserId,
   isMessageEditableByUser,
   isMessageMentioningUser,
   isUnchangedMessageEdit,
+  preferredDisplayLabel,
   readersForMessage,
   resolveComposerQuickEditKeyAction,
   resolveLatestEditableMessage,
@@ -1101,10 +1103,20 @@ export function ChatPane({
     ? (state.directConversations.find((c) => c.peer_identity === activeDirectPeer) ?? null)
     : null;
   const activeDirectPeerName = activeDirectPeer
-    ? (state.activeDirectPeerDisplayName ||
-        directConv?.peer_display_name ||
-        liveDirectPeer?.display_name ||
-        activeDirectPeer)
+    ? preferredDisplayLabel({
+        displayName:
+          (!isInternalUserId(state.activeDirectPeerDisplayName)
+            ? state.activeDirectPeerDisplayName
+            : "") ||
+          (!isInternalUserId(directConv?.peer_display_name)
+            ? directConv?.peer_display_name
+            : "") ||
+          (!isInternalUserId(liveDirectPeer?.display_name)
+            ? liveDirectPeer?.display_name
+            : ""),
+        userId: activeDirectPeer,
+        isGuest: !isInternalUserId(activeDirectPeer),
+      })
     : "";
 
   const viewKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : (activeChannelId ?? "");
@@ -2247,7 +2259,9 @@ export function ChatPane({
       if (p.display_name) map[p.identity] = p.display_name;
     }
     for (const c of state.directConversations) {
-      if (c.peer_display_name) map[c.peer_identity] = c.peer_display_name;
+      if (c.peer_display_name && !isInternalUserId(c.peer_display_name)) {
+        map[c.peer_identity] = c.peer_display_name;
+      }
     }
     if (state.socialAliasesByIdentity) {
       for (const [id, alias] of Object.entries(state.socialAliasesByIdentity)) {

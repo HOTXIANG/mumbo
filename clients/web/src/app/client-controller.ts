@@ -28,6 +28,7 @@ import {
   isDirectMessageAccountRequiredError,
   isStreamNotSplitError,
   isValidAttachmentId,
+  mapAccountAuthErrorMessage,
   redactMediaErrorMessage,
   redactSecretsFromError,
   resolveLocalSpeakingState,
@@ -94,6 +95,7 @@ import {
   clearTypingForMessage,
   areSpeakingStatesEqual,
   clearMessageTokenCache,
+  clearPersistedAuthSession,
   dedupeAndMergeMessages,
   describeMoveError,
   detectPreferredLocale,
@@ -104,16 +106,20 @@ import {
   getMessageEditLabels,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
+  isAuthTokenExpiringSoon,
+  isInternalUserId,
   isLocalMicPreviewStructuralChange,
   isMessageEditableByUser,
   isSignedInToAccount,
   isSystemDefaultDeviceId,
   isUnchangedMessageEdit,
   loadAudioPreferences,
+  loadPersistedAuthSession,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
   nextTypingExpiryMs,
   normalizePreconnectServerUrl,
+  preferredDisplayLabel,
   pruneExpiredTyping,
   resolveEffectiveLocalIdentity,
   resolveSelectedDeviceId,
@@ -121,6 +127,7 @@ import {
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   saveMentionPreferences,
+  savePersistedAuthSession,
   shouldAdvanceReadCursor,
   shouldFallbackToAdminMove,
   snapVolumeGain,
@@ -147,6 +154,7 @@ import type {
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
+  PreconnectAuthMode,
   PreconnectServerStatus,
   PreferencesTab,
   SpeakingStateSnapshot,
@@ -189,6 +197,7 @@ export interface MumboWebClientControllerOptions {
   localMicPreview?: LocalMicPreviewController;
   localMicPreviewDeps?: LocalMicPreviewDeps;
   storage?: StorageLike | null;
+  sessionStorage?: StorageLike | null;
   createObjectUrl?: (blob: Blob) => string;
   revokeObjectUrl?: (url: string) => void;
   attachmentCacheMaxBytes?: number;
@@ -227,6 +236,13 @@ export interface JoinTimingDiagnostics {
   totalReadyMs?: number;
 }
 
+export interface AccountLoginCredentials {
+  username: string;
+  password: string;
+  displayName?: string;
+  keepSignedIn?: boolean;
+}
+
 export interface ConnectToServerOptions {
   /**
    * Optional explicit auto-join target (e.g. saved, invite, or root channel).
@@ -234,6 +250,11 @@ export interface ConnectToServerOptions {
    * without touching the microphone; cold-start idle browsing omits this.
    */
   autoJoinChannelId?: string | null;
+  /**
+   * Optional pre-connect account credentials (`mode: "local_login"`).
+   * Authenticated before any speculative join token, channel list, or join call.
+   */
+  accountCredentials?: AccountLoginCredentials;
 }
 
 const SPECULATIVE_TOKEN_TTL_MS = 10_000;
@@ -243,6 +264,7 @@ interface SpeculativeTokenEntry {
   channelId: string;
   identity: string;
   displayName: string;
+  bearerToken: string | null;
   createdAtMs: number;
   promise: Promise<JoinTokenResponse | null>;
 }
@@ -287,6 +309,7 @@ export class MumboWebClientController {
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
   private readonly localMicPreview: LocalMicPreviewController;
   private readonly storage: StorageLike | null | undefined;
+  private readonly sessionStorage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
   private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
@@ -339,10 +362,11 @@ export class MumboWebClientController {
   private api: MumboAPIClient | null = null;
   private activeJoinToken: string | null = null;
   private activeJoinTokenIdentity: string | null = null;
-  /** Strictly in-memory auth session; never persisted to Web Storage, IndexedDB, logs, toasts, or MCP. */
+  /** Active auth session; persisted strictly to `sessionStorage` only when opted in (never `localStorage`, never raw passwords). */
   private activeAuthSession: ActiveAuthSession | null = null;
   private guestIdentityBeforeSignIn: string | null = null;
   private authOperationGeneration = 0;
+  private sessionPersistenceGen = 0;
   private adminBearerToken: string | null = null;
   private activeEventStreamToken: string | null = null;
   private eventStream: MumboEventStreamClient | null = null;
@@ -554,6 +578,7 @@ export class MumboWebClientController {
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
     this.storage = options.storage;
+    this.sessionStorage = options.sessionStorage;
     const initialAudioPrefs = loadAudioPreferences(this.storage);
     const initialMentionPrefs = loadMentionPreferences(this.storage);
     const initialUpdatePrefs = loadUpdatePreferences(this.storage);
@@ -625,6 +650,7 @@ export class MumboWebClientController {
         };
       }
     }
+    this.hydrateSavedSessionForCurrentServer();
 
     this.unsubSession = this.session.subscribe((snap) => {
       this.handleSessionSnapshot(snap);
@@ -834,6 +860,103 @@ export class MumboWebClientController {
     return normalizePreconnectServerUrl(rawUrl) ?? rawUrl.trim().replace(/\/+$/, "").toLowerCase();
   }
 
+  private loadPersistedSessionForUrl(canonicalServerUrl: string): ActiveAuthSession | null {
+    const saved = loadPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+    if (!saved) return null;
+    return {
+      user: saved.user,
+      accessToken: saved.access_token,
+      accessExpiresAt: saved.access_expires_at,
+      refreshToken: saved.refresh_token,
+      refreshExpiresAt: saved.refresh_expires_at,
+      familyId: saved.family_id,
+      authMethod: saved.auth_method,
+      canonicalServerUrl: saved.canonical_server_url,
+    };
+  }
+
+  private persistSessionIfAllowed(
+    session: ActiveAuthSession,
+    expectedPersistGen: number,
+  ): boolean {
+    if (
+      this.disposed ||
+      expectedPersistGen !== this.sessionPersistenceGen ||
+      !this.state.keepSignedInThisSession ||
+      this.isGuestAuthSession(session)
+    ) {
+      return false;
+    }
+    return savePersistedAuthSession(
+      {
+        canonical_server_url: session.canonicalServerUrl,
+        user: session.user,
+        access_token: session.accessToken,
+        access_expires_at: session.accessExpiresAt,
+        refresh_token: session.refreshToken,
+        refresh_expires_at: session.refreshExpiresAt,
+        family_id: session.familyId,
+        auth_method: session.authMethod,
+      },
+      this.sessionStorage,
+    );
+  }
+
+  private hydrateSavedSessionForCurrentServer(): void {
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    const saved = canonicalServerUrl ? this.loadPersistedSessionForUrl(canonicalServerUrl) : null;
+    const summary = saved ? buildAccountSummary(saved.user, saved.authMethod) : null;
+    this.state = {
+      ...this.state,
+      restoredAccountSummary: summary,
+      keepSignedInThisSession: summary !== null,
+    };
+  }
+
+  setPreconnectAuthMode(mode: PreconnectAuthMode): void {
+    if (this.state.preconnectAuthMode === mode) return;
+    this.patch({ preconnectAuthMode: mode, serverError: null });
+  }
+
+  setKeepSignedInThisSession(enabled: boolean): void {
+    const next = Boolean(enabled);
+    const persistGen = ++this.sessionPersistenceGen;
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    if (!next) {
+      if (canonicalServerUrl) {
+        clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+      }
+      this.patch({
+        keepSignedInThisSession: false,
+        ...(!this.state.serverConnected ? { restoredAccountSummary: null } : {}),
+      });
+      return;
+    }
+    this.patch({ keepSignedInThisSession: true });
+    if (this.state.serverConnected) {
+      const session = this.getActiveServerScopedAuthSession();
+      if (session && !this.isGuestAuthSession(session)) {
+        const persisted = this.persistSessionIfAllowed(session, persistGen);
+        if (persisted) {
+          this.patch({
+            restoredAccountSummary: buildAccountSummary(session.user, session.authMethod),
+          });
+        }
+      }
+    }
+  }
+
+  async connectWithAccount(
+    credentials: AccountLoginCredentials,
+    rawServerUrl?: string,
+    options?: Omit<ConnectToServerOptions, "accountCredentials">,
+  ): Promise<boolean> {
+    return this.connectToServer(rawServerUrl, {
+      ...options,
+      accountCredentials: credentials,
+    });
+  }
+
   private getActiveServerScopedAuthSession(): ActiveAuthSession | null {
     const session = this.activeAuthSession;
     if (!session) return null;
@@ -861,10 +984,21 @@ export class MumboWebClientController {
 
   private effectiveLocalDisplayName(): string {
     const summary = this.state.accountSummary;
-    if (isSignedInToAccount(summary) && summary?.display_name.trim()) {
-      return summary.display_name.trim();
+    if (isSignedInToAccount(summary) && summary) {
+      return preferredDisplayLabel({
+        displayName: !isInternalUserId(summary.display_name)
+          ? summary.display_name
+          : this.state.displayName,
+        username: summary.username,
+        userId: summary.user_id,
+        isGuest: false,
+      });
     }
-    return this.state.displayName.trim() || this.effectiveLocalIdentity() || "local-user";
+    return preferredDisplayLabel({
+      displayName: this.state.displayName,
+      userId: this.effectiveLocalIdentity() || "local-user",
+      isGuest: true,
+    });
   }
 
   private setActiveJoinToken(token: string | null, identity?: string | null): void {
@@ -936,6 +1070,7 @@ export class MumboWebClientController {
       throw new MumboAPIError(0, "not_connected", "Connect to a Mumbo server first.");
     }
     const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
     const canonicalServerUrl = this.canonicalAuthServerKey(expectedServerUrl);
@@ -967,6 +1102,7 @@ export class MumboWebClientController {
       authMethod: res.auth_method,
       canonicalServerUrl,
     };
+    const persisted = this.persistSessionIfAllowed(this.activeAuthSession, expectedPersistGen);
 
     const prevJoinedChannelId = this.state.joinedChannelId;
     const prevJoinToken = this.activeJoinToken;
@@ -988,6 +1124,7 @@ export class MumboWebClientController {
     this.clearReadReceiptAndSyncState(false);
     this.patch({
       accountSummary: summary,
+      ...(persisted ? { restoredAccountSummary: summary } : {}),
       directMessageRequiresAccount: summary.is_guest
         ? this.state.directMessageRequiresAccount
         : false,
@@ -1007,8 +1144,23 @@ export class MumboWebClientController {
       this.activeAuthSession?.accessToken === res.access_token;
 
     if (prevJoinedChannelId) {
-      const displayName =
-        res.user.display_name.trim() || this.state.displayName.trim() || res.user.user_id;
+      const displayName = summary.is_guest
+        ? preferredDisplayLabel({
+            displayName: !isInternalUserId(res.user.display_name)
+              ? res.user.display_name
+              : this.state.displayName,
+            username: res.user.username,
+            userId: res.user.user_id,
+            isGuest: true,
+          })
+        : preferredDisplayLabel({
+            displayName: !isInternalUserId(res.user.display_name)
+              ? res.user.display_name
+              : this.state.displayName,
+            username: res.user.username,
+            userId: res.user.user_id,
+            isGuest: false,
+          });
       let join: JoinTokenResponse;
       try {
         join = await api.requestJoinToken(
@@ -1149,6 +1301,7 @@ export class MumboWebClientController {
     const session = this.getActiveServerScopedAuthSession();
     if (!api || !session || !this.state.serverConnected) return null;
     const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
     const expectedAccessToken = session.accessToken;
@@ -1171,7 +1324,12 @@ export class MumboWebClientController {
         authMethod: me.auth_method,
       };
       this.activeAuthSession = nextSession;
-      this.patch({ accountSummary: buildAccountSummary(me.user, me.auth_method) });
+      const summary = buildAccountSummary(me.user, me.auth_method);
+      const persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
+      this.patch({
+        accountSummary: summary,
+        ...(persisted ? { restoredAccountSummary: summary } : {}),
+      });
       return me;
     } catch (err) {
       if (
@@ -1184,7 +1342,9 @@ export class MumboWebClientController {
         return null;
       }
       if (err instanceof MumboAPIError && err.status === 401) {
+        clearPersistedAuthSession(session.canonicalServerUrl, this.sessionStorage);
         this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+        this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
       }
       return null;
     }
@@ -1199,6 +1359,7 @@ export class MumboWebClientController {
     const session = this.getActiveServerScopedAuthSession();
     if (!api || !session || !this.state.serverConnected) return null;
     const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
     const expectedRefreshToken = session.refreshToken;
@@ -1214,7 +1375,7 @@ export class MumboWebClientController {
       ) {
         return null;
       }
-      this.activeAuthSession = {
+      const nextSession: ActiveAuthSession = {
         user: res.user,
         accessToken: res.access_token,
         accessExpiresAt: res.access_expires_at,
@@ -1224,8 +1385,13 @@ export class MumboWebClientController {
         authMethod: res.auth_method,
         canonicalServerUrl,
       };
+      this.activeAuthSession = nextSession;
+      const persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
       const summary = buildAccountSummary(res.user, res.auth_method);
-      this.patch({ accountSummary: summary });
+      this.patch({
+        accountSummary: summary,
+        ...(persisted ? { restoredAccountSummary: summary } : {}),
+      });
       return summary;
     } catch (err) {
       if (
@@ -1238,7 +1404,9 @@ export class MumboWebClientController {
         return null;
       }
       if (err instanceof MumboAPIError && err.status === 401) {
+        clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
         this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+        this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
       }
       return null;
     }
@@ -1251,12 +1419,17 @@ export class MumboWebClientController {
    * not send a reserved `usr_...` identifier.
    */
   async logoutAuthSession(): Promise<void> {
+    const serverUrl = this.state.serverUrl;
+    const canonicalServerUrl = this.canonicalAuthServerKey(serverUrl);
+    const storedSession = canonicalServerUrl
+      ? this.loadPersistedSessionForUrl(canonicalServerUrl)
+      : null;
     const api = this.api;
-    const session = this.activeAuthSession;
+    const session = this.activeAuthSession ?? storedSession;
     const hadVoiceChannel = this.state.joinedChannelId !== null;
     const wasServerConnected = this.state.serverConnected;
-    const serverUrl = this.state.serverUrl;
     const expectedAuthGen = ++this.authOperationGeneration;
+    this.sessionPersistenceGen += 1;
     this.sessionScopeGeneration += 1;
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
@@ -1265,12 +1438,20 @@ export class MumboWebClientController {
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
 
+    if (canonicalServerUrl) {
+      clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+    }
+
     this.stopEventStream();
     this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(false);
     this.clearAttachmentSessionState(false);
     this.setActiveJoinToken(null);
     this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+    this.patch({
+      restoredAccountSummary: null,
+      keepSignedInThisSession: false,
+    });
 
     if (hadVoiceChannel) {
       await this.stopLoopback();
@@ -1311,8 +1492,15 @@ export class MumboWebClientController {
       await this.localMicPreview.resumeFromVoiceCall().catch(() => undefined);
     }
 
-    if (api && session) {
-      await api
+    const revokeApi =
+      api ??
+      (session &&
+      (session.canonicalServerUrl.startsWith("http://") ||
+        session.canonicalServerUrl.startsWith("https://"))
+        ? new MumboAPIClient(session.canonicalServerUrl, this.fetchImpl)
+        : null);
+    if (revokeApi && session) {
+      await revokeApi
         .logoutAuthSession(
           session.refreshToken ? { refresh_token: session.refreshToken } : {},
           session.accessToken,
@@ -1322,15 +1510,17 @@ export class MumboWebClientController {
 
     if (
       !this.disposed &&
-      wasServerConnected &&
       expectedAuthGen === this.authOperationGeneration &&
-      this.state.serverConnected &&
       this.state.serverUrl === serverUrl
     ) {
-      if (hadVoiceChannel && serverUrl) {
-        this.startEventStream(serverUrl, null);
+      if (wasServerConnected && this.state.serverConnected) {
+        if (hadVoiceChannel && serverUrl) {
+          this.startEventStream(serverUrl, null);
+        }
+        this.pushToast("info", "Signed out");
+      } else if (session) {
+        this.pushToast("info", "Signed out");
       }
-      this.pushToast("info", "Signed out");
     }
   }
 
@@ -1741,7 +1931,24 @@ export class MumboWebClientController {
         this.preconnectBackoffUntilMs = 0;
       }
       this.preconnectLastAttemptAtMs = null;
-      this.patch({ serverUrl, serverError: null, preconnectStatus: null });
+      const saved =
+        !this.state.serverConnected && nextNormalized !== null
+          ? this.loadPersistedSessionForUrl(nextNormalized)
+          : null;
+      const restoredAccountSummary = saved
+        ? buildAccountSummary(saved.user, saved.authMethod)
+        : null;
+      this.patch({
+        serverUrl,
+        serverError: null,
+        preconnectStatus: null,
+        ...(!this.state.serverConnected
+          ? {
+              restoredAccountSummary,
+              keepSignedInThisSession: restoredAccountSummary !== null,
+            }
+          : {}),
+      });
     } else {
       this.patch({ serverUrl, serverError: null });
     }
@@ -2568,12 +2775,17 @@ export class MumboWebClientController {
     if (this.state.activeDirectPeer !== trimmedPeer) {
       this.typingEmitter.stop("switch");
     }
-    const resolvedName =
+    const rawCandidate =
       displayName?.trim() ||
       this.state.directConversations.find((c) => c.peer_identity === trimmedPeer)
         ?.peer_display_name ||
       this.state.participants.find((p) => p.identity === trimmedPeer)?.display_name ||
-      trimmedPeer;
+      "";
+    const resolvedName = preferredDisplayLabel({
+      displayName: rawCandidate,
+      userId: trimmedPeer,
+      isGuest: !isInternalUserId(trimmedPeer),
+    });
 
     const nextUnreadByPeer = { ...this.state.unreadCountByPeer, [trimmedPeer]: 0 };
     const nextConversations = this.state.directConversations.map((c) =>
@@ -2735,7 +2947,17 @@ export class MumboWebClientController {
       }
     }
     if (gen !== this.serverConnectGen || this.disposed) return false;
-    this.api = new MumboAPIClient(serverUrl, this.fetchImpl);
+    const canonicalServerUrl = this.canonicalAuthServerKey(serverUrl);
+    const api = new MumboAPIClient(serverUrl, this.fetchImpl);
+    this.api = api;
+    const expectedAuthGen = this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const accountCredentials = options?.accountCredentials;
+    const savedSession = accountCredentials
+      ? null
+      : this.loadPersistedSessionForUrl(canonicalServerUrl);
+
     this.patch({
       serverUrl,
       serverConnecting: true,
@@ -2743,19 +2965,171 @@ export class MumboWebClientController {
       canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
+      ...(accountCredentials
+        ? { keepSignedInThisSession: Boolean(accountCredentials.keepSignedIn) }
+        : savedSession
+          ? {
+              restoredAccountSummary: buildAccountSummary(
+                savedSession.user,
+                savedSession.authMethod,
+              ),
+              keepSignedInThisSession: true,
+            }
+          : {}),
     });
+
+    const isConnectStillCurrent = () =>
+      !this.disposed &&
+      gen === this.serverConnectGen &&
+      expectedAuthGen === this.authOperationGeneration &&
+      expectedScope === this.sessionScopeGeneration;
+
+    // Pre-connect Account sign-in or opted-in sessionStorage restore/refresh MUST finish
+    // before any speculative join token, channel list, or join call (zero Guest flash / double-join).
+    if (accountCredentials) {
+      const cleanUsername = accountCredentials.username.trim().toLowerCase();
+      const cleanPassword = accountCredentials.password;
+      const cleanDisplayName = accountCredentials.displayName?.trim() ?? "";
+      if (!cleanUsername || !cleanPassword) {
+        this.api = null;
+        this.patch({
+          serverConnected: false,
+          serverConnecting: false,
+          serverError: "Enter your username and password to sign in.",
+        });
+        this.startPreconnectStatusPolling({ immediate: false });
+        return false;
+      }
+      try {
+        const res = await api.createAuthSession({
+          mode: "local_login",
+          username: cleanUsername,
+          password: cleanPassword,
+          ...(cleanDisplayName.length > 0 ? { display_name: cleanDisplayName } : {}),
+        });
+        if (!isConnectStillCurrent()) return false;
+        const summary = buildAccountSummary(res.user, res.auth_method);
+        if (!summary.is_guest && this.guestIdentityBeforeSignIn === null) {
+          this.guestIdentityBeforeSignIn = this.state.identity;
+        }
+        const nextSession: ActiveAuthSession = {
+          user: res.user,
+          accessToken: res.access_token,
+          accessExpiresAt: res.access_expires_at,
+          refreshToken: res.refresh_token,
+          refreshExpiresAt: res.refresh_expires_at,
+          familyId: res.family_id,
+          authMethod: res.auth_method,
+          canonicalServerUrl,
+        };
+        this.activeAuthSession = nextSession;
+        let persisted = false;
+        if (accountCredentials.keepSignedIn && !summary.is_guest) {
+          persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
+        } else if (expectedPersistGen === this.sessionPersistenceGen) {
+          clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+        }
+        this.patch({
+          accountSummary: summary,
+          restoredAccountSummary: persisted ? summary : null,
+          ...(!summary.is_guest ? { identity: res.user.user_id } : {}),
+        });
+      } catch (err) {
+        if (!isConnectStillCurrent()) return false;
+        this.api = null;
+        const message = mapAccountAuthErrorMessage(err);
+        this.patch({
+          serverConnected: false,
+          serverConnecting: false,
+          serverError: message,
+        });
+        this.startPreconnectStatusPolling({ immediate: false });
+        this.pushToast("error", "Sign-in failed", message);
+        return false;
+      }
+    } else if (savedSession) {
+      let restoredSession = savedSession;
+      if (
+        isAuthTokenExpiringSoon(
+          savedSession.accessToken,
+          savedSession.accessExpiresAt,
+          this.nowMs(),
+        )
+      ) {
+        try {
+          const refreshed = await api.refreshAuthSession({
+            refresh_token: savedSession.refreshToken,
+          });
+          if (!isConnectStillCurrent()) return false;
+          restoredSession = {
+            user: refreshed.user,
+            accessToken: refreshed.access_token,
+            accessExpiresAt: refreshed.access_expires_at,
+            refreshToken: refreshed.refresh_token,
+            refreshExpiresAt: refreshed.refresh_expires_at,
+            familyId: refreshed.family_id,
+            authMethod: refreshed.auth_method,
+            canonicalServerUrl,
+          };
+          this.persistSessionIfAllowed(restoredSession, expectedPersistGen);
+        } catch (err) {
+          if (!isConnectStillCurrent()) return false;
+          this.api = null;
+          if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
+            clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+            this.patch({
+              serverConnected: false,
+              serverConnecting: false,
+              serverError: "Your session expired. Please sign in again.",
+              accountSummary: null,
+              restoredAccountSummary: null,
+              keepSignedInThisSession: false,
+              preconnectAuthMode: "account",
+            });
+            this.startPreconnectStatusPolling({ immediate: false });
+            this.pushToast("error", "Session expired", "Please sign in again.");
+            return false;
+          }
+          const detail = sanitizeSwitchErrorMessage(
+            err instanceof Error ? err.message : "Unable to refresh your session.",
+            [savedSession.accessToken, savedSession.refreshToken],
+          );
+          this.patch({
+            serverConnected: false,
+            serverConnecting: false,
+            serverError: detail,
+          });
+          this.startPreconnectStatusPolling({ immediate: false });
+          this.pushToast("error", "Session refresh failed", detail);
+          return false;
+        }
+      }
+      if (!isConnectStillCurrent()) return false;
+      const summary = buildAccountSummary(restoredSession.user, restoredSession.authMethod);
+      if (!summary.is_guest && this.guestIdentityBeforeSignIn === null) {
+        this.guestIdentityBeforeSignIn = this.state.identity;
+      }
+      this.activeAuthSession = restoredSession;
+      this.patch({
+        accountSummary: summary,
+        restoredAccountSummary:
+          expectedPersistGen === this.sessionPersistenceGen && this.state.keepSignedInThisSession
+            ? summary
+            : null,
+        ...(!summary.is_guest ? { identity: restoredSession.user.user_id } : {}),
+      });
+    }
 
     try {
       const startMs = this.rttNowMs();
-      const expectedScope = this.sessionScopeGeneration;
       const startEventSeq = this.eventSequenceApplied;
       let serverRttMs = 0;
 
-      const healthzPromise = this.api.probeHealthz().then((res) => {
+      const healthzPromise = api.probeHealthz().then((res) => {
         serverRttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
         return res;
       });
-      const serverInfoPromise = this.api.getServerInfo().then((info) => {
+      const serverInfoPromise = api.getServerInfo().then((info) => {
         if (
           gen === this.serverConnectGen &&
           expectedScope === this.sessionScopeGeneration &&
@@ -2771,13 +3145,35 @@ export class MumboWebClientController {
 
       const rawAutoJoinTarget = options?.autoJoinChannelId?.trim() ?? "";
       if (rawAutoJoinTarget.length > 0) {
-        const specDisplayName = this.state.displayName.trim() || "Web Guest";
-        const specIdentity = this.state.identity.trim() || sanitizeIdentity(specDisplayName);
-        const specPromise = this.api
-          .requestJoinToken(rawAutoJoinTarget, {
-            identity: specIdentity,
-            display_name: specDisplayName,
-          })
+        const activeSession = this.getActiveServerScopedAuthSession();
+        const isSignedIn = Boolean(activeSession && !this.isGuestAuthSession(activeSession));
+        const specBearer = activeSession?.accessToken ?? null;
+        const specDisplayName = isSignedIn
+          ? preferredDisplayLabel({
+              displayName: !isInternalUserId(activeSession!.user.display_name)
+                ? activeSession!.user.display_name
+                : this.state.displayName,
+              username: activeSession!.user.username,
+              userId: activeSession!.user.user_id,
+              isGuest: false,
+            })
+          : preferredDisplayLabel({
+              displayName: this.state.displayName,
+              isGuest: true,
+              userId: "Web Guest",
+            });
+        const specIdentity = isSignedIn
+          ? activeSession!.user.user_id
+          : this.state.identity.trim() || sanitizeIdentity(specDisplayName);
+        const specPromise = api
+          .requestJoinToken(
+            rawAutoJoinTarget,
+            {
+              identity: specIdentity,
+              display_name: specDisplayName,
+            },
+            specBearer,
+          )
           .then((join) => {
             if (
               gen === this.serverConnectGen &&
@@ -2797,6 +3193,7 @@ export class MumboWebClientController {
           channelId: rawAutoJoinTarget,
           identity: specIdentity,
           displayName: specDisplayName,
+          bearerToken: specBearer,
           createdAtMs: Date.now(),
           promise: specPromise,
         };
@@ -2805,8 +3202,8 @@ export class MumboWebClientController {
       const [, serverInfo, channels, participants] = await Promise.all([
         healthzPromise,
         serverInfoPromise,
-        this.api.listChannels(this.activeJoinToken ?? undefined),
-        this.api.listPresence(),
+        api.listChannels(this.activeJoinToken ?? undefined),
+        api.listPresence(),
       ]);
       const serverConnectMs = Math.max(0, Math.round(performance.now() - startMs));
       if (
@@ -2856,10 +3253,16 @@ export class MumboWebClientController {
     } catch (err) {
       if (gen !== this.serverConnectGen || this.disposed) return false;
       const message = err instanceof Error ? err.message : "Failed to reach Mumbo server";
+      const persistedAfterFail = this.loadPersistedSessionForUrl(canonicalServerUrl);
+      this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
       this.patch({
         serverConnected: false,
         serverConnecting: false,
         serverError: message,
+        restoredAccountSummary: persistedAfterFail
+          ? buildAccountSummary(persistedAfterFail.user, persistedAfterFail.authMethod)
+          : null,
+        keepSignedInThisSession: persistedAfterFail !== null,
       });
       this.startPreconnectStatusPolling({ immediate: false });
       this.pushToast("error", "Connection failed", message);
@@ -2944,10 +3347,20 @@ export class MumboWebClientController {
     const displayName = this.state.displayName.trim() || "Web Guest";
     const authSession = this.getActiveServerScopedAuthSession();
     const isSignedInAccount = Boolean(authSession && !this.isGuestAuthSession(authSession));
-    const joinDisplayName =
-      (isSignedInAccount ? authSession!.user.display_name.trim() : "") ||
-      this.state.displayName.trim() ||
-      (isSignedInAccount ? authSession!.user.user_id : "Web Guest");
+    const joinDisplayName = isSignedInAccount
+      ? preferredDisplayLabel({
+          displayName: !isInternalUserId(authSession!.user.display_name)
+            ? authSession!.user.display_name
+            : this.state.displayName,
+          username: authSession!.user.username,
+          userId: authSession!.user.user_id,
+          isGuest: false,
+        })
+      : preferredDisplayLabel({
+          displayName: this.state.displayName,
+          isGuest: true,
+          userId: "Web Guest",
+        });
     const identity = isSignedInAccount
       ? authSession!.user.user_id
       : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
@@ -3261,6 +3674,14 @@ export class MumboWebClientController {
       // Ignore teardown errors.
     }
     this.api = null;
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    const persisted = canonicalServerUrl
+      ? this.loadPersistedSessionForUrl(canonicalServerUrl)
+      : null;
+    const restoredAccountSummary = persisted
+      ? buildAccountSummary(persisted.user, persisted.authMethod)
+      : null;
+    // Disconnect returns to WelcomeView WITHOUT clearing an opted-in sessionStorage session.
     this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
     this.adminBearerToken = null;
     this.mcpBridge.setMediaQoS(null);
@@ -3271,6 +3692,8 @@ export class MumboWebClientController {
       serverInfo: null,
       serverRttMs: null,
       preconnectStatus: null,
+      restoredAccountSummary,
+      keepSignedInThisSession: restoredAccountSummary !== null,
       channels: [],
       participants: [],
       canModerateParticipants: false,
@@ -3589,7 +4012,11 @@ export class MumboWebClientController {
       expectedToken === this.activeJoinToken;
 
     const participant = this.state.participants.find((p) => p.identity === trimmedIdentity);
-    const displayName = participant?.display_name || trimmedIdentity;
+    const displayName = preferredDisplayLabel({
+      displayName: participant?.display_name,
+      userId: trimmedIdentity,
+      isGuest: !isInternalUserId(trimmedIdentity),
+    });
     const targetName = this.resolveChannelName(trimmedTarget);
     const sourceChannel = this.state.channels.find((c) => c.id === trimmedSource);
     const sourceRoomName = sourceChannel?.room_name || trimmedSource;
@@ -7423,25 +7850,22 @@ export class MumboWebClientController {
       authSession && !this.isGuestAuthSession(authSession)
         ? authSession.user.user_id
         : identity;
-    if (!bearerToken) {
-      const spec = this.speculativeToken;
-      if (
-        spec &&
-        spec.serverConnectGen === this.serverConnectGen &&
-        spec.channelId === targetId &&
-        spec.identity === identity &&
-        spec.displayName === displayName &&
-        Date.now() - spec.createdAtMs <= SPECULATIVE_TOKEN_TTL_MS
-      ) {
-        this.speculativeToken = null;
-        const prefetched = await spec.promise;
-        if (prefetched) {
-          return prefetched;
-        }
-      } else if (spec && Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS) {
-        this.speculativeToken = null;
+    const spec = this.speculativeToken;
+    if (
+      spec &&
+      spec.serverConnectGen === this.serverConnectGen &&
+      spec.channelId === targetId &&
+      spec.identity === effectiveIdentity &&
+      spec.displayName === displayName &&
+      spec.bearerToken === bearerToken &&
+      Date.now() - spec.createdAtMs <= SPECULATIVE_TOKEN_TTL_MS
+    ) {
+      this.speculativeToken = null;
+      const prefetched = await spec.promise;
+      if (prefetched) {
+        return prefetched;
       }
-    } else {
+    } else if (spec && Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS) {
       this.speculativeToken = null;
     }
     return this.api!.requestJoinToken(
@@ -7496,7 +7920,11 @@ export class MumboWebClientController {
         // Always attribute sender using SFU-verified participantInfo.identity.
         const verifiedSenderId = participantInfo.identity || "unknown";
         const participant = this.findParticipant(verifiedSenderId);
-        const senderName = participant?.display_name || verifiedSenderId;
+        const senderName = preferredDisplayLabel({
+          displayName: participant?.display_name,
+          userId: verifiedSenderId,
+          isGuest: !isInternalUserId(verifiedSenderId),
+        });
         const knownIds = this.state.participants.map((p) => p.identity);
         const verifiedMentions = extractMentionsFromBody(body, [...knownIds, ...mentionIdentities], false);
         const finalMentionIds =
