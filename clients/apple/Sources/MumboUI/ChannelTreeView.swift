@@ -541,6 +541,13 @@ public struct ChannelTreeView: View {
                     }
                 )
             )
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        handleBlankAreaTap()
+                    }
+            }
             .mumboScrollEdgeEffect(
                 edges: [.top, .bottom],
                 style: .soft,
