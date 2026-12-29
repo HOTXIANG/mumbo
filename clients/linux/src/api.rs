@@ -2188,7 +2188,8 @@ impl StdHttpTransport {
         let _ = reader.get_ref().set_write_timeout(Some(self.timeout));
 
         if let Err(err) = reader.get_mut().write_all(raw_headers.as_bytes()) {
-            let retry = allow_stale_retry && is_stale_write_error(&err);
+            let retry =
+                allow_stale_retry && is_idempotent_for_retry(method) && is_stale_write_error(&err);
             return Err((
                 ApiError::Transport(format!("write request headers: {err}")),
                 retry,
@@ -2196,7 +2197,9 @@ impl StdHttpTransport {
         }
         if let Some(payload) = body {
             if let Err(err) = reader.get_mut().write_all(payload) {
-                let retry = allow_stale_retry && is_stale_write_error(&err);
+                let retry = allow_stale_retry
+                    && is_idempotent_for_retry(method)
+                    && is_stale_write_error(&err);
                 return Err((
                     ApiError::Transport(format!("write request body: {err}")),
                     retry,
@@ -2204,7 +2207,8 @@ impl StdHttpTransport {
             }
         }
         if let Err(err) = reader.get_mut().flush() {
-            let retry = allow_stale_retry && is_stale_write_error(&err);
+            let retry =
+                allow_stale_retry && is_idempotent_for_retry(method) && is_stale_write_error(&err);
             return Err((ApiError::Transport(format!("flush request: {err}")), retry));
         }
 
@@ -2539,7 +2543,7 @@ fn read_http_response_from_reader(
     let mut keep_alive = if proto == "HTTP/1.1" {
         !conn_close
     } else {
-        conn_keep_alive
+        conn_keep_alive && !conn_close
     };
     if status < 200 || ambiguous_framing {
         keep_alive = false;
@@ -7626,5 +7630,69 @@ mod tests {
             client.health_no_cache(),
             Err(ApiError::UnsupportedScheme(ref s)) if s == "https"
         ));
+    }
+
+    #[test]
+    fn std_http_transport_does_not_retry_non_idempotent_post_on_stale_keep_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let body = r#"{"status":"ok"}"#;
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r1 = std::io::BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r1).expect("GET request");
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+
+            let _ = close_rx.recv();
+            drop(r1);
+            drop(s1);
+            let _ = closed_tx.send(());
+
+            let _ = done_rx.recv();
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking listener");
+            if listener.accept().is_ok() {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client =
+            MumboApiClient::with_transport(&format!("http://{addr}"), Arc::clone(&transport))
+                .unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+
+        close_tx.send(()).unwrap();
+        closed_rx.recv().unwrap();
+
+        let err = transport
+            .send(&HttpRequest::new(
+                "POST",
+                format!("http://{addr}/api/v1/channels"),
+                Some(br#"{"name":"dup"}"#.to_vec()),
+            ))
+            .expect_err("non-idempotent POST must not retry on stale socket");
+        assert!(matches!(err, ApiError::Transport(_)));
+
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
