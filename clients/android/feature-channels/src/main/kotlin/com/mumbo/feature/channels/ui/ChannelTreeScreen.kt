@@ -147,6 +147,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -527,6 +528,7 @@ fun ChannelTreeScreen(
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     speakingStateFlow: StateFlow<SpeakingState>? = null,
+    serverRttMsFlow: StateFlow<Long?>? = null,
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
@@ -716,6 +718,7 @@ fun ChannelTreeScreen(
                 serverName = state.serverInfo?.name ?: state.activeBookmark?.name ?: "Channels",
                 connectionState = state.connectionState,
                 channelCount = state.channels.size,
+                serverRttMsFlow = serverRttMsFlow,
                 isMuted = state.isMuted,
                 isDeafened = state.isDeafened,
                 isInChannel = state.activeChannelId != null,
@@ -1478,11 +1481,54 @@ private fun LiveKitVideoSurface(
     )
 }
 
+/**
+ * Leaf composable displaying live `1 s` control-plane HTTP `/healthz` RTT next to the
+ * top-bar subtitle. Replicates Apple's `SidebarLatencyBadgeView` tokens from
+ * `docs/ui-reference/welcome-server-status/README.md`: `6 dp` tier-colored dot +
+ * `3 dp` spacing + tabular-numeral `"<N> ms"` label (`maxLines = 1`, `softWrap = false`),
+ * with merged accessibility semantics. Collects [serverRttMsFlow] strictly inside this
+ * leaf scope so `1 Hz` updates never recompose parent screens, channel lists, or chat rows.
+ */
+@Composable
+private fun ServerRttBadge(
+    serverRttMsFlow: StateFlow<Long?>,
+    modifier: Modifier = Modifier,
+) {
+    val rttMs by serverRttMsFlow.collectAsStateWithLifecycle()
+    val value = rttMs ?: return
+    val palette = rememberNeoMumblePalette()
+    val dotColor = NeoMumbleTokens.latencyColor(value.toDouble(), palette)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier.clearAndSetSemantics {
+            contentDescription = "Server latency $value ms"
+        },
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = "$value ms",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            color = palette.labelSecondary,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
 @Composable
 private fun NeoChannelTopBar(
     serverName: String,
     connectionState: VoiceConnectionState,
     channelCount: Int,
+    serverRttMsFlow: StateFlow<Long?>? = null,
     isMuted: Boolean,
     isDeafened: Boolean,
     isInChannel: Boolean,
@@ -1540,17 +1586,26 @@ private fun NeoChannelTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = when (connectionState) {
-                    is VoiceConnectionState.Connected -> palette.activeGreen
-                    is VoiceConnectionState.Failed -> palette.dangerRed
-                    else -> palette.labelSecondary
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (connectionState) {
+                        is VoiceConnectionState.Connected -> palette.activeGreen
+                        is VoiceConnectionState.Failed -> palette.dangerRed
+                        else -> palette.labelSecondary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (serverRttMsFlow != null) {
+                    ServerRttBadge(serverRttMsFlow = serverRttMsFlow)
+                }
+            }
         }
 
         // Apple `#610` concentric 3-button voice pill `[Deafen | Mute | Leave]` (`36dp` height,

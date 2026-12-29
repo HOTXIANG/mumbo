@@ -19,8 +19,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -75,6 +77,13 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
  */
 interface MumboControlPlaneClient {
     suspend fun healthz(): HealthResponse
+
+    /**
+     * Lightweight anonymous `GET /healthz` probe used for `1 s` RTT polling.
+     * Implementations force network validation (`CacheControl.FORCE_NETWORK`), send zero
+     * auth/cookie/identity headers, and enforce a bounded call timeout (`~2.5 s`).
+     */
+    suspend fun healthzProbe(): HealthResponse = healthz()
 
     /**
      * Lightweight anonymous public status probe (`GET /api/v1/status`).
@@ -461,8 +470,44 @@ class MumboApiClient(
     private val parsedBaseUrl: HttpUrl = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
         ?: throw MumboApiException.InvalidUrl(baseUrl)
 
+    // Shares the caller's ConnectionPool and Dispatcher while enforcing a bounded probe timeout
+    // and zero cookies; reuses the singleton wrapper when backed by [sharedHttpClient].
+    internal val healthzClient: OkHttpClient by lazy {
+        if (client === sharedPooledHttpClient) {
+            sharedHealthzProbeClient
+        } else {
+            client.newBuilder()
+                .callTimeout(HEALTHZ_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+    }
+
     override suspend fun healthz(): HealthResponse {
         return get(HealthResponse.serializer(), "healthz")
+    }
+
+    override suspend fun healthzProbe(): HealthResponse =
+        healthzProbe(timeoutMs = HEALTHZ_PROBE_TIMEOUT_MS)
+
+    suspend fun healthzProbe(timeoutMs: Long): HealthResponse {
+        val safeTimeoutMs = timeoutMs.coerceIn(1L, 30_000L)
+        val probeClient = if (safeTimeoutMs == HEALTHZ_PROBE_TIMEOUT_MS) {
+            healthzClient
+        } else {
+            client.newBuilder()
+                .callTimeout(safeTimeoutMs, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+        val request = Request.Builder()
+            .url(buildUrl("healthz"))
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .get()
+            .build()
+        val body = executeWithClient(probeClient, request)
+        return decode(HealthResponse.serializer(), body)
     }
 
     override suspend fun getPublicStatus(): PublicStatusResponse {
@@ -477,7 +522,7 @@ class MumboApiClient(
             decode(PublicStatusResponse.serializer(), body)
         } catch (err: MumboApiException.HttpError) {
             if (err.statusCode == 404) {
-                val health = healthz()
+                val health = healthzProbe()
                 PublicStatusResponse(
                     status = health.status,
                     version = "",
@@ -1532,8 +1577,15 @@ class MumboApiClient(
         request: Request,
         redactSecret: String? = null,
         extraSecrets: List<String> = emptyList(),
+    ): String = executeWithClient(client, request, redactSecret, extraSecrets)
+
+    private suspend fun executeWithClient(
+        targetClient: OkHttpClient,
+        request: Request,
+        redactSecret: String? = null,
+        extraSecrets: List<String> = emptyList(),
     ): String {
-        val call = client.newCall(request)
+        val call = targetClient.newCall(request)
         val response = call.await()
         return response.use { res ->
             val rawBody = res.body?.string().orEmpty()
@@ -1639,6 +1691,7 @@ class MumboApiClient(
         private const val MAX_AVATAR_BYTES = 8 * 1024 * 1024
         private val ALLOWED_AVATAR_MIME_TYPES = setOf("image/png", "image/jpeg", "image/webp")
         internal const val SFU_PREWARM_TIMEOUT_MS = 2_000
+        const val HEALTHZ_PROBE_TIMEOUT_MS = 2_500L
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
 
@@ -1898,6 +1951,28 @@ class MumboApiClient(
             encodeDefaults = true
             explicitNulls = false
         }
+
+        private val sharedPooledHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val sharedHealthzProbeClient: OkHttpClient by lazy {
+            sharedPooledHttpClient.newBuilder()
+                .callTimeout(HEALTHZ_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+
+        /**
+         * Returns the process-wide pooled [OkHttpClient] shared across probes and default
+         * API clients so `1 Hz` `/healthz` ticks reuse keep-alive connections without
+         * allocating a fresh connection pool or dispatcher per probe.
+         */
+        fun sharedHttpClient(): OkHttpClient = sharedPooledHttpClient
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
