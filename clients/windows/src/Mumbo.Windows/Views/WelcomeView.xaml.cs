@@ -256,7 +256,8 @@ public sealed partial class WelcomeView : UserControl
         long? latencyMs,
         bool pingFailed,
         int? activeUsers = null,
-        int? maxUsers = null)
+        int? maxUsers = null,
+        bool preserveUserCounts = false)
     {
         int index = _favourites.FindIndex(i => string.Equals(i.Bookmark.Id, bookmarkId, StringComparison.Ordinal));
         if (index < 0)
@@ -264,12 +265,14 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
-        WelcomeServerItem item = _favourites[index] with
+        WelcomeServerItem existing = _favourites[index];
+        bool keepCounts = preserveUserCounts && !pingFailed && activeUsers is null && maxUsers is null;
+        WelcomeServerItem item = existing with
         {
             LatencyMs = latencyMs,
             PingFailed = pingFailed,
-            UserCount = pingFailed ? null : activeUsers,
-            MaxUsers = pingFailed ? null : maxUsers,
+            UserCount = pingFailed ? null : (keepCounts ? existing.UserCount : activeUsers),
+            MaxUsers = pingFailed ? null : (keepCounts ? existing.MaxUsers : maxUsers),
         };
         _favourites[index] = item;
         if (_favouritePingVisuals.TryGetValue(bookmarkId, out List<Action<WelcomeServerItem>>? visuals))
@@ -284,7 +287,8 @@ public sealed partial class WelcomeView : UserControl
         long? latencyMs,
         bool pingFailed,
         int? activeUsers = null,
-        int? maxUsers = null)
+        int? maxUsers = null,
+        bool preserveUserCounts = false)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
         string key = BuildRecentVisualKey(bookmark);
@@ -294,12 +298,14 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
-        WelcomeServerItem item = _recents[index] with
+        WelcomeServerItem existing = _recents[index];
+        bool keepCounts = preserveUserCounts && !pingFailed && activeUsers is null && maxUsers is null;
+        WelcomeServerItem item = existing with
         {
             LatencyMs = latencyMs,
             PingFailed = pingFailed,
-            UserCount = pingFailed ? null : activeUsers,
-            MaxUsers = pingFailed ? null : maxUsers,
+            UserCount = pingFailed ? null : (keepCounts ? existing.UserCount : activeUsers),
+            MaxUsers = pingFailed ? null : (keepCounts ? existing.MaxUsers : maxUsers),
         };
         _recents[index] = item;
         if (_recentPingVisuals.TryGetValue(key, out List<Action<WelcomeServerItem>>? visuals))
@@ -315,7 +321,8 @@ public sealed partial class WelcomeView : UserControl
         bool pingFailed,
         bool isProbing,
         int? activeUsers = null,
-        int? maxUsers = null)
+        int? maxUsers = null,
+        bool preserveUserCounts = false)
     {
         string? currentCanonical = GetValidatedQuickConnectUrl();
         if (currentCanonical is null
@@ -326,12 +333,14 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
+        bool sameProbedUrl = string.Equals(_quickProbeUrl, probedCanonical, StringComparison.Ordinal);
+        bool keepCounts = sameProbedUrl && preserveUserCounts && !pingFailed && activeUsers is null && maxUsers is null;
         _quickProbeUrl = probedCanonical;
         _quickLatencyMs = latencyMs;
         _quickPingFailed = pingFailed;
         _quickIsProbing = isProbing;
-        _quickActiveUsers = pingFailed ? null : activeUsers;
-        _quickMaxUsers = pingFailed ? null : maxUsers;
+        _quickActiveUsers = pingFailed ? null : (keepCounts ? _quickActiveUsers : activeUsers);
+        _quickMaxUsers = pingFailed ? null : (keepCounts ? _quickMaxUsers : maxUsers);
         ApplyQuickConnectStatusVisuals();
     }
 

@@ -51,13 +51,16 @@ public sealed partial class MainWindow : Window
     private AudioPluginRackState _audioRackState;
     private AudioAppearancePreferences _appearancePrefs;
     private static readonly TimeSpan WelcomeRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan WelcomeHealthPollInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan QuickConnectProbeDebounce = TimeSpan.FromMilliseconds(350);
     private const string QuickConnectProbeId = "quick-connect";
 
     private readonly ServerLatencyBoard _serverLatency = new();
+    private IReadOnlyList<ServerBookmark> _cachedRecentBookmarks = [];
     private bool _welcomePingsFresh;
     private bool _isWindowActive = true;
     private DispatcherQueueTimer? _welcomeRefreshTimer;
+    private CancellationTokenSource? _welcomeHealthLoopCts;
     private DispatcherQueueTimer? _quickConnectProbeTimer;
     private CancellationTokenSource? _quickConnectProbeCts;
     private ulong _quickConnectProbeGeneration;
@@ -71,6 +74,7 @@ public sealed partial class MainWindow : Window
     private int _needsFullUiUpdate;
     private int _needsMeterLeafUpdate;
     private int _needsSpeakingLeafUpdate;
+    private int _needsLatencyLeafUpdate;
     private int _needsChannelSwitchUpdate;
     private int _needsChatUpdate;
     private int _needsReadReceiptUpdate;
@@ -568,7 +572,9 @@ public sealed partial class MainWindow : Window
             _quickConnectProbeTimer = null;
         }
 
+        StopWelcomeHealthLoop();
         CancelQuickConnectProbe();
+        _session.SetForegroundActive(false);
 
         _preferencesHoldsMicPreview = false;
         _mixerHoldsMicPreview = false;
@@ -595,6 +601,7 @@ public sealed partial class MainWindow : Window
         bool isActive = args.WindowActivationState != WindowActivationState.Deactivated;
         bool wasActive = _isWindowActive;
         _isWindowActive = isActive;
+        _session.SetForegroundActive(isActive);
 
         if (!isActive)
         {
@@ -854,6 +861,11 @@ public sealed partial class MainWindow : Window
                 Interlocked.Exchange(ref _needsChannelSwitchUpdate, 1);
                 break;
 
+            case SessionPropertyRoute.LatencyLeafOnly:
+                // 1 Hz server RTT ticks update only header latency dot/text without rebuilding trees or chat.
+                Interlocked.Exchange(ref _needsLatencyLeafUpdate, 1);
+                break;
+
             case SessionPropertyRoute.FullUi:
             default:
                 Interlocked.Exchange(ref _needsFullUiUpdate, 1);
@@ -882,6 +894,7 @@ public sealed partial class MainWindow : Window
             bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
             bool deviceSync = Interlocked.Exchange(ref _needsAudioDeviceSync, 0) != 0;
             bool channelSwitchUpdate = Interlocked.Exchange(ref _needsChannelSwitchUpdate, 0) != 0;
+            bool latencyUpdate = Interlocked.Exchange(ref _needsLatencyLeafUpdate, 0) != 0;
 
             if (fullUpdate)
             {
@@ -897,6 +910,11 @@ public sealed partial class MainWindow : Window
                 if (speakingUpdate)
                 {
                     ChannelTreePane.UpdateSpeakingVisualsInPlace(_session.ParticipantsByChannel);
+                }
+
+                if (latencyUpdate)
+                {
+                    UpdateLatencyLeaf(_session.IsConnected);
                 }
 
                 if (chatUpdate)
@@ -1109,6 +1127,17 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(SidebarToggleButton, collapsed ? "Show channel sidebar" : "Hide channel sidebar");
     }
 
+    private void UpdateLatencyLeaf(bool connected)
+    {
+        ElementTheme theme = RootGrid.ActualTheme;
+        HeaderLatencyDot.Fill = connected
+            ? NeoMumbleThemeHelper.CreateLatencyBrush(_session.ActiveLatencyTier, theme)
+            : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1));
+        HeaderLatencyText.Text = connected
+            ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
+            : string.Empty;
+    }
+
     private void UpdateToolbarState(bool connected)
     {
         ElementTheme theme = RootGrid.ActualTheme;
@@ -1117,15 +1146,10 @@ public sealed partial class MainWindow : Window
         bool muted = _session.IsMuted || serverMuted || serverDeafened;
         bool deafened = _session.IsDeafened || serverDeafened;
 
-        HeaderLatencyDot.Fill = connected
-            ? NeoMumbleThemeHelper.CreateLatencyBrush(_session.ActiveLatencyTier, theme)
-            : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1));
+        UpdateLatencyLeaf(connected);
         ConnectionStatusText.Text = connected && _session.ServerInfo is not null
             ? $"{_session.ActiveBookmark?.DisplayName} · {_session.ServerInfo.Name}"
             : "Disconnected";
-        HeaderLatencyText.Text = connected
-            ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
-            : string.Empty;
 
         var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
             ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
@@ -1781,7 +1805,9 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            _recentStore.Save(RecentServers.Update(_recentStore.Load(), server, remove));
+            IReadOnlyList<ServerBookmark> updated = RecentServers.Update(_recentStore.Load(), server, remove);
+            _recentStore.Save(updated);
+            _cachedRecentBookmarks = updated;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1802,6 +1828,7 @@ public sealed partial class MainWindow : Window
             .ToList();
 
         var recentBookmarks = _recentStore.Load();
+        _cachedRecentBookmarks = recentBookmarks;
         var recentItems = recentBookmarks
             .Select(r => (Bookmark: r, Ping: _serverLatency.GetResult(ToRecentProbeBookmark(r))))
             .Select(x => new WelcomeServerItem(
@@ -1831,22 +1858,99 @@ public sealed partial class MainWindow : Window
 
     private void UpdateWelcomeRefreshTimerState()
     {
-        if (_welcomeRefreshTimer is null)
+        if (CanAutoRefreshWelcome)
+        {
+            if (_welcomeRefreshTimer is { IsRunning: false })
+            {
+                _welcomeRefreshTimer.Start();
+            }
+
+            StartWelcomeHealthLoop();
+        }
+        else
+        {
+            _welcomeRefreshTimer?.Stop();
+            StopWelcomeHealthLoop();
+            CancelQuickConnectProbe();
+        }
+    }
+
+    private void StartWelcomeHealthLoop()
+    {
+        if (_welcomeHealthLoopCts is not null || !CanAutoRefreshWelcome)
         {
             return;
         }
 
-        if (CanAutoRefreshWelcome)
+        var cts = new CancellationTokenSource();
+        _welcomeHealthLoopCts = cts;
+        _ = RunWelcomeHealthLoopAsync(cts, cts.Token);
+    }
+
+    private void StopWelcomeHealthLoop()
+    {
+        CancellationTokenSource? cts = _welcomeHealthLoopCts;
+        _welcomeHealthLoopCts = null;
+        if (cts is not null)
         {
-            if (!_welcomeRefreshTimer.IsRunning)
+            try
             {
-                _welcomeRefreshTimer.Start();
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by loop teardown.
             }
         }
-        else
+    }
+
+    private async Task RunWelcomeHealthLoopAsync(CancellationTokenSource cts, CancellationToken token)
+    {
+        try
         {
-            _welcomeRefreshTimer.Stop();
-            CancelQuickConnectProbe();
+            // Serial wait-after-complete 1 s GET /healthz loop (never overlapping in-flight cycles).
+            while (!token.IsCancellationRequested)
+            {
+                await Task.Delay(WelcomeHealthPollInterval, token);
+                if (token.IsCancellationRequested || !CanAutoRefreshWelcome)
+                {
+                    break;
+                }
+
+                bool includeQuickConnect = _quickConnectProbeTimer?.IsRunning != true && _quickConnectProbeCts is null;
+                List<ServerBookmark> targets = CollectWelcomeProbeTargets(
+                    _cachedRecentBookmarks,
+                    includeQuickConnect,
+                    out Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)> targetMap);
+                if (targets.Count == 0)
+                {
+                    continue;
+                }
+
+                await _serverLatency.ProbeHealthAsync(
+                    targets,
+                    (probeBookmark, result) => DispatchWelcomeProbeResult(
+                        probeBookmark,
+                        result,
+                        targetMap,
+                        preserveUserCounts: true,
+                        requireAutoRefreshGate: true,
+                        token),
+                    token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Expected on deactivation, connect, busy, hide, or window close.
+        }
+        finally
+        {
+            if (ReferenceEquals(_welcomeHealthLoopCts, cts))
+            {
+                _welcomeHealthLoopCts = null;
+            }
+
+            cts.Dispose();
         }
     }
 
@@ -1862,15 +1966,13 @@ public sealed partial class MainWindow : Window
         ProbeWelcomeServers(refresh: true);
     }
 
-    private void ProbeWelcomeServers(bool refresh)
+    private List<ServerBookmark> CollectWelcomeProbeTargets(
+        IReadOnlyList<ServerBookmark> recentBookmarks,
+        bool includeQuickConnect,
+        out Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)> targetMap)
     {
-        if (_isClosed || _session.IsConnected || _session.IsBusy)
-        {
-            return;
-        }
-
         var targets = new List<ServerBookmark>();
-        var targetMap = new Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)>(StringComparer.Ordinal);
+        targetMap = new Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)>(StringComparer.Ordinal);
 
         foreach (ServerBookmark bookmark in _session.Bookmarks)
         {
@@ -1881,7 +1983,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        foreach (ServerBookmark recent in _recentStore.Load())
+        foreach (ServerBookmark recent in recentBookmarks)
         {
             ServerBookmark probeBookmark = ToRecentProbeBookmark(recent);
             if (targetMap.TryAdd(probeBookmark.Id, (recent, IsRecent: true, IsQuickConnect: false)))
@@ -1890,63 +1992,105 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        string? quickUrl = WelcomeView.GetValidatedQuickConnectUrl();
-        if (quickUrl is not null)
+        if (includeQuickConnect)
         {
-            var quickBookmark = new ServerBookmark(QuickConnectProbeId, quickUrl, quickUrl, string.Empty, string.Empty);
-            if (targetMap.TryAdd(quickBookmark.Id, (quickBookmark, IsRecent: false, IsQuickConnect: true)))
+            string? quickUrl = WelcomeView.GetValidatedQuickConnectUrl();
+            if (quickUrl is not null)
             {
-                targets.Add(quickBookmark);
+                var quickBookmark = new ServerBookmark(QuickConnectProbeId, quickUrl, quickUrl, string.Empty, string.Empty);
+                if (targetMap.TryAdd(quickBookmark.Id, (quickBookmark, IsRecent: false, IsQuickConnect: true)))
+                {
+                    targets.Add(quickBookmark);
+                }
             }
         }
 
+        return targets;
+    }
+
+    private void DispatchWelcomeProbeResult(
+        ServerBookmark probeBookmark,
+        ServerProbeResult result,
+        Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)> targetMap,
+        bool preserveUserCounts,
+        bool requireAutoRefreshGate,
+        CancellationToken cancellationToken)
+    {
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (_isClosed
+                || _session.IsConnected
+                || cancellationToken.IsCancellationRequested
+                || (requireAutoRefreshGate && !CanAutoRefreshWelcome))
+            {
+                return;
+            }
+
+            if (!targetMap.TryGetValue(probeBookmark.Id, out (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect) target))
+            {
+                return;
+            }
+
+            if (target.IsQuickConnect)
+            {
+                WelcomeView.UpdateQuickConnectStatus(
+                    target.Bookmark.BaseUrl,
+                    result.RttMs,
+                    result.Failed,
+                    isProbing: false,
+                    result.ActiveUsers,
+                    result.MaxUsers,
+                    preserveUserCounts);
+            }
+            else if (target.IsRecent)
+            {
+                WelcomeView.UpdateRecentServerPing(
+                    target.Bookmark,
+                    result.RttMs,
+                    result.Failed,
+                    result.ActiveUsers,
+                    result.MaxUsers,
+                    preserveUserCounts);
+            }
+            else
+            {
+                WelcomeView.UpdateServerPing(
+                    target.Bookmark.Id,
+                    result.RttMs,
+                    result.Failed,
+                    result.ActiveUsers,
+                    result.MaxUsers,
+                    preserveUserCounts);
+            }
+        });
+    }
+
+    private void ProbeWelcomeServers(bool refresh)
+    {
+        if (_isClosed || _session.IsConnected || _session.IsBusy)
+        {
+            return;
+        }
+
+        IReadOnlyList<ServerBookmark> recentBookmarks = _recentStore.Load();
+        _cachedRecentBookmarks = recentBookmarks;
+        List<ServerBookmark> targets = CollectWelcomeProbeTargets(
+            recentBookmarks,
+            includeQuickConnect: true,
+            out Dictionary<string, (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect)> targetMap);
         if (targets.Count == 0)
         {
             return;
         }
 
         _ = _serverLatency.ProbeAsync(targets, refresh, (probeBookmark, result) =>
-            DispatcherQueue?.TryEnqueue(() =>
-            {
-                if (_isClosed || _session.IsConnected)
-                {
-                    return;
-                }
-
-                if (!targetMap.TryGetValue(probeBookmark.Id, out (ServerBookmark Bookmark, bool IsRecent, bool IsQuickConnect) target))
-                {
-                    return;
-                }
-
-                if (target.IsQuickConnect)
-                {
-                    WelcomeView.UpdateQuickConnectStatus(
-                        target.Bookmark.BaseUrl,
-                        result.RttMs,
-                        result.Failed,
-                        isProbing: false,
-                        result.ActiveUsers,
-                        result.MaxUsers);
-                }
-                else if (target.IsRecent)
-                {
-                    WelcomeView.UpdateRecentServerPing(
-                        target.Bookmark,
-                        result.RttMs,
-                        result.Failed,
-                        result.ActiveUsers,
-                        result.MaxUsers);
-                }
-                else
-                {
-                    WelcomeView.UpdateServerPing(
-                        target.Bookmark.Id,
-                        result.RttMs,
-                        result.Failed,
-                        result.ActiveUsers,
-                        result.MaxUsers);
-                }
-            }));
+            DispatchWelcomeProbeResult(
+                probeBookmark,
+                result,
+                targetMap,
+                preserveUserCounts: false,
+                requireAutoRefreshGate: false,
+                CancellationToken.None));
     }
 
     private void WelcomeView_RefreshPingRequested(object? sender, EventArgs e)
@@ -2017,12 +2161,19 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            ServerProbeResult result = await _serverLatency.ProbeOneUrlAsync(canonicalUrl, token);
+            var quickBookmark = new ServerBookmark(QuickConnectProbeId, canonicalUrl, canonicalUrl, string.Empty, string.Empty);
+            ServerProbeResult? observedResult = null;
+            await _serverLatency.ProbeAsync(
+                [quickBookmark],
+                refresh: true,
+                (_, res) => observedResult = res,
+                token);
             if (token.IsCancellationRequested || _isClosed || _session.IsConnected)
             {
                 return;
             }
 
+            ServerProbeResult result = observedResult ?? new ServerProbeResult(RttMs: null);
             DispatcherQueue?.TryEnqueue(() =>
             {
                 if (_isClosed
@@ -2584,6 +2735,7 @@ public sealed partial class MainWindow : Window
     private async void WelcomeView_ConnectServerRequested(object? sender, ServerBookmark bookmark)
     {
         _welcomeRefreshTimer?.Stop();
+        StopWelcomeHealthLoop();
         CancelQuickConnectProbe();
         WelcomeView.ClearError();
         WelcomeView.SetBusy(true);
@@ -2609,6 +2761,7 @@ public sealed partial class MainWindow : Window
     private async void WelcomeView_QuickConnectRequested(object? sender, QuickConnectRequest request)
     {
         _welcomeRefreshTimer?.Stop();
+        StopWelcomeHealthLoop();
         CancelQuickConnectProbe();
         WelcomeView.ClearError();
         WelcomeView.SetBusy(true);

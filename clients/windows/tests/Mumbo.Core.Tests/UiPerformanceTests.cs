@@ -361,6 +361,8 @@ public sealed class UiPerformanceTests
     [InlineData(nameof(MumboSessionStore.LocalMicPreviewLevel), SessionPropertyRoute.MeterLeafOnly, true)]
     [InlineData(nameof(MumboSessionStore.IsLocalMicPreviewActive), SessionPropertyRoute.MeterLeafOnly, true)]
     [InlineData(nameof(MumboSessionStore.IsLocalSpeaking), SessionPropertyRoute.SpeakingLeafOnly, true)]
+    [InlineData(nameof(MumboSessionStore.LatencyMs), SessionPropertyRoute.LatencyLeafOnly, true)]
+    [InlineData(nameof(MumboSessionStore.ActiveLatencyTier), SessionPropertyRoute.LatencyLeafOnly, true)]
     [InlineData(nameof(MumboSessionStore.Participants), SessionPropertyRoute.ParticipantsDelta, false)]
     [InlineData(nameof(MumboSessionStore.ParticipantsByChannel), SessionPropertyRoute.ParticipantsByChannelDelta, false)]
     [InlineData("ChatMessages", SessionPropertyRoute.ChatMessages, false)]

@@ -122,6 +122,8 @@ public interface IAudioDeviceEnumerator
 public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 {
     internal static readonly TimeSpan DefaultPresencePollInterval = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultServerLatencyPollInterval = TimeSpan.FromSeconds(1);
+    internal static readonly TimeSpan DefaultServerLatencyProbeTimeout = TimeSpan.FromMilliseconds(2500);
     internal static readonly TimeSpan SpeculativeTokenTtl = TimeSpan.FromSeconds(30);
     internal const int MaxChatMessagesPerChannel = 200;
 
@@ -169,6 +171,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private SocialListPreferences _socialLists;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
+    private readonly TimeSpan _serverLatencyPollInterval;
+    private readonly TimeSpan _serverLatencyProbeTimeout;
+    private readonly Func<MumboApiClient, CancellationToken, Task<long>> _serverLatencyProbe;
+    private readonly Func<TimeSpan, CancellationToken, Task> _serverLatencyDelay;
     private readonly ReconnectPolicy _eventReconnectPolicy;
     private readonly MumboAttachmentCache _attachmentCache;
     private readonly List<ServerBookmark> _bookmarks = [];
@@ -207,6 +213,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private long _attachmentSessionEpoch;
     private CancellationTokenSource? _presencePollCts;
     private Task? _presencePollTask;
+    private CancellationTokenSource? _serverLatencyPollCts;
+    private Task? _serverLatencyPollTask;
+    private ulong _serverLatencyPollGeneration;
+    private bool _isForegroundActive = true;
     private bool _disposed;
     private ServerBookmark? _activeBookmark;
     private ServerInfo? _serverInfo;
@@ -424,7 +434,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
         IAudioDeviceEnumerator? audioDeviceEnumerator = null,
         MumboAttachmentCache? attachmentCache = null,
-        ISocialListStore? socialListStore = null)
+        ISocialListStore? socialListStore = null,
+        TimeSpan? serverLatencyPollInterval = null,
+        TimeSpan? serverLatencyProbeTimeout = null,
+        Func<MumboApiClient, CancellationToken, Task<long>>? serverLatencyProbe = null,
+        Func<TimeSpan, CancellationToken, Task>? serverLatencyDelay = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
@@ -440,12 +454,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new ArgumentOutOfRangeException(nameof(presencePollInterval), "Presence poll interval must be positive.");
         }
 
+        TimeSpan resolvedLatencyInterval = serverLatencyPollInterval ?? DefaultServerLatencyPollInterval;
+        if (resolvedLatencyInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(serverLatencyPollInterval), "Server latency poll interval must be positive.");
+        }
+
+        TimeSpan resolvedLatencyTimeout = serverLatencyProbeTimeout ?? DefaultServerLatencyProbeTimeout;
+        if (resolvedLatencyTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(serverLatencyProbeTimeout), "Server latency probe timeout must be positive.");
+        }
+
         _eventReconnectPolicy = eventReconnectPolicy ?? new ReconnectPolicy(
             baseDelay: TimeSpan.FromMilliseconds(250),
             maxDelay: TimeSpan.FromSeconds(15),
             maxAttempts: int.MaxValue);
 
         _presencePollInterval = resolvedInterval;
+        _serverLatencyPollInterval = resolvedLatencyInterval;
+        _serverLatencyProbeTimeout = resolvedLatencyTimeout;
+        _serverLatencyProbe = serverLatencyProbe ?? DefaultServerLatencyProbeAsync;
+        _serverLatencyDelay = serverLatencyDelay ?? Task.Delay;
         _transport.StateChanged += OnTransportStateChanged;
         if (_audioDeviceEnumerator is not null)
         {
@@ -554,17 +584,89 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public long? LatencyMs
     {
-        get => _latencyMs;
+        get
+        {
+            lock (_stateSync)
+            {
+                return _latencyMs;
+            }
+        }
         private set
         {
-            if (SetProperty(ref _latencyMs, value))
+            bool changed;
+            lock (_stateSync)
             {
+                changed = _latencyMs != value;
+                if (changed)
+                {
+                    _latencyMs = value;
+                }
+            }
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(LatencyMs));
                 OnPropertyChanged(nameof(ActiveLatencyTier));
             }
         }
     }
 
-    public LatencyTier ActiveLatencyTier => WorkspaceFormatting.GetLatencyTier(_latencyMs);
+    public LatencyTier ActiveLatencyTier => WorkspaceFormatting.GetLatencyTier(LatencyMs);
+
+    /// <summary>Whether the host window is currently foreground-active for background keep-alive probing.</summary>
+    public bool IsForegroundActive
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _isForegroundActive;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Pauses or resumes the in-channel <c>1 s</c> <c>GET /healthz</c> keep-alive loop in response
+    /// to host window activation changes. Resuming while connected performs an immediate probe.
+    /// </summary>
+    public void SetForegroundActive(bool active)
+    {
+        CancellationTokenSource? ctsToCancel = null;
+        Task? taskToCancel = null;
+        MumboApiClient? clientToResume = null;
+        lock (_stateSync)
+        {
+            if (_disposed || _isForegroundActive == active)
+            {
+                return;
+            }
+
+            _isForegroundActive = active;
+            if (!active)
+            {
+                _serverLatencyPollGeneration++;
+                ctsToCancel = _serverLatencyPollCts;
+                taskToCancel = _serverLatencyPollTask;
+                _serverLatencyPollCts = null;
+                _serverLatencyPollTask = null;
+            }
+            else if (_isConnected && _apiClient is not null)
+            {
+                clientToResume = _apiClient;
+            }
+        }
+
+        if (!active)
+        {
+            CancelAndDisposeWhenDone(ctsToCancel, taskToCancel);
+            return;
+        }
+
+        if (clientToResume is not null)
+        {
+            StartServerLatencyPolling(clientToResume, delayFirst: false);
+        }
+    }
 
     public bool IsConnected
     {
@@ -4817,6 +4919,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+        await StopServerLatencyPollingAsync().ConfigureAwait(false);
         if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
         {
             await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -4906,6 +5009,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             StartPresencePolling(client);
             StartEventStream(client);
+            StartServerLatencyPolling(client, delayFirst: true);
             PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
             if (!string.IsNullOrWhiteSpace(initialChannelId))
             {
@@ -4946,10 +5050,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private static async Task<long> MeasureHealthAsync(MumboApiClient client, CancellationToken cancellationToken)
     {
-        var sw = Stopwatch.StartNew();
-        _ = await client.GetHealthAsync(cancellationToken).ConfigureAwait(false);
-        sw.Stop();
-        return sw.ElapsedMilliseconds;
+        long start = Stopwatch.GetTimestamp();
+        if (ServerLatencyBoard.TryNormalizeProbeBaseUrl(client.BaseUri.AbsoluteUri, out _))
+        {
+            _ = await client.ProbeHealthAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            _ = await client.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
 
     private async Task<ServerInfo> FetchServerInfoAndPrewarmAsync(
@@ -5138,6 +5249,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         await StopPresencePollingAsync().ConfigureAwait(false);
+        await StopServerLatencyPollingAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         _apiClient = null;
         _lastEventId = null;
@@ -6187,6 +6299,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         CancellationTokenSource? pollCts;
         Task? pollTask;
+        CancellationTokenSource? latencyPollCts;
+        Task? latencyPollTask;
         CancellationTokenSource? switchCts;
         CancellationTokenSource? micCts;
         CancellationTokenSource? prewarmCts;
@@ -6205,6 +6319,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             pollTask = _presencePollTask;
             _presencePollCts = null;
             _presencePollTask = null;
+            latencyPollCts = _serverLatencyPollCts;
+            latencyPollTask = _serverLatencyPollTask;
+            _serverLatencyPollCts = null;
+            _serverLatencyPollTask = null;
+            _serverLatencyPollGeneration++;
             switchCts = _switchCts;
             _switchCts = null;
             micCts = _micPublishCts;
@@ -6302,6 +6421,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         TryCancel(switchCts);
         CancelAndDisposeWhenDone(pollCts, pollTask);
+        CancelAndDisposeWhenDone(latencyPollCts, latencyPollTask);
         _transport.StateChanged -= OnTransportStateChanged;
         if (_audioDeviceEnumerator is not null)
         {
@@ -8628,6 +8748,156 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             OnPropertyChanged(nameof(ParticipantsByChannel));
         }
     }
+
+    private void StartServerLatencyPolling(MumboApiClient client, bool delayFirst)
+    {
+        CancellationTokenSource? previousCts;
+        Task? previousTask;
+        lock (_stateSync)
+        {
+            if (_disposed || !_isConnected || !_isForegroundActive || !ReferenceEquals(_apiClient, client))
+            {
+                return;
+            }
+
+            previousCts = _serverLatencyPollCts;
+            previousTask = _serverLatencyPollTask;
+            ulong generation = ++_serverLatencyPollGeneration;
+            var cts = new CancellationTokenSource();
+            CancellationToken token = cts.Token;
+            _serverLatencyPollCts = cts;
+            _serverLatencyPollTask = Task.Run(
+                () => PollServerLatencyLoopAsync(client, generation, delayFirst, token),
+                CancellationToken.None);
+        }
+
+        CancelAndDisposeWhenDone(previousCts, previousTask);
+    }
+
+    private async Task StopServerLatencyPollingAsync()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_stateSync)
+        {
+            _serverLatencyPollGeneration++;
+            cts = _serverLatencyPollCts;
+            task = _serverLatencyPollTask;
+            _serverLatencyPollCts = null;
+            _serverLatencyPollTask = null;
+        }
+
+        TryCancel(cts);
+        if (task is not null)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (task is null || task.IsCompleted)
+        {
+            cts?.Dispose();
+        }
+        else if (cts is not null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private async Task PollServerLatencyLoopAsync(
+        MumboApiClient client,
+        ulong generation,
+        bool delayFirst,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool skipFirstDelay = !delayFirst;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                if (!skipFirstDelay)
+                {
+                    await _serverLatencyDelay(_serverLatencyPollInterval, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                skipFirstDelay = false;
+                if (!IsServerLatencyPollCurrent(client, generation, cancellationToken))
+                {
+                    break;
+                }
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(_serverLatencyProbeTimeout);
+                long? measuredMs = null;
+                try
+                {
+                    measuredMs = await _serverLatencyProbe(client, timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception)
+                {
+                    measuredMs = null;
+                }
+
+                if (!IsServerLatencyPollCurrent(client, generation, cancellationToken))
+                {
+                    break;
+                }
+
+                LatencyMs = measuredMs;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Expected on deactivation, disconnect, server switch, or Dispose.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected if disposed concurrently.
+        }
+    }
+
+    private bool IsServerLatencyPollCurrent(
+        MumboApiClient client,
+        ulong generation,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            return !_disposed
+                && _isConnected
+                && _isForegroundActive
+                && _serverLatencyPollGeneration == generation
+                && ReferenceEquals(_apiClient, client);
+        }
+    }
+
+    private static Task<long> DefaultServerLatencyProbeAsync(
+        MumboApiClient client,
+        CancellationToken cancellationToken) =>
+        MeasureHealthAsync(client, cancellationToken);
 
     private void StartPresencePolling(MumboApiClient client)
     {
