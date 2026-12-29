@@ -87,13 +87,14 @@ import {
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
   applyTypingUpdatedEvent,
+  areChannelSwitchStatesEqual,
+  areSpeakingStatesEqual,
   buildAccountSummary,
   buildHistorySenderNames,
   buildLegacyTypingNamesByChannel,
   clampSilenceHoldMs,
   clampVadThresholds,
   clearTypingForMessage,
-  areSpeakingStatesEqual,
   clearMessageTokenCache,
   clearPersistedAuthSession,
   dedupeAndMergeMessages,
@@ -270,6 +271,8 @@ interface SpeculativeTokenEntry {
 }
 
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
+export const CHANNEL_SWITCH_IDLE_RESET_MS = 280;
+export const POST_JOIN_REFRESH_DEFER_MS = 280;
 export const PRECONNECT_STATUS_DEBOUNCE_MS = 350;
 export const PRECONNECT_STATUS_POLL_INTERVAL_MS = 30_000;
 export const PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS = 60_000;
@@ -314,6 +317,7 @@ export class MumboWebClientController {
   private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
   private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
   private readonly serverRttListeners = new Set<(rttMs: number | null) => void>();
+  private readonly channelSwitchListeners = new Set<(sw: ChannelSwitchState) => void>();
   private readonly serverRttPollIntervalMs: number;
   private readonly preconnectStatusPollIntervalMs: number;
   private readonly probeTimeoutMs: number;
@@ -407,6 +411,7 @@ export class MumboWebClientController {
   private channelSwitchAbort: AbortController | null = null;
   private channelSwitchResetTimer: ReturnType<typeof setTimeout> | null = null;
   private channelSwitchProgressTimer: ReturnType<typeof setInterval> | null = null;
+  private postJoinRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
@@ -787,6 +792,18 @@ export class MumboWebClientController {
     };
   }
 
+  getChannelSwitchState(): ChannelSwitchState {
+    return this.state.channelSwitch;
+  }
+
+  subscribeChannelSwitch(listener: (sw: ChannelSwitchState) => void): () => void {
+    this.channelSwitchListeners.add(listener);
+    listener(this.state.channelSwitch);
+    return () => {
+      this.channelSwitchListeners.delete(listener);
+    };
+  }
+
   private emitServerRtt(rttMs: number | null): void {
     if (Object.is(this.state.serverRttMs, rttMs)) return;
     // High-frequency 1 Hz RTT tick: update backing state silently without
@@ -1117,6 +1134,7 @@ export class MumboWebClientController {
     const postAuthScope = ++this.sessionScopeGeneration;
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
@@ -1437,6 +1455,7 @@ export class MumboWebClientController {
     }
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -3391,6 +3410,7 @@ export class MumboWebClientController {
     const targetChannelName = this.resolveChannelName(targetId);
 
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchAbort?.abort();
     const abortController = new AbortController();
     this.channelSwitchAbort = abortController;
@@ -3568,17 +3588,8 @@ export class MumboWebClientController {
       if (existingJoinedMsgs.length > 0) {
         this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(existingJoinedMsgs));
       }
-      void this.refreshChannelLive(join.channel_id);
       void this.loadChannelHistory(join.channel_id);
-      void this.refreshChannelReadCursors(join.channel_id);
-      void this.refreshDirectConversations();
-      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
-        void this.refreshChannelReadCursors(this.state.selectedChannelId);
-      }
-      this.reportLatestReadForChannel(join.channel_id);
-      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
-        this.reportLatestReadForChannel(this.state.selectedChannelId);
-      }
+      this.schedulePostJoinRefreshes(gen, join.channel_id, this.sessionScopeGeneration);
       return true;
     } catch (err) {
       if (isStale()) {
@@ -3630,6 +3641,7 @@ export class MumboWebClientController {
 
   async leaveChannel(): Promise<void> {
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -3674,6 +3686,7 @@ export class MumboWebClientController {
 
   async disconnectServer(): Promise<void> {
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -7252,6 +7265,7 @@ export class MumboWebClientController {
     this.preconnectRecoveryCooldownByUrl.clear();
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     if (this.deferredUpdateTimer !== null) {
       clearTimeout(this.deferredUpdateTimer);
       this.deferredUpdateTimer = null;
@@ -7288,6 +7302,7 @@ export class MumboWebClientController {
     this.micPreviewListeners.clear();
     this.speakingListeners.clear();
     this.serverRttListeners.clear();
+    this.channelSwitchListeners.clear();
   }
 
   private pickInitialChannel(channels: readonly Channel[]): string | null {
@@ -8368,7 +8383,15 @@ export class MumboWebClientController {
   }
 
   private setChannelSwitchState(channelSwitch: ChannelSwitchState): void {
-    this.patch({ channelSwitch });
+    if (areChannelSwitchStatesEqual(this.state.channelSwitch, channelSwitch)) {
+      return;
+    }
+    // Keep controller.getState().channelSwitch fresh without notifying top-level
+    // App / ChannelTreePane / ChatPane subscribers on progress ticks or switch phases.
+    this.state = { ...this.state, channelSwitch };
+    for (const listener of this.channelSwitchListeners) {
+      listener(channelSwitch);
+    }
   }
 
   /** Raises progress for the active switch; never lowers it or touches a newer switch. */
@@ -8392,7 +8415,7 @@ export class MumboWebClientController {
     this.channelSwitchProgressTimer = setInterval(() => {
       const next = CHANNEL_SWITCH_PROGRESS.connectingSteps[step];
       step += 1;
-      if (next === undefined || generation !== this.channelSwitchGen) {
+      if (next === undefined || generation !== this.channelSwitchGen || this.disposed) {
         this.stopChannelSwitchProgressSteps();
         return;
       }
@@ -8405,6 +8428,45 @@ export class MumboWebClientController {
       clearInterval(this.channelSwitchProgressTimer);
       this.channelSwitchProgressTimer = null;
     }
+  }
+
+  private clearPostJoinRefreshTimer(): void {
+    if (this.postJoinRefreshTimer !== null) {
+      clearTimeout(this.postJoinRefreshTimer);
+      this.postJoinRefreshTimer = null;
+    }
+  }
+
+  private schedulePostJoinRefreshes(
+    generation: number,
+    joinedChannelId: string,
+    scopeGen: number,
+  ): void {
+    this.clearPostJoinRefreshTimer();
+    this.postJoinRefreshTimer = setTimeout(() => {
+      this.postJoinRefreshTimer = null;
+      if (
+        this.disposed ||
+        generation !== this.channelSwitchGen ||
+        scopeGen !== this.sessionScopeGeneration ||
+        !this.api ||
+        !this.state.serverConnected ||
+        this.state.joinedChannelId !== joinedChannelId
+      ) {
+        return;
+      }
+      void this.refreshChannelLive(joinedChannelId);
+      void this.refreshChannelReadCursors(joinedChannelId);
+      void this.refreshDirectConversations();
+      const selectedChannelId = this.state.selectedChannelId;
+      if (selectedChannelId && selectedChannelId !== joinedChannelId) {
+        void this.refreshChannelReadCursors(selectedChannelId);
+      }
+      this.reportLatestReadForChannel(joinedChannelId);
+      if (selectedChannelId && selectedChannelId !== joinedChannelId) {
+        this.reportLatestReadForChannel(selectedChannelId);
+      }
+    }, POST_JOIN_REFRESH_DEFER_MS);
   }
 
   private clearChannelSwitchResetTimer(): void {
@@ -8426,7 +8488,7 @@ export class MumboWebClientController {
           generation,
         });
       }
-    }, 280);
+    }, CHANNEL_SWITCH_IDLE_RESET_MS);
   }
 
   private raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -8452,16 +8514,60 @@ export class MumboWebClientController {
   }
 
   private patch(partial: Partial<WebAppViewState>): void {
+    const keys = Object.keys(partial) as Array<keyof WebAppViewState>;
+    if (keys.length === 0) return;
+
     const prevState = this.state;
-    const nextState = { ...prevState, ...partial };
+    const hasChannelSwitch = "channelSwitch" in partial && partial.channelSwitch !== undefined;
+    const channelSwitchChanged =
+      hasChannelSwitch &&
+      !areChannelSwitchStatesEqual(prevState.channelSwitch, partial.channelSwitch!);
+
+    const hasServerRtt = "serverRttMs" in partial;
+    const serverRttChanged =
+      hasServerRtt && !Object.is(prevState.serverRttMs, partial.serverRttMs);
+
+    const speakingTouched =
+      "activeSpeakerIds" in partial ||
+      "isLocalSpeaking" in partial ||
+      "localGateOpen" in partial;
+    const nextSpeaking: SpeakingStateSnapshot = speakingTouched
+      ? {
+          activeSpeakerIds: partial.activeSpeakerIds ?? prevState.activeSpeakerIds,
+          isLocalSpeaking: partial.isLocalSpeaking ?? prevState.isLocalSpeaking,
+          localGateOpen: partial.localGateOpen ?? prevState.localGateOpen,
+        }
+      : this.lastEmittedSpeakingState;
+    const speakingChanged =
+      speakingTouched &&
+      !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
+
+    let hasTopLevelChange = false;
+    for (const key of keys) {
+      if (
+        key === "activeSpeakerIds" ||
+        key === "isLocalSpeaking" ||
+        key === "localGateOpen" ||
+        key === "channelSwitch"
+      ) {
+        continue;
+      }
+      if (!Object.is(prevState[key], partial[key])) {
+        hasTopLevelChange = true;
+        break;
+      }
+    }
+
+    if (!hasTopLevelChange && !channelSwitchChanged && !serverRttChanged && !speakingChanged) {
+      return;
+    }
+
+    const nextState: WebAppViewState = { ...prevState, ...partial };
+    if (hasChannelSwitch && !channelSwitchChanged) {
+      nextState.channelSwitch = prevState.channelSwitch;
+    }
     this.state = nextState;
 
-    const nextSpeaking: SpeakingStateSnapshot = {
-      activeSpeakerIds: nextState.activeSpeakerIds,
-      isLocalSpeaking: nextState.isLocalSpeaking,
-      localGateOpen: nextState.localGateOpen,
-    };
-    const speakingChanged = !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
     if (speakingChanged) {
       this.lastEmittedSpeakingState = nextSpeaking;
       for (const listener of this.speakingListeners) {
@@ -8469,28 +8575,19 @@ export class MumboWebClientController {
       }
     }
 
-    if ("serverRttMs" in partial && !Object.is(prevState.serverRttMs, nextState.serverRttMs)) {
+    if (serverRttChanged) {
       for (const listener of this.serverRttListeners) {
         listener(nextState.serverRttMs);
       }
     }
 
-    let hasNonSpeakingChange = false;
-    for (const key of Object.keys(partial) as Array<keyof WebAppViewState>) {
-      if (
-        key === "activeSpeakerIds" ||
-        key === "isLocalSpeaking" ||
-        key === "localGateOpen"
-      ) {
-        continue;
-      }
-      if (!Object.is(prevState[key], partial[key])) {
-        hasNonSpeakingChange = true;
-        break;
+    if (channelSwitchChanged) {
+      for (const listener of this.channelSwitchListeners) {
+        listener(nextState.channelSwitch);
       }
     }
 
-    if (hasNonSpeakingChange) {
+    if (hasTopLevelChange) {
       for (const listener of this.listeners) {
         listener(this.state);
       }

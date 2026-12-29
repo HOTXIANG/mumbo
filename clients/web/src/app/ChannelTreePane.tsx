@@ -20,6 +20,7 @@ import {
   formatAudioProfileBadge,
   formatRelativeDirectTime,
   getActiveLiveStreams,
+  getActiveSwitchingChannelId,
   getChannelRowPresentation,
   getDirectMessageLabels,
   getMentionLabels,
@@ -37,6 +38,7 @@ import type {
   ChannelPresentationInput,
   ChannelRowAction,
   ChannelRowComparable,
+  ChannelSwitchState,
   ParticipantRowComparable,
   SidebarSearchState,
   SpeakingStateSnapshot,
@@ -427,10 +429,41 @@ class ParticipantRow extends Component<ParticipantRowProps> {
   }
 }
 
+interface SubscribedChannelRowProps extends Omit<ChannelRowProps, "isSwitching"> {
+  getChannelSwitchState?: () => ChannelSwitchState;
+  subscribeChannelSwitch?: (listener: (sw: ChannelSwitchState) => void) => () => void;
+}
+
+function SubscribedChannelRow({
+  getChannelSwitchState,
+  subscribeChannelSwitch,
+  ...rowProps
+}: SubscribedChannelRowProps) {
+  const { channelId } = rowProps;
+  const [isSwitchingTarget, setIsSwitchingTarget] = useState<boolean>(() =>
+    getChannelSwitchState
+      ? getActiveSwitchingChannelId(getChannelSwitchState()) === channelId
+      : false,
+  );
+
+  useEffect(() => {
+    if (!subscribeChannelSwitch) return;
+    return subscribeChannelSwitch((sw) => {
+      const next = getActiveSwitchingChannelId(sw) === channelId;
+      setIsSwitchingTarget((prev) => (prev === next ? prev : next));
+    });
+  }, [subscribeChannelSwitch, channelId]);
+
+  const effectiveIsSwitching = subscribeChannelSwitch ? isSwitchingTarget : false;
+  return <ChannelRow {...rowProps} isSwitching={effectiveIsSwitching} />;
+}
+
 interface ChannelTreePaneProps {
   state: WebAppViewState;
   getSpeakingState?: () => SpeakingStateSnapshot;
   subscribeSpeakingState?: (listener: (speaking: SpeakingStateSnapshot) => void) => () => void;
+  getChannelSwitchState?: () => ChannelSwitchState;
+  subscribeChannelSwitch?: (listener: (sw: ChannelSwitchState) => void) => () => void;
   searchRevealSignal?: number;
   onQueryChange: (query: string) => void;
   onToggleCollapse: (channelId: string) => void;
@@ -460,6 +493,8 @@ export function ChannelTreePane({
   state,
   getSpeakingState,
   subscribeSpeakingState,
+  getChannelSwitchState,
+  subscribeChannelSwitch,
   searchRevealSignal = 0,
   onQueryChange,
   onToggleCollapse,
@@ -762,11 +797,6 @@ export function ChannelTreePane({
     [activeSpeaking.activeSpeakerIds],
   );
   const hasQuery = state.channelQuery.trim().length > 0;
-  const isSwitchActive =
-    state.channelSwitch.phase === "requesting_token" ||
-    state.channelSwitch.phase === "connecting_media" ||
-    state.channelSwitch.phase === "finalizing";
-  const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
   const totalDmUnread = useMemo(
     () => sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer),
     [state.directConversations, state.unreadCountByPeer],
@@ -865,7 +895,6 @@ export function ChannelTreePane({
     const isExpanded = hasQuery || !collapsed.has(ch.id);
     const isSelected = state.activeDirectPeer === null && state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
-    const isSwitching = switchingTargetId === ch.id;
     const activeStreams = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]);
     const liveCount = activeStreams.length;
     const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
@@ -875,7 +904,7 @@ export function ChannelTreePane({
 
     return (
       <div key={ch.id} class="channel-branch">
-        <ChannelRow
+        <SubscribedChannelRow
           channelId={ch.id}
           name={ch.name}
           description={ch.description}
@@ -890,7 +919,8 @@ export function ChannelTreePane({
           isExpanded={isExpanded}
           isSelected={isSelected}
           isCurrent={isCurrent}
-          isSwitching={isSwitching}
+          getChannelSwitchState={getChannelSwitchState}
+          subscribeChannelSwitch={subscribeChannelSwitch}
           liveCount={liveCount}
           unreadCount={unreadCount}
           mentionUnreadCount={mentionUnreadCount}

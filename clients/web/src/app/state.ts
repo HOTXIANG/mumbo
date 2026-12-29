@@ -860,6 +860,31 @@ export const CHANNEL_SWITCH_PROGRESS = Object.freeze({
   ready: 1,
 });
 
+export function areChannelSwitchStatesEqual(
+  a: ChannelSwitchState,
+  b: ChannelSwitchState,
+): boolean {
+  return (
+    a.generation === b.generation &&
+    a.targetChannelId === b.targetChannelId &&
+    a.targetChannelName === b.targetChannelName &&
+    a.phase === b.phase &&
+    Object.is(a.progress, b.progress) &&
+    a.errorMessage === b.errorMessage
+  );
+}
+
+export function getActiveSwitchingChannelId(sw: ChannelSwitchState): string | null {
+  if (
+    sw.phase === "requesting_token" ||
+    sw.phase === "connecting_media" ||
+    sw.phase === "finalizing"
+  ) {
+    return sw.targetChannelId;
+  }
+  return null;
+}
+
 export function formatChannelSwitchPhaseLabel(phase: ChannelSwitchPhase): string {
   switch (phase) {
     case "requesting_token":
