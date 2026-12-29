@@ -663,7 +663,13 @@ public final class MumboSessionStore: ObservableObject {
     private var presencePollTask: Task<Void, Never>?
     private var serverLatencyPollTask: Task<Void, Never>?
     private var serverLatencyPollGeneration: UInt64 = 0
+    internal var isEventStreamActive: Bool { eventStreamTask != nil }
+    internal var isPresencePollingActive: Bool { presencePollTask != nil }
     internal var isServerLatencyPollingActive: Bool { serverLatencyPollTask != nil }
+    internal var isLoopbackTelemetryPollingActive: Bool { loopbackTelemetryTask != nil }
+    #if canImport(Network)
+    internal var isNetworkPathMonitoringActive: Bool { networkPathObserver != nil }
+    #endif
     private var loopbackTelemetryTask: Task<Void, Never>?
     private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
@@ -3749,11 +3755,51 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    /// Best-effort async teardown hook invoked on app termination or terminal scene loss.
+    /// Best-effort silent async teardown invoked on app termination or terminal scene loss.
     public func handleApplicationWillTerminate() async {
+        // Synchronously cancel all in-flight tasks, monitors, TTS, and presence delta tracking
+        // before the first suspension point so shutdown never emits TTS/toasts or late deltas.
+        cancelActiveChannelSwitch()
+        clearSplitStreamSessionState()
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        stopEventStream()
+        stopPresencePolling()
+        stopServerLatencyPolling()
+        stopLoopbackTelemetryPolling()
+        stopNetworkPathMonitoring()
+        ttsAnnouncer.stop()
         wipeActiveWhipSecret()
         activeWhipSession = nil
+        activeChannelID = nil
+        previousTTSChannelID = nil
+        previousRemoteLiveParticipantIDs = []
+        previousRemoteParticipantNames = [:]
+
+        // Disconnect transport before stopping loopback so an active room never briefly re-enables
+        // microphone capture on quit; keep apiClient alive until server loopback cleanup finishes.
+        await voiceTransport.disconnect()
         await stopLoopback(silent: true)
+
+        apiClient = nil
+        lastEventID = nil
+        lastSeenPublicEventID = 0
+        activeBookmark = nil
+        serverInfo = nil
+        channels = []
+        serverParticipants = []
+        activeChannelID = nil
+        liveParticipants = []
+        audioTelemetry.resetAll()
+        latencyStore.reset()
+        isLocalInputCaptureActive = false
+        isServerMuted = false
+        isServerDeafened = false
+        connectionState = .disconnected
+        controlPlaneState = .disconnected
+        mediaPlaneState = .disconnected
+        channelFilterText = ""
+        clearServerScopedState()
     }
 
     private func rollbackLoopbackAfterError(

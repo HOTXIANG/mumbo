@@ -1490,7 +1490,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         #if os(macOS)
         if #available(macOS 13.0, *),
            let controller = screenShareCaptureControllerStorage as? ScreenShareCaptureController {
-            await controller.stopCapture(in: room)
+            await controller.stopCapture(in: existingRoom)
             screenShareCaptureControllerStorage = nil
         }
         #endif
