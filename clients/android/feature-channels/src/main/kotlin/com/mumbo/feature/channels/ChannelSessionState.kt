@@ -339,6 +339,9 @@ data class PendingAttachment(
     val attachmentId: String? = null,
     val previewBytes: ByteArray? = null,
     val errorMessage: String? = null,
+    val isLivePhoto: Boolean = false,
+    val liveVideoTempPath: String? = null,
+    val livePhotoWarning: String? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -348,6 +351,9 @@ data class PendingAttachment(
             status == other.status &&
             attachmentId == other.attachmentId &&
             errorMessage == other.errorMessage &&
+            isLivePhoto == other.isLivePhoto &&
+            liveVideoTempPath == other.liveVideoTempPath &&
+            livePhotoWarning == other.livePhotoWarning &&
             ((previewBytes == null && other.previewBytes == null) ||
                 (previewBytes != null && other.previewBytes != null && previewBytes.contentEquals(other.previewBytes)))
     }
@@ -359,12 +365,18 @@ data class PendingAttachment(
         result = 31 * result + (attachmentId?.hashCode() ?: 0)
         result = 31 * result + (previewBytes?.contentHashCode() ?: 0)
         result = 31 * result + (errorMessage?.hashCode() ?: 0)
+        result = 31 * result + isLivePhoto.hashCode()
+        result = 31 * result + (liveVideoTempPath?.hashCode() ?: 0)
+        result = 31 * result + (livePhotoWarning?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String {
         return "PendingAttachment(localId=$localId, displayName=$displayName, status=$status, " +
-            "attachmentId=$attachmentId, previewBytes=${previewBytes?.size ?: 0}, errorMessage=$errorMessage)"
+            "attachmentId=$attachmentId, previewBytes=${previewBytes?.size ?: 0}, " +
+            "errorMessage=$errorMessage, isLivePhoto=$isLivePhoto, " +
+            "hasLiveVideo=${!liveVideoTempPath.isNullOrBlank()}, " +
+            "hasLivePhotoWarning=${!livePhotoWarning.isNullOrBlank()})"
     }
 }
 

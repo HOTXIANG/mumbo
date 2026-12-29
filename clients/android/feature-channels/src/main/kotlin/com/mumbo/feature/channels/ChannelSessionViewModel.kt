@@ -52,6 +52,9 @@ import com.mumbo.core.network.UserProfile
 import com.mumbo.core.network.canonicalAuthServerUrl
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.network.redactSensitiveMediaText
+import com.mumbo.feature.channels.camera.CameraTempFilePolicy
+import com.mumbo.feature.channels.camera.MobileCameraCopy
+import com.mumbo.feature.channels.camera.MobileCameraTokens
 import com.mumbo.feature.channels.ui.UpdateInstallPhase
 import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import com.mumbo.feature.channels.ui.UpdateUiState
@@ -146,6 +149,9 @@ class ChannelSessionViewModel(
         val rawBytes: ByteArray,
         val displayName: String,
         val mimeType: String?,
+        val liveVideoTempFile: File? = null,
+        val isLivePhoto: Boolean = false,
+        val captureDir: File? = null,
     )
 
     private data class SessionScope(
@@ -2412,9 +2418,72 @@ class ChannelSessionViewModel(
         startPendingAttachmentUpload(localId)
     }
 
+    /**
+     * Stages a camera-captured still JPEG (and optional companion Live Photo MP4 inside
+     * `cacheDir/camera-capture/`) for upload in either Channel Chat or Direct Messages.
+     * Deletes [liveVideoFile] deterministically if validation or attachment limits reject it.
+     */
+    fun stageCapturedPhoto(
+        stillBytes: ByteArray,
+        displayName: String = "IMG_${System.currentTimeMillis()}.jpg",
+        mimeType: String = "image/jpeg",
+        liveVideoFile: File? = null,
+        isLivePhoto: Boolean = false,
+        captureDir: File? = null,
+    ) {
+        val resolvedCaptureDir = captureDir ?: resolveCameraCaptureDir(liveVideoFile)
+        if (stillBytes.isEmpty()) {
+            CameraTempFilePolicy.deleteIfInsideCaptureDirectory(liveVideoFile, resolvedCaptureDir)
+            showFeedback(FeedbackType.Error, "Captured photo is empty.")
+            return
+        }
+        val currentPending = _uiState.value.pendingAttachments
+        if (currentPending.size >= AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE) {
+            CameraTempFilePolicy.deleteIfInsideCaptureDirectory(liveVideoFile, resolvedCaptureDir)
+            showFeedback(
+                FeedbackType.Error,
+                "Maximum ${AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE} images per message.",
+            )
+            return
+        }
+        val validLiveFile = if (isLivePhoto &&
+            CameraTempFilePolicy.isValidCompanionVideo(liveVideoFile)
+        ) {
+            liveVideoFile
+        } else {
+            CameraTempFilePolicy.deleteIfInsideCaptureDirectory(liveVideoFile, resolvedCaptureDir)
+            null
+        }
+        val effectiveIsLivePhoto = isLivePhoto && validLiveFile != null
+        val localId = UUID.randomUUID().toString()
+        val safeName = displayName.trim().ifEmpty { "IMG_${System.currentTimeMillis()}.jpg" }
+        val safeMime = mimeType.trim().ifEmpty { "image/jpeg" }
+        pendingUploadSources[localId] = PendingUploadSource(
+            rawBytes = stillBytes,
+            displayName = safeName,
+            mimeType = safeMime,
+            liveVideoTempFile = validLiveFile,
+            isLivePhoto = effectiveIsLivePhoto,
+            captureDir = resolvedCaptureDir,
+        )
+        _uiState.update { current ->
+            current.copy(
+                pendingAttachments = current.pendingAttachments + PendingAttachment(
+                    localId = localId,
+                    displayName = safeName,
+                    status = PendingAttachmentStatus.Compressing,
+                    isLivePhoto = effectiveIsLivePhoto,
+                    liveVideoTempPath = validLiveFile?.absolutePath,
+                ),
+            )
+        }
+        startPendingAttachmentUpload(localId)
+    }
+
     fun removePendingAttachment(localId: String) {
         attachmentUploadJobs.remove(localId)?.cancel()
-        pendingUploadSources.remove(localId)
+        val removed = pendingUploadSources.remove(localId)
+        deletePendingLiveVideoTemp(removed)
         _uiState.update { current ->
             current.copy(
                 pendingAttachments = current.pendingAttachments.filterNot { it.localId == localId },
@@ -3153,7 +3222,9 @@ class ChannelSessionViewModel(
             mentionAll = false,
         )
         val sentLocalIds = readyAttachments.map { it.localId }.toSet()
-        sentLocalIds.forEach { pendingUploadSources.remove(it) }
+        sentLocalIds.forEach { id ->
+            deletePendingLiveVideoTemp(pendingUploadSources.remove(id))
+        }
         val preview = MentionsAndDmPolicy.formatDirectMessagePreview(body, attachmentIds.size)
         directConversationsMutationGeneration += 1L
         _uiState.update { current ->
@@ -3588,7 +3659,9 @@ class ChannelSessionViewModel(
             mentionAll = effectiveMentionAll,
         )
         val sentLocalIds = readyAttachments.map { it.localId }.toSet()
-        sentLocalIds.forEach { pendingUploadSources.remove(it) }
+        sentLocalIds.forEach { id ->
+            deletePendingLiveVideoTemp(pendingUploadSources.remove(id))
+        }
         _uiState.update { current ->
             val updated = current.chatMessagesByChannel[channelId].orEmpty() + message
             current.copy(
@@ -4235,13 +4308,78 @@ class ChannelSessionViewModel(
                     }
                     return@launch
                 }
+                val snapshotState = _uiState.value
+                val targetDirectPeer = snapshotState.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
+                val targetChannelId = if (targetDirectPeer == null) snapshotState.currentChatChannelId else null
                 val uploaded = client.uploadAttachment(
                     joinToken = token,
                     bytes = compressed.bytes,
                     filename = compressed.filename,
                     mimeType = compressed.mimeType,
-                    channelId = _uiState.value.currentChatChannelId,
+                    channelId = targetChannelId,
+                    recipientIdentity = targetDirectPeer,
                 )
+                val liveFile = source.liveVideoTempFile
+                var finalAttachment = uploaded
+                var finalIsLivePhoto = false
+                var liveWarning: String? = null
+                if (source.isLivePhoto && liveFile != null) {
+                    try {
+                        val mp4Bytes = withContext(ioDispatcher) {
+                            if (CameraTempFilePolicy.isValidCompanionVideo(liveFile)) {
+                                liveFile.readBytes()
+                            } else {
+                                null
+                            }
+                        }
+                        if (mp4Bytes == null || mp4Bytes.isEmpty() ||
+                            mp4Bytes.size > AttachmentUploadLimits.MAX_LIVE_VIDEO_BYTES
+                        ) {
+                            throw IllegalArgumentException(
+                                "Companion Live Photo video is invalid or exceeds size limit.",
+                            )
+                        }
+                        val liveFilename = compressed.filename.substringBeforeLast('.', "live") + ".mp4"
+                        val withLive = client.uploadAttachmentLiveVideo(
+                            joinToken = token,
+                            attachmentId = uploaded.id,
+                            bytes = mp4Bytes,
+                            filename = liveFilename,
+                            mimeType = "video/mp4",
+                        )
+                        finalAttachment = withLive
+                        finalIsLivePhoto = withLive.isLivePhoto
+                        val scope = captureScope()
+                        if (scope != null && !withLive.encrypted) {
+                            withContext(ioDispatcher) {
+                                runCatching {
+                                    attachmentCache.storeLiveVideoFile(
+                                        attachmentId = withLive.id,
+                                        bytes = mp4Bytes,
+                                        mimeType = "video/mp4",
+                                        eTag = withLive.liveVideoEtag,
+                                        serverUrl = scope.serverKey,
+                                        identity = scope.identity,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Throwable) {
+                        // Partial failure: keep uploaded still Ready and sendable.
+                        finalAttachment = uploaded
+                        finalIsLivePhoto = false
+                        liveWarning = MobileCameraCopy.livePhotoStripWarning(
+                            ReadReceiptPolicy.isChineseLocale(),
+                        )
+                        showFeedback(FeedbackType.Info, liveWarning)
+                    } finally {
+                        deletePendingLiveVideoTemp(source)
+                    }
+                } else {
+                    deletePendingLiveVideoTemp(source)
+                }
                 pendingUploadSources.remove(localId)
                 _uiState.update { current ->
                     current.copy(
@@ -4249,14 +4387,17 @@ class ChannelSessionViewModel(
                             if (item.localId == localId) {
                                 item.copy(
                                     status = PendingAttachmentStatus.Ready,
-                                    attachmentId = uploaded.id,
+                                    attachmentId = finalAttachment.id,
                                     errorMessage = null,
+                                    isLivePhoto = finalIsLivePhoto,
+                                    liveVideoTempPath = null,
+                                    livePhotoWarning = liveWarning,
                                 )
                             } else {
                                 item
                             }
                         },
-                        attachmentMetadataById = current.attachmentMetadataById + (uploaded.id to uploaded),
+                        attachmentMetadataById = current.attachmentMetadataById + (finalAttachment.id to finalAttachment),
                     )
                 }
             } catch (cancel: CancellationException) {
@@ -4291,7 +4432,20 @@ class ChannelSessionViewModel(
     private fun cancelAllAttachmentUploads() {
         attachmentUploadJobs.values.forEach { it.cancel() }
         attachmentUploadJobs.clear()
+        val remaining = pendingUploadSources.values.toList()
         pendingUploadSources.clear()
+        remaining.forEach { deletePendingLiveVideoTemp(it) }
+    }
+
+    private fun resolveCameraCaptureDir(liveVideoFile: File?): File? =
+        liveVideoFile?.parentFile?.takeIf {
+            it.name == MobileCameraTokens.CAMERA_CAPTURE_DIR_NAME
+        }
+
+    private fun deletePendingLiveVideoTemp(source: PendingUploadSource?) {
+        val file = source?.liveVideoTempFile ?: return
+        val dir = source.captureDir ?: resolveCameraCaptureDir(file)
+        CameraTempFilePolicy.deleteIfInsideCaptureDirectory(file, dir)
     }
 
     private fun cancelActiveSwitch(resetStatus: Boolean = true) {
