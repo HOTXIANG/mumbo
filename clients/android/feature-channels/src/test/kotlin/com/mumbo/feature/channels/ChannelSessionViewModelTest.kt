@@ -9,11 +9,13 @@ import com.mumbo.core.network.AdminMoveRequest
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.DirectMessageListResponse
 import com.mumbo.core.network.EffectivePermissions
 import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
@@ -40,6 +42,7 @@ import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.core.voice.VoiceTransport
+import com.mumbo.feature.channels.camera.CameraTempFilePolicy
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -61,10 +64,13 @@ import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChannelSessionViewModelTest {
@@ -1331,10 +1337,199 @@ class ChannelSessionViewModelTest {
         runCurrent()
     }
 
+    @Test
+    fun `stageCapturedPhoto handles Live Photo upload, partial failure, retry, DM scoping, cap rejection, and cleanup`() = runTest {
+        val testRoot = Files.createTempDirectory("mumbo-vm-cam-").toFile()
+        try {
+            val captureDir = CameraTempFilePolicy.resolveCaptureDirectory(testRoot).apply { mkdirs() }
+            val cache = AttachmentCache(diskBaseDir = testRoot, dispatcher = testDispatcher)
+            val vm = ChannelSessionViewModel(
+                voiceTransport = fakeVoice,
+                apiClientFactory = { fakeApi },
+                attachmentCache = cache,
+                imageCompressor = { bytes, name, _ ->
+                    CompressedImageResult(
+                        bytes = bytes,
+                        mimeType = "image/jpeg",
+                        filename = name,
+                        width = 100,
+                        height = 80,
+                        previewBytes = bytes,
+                    )
+                },
+                ioDispatcher = testDispatcher,
+            )
+            vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+            advanceUntilIdle()
+            vm.joinChannel(vm.uiState.value.channels.first { it.id == "general" })
+            advanceUntilIdle()
+
+            // 1. Live Photo upload success in Channel Chat (channelId set, recipientIdentity null)
+            val liveFile1 = File(captureDir, "live_1.mp4").apply { writeBytes(byteArrayOf(10, 20, 30, 40)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_1.jpg",
+                liveVideoFile = liveFile1,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val stagedLive = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, stagedLive.status)
+            assertTrue(stagedLive.isLivePhoto)
+            assertNull(stagedLive.liveVideoTempPath)
+            assertNull(stagedLive.livePhotoWarning)
+            assertEquals("general", fakeApi.lastUploadChannelId)
+            assertNull(fakeApi.lastUploadRecipientIdentity)
+            assertEquals(1, fakeApi.liveVideoUploadCount)
+            assertEquals("video/mp4", fakeApi.lastLiveVideoMimeType)
+            assertFalse(liveFile1.exists())
+            assertTrue(vm.uiState.value.attachmentMetadataById[stagedLive.attachmentId!!]?.isLivePhoto == true)
+            assertNotNull(
+                cache.cachedLiveVideoFile(
+                    attachmentId = stagedLive.attachmentId!!,
+                    serverUrl = ServerBookmark.LOCAL_DEV_DEFAULT.baseUrl,
+                    identity = ServerBookmark.LOCAL_DEV_DEFAULT.identity,
+                ),
+            )
+            assertFalse(stagedLive.toString().contains("camera-capture"))
+            assertFalse(stagedLive.toString().contains("jwt-test"))
+
+            // Send clears staged Live Photo cleanly
+            vm.sendChatMessage("hi")
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+
+            // 2. Partial failure: still succeeds, companion MP4 fails -> Ready still + warning + temp deleted
+            val liveFile2 = File(captureDir, "live_2.mp4").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+            fakeApi.failNextLiveVideoUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_2.jpg",
+                liveVideoFile = liveFile2,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val degraded = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, degraded.status)
+            assertNotNull(degraded.attachmentId)
+            assertFalse(degraded.isLivePhoto)
+            assertNull(degraded.liveVideoTempPath)
+            assertNotNull(degraded.livePhotoWarning)
+            assertFalse(liveFile2.exists())
+            vm.sendChatMessage("")
+            advanceUntilIdle()
+            assertEquals(listOf(degraded.attachmentId!!), fakeApi.lastSentMessage?.attachmentIds)
+
+            // 3. Full failure keeps temp file for retry; retry succeeds and deletes temp file
+            val liveFile3 = File(captureDir, "live_3.mp4").apply { writeBytes(byteArrayOf(9, 10, 11)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_3.jpg",
+                liveVideoFile = liveFile3,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val failed = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Failed, failed.status)
+            assertTrue(liveFile3.exists())
+            val liveCountBeforeRetry = fakeApi.liveVideoUploadCount
+            vm.retryPendingAttachment(failed.localId)
+            advanceUntilIdle()
+            val retried = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, retried.status)
+            assertTrue(retried.isLivePhoto)
+            assertEquals(liveCountBeforeRetry + 1, fakeApi.liveVideoUploadCount)
+            assertFalse(liveFile3.exists())
+            vm.removePendingAttachment(retried.localId)
+
+            // 4. Direct Message upload scoping (channelId == null, recipientIdentity == peer)
+            vm.openDirectConversation(peerIdentity = "alice", displayName = "Alice")
+            advanceUntilIdle()
+            val liveFileDm = File(captureDir, "live_dm.mp4").apply { writeBytes(byteArrayOf(1, 3, 5)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(2, 4, 6),
+                displayName = "IMG_DM.jpg",
+                liveVideoFile = liveFileDm,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertNull(fakeApi.lastUploadChannelId)
+            assertEquals("alice", fakeApi.lastUploadRecipientIdentity)
+            assertFalse(liveFileDm.exists())
+            vm.removePendingAttachment(vm.uiState.value.pendingAttachments.single().localId)
+            vm.closeDirectConversation()
+
+            // 5. removePendingAttachment deletes temp file on failed item
+            val liveFileRemove = File(captureDir, "live_remove.mp4").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_RM.jpg",
+                liveVideoFile = liveFileRemove,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertTrue(liveFileRemove.exists())
+            vm.removePendingAttachment(vm.uiState.value.pendingAttachments.single().localId)
+            assertFalse(liveFileRemove.exists())
+
+            // 6. Rejection at MAX_ATTACHMENTS_PER_MESSAGE cleans up temp file
+            repeat(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE) { idx ->
+                vm.addPendingImage(byteArrayOf(1, 2, 3), "img_$idx.jpg", "image/jpeg")
+            }
+            advanceUntilIdle()
+            assertEquals(
+                AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE,
+                vm.uiState.value.pendingAttachments.size,
+            )
+            val overflowFile = File(captureDir, "live_overflow.mp4").apply { writeBytes(byteArrayOf(4, 4, 4)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_OVER.jpg",
+                liveVideoFile = overflowFile,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            assertFalse(overflowFile.exists())
+
+            // 7. disconnectFromServer deletes remaining pending temp files
+            val firstLocalId = vm.uiState.value.pendingAttachments.first().localId
+            vm.removePendingAttachment(firstLocalId)
+            val liveFileDisconnect = File(captureDir, "live_dc.mp4").apply { writeBytes(byteArrayOf(8, 8, 8)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_DC.jpg",
+                liveVideoFile = liveFileDisconnect,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertTrue(liveFileDisconnect.exists())
+            vm.disconnectFromServer()
+            advanceUntilIdle()
+            assertFalse(liveFileDisconnect.exists())
+            assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+        } finally {
+            testRoot.deleteRecursively()
+        }
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
         var failNextUpload: Boolean = false
+        var failNextLiveVideoUpload: Boolean = false
+        var lastUploadChannelId: String? = null
+        var lastUploadRecipientIdentity: String? = null
+        var liveVideoUploadCount: Int = 0
+        var lastLiveVideoMimeType: String? = null
         var lastSentMessage: CreateMessageRequest? = null
         var lastIfNoneMatch: String? = null
         var healthzGate: CompletableDeferred<Unit>? = null
@@ -1508,6 +1703,8 @@ class ChannelSessionViewModelTest {
             channelId: String?,
             recipientIdentity: String?,
         ): AttachmentResponse {
+            lastUploadChannelId = channelId
+            lastUploadRecipientIdentity = recipientIdentity
             if (failNextUpload) {
                 failNextUpload = false
                 throw RuntimeException("simulated upload failure")
@@ -1523,6 +1720,65 @@ class ChannelSessionViewModelTest {
                 createdAt = "2026-12-25T00:00:00Z",
             )
         }
+
+        override suspend fun uploadAttachmentLiveVideo(
+            joinToken: String,
+            attachmentId: String,
+            bytes: ByteArray,
+            filename: String,
+            mimeType: String,
+        ): AttachmentResponse {
+            liveVideoUploadCount += 1
+            lastLiveVideoMimeType = mimeType
+            if (failNextLiveVideoUpload) {
+                failNextLiveVideoUpload = false
+                throw RuntimeException("simulated live video failure")
+            }
+            return AttachmentResponse(
+                id = attachmentId,
+                mimeType = "image/jpeg",
+                width = 100,
+                height = 80,
+                sizeBytes = 3L,
+                url = "/api/v1/attachments/$attachmentId?variant=original",
+                thumbUrl = "/api/v1/attachments/$attachmentId?variant=thumb",
+                createdAt = "2026-12-25T00:00:00Z",
+                mediaKind = "live_photo",
+                liveVideoMimeType = mimeType,
+                liveVideoSizeBytes = bytes.size.toLong(),
+                liveVideoEtag = "\"live-etag-1\"",
+                liveVideoDurationMs = 2_800L,
+                liveVideoUrl = "/api/v1/attachments/$attachmentId?variant=live_video",
+            )
+        }
+
+        override suspend fun listDirectMessages(
+            peerIdentity: String,
+            before: String?,
+            limit: Int,
+            bearerToken: String,
+        ): DirectMessageListResponse = DirectMessageListResponse(messages = emptyList())
+
+        override suspend fun sendDirectMessage(
+            peerIdentity: String,
+            request: CreateMessageRequest,
+            bearerToken: String,
+        ): MessageMutationResponse = MessageMutationResponse(
+            message = MessageDto(
+                id = "dm-1",
+                seq = 1L,
+                clientMsgId = request.clientMsgId,
+                scope = "direct",
+                senderIdentity = request.senderIdentity ?: "mumbo-android",
+                senderDisplayName = request.senderDisplayName ?: "Android User",
+                recipientIdentity = peerIdentity,
+                body = request.body,
+                format = request.format,
+                attachmentIds = request.attachmentIds,
+                createdAt = "2026-12-25T00:00:00Z",
+            ),
+            deduplicated = false,
+        )
 
         override suspend fun downloadAttachment(
             joinToken: String,

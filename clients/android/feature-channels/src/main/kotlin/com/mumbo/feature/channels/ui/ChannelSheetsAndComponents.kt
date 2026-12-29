@@ -104,6 +104,7 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.ScreenShare
@@ -257,6 +258,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaQoSSnapshot
+import com.mumbo.feature.channels.camera.ComposerCameraMenuPolicy
+import com.mumbo.feature.channels.camera.MobileCameraCopy
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
@@ -927,9 +930,11 @@ fun RoomChatPane(
     attachmentMetadataById: Map<String, AttachmentResponse> = emptyMap(),
     onPickImages: () -> Unit = {},
     onPickFile: () -> Unit = onPickImages,
+    onTakePhoto: () -> Unit = {},
     onOpenGoLive: () -> Unit = {},
     onOpenStreams: () -> Unit = onOpenGoLive,
     isInVoiceChannel: Boolean = false,
+    isInVoiceCall: Boolean = isInVoiceChannel,
     isScreenSharing: Boolean = false,
     activeStreamCount: Int = 0,
     isDirectChat: Boolean = false,
@@ -2135,6 +2140,32 @@ fun RoomChatPane(
                             )
                             HorizontalDivider(color = palette.glassBorder)
                         }
+                        if (ComposerCameraMenuPolicy.isTakePhotoVisible(isDirectChat = isDirectChat)) {
+                            val takePhotoEnabled = ComposerCameraMenuPolicy.isTakePhotoEnabled(
+                                pendingAttachmentCount = pendingAttachments.size,
+                                isDirectChat = isDirectChat,
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = MobileCameraCopy.takePhoto(isChinese),
+                                        color = if (takePhotoEnabled) palette.labelPrimary else palette.labelTertiary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.PhotoCamera,
+                                        contentDescription = null,
+                                        tint = if (takePhotoEnabled) palette.labelPrimary else palette.labelTertiary,
+                                    )
+                                },
+                                enabled = takePhotoEnabled,
+                                onClick = {
+                                    showPlusMenu = false
+                                    onTakePhoto()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Send Image", color = if (canPickMore) palette.labelPrimary else palette.labelTertiary) },
                             leadingIcon = {
@@ -2459,7 +2490,7 @@ fun RoomChatPane(
             readyOriginalFilesById = readyOriginalFilesById,
             originalStatesById = originalStatesById,
             loadLiveVideoFile = loadLiveVideoFile,
-            isInVoiceCall = isInVoiceChannel,
+            isInVoiceCall = isInVoiceCall,
             isDeafened = isDeafened,
             attachmentRetentionSeconds = attachmentRetentionSeconds,
             onAttachmentExpired = onAttachmentExpired,
@@ -2905,6 +2936,15 @@ private fun PendingAttachmentThumbnail(
                     contentDescription = item.displayName,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (item.isLivePhoto) {
+                LivePhotoBadgePill(
+                    isPlaying = false,
+                    compact = true,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp),
                 )
             }
             when (item.status) {

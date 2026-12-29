@@ -521,6 +521,7 @@ fun ChannelTreeScreen(
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
     onPickFile: () -> Unit = onPickImages,
+    onTakePhoto: () -> Unit = {},
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
@@ -940,6 +941,7 @@ fun ChannelTreeScreen(
                             attachmentMetadataById = state.attachmentMetadataById,
                             onPickImages = onPickImages,
                             onPickFile = onPickFile,
+                            onTakePhoto = onTakePhoto,
                             onOpenGoLive = onOpenGoLive,
                             onOpenStreams = {
                                 val first = state.currentChannelLiveStreams.firstOrNull()
@@ -950,6 +952,7 @@ fun ChannelTreeScreen(
                                 }
                             },
                             isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                            isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
                             isScreenSharing = state.isScreenSharing,
                             activeStreamCount = state.currentChannelLiveStreams.size,
                             isDirectChat = isViewingDm,
@@ -1147,6 +1150,7 @@ fun ChannelTreeScreen(
                                     attachmentMetadataById = state.attachmentMetadataById,
                                     onPickImages = onPickImages,
                                     onPickFile = onPickFile,
+                                    onTakePhoto = onTakePhoto,
                                     onOpenGoLive = onOpenGoLive,
                                     onOpenStreams = {
                                         val first = state.currentChannelLiveStreams.firstOrNull()
@@ -1157,6 +1161,7 @@ fun ChannelTreeScreen(
                                         }
                                     },
                                     isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                                    isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
                                     isScreenSharing = state.isScreenSharing,
                                     activeStreamCount = state.currentChannelLiveStreams.size,
                                     isDirectChat = isViewingDm,

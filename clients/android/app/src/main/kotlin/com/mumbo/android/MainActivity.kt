@@ -3,10 +3,13 @@ package com.mumbo.android
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +18,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -28,8 +34,11 @@ import com.mumbo.core.voice.VoiceNotificationActionListener
 import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.camera.Camera2LivePhotoController
+import com.mumbo.feature.channels.camera.CameraTempFilePolicy
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.MobileCameraOverlay
 import com.mumbo.feature.channels.ui.PasteClassification
 import com.mumbo.feature.channels.ui.ServerListScreen
 import com.mumbo.feature.channels.ui.SessionScreenTransition
@@ -61,6 +70,21 @@ class MainActivity : ComponentActivity() {
     private var pendingProjectionGrant: android.content.Intent? = null
     private var notificationActionListener: VoiceNotificationActionListener? = null
     private var projectionStartedListener: (() -> Unit)? = null
+    private var showCameraOverlay by mutableStateOf(false)
+    private var cameraPermissionGranted by mutableStateOf(false)
+    private var cameraPermissionDenied by mutableStateOf(false)
+    private var micPermissionGranted by mutableStateOf(false)
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val camGranted = grants[Manifest.permission.CAMERA] == true || hasCameraPermission()
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true || hasRecordAudioPermission()
+        cameraPermissionGranted = camGranted
+        cameraPermissionDenied = !camGranted
+        micPermissionGranted = micGranted
+        showCameraOverlay = true
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -361,6 +385,7 @@ class MainActivity : ComponentActivity() {
                             onPickFile = {
                                 pickFileLauncher.launch(arrayOf("*/*"))
                             },
+                            onTakePhoto = ::openComposerCamera,
                             onPrefetchOriginal = viewModel::prefetchAttachmentOriginal,
                             originalStatesById = originalStates,
                             onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
@@ -460,6 +485,33 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+
+                if (showCameraOverlay) {
+                    val hasCameraHardware = remember(showCameraOverlay) {
+                        Camera2LivePhotoController.hasAnyCamera(this@MainActivity)
+                    }
+                    MobileCameraOverlay(
+                        hasCameraPermission = cameraPermissionGranted,
+                        isCameraPermissionDenied = cameraPermissionDenied,
+                        hasMicPermission = micPermissionGranted,
+                        isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
+                        isDeafened = state.isDeafened,
+                        hasCameraHardware = hasCameraHardware,
+                        onOpenSettings = ::openAppDetailsSettings,
+                        onDismiss = { showCameraOverlay = false },
+                        onConfirmPhoto = { stillBytes, displayName, liveVideoFile, isLivePhoto ->
+                            showCameraOverlay = false
+                            viewModel.stageCapturedPhoto(
+                                stillBytes = stillBytes,
+                                displayName = displayName,
+                                mimeType = "image/jpeg",
+                                liveVideoFile = liveVideoFile,
+                                isLivePhoto = isLivePhoto,
+                                captureDir = CameraTempFilePolicy.resolveCaptureDirectory(cacheDir),
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -468,6 +520,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as MumboApplication
         viewModel.setCanRequestPackageInstalls(app.apkInstallHelper.canRequestPackageInstalls())
+        cameraPermissionGranted = hasCameraPermission()
+        micPermissionGranted = hasRecordAudioPermission()
+        if (cameraPermissionGranted) {
+            cameraPermissionDenied = false
+        }
         viewModel.setAppForeground(true)
     }
 
@@ -581,6 +638,53 @@ class MainActivity : ComponentActivity() {
             is ApkInstallLaunchResult.Failed -> {
                 viewModel.reportUpdateInstallError(result.message)
             }
+        }
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun openComposerCamera() {
+        cameraPermissionGranted = hasCameraPermission()
+        micPermissionGranted = hasRecordAudioPermission()
+        if (!Camera2LivePhotoController.hasAnyCamera(this)) {
+            cameraPermissionDenied = false
+            showCameraOverlay = true
+            return
+        }
+        if (cameraPermissionGranted) {
+            cameraPermissionDenied = false
+            showCameraOverlay = true
+            return
+        }
+        val inVoiceCall = viewModel.uiState.value.connectionState is VoiceConnectionState.Connected
+        val requested = buildList {
+            add(Manifest.permission.CAMERA)
+            // Never request microphone permission while an active VoIP call is running;
+            // denying RECORD_AUDIO never blocks photo or video-only Live Photo capture.
+            if (!inVoiceCall && !micPermissionGranted) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        cameraPermissionLauncher.launch(requested.toTypedArray())
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        runCatching { startActivity(intent) }.onFailure {
+            viewModel.reportAttachmentError("Unable to open app settings on this device.")
         }
     }
 
