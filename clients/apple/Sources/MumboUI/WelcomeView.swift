@@ -51,6 +51,9 @@ final class WelcomeHubState: ObservableObject {
     }
     @Published var quickIdentity: String = MumboServerBookmark.localDevDefault.identity
     @Published var quickDisplayName: String = MumboServerBookmark.localDevDefault.displayName
+    @Published var quickAuthMode: MumboBookmarkAuthMode = .guest
+    @Published var quickPassword: String = ""
+    @Published var quickRememberPassword: Bool = false
     @Published var isPinging: Bool = false
     @Published var quickLatencyMs: Int?
     @Published var quickPublicStatus: MumboPublicStatus?
@@ -59,6 +62,9 @@ final class WelcomeHubState: ObservableObject {
     @Published var showingAddBookmark = false
     @Published var editingBookmark: MumboServerBookmark?
     @Published var bookmarkPendingDelete: MumboServerBookmark?
+    @Published var accountConnectPromptBookmark: MumboServerBookmark?
+    @Published var accountConnectPromptPassword: String = ""
+    @Published var accountConnectPromptRemember: Bool = false
     @Published var showingVADOnboarding = false
     @Published var showingLogoutConfirmation = false
     @Published private var didSeedInitialSection = false
@@ -203,16 +209,59 @@ final class WelcomeHubState: ObservableObject {
         selectedSection = hasBookmarks ? .favourites : .quickConnect
     }
 
+    func clearQuickPassword() {
+        quickPassword = ""
+    }
+
+    func consumeQuickPassword() -> String {
+        let value = quickPassword
+        quickPassword = ""
+        return value
+    }
+
+    func clearAccountPromptSecrets() {
+        accountConnectPromptPassword = ""
+        accountConnectPromptRemember = false
+    }
+
+    func connectToBookmark(_ bookmark: MumboServerBookmark, using store: MumboSessionStore) {
+        if bookmark.authMode == .account {
+            let expectedUser = bookmark.savedUsername ?? bookmark.identity
+            if !store.hasStoredAuthOrPassword(forServerURL: bookmark.baseURLString, expectedUsername: expectedUser) {
+                accountConnectPromptPassword = ""
+                accountConnectPromptRemember = bookmark.rememberPassword
+                accountConnectPromptBookmark = bookmark
+                return
+            }
+        }
+        Task { await store.connect(to: bookmark) }
+    }
+
     func makeQuickBookmark() -> MumboServerBookmark {
         let trimmedURL = quickURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedIdentity = quickIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDisplay = quickDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = URL(string: trimmedURL)?.host ?? "Mumbo Server"
+        if quickAuthMode == .account {
+            let normalizedUsername = MumboAccountAuthValidation.normalizedUsername(trimmedIdentity)
+            return MumboServerBookmark(
+                name: name,
+                baseURLString: trimmedURL,
+                identity: normalizedUsername,
+                displayName: trimmedDisplay.isEmpty ? normalizedUsername : trimmedDisplay,
+                authMode: .account,
+                savedUsername: normalizedUsername,
+                rememberPassword: quickRememberPassword
+            )
+        }
         return MumboServerBookmark(
             name: name,
             baseURLString: trimmedURL,
             identity: trimmedIdentity,
-            displayName: trimmedDisplay.isEmpty ? trimmedIdentity : trimmedDisplay
+            displayName: trimmedDisplay.isEmpty ? trimmedIdentity : trimmedDisplay,
+            authMode: .guest,
+            savedUsername: nil,
+            rememberPassword: false
         )
     }
 
@@ -702,18 +751,66 @@ struct WelcomeModalsModifier: ViewModifier {
                 FavouriteServerListView(store: store)
             }
             .sheet(isPresented: $state.showingAddBookmark) {
-                ServerBookmarkEditorView { created in
-                    store.addBookmark(created)
-                    state.probeModel.probeBookmark(created)
-                    store.showToast("Saved \"\(created.name)\"", type: .success)
-                }
+                ServerBookmarkEditorView(
+                    onSave: { created in
+                        store.addBookmark(created)
+                        state.probeModel.probeBookmark(created)
+                        store.showToast("Saved \"\(created.name)\"", type: .success)
+                    },
+                    onSaveAccountPassword: { password, bookmark in
+                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                    },
+                    onDeleteAccountPassword: { bookmark in
+                        try? store.deleteAccountPassword(forServerURL: bookmark.baseURLString)
+                    }
+                )
             }
             .sheet(item: $state.editingBookmark) { existing in
-                ServerBookmarkEditorView(bookmark: existing) { updated in
-                    store.updateBookmark(updated)
-                    state.probeModel.probeBookmark(updated)
-                    store.showToast("Updated \"\(updated.name)\"", type: .success)
-                }
+                ServerBookmarkEditorView(
+                    bookmark: existing,
+                    initiallyHasRememberedPassword: store.hasRememberedPassword(forServerURL: existing.baseURLString),
+                    onSave: { updated in
+                        store.updateBookmark(updated)
+                        state.probeModel.probeBookmark(updated)
+                        store.showToast("Updated \"\(updated.name)\"", type: .success)
+                    },
+                    onSaveAccountPassword: { password, bookmark in
+                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                    },
+                    onDeleteAccountPassword: { bookmark in
+                        try? store.deleteAccountPassword(forServerURL: bookmark.baseURLString)
+                    }
+                )
+            }
+            .sheet(item: $state.accountConnectPromptBookmark) { bookmark in
+                WelcomeAccountPasswordPromptSheet(
+                    bookmark: bookmark,
+                    store: store,
+                    password: $state.accountConnectPromptPassword,
+                    rememberPassword: $state.accountConnectPromptRemember,
+                    onCancel: {
+                        state.clearAccountPromptSecrets()
+                        state.accountConnectPromptBookmark = nil
+                    },
+                    onSubmit: {
+                        let pw = state.accountConnectPromptPassword
+                        let remember = state.accountConnectPromptRemember
+                        state.clearAccountPromptSecrets()
+                        state.accountConnectPromptBookmark = nil
+                        var updated = bookmark
+                        updated.rememberPassword = remember
+                        if store.bookmarks.contains(where: { $0.id == updated.id }) {
+                            store.updateBookmark(updated)
+                        }
+                        Task {
+                            await store.connect(
+                                to: updated,
+                                accountPassword: pw,
+                                rememberPassword: remember
+                            )
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $state.showingVADOnboarding) {
                 VADOnboardingView(store: store, preferences: preferences)
@@ -744,7 +841,7 @@ struct WelcomeModalsModifier: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This revokes your active refresh token and removes stored Keychain credentials for this server.")
+                Text("This revokes your active refresh token on the server and removes all stored Keychain credentials (including any remembered password) for this server.")
             }
     }
 }
@@ -799,6 +896,7 @@ struct WelcomeSidebarContent: View {
             sidebarFooter
         }
         .onAppear {
+            store.hydrateSavedIdentities()
             state.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
             state.surfaceDidAppear("sidebar", store: store, isSceneActive: scenePhase == .active)
         }
@@ -865,7 +963,7 @@ struct WelcomeSidebarContent: View {
     private func savedBookmarkRow(_ bookmark: MumboServerBookmark) -> some View {
         Button {
             InteractionFeedback.action()
-            Task { await store.connect(to: bookmark) }
+            state.connectToBookmark(bookmark, using: store)
         } label: {
             HStack(spacing: 8) {
                 WelcomeStatusDot(probeModel: state.probeModel, bookmarkID: bookmark.id)
@@ -897,7 +995,7 @@ struct WelcomeSidebarContent: View {
         .disabled(store.isLoading)
         .contextMenu {
             Button {
-                Task { await store.connect(to: bookmark) }
+                state.connectToBookmark(bookmark, using: store)
             } label: {
                 Label("Connect", systemImage: "arrow.right.circle")
             }
@@ -930,7 +1028,7 @@ struct WelcomeSidebarContent: View {
                     .font(.system(size: 16))
                     .foregroundStyle(identity.isGuest ? Color.secondary : Color.accentColor)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(identity.userID)
+                    Text(identity.preferredDisplayLabel)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                     Text(identity.identityTypeLabel)
@@ -1166,17 +1264,38 @@ struct WelcomeDetailContent: View {
 
         return Button {
             InteractionFeedback.action()
-            Task { await store.connect(to: bookmark) }
+            state.connectToBookmark(bookmark, using: store)
         } label: {
             HStack(spacing: 14) {
                 WelcomeStatusDot(probeModel: state.probeModel, bookmarkID: bookmark.id)
                     .scaleEffect(1.2)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(bookmark.name)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Text("\(bookmark.displayName) (@\(bookmark.identity)) · \(bookmark.baseURLString)")
+                    HStack(spacing: 6) {
+                        Text(bookmark.name)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        if bookmark.authMode == .account {
+                            Text("Account")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    let label = MumboResolvedIdentitySummary.resolveDisplayLabel(
+                        displayName: bookmark.displayName,
+                        username: bookmark.savedUsername,
+                        userID: bookmark.identity,
+                        isGuest: bookmark.authMode == .guest
+                    )
+                    let handle = MumboResolvedIdentitySummary.resolveHandle(
+                        username: bookmark.savedUsername,
+                        userID: bookmark.identity
+                    )
+                    let identityText = handle.map { "\(label) (@\($0))" } ?? label
+                    Text("\(identityText) · \(bookmark.baseURLString)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1220,7 +1339,7 @@ struct WelcomeDetailContent: View {
         .disabled(store.isLoading)
         .contextMenu {
             Button {
-                Task { await store.connect(to: bookmark) }
+                state.connectToBookmark(bookmark, using: store)
             } label: {
                 Label("Connect", systemImage: "arrow.right.circle")
             }
@@ -1362,6 +1481,7 @@ private struct WelcomeCompactScrollView: View {
         .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
         .background(Color.secondarySystemBackground)
         .onAppear {
+            store.hydrateSavedIdentities()
             state.surfaceDidAppear("compact", store: store, isSceneActive: scenePhase == .active)
         }
         .onDisappear {
@@ -1415,10 +1535,19 @@ private struct WelcomeIdentitySummaryCard: View {
 
             if let identity = store.resolvedIdentity {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("User ID: \(identity.userID)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        Text(identity.preferredDisplayLabel)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let handle = identity.preferredHandle,
+                           handle != identity.preferredDisplayLabel {
+                            Text("@\(handle)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     Text("Provider: \(identity.providerLabel) · Roles: \(identity.roles.isEmpty ? "None" : identity.roles.joined(separator: ", "))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1564,7 +1693,18 @@ private struct WelcomeRecentSection: View {
                     Text(recent.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("\(recent.displayName) (@\(recent.identity)) · \(recent.baseURLString)")
+                    let recentLabel = MumboResolvedIdentitySummary.resolveDisplayLabel(
+                        displayName: recent.displayName,
+                        username: nil,
+                        userID: recent.identity,
+                        isGuest: !recent.identity.hasPrefix("usr_")
+                    )
+                    let recentHandle = MumboResolvedIdentitySummary.resolveHandle(
+                        username: nil,
+                        userID: recent.identity
+                    )
+                    let identityText = recentHandle.map { "\(recentLabel) (@\($0))" } ?? recentLabel
+                    Text("\(identityText) · \(recent.baseURLString)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1682,23 +1822,75 @@ private struct WelcomeQuickConnectCard: View {
                     .disabled(state.isPinging || !WelcomeHubState.isValidProbeURLString(state.quickURLString))
                 }
 
-                HStack(spacing: 10) {
-                    TextField("Username / Identity", text: $state.quickIdentity)
-                        .textFieldStyle(.roundedBorder)
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .autocorrectionDisabled()
+                Picker("Mode", selection: $state.quickAuthMode) {
+                    ForEach(MumboBookmarkAuthMode.allCases) { mode in
+                        Text(mode.displayTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Connection Mode")
+                .onChange(of: state.quickAuthMode) { _, newMode in
+                    if newMode == .guest {
+                        state.clearQuickPassword()
+                        state.quickRememberPassword = false
+                    }
+                }
 
-                    TextField("Display Name", text: $state.quickDisplayName)
-                        .textFieldStyle(.roundedBorder)
+                if state.quickAuthMode == .account {
+                    HStack(spacing: 10) {
+                        TextField("Username", text: $state.quickIdentity)
+                            .textFieldStyle(.roundedBorder)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .textContentType(.username)
+                            #endif
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("Username")
+
+                        SecureField("Password", text: $state.quickPassword)
+                            .textFieldStyle(.roundedBorder)
+                            #if os(iOS)
+                            .textContentType(.password)
+                            #endif
+                            .accessibilityLabel("Password")
+                    }
+
+                    HStack(spacing: 10) {
+                        TextField("Display Name (Optional)", text: $state.quickDisplayName)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Display Name (Optional)")
+
+                        Toggle("Remember account & password", isOn: $state.quickRememberPassword)
+                            .font(.caption)
+                            .accessibilityLabel("Remember account & password")
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        TextField("Username / Identity", text: $state.quickIdentity)
+                            .textFieldStyle(.roundedBorder)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+
+                        TextField("Display Name", text: $state.quickDisplayName)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
             }
 
             HStack {
                 Button {
                     let bookmark = state.makeQuickBookmark()
+                    let password = bookmark.authMode == .account ? state.consumeQuickPassword() : ""
+                    if bookmark.authMode == .guest {
+                        state.clearQuickPassword()
+                    }
                     store.addBookmark(bookmark)
+                    if bookmark.authMode == .account, bookmark.rememberPassword, !password.isEmpty {
+                        store.saveAccountPasswordWithWarning(password, forServerURL: bookmark.baseURLString)
+                    }
                     state.probeModel.probeBookmark(bookmark)
                     store.showToast("Saved \"\(bookmark.name)\" to Favourites", type: .success)
                 } label: {
@@ -1710,8 +1902,19 @@ private struct WelcomeQuickConnectCard: View {
 
                 Button {
                     let bookmark = state.makeQuickBookmark()
+                    let password = bookmark.authMode == .account ? state.consumeQuickPassword() : nil
+                    let remember = bookmark.authMode == .account ? state.quickRememberPassword : false
+                    if bookmark.authMode == .guest {
+                        state.clearQuickPassword()
+                    }
                     InteractionFeedback.action()
-                    Task { await store.connect(to: bookmark) }
+                    Task {
+                        await store.connect(
+                            to: bookmark,
+                            accountPassword: password,
+                            rememberPassword: remember
+                        )
+                    }
                 } label: {
                     if store.isLoading {
                         ProgressView()
@@ -1722,10 +1925,80 @@ private struct WelcomeQuickConnectCard: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.isLoading || state.quickIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    store.isLoading
+                        || state.quickIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || (state.quickAuthMode == .account
+                            && state.quickPassword.isEmpty
+                            && !store.hasStoredAuthOrPassword(
+                                forServerURL: state.quickURLString,
+                                expectedUsername: state.quickIdentity
+                            ))
+                )
             }
         }
         .padding(16)
         .modifier(GlassEffectModifier(cornerRadius: 18))
+    }
+}
+
+private struct WelcomeAccountPasswordPromptSheet: View {
+    let bookmark: MumboServerBookmark
+    @ObservedObject var store: MumboSessionStore
+    @Binding var password: String
+    @Binding var rememberPassword: Bool
+    let onCancel: () -> Void
+    let onSubmit: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("Server") {
+                        Text(bookmark.name)
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Username") {
+                        Text(bookmark.savedUsername ?? bookmark.identity)
+                            .font(.caption.monospaced())
+                    }
+                    SecureField("Password", text: $password)
+                        #if os(iOS)
+                        .textContentType(.password)
+                        #endif
+                        .accessibilityLabel("Password")
+                    Toggle("Remember account & password", isOn: $rememberPassword)
+                        .accessibilityLabel("Remember account & password")
+                } footer: {
+                    Text("Enter your password to sign in to this account.")
+                        .font(.caption2)
+                }
+            }
+            #if os(macOS)
+            .formStyle(.grouped)
+            .frame(minWidth: 380, minHeight: 220)
+            #endif
+            .navigationTitle("Sign In")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        password = ""
+                        onCancel()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Sign In") {
+                        onSubmit()
+                    }
+                    .disabled(password.isEmpty || store.isLoading)
+                }
+            }
+            .onDisappear {
+                password = ""
+            }
+        }
     }
 }

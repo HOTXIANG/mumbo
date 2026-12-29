@@ -575,4 +575,343 @@ final class SecureCredentialStoreTests: XCTestCase {
         XCTAssertFalse(cache.store(bad))
         XCTAssertTrue(cache.allSummaries.isEmpty)
     }
+
+    func testAccountPasswordKeychainAttributesAndHelpers() throws {
+        let keychain = MumboKeychainCredentialStore(service: "com.mumbo.test.service")
+        let key = try MumboCredentialKey(serverURL: "https://voice.example.com:8443/ops", kind: .accountPassword)
+        let attrs = keychain.makeWriteAttributes(value: Data("pw".utf8), for: key)
+
+        #if canImport(Security)
+        XCTAssertEqual(key.kind, .accountPassword)
+        XCTAssertEqual(key.accountString, "https://voice.example.com:8443/ops#account_password")
+        XCTAssertEqual(
+            attrs[kSecAttrAccessible as String] as? String,
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+        )
+        XCTAssertEqual(attrs[kSecAttrSynchronizable as String] as? Bool, false)
+        #endif
+
+        let store = MumboInMemoryCredentialStore()
+        try store.saveAccountPassword("s3cr3t!", forServerURL: "HTTPS://Voice.Example.COM:8443/ops/")
+        XCTAssertTrue(try store.hasAccountPassword(forServerURL: "https://voice.example.com:8443/ops"))
+        XCTAssertEqual(try store.loadAccountPassword(forServerURL: "https://voice.example.com:8443/ops"), "s3cr3t!")
+
+        try store.deleteAccountPassword(forServerURL: "https://voice.example.com:8443/ops")
+        XCTAssertFalse(try store.hasAccountPassword(forServerURL: "https://voice.example.com:8443/ops"))
+        XCTAssertNil(try store.loadAccountPassword(forServerURL: "https://voice.example.com:8443/ops"))
+
+        try store.saveAccountPassword("again", forServerURL: "https://voice.example.com:8443/ops")
+        try store.deleteAllSecrets(forServerURL: "https://voice.example.com:8443/ops")
+        XCTAssertNil(try store.loadAccountPassword(forServerURL: "https://voice.example.com:8443/ops"))
+    }
+
+    func testResolvedIdentityPreferredDisplayLabelAndHandle() {
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "  Alice Wonder  ",
+                username: "alice",
+                userID: "usr_42",
+                isGuest: false
+            ),
+            "Alice Wonder"
+        )
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "   ",
+                username: "@alice",
+                userID: "usr_42",
+                isGuest: false
+            ),
+            "alice"
+        )
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "usr_42",
+                username: "alice",
+                userID: "usr_42",
+                isGuest: false
+            ),
+            "alice"
+        )
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "usr_42",
+                username: nil,
+                userID: "usr_42",
+                isGuest: false
+            ),
+            "Member"
+        )
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "",
+                username: nil,
+                userID: "guest-abc",
+                isGuest: true
+            ),
+            "guest-abc"
+        )
+        XCTAssertEqual(
+            MumboResolvedIdentitySummary.resolveDisplayLabel(
+                displayName: "",
+                username: nil,
+                userID: "",
+                isGuest: true
+            ),
+            "Guest"
+        )
+        XCTAssertNil(MumboResolvedIdentitySummary.resolveHandle(username: nil, userID: "usr_42"))
+        XCTAssertNil(MumboResolvedIdentitySummary.resolveHandle(username: "@", userID: "usr_42"))
+        XCTAssertEqual(MumboResolvedIdentitySummary.resolveHandle(username: "@alice", userID: "usr_42"), "alice")
+        XCTAssertEqual(MumboResolvedIdentitySummary.resolveHandle(username: nil, userID: "guest-abc"), "guest-abc")
+
+        let summary = MumboResolvedIdentitySummary(
+            canonicalServerURL: "https://voice.example.com",
+            userID: "usr_99",
+            displayName: "usr_99",
+            username: "bob",
+            provider: .local,
+            authMethod: "local_login"
+        )
+        XCTAssertEqual(summary.preferredDisplayLabel, "bob")
+        XCTAssertEqual(summary.preferredHandle, "bob")
+    }
+
+    @MainActor
+    func testHydrateSavedIdentitiesZeroPromptAndLockedState() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+
+        let url = "https://voice.example.com/team"
+        let stored = try MumboStoredAuthSession(
+            serverURL: url,
+            response: makeSessionResponse(userID: "usr_hydrated", displayName: "", username: "hydrated_user"),
+            roles: ["member"]
+        )
+        try credStore.saveAuthSession(stored)
+        try credStore.saveAccountPassword("remembered_pw", forServerURL: url)
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore
+        )
+        store.addBookmark(
+            MumboServerBookmark(
+                name: "Team",
+                baseURLString: url,
+                identity: "hydrated_user",
+                displayName: "Hydrated",
+                authMode: .account,
+                savedUsername: "hydrated_user",
+                rememberPassword: true
+            )
+        )
+        XCTAssertNil(store.resolvedIdentity)
+
+        store.hydrateSavedIdentities()
+        XCTAssertEqual(store.resolvedIdentity?.preferredDisplayLabel, "hydrated_user")
+        XCTAssertEqual(store.identitySummary(forServerURL: url)?.userID, "usr_hydrated")
+        XCTAssertTrue(store.hasRememberedPassword(forServerURL: url))
+        XCTAssertFalse(store.isCredentialStoreLocked)
+
+        // Simulate transient Keychain lock during hydration: must mark locked without throwing.
+        credStore.simulatedReadError = .interactionNotAllowed
+        store.hydrateSavedIdentities()
+        XCTAssertTrue(store.isCredentialStoreLocked)
+    }
+
+    @MainActor
+    func testDisconnectPreservesCredentialsVsLogoutClearsIncludingAccountPassword() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        let url = "https://voice.example.com:8443/team"
+        let futureExpiry = "2030-01-01T00:00:00Z"
+        let urlSession = makeMockURLSession { req in
+            let path = req.url?.path ?? ""
+            let payload: Data
+            if path.hasSuffix("/api/v1/server") {
+                payload = #"{"name":"Team","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#.data(using: .utf8)!
+            } else if path.hasSuffix("/api/v1/channels") {
+                payload = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-25T00:00:00Z"}]}"#.data(using: .utf8)!
+            } else {
+                payload = #"{"participants":[]}"#.data(using: .utf8)!
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, payload)
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore,
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Team",
+            baseURLString: url,
+            identity: "alice",
+            displayName: "Alice",
+            authMode: .account,
+            savedUsername: "alice",
+            rememberPassword: true
+        )
+        store.addBookmark(bookmark)
+        let resp = AuthSessionResponse(
+            user: AuthUser(userID: "usr_alice", displayName: "Alice", username: "alice", provider: .local, createdAt: "2026-12-25T00:00:00Z", updatedAt: "2026-12-25T00:00:00Z", lastSeenAt: "2026-12-25T00:00:00Z"),
+            accessToken: "mbs_keep",
+            accessExpiresAt: futureExpiry,
+            refreshToken: "mbr_keep",
+            refreshExpiresAt: futureExpiry,
+            familyID: "fam_keep",
+            authMethod: "local_login"
+        )
+        try store.saveAuthenticatedSession(resp, forServerURL: url)
+        try store.saveAccountPassword("saved_pw", forServerURL: url)
+        try store.saveServerPassphrase("server_pp", forServerURL: url)
+
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        XCTAssertTrue(store.isConnectedToServer)
+
+        // Leave Server / disconnect must preserve session, passphrase, and remembered account password.
+        await store.disconnectFromServer()
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertNotNil(try credStore.loadAuthSession(forServerURL: url))
+        XCTAssertEqual(try credStore.loadAccountPassword(forServerURL: url), "saved_pw")
+        XCTAssertEqual(try credStore.loadServerPassphrase(forServerURL: url), "server_pp")
+        XCTAssertTrue(store.bookmarks.first(where: { $0.id == bookmark.id })?.rememberPassword == true)
+
+        // Logout with includePassphrase == false must STILL delete .accountPassword and clear rememberPassword flag.
+        await store.logoutAndClearCredentials(forServerURL: url, includePassphrase: false)
+        XCTAssertNil(try credStore.loadAuthSession(forServerURL: url))
+        XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+        XCTAssertEqual(try credStore.loadServerPassphrase(forServerURL: url), "server_pp")
+        XCTAssertFalse(store.hasRememberedPassword(forServerURL: url))
+        XCTAssertEqual(store.bookmarks.first(where: { $0.id == bookmark.id })?.rememberPassword, false)
+    }
+
+    @MainActor
+    func testKeychainWriteFailureKeepsSessionInMemoryAndShowsWarningToast() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        credStore.simulatedWriteError = .storageFailed(status: -34018)
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore
+        )
+
+        let secretAccess = "mbs_ephemeral_token_123"
+        let secretRefresh = "mbr_ephemeral_refresh_456"
+        let summary = try store.saveAuthenticatedSession(
+            makeSessionResponse(
+                userID: "usr_dev",
+                displayName: "",
+                username: "devuser",
+                refreshToken: secretRefresh,
+                accessToken: secretAccess
+            ),
+            forServerURL: "https://voice.example.com"
+        )
+
+        XCTAssertEqual(summary.preferredDisplayLabel, "devuser")
+        XCTAssertFalse(summary.hasStoredCredentials)
+        XCTAssertEqual(store.resolvedIdentity?.userID, "usr_dev")
+        XCTAssertFalse(store.hasStoredAuthSession)
+        let toastMessage = try XCTUnwrap(store.toast?.message)
+        XCTAssertTrue(toastMessage.contains("-34018"))
+        XCTAssertTrue(toastMessage.contains("Couldn't save login to Keychain"))
+        XCTAssertFalse(toastMessage.contains(secretAccess))
+        XCTAssertFalse(toastMessage.contains(secretRefresh))
+    }
+
+    @MainActor
+    func testBookmarkAuthFieldsSecretStrippingExportImportAndCleanup() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore
+        )
+
+        // Legacy JSON without new fields decodes with backward-compatible defaults.
+        let legacyID = UUID()
+        let legacyJSON = """
+        {"id":"\(legacyID.uuidString)","name":"Legacy","baseURLString":"https://legacy.example.com","identity":"guest1","displayName":"Guest One"}
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(MumboServerBookmark.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.authMode, .guest)
+        XCTAssertNil(decodedLegacy.savedUsername)
+        XCTAssertFalse(decodedLegacy.rememberPassword)
+
+        let url = "https://acct.example.com"
+        let bm1 = MumboServerBookmark(
+            name: "Acct 1",
+            baseURLString: url,
+            identity: "alice",
+            displayName: "Alice",
+            authMode: .account,
+            savedUsername: "alice",
+            rememberPassword: true
+        )
+        let bm2 = MumboServerBookmark(
+            name: "Acct 2",
+            baseURLString: "\(url)/",
+            identity: "alice-alt",
+            displayName: "Alice Alt",
+            authMode: .account,
+            savedUsername: "alice",
+            rememberPassword: true
+        )
+        store.addBookmark(bm1)
+        store.addBookmark(bm2)
+        try store.saveAccountPassword("super_secret_pw", forServerURL: url)
+
+        // Export preserves authMode & savedUsername, always emits rememberPassword: false, and never contains password/token keys.
+        let exported = try store.exportBookmarksJSON()
+        let exportedText = String(data: exported, encoding: .utf8)!
+        XCTAssertTrue(exportedText.contains("\"authMode\" : \"account\""))
+        XCTAssertTrue(exportedText.contains("\"savedUsername\" : \"alice\""))
+        XCTAssertTrue(exportedText.contains("\"rememberPassword\" : false"))
+        XCTAssertFalse(exportedText.contains("super_secret_pw"))
+        XCTAssertFalse(exportedText.contains("\"password\""))
+
+        // Import rejects forbidden secret keys cleanly.
+        let badImport = """
+        {"schema_version":1,"bookmarks":[{"id":"\(UUID().uuidString)","name":"Bad","baseURLString":"https://bad.example.com","identity":"alice","displayName":"Alice","password":"leak"}]}
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try store.importBookmarksJSON(badImport)) { err in
+            XCTAssertEqual(err as? MumboSessionStore.BookmarkImportError, .forbiddenSecretField(name: "password"))
+        }
+
+        // Import forces rememberPassword = false even if JSON specifies true.
+        let craftedImport = """
+        {"schema_version":1,"bookmarks":[{"id":"\(UUID().uuidString)","name":"Imported","baseURLString":"https://imp.example.com","identity":"bob","displayName":"Bob","authMode":"account","savedUsername":"bob","rememberPassword":true}]}
+        """.data(using: .utf8)!
+        _ = try store.importBookmarksJSON(craftedImport, mergeStrategy: .merge)
+        XCTAssertEqual(store.bookmarks.first(where: { $0.name == "Imported" })?.rememberPassword, false)
+        XCTAssertEqual(store.bookmarks.first(where: { $0.name == "Imported" })?.authMode, .account)
+
+        // Deleting one of two opt-in bookmarks on the same URL keeps .accountPassword; deleting the last removes it immediately.
+        store.deleteBookmark(id: bm1.id)
+        XCTAssertEqual(try credStore.loadAccountPassword(forServerURL: url), "super_secret_pw")
+        var unchecked = bm2
+        unchecked.rememberPassword = false
+        store.updateBookmark(unchecked)
+        XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+        XCTAssertFalse(store.hasRememberedPassword(forServerURL: url))
+
+        // Deleting the last opt-in bookmark also removes .accountPassword immediately.
+        var rechecked = unchecked
+        rechecked.rememberPassword = true
+        store.updateBookmark(rechecked)
+        try store.saveAccountPassword("pw2", forServerURL: url)
+        store.deleteBookmark(id: rechecked.id)
+        XCTAssertNil(try credStore.loadAccountPassword(forServerURL: url))
+    }
 }

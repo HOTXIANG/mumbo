@@ -146,6 +146,7 @@ public struct AccountAuthSheet: View {
     @State private var displayNameInput: String = ""
     @State private var inviteCodeInput: String = ""
     @State private var passphraseInput: String = ""
+    @State private var rememberPasswordInput: Bool = false
     @State private var isSubmitting: Bool = false
     @State private var localError: String?
 
@@ -262,6 +263,7 @@ public struct AccountAuthSheet: View {
             }
             .onChange(of: selectedMode) { _, _ in
                 localError = nil
+                rememberPasswordInput = false
                 clearSecrets()
             }
             .onAppear {
@@ -294,6 +296,8 @@ public struct AccountAuthSheet: View {
                     .accessibilityLabel(l10n("Password"))
                 TextField(l10n("Display Name (Optional)"), text: $displayNameInput)
                     .accessibilityLabel(l10n("Display Name (Optional)"))
+                Toggle(l10n("Remember account & password"), isOn: $rememberPasswordInput)
+                    .accessibilityLabel(l10n("Remember account & password"))
             } header: {
                 Text(l10n("Local Account"))
             } footer: {
@@ -384,6 +388,7 @@ public struct AccountAuthSheet: View {
         passwordInput = ""
         passphraseInput = ""
         inviteCodeInput = ""
+        rememberPasswordInput = false
     }
 
     private func submit() {
@@ -397,11 +402,13 @@ public struct AccountAuthSheet: View {
             inviteCode: inviteCodeInput,
             passphrase: passphraseInput
         )
+        let shouldRemember: Bool? = (selectedMode == .localLogin) ? rememberPasswordInput : nil
         clearSecrets()
+        rememberPasswordInput = false
         isSubmitting = true
         Task {
             do {
-                _ = try await store.authenticateSession(request: request)
+                _ = try await store.authenticateSession(request: request, rememberPassword: shouldRemember)
                 isSubmitting = false
                 InteractionFeedback.action()
                 dismiss()

@@ -293,7 +293,7 @@ public struct PreferencesView: View {
             }
             Button(l10n("Cancel"), role: .cancel) {}
         } message: {
-            Text(l10n("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server."))
+            Text(l10n("This revokes your active refresh token on the server and removes all stored Keychain credentials (including any remembered password) for this server."))
         }
         .fileExporter(
             isPresented: $showingLogExporter,
@@ -1120,6 +1120,17 @@ public struct PreferencesView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                LabeledContent(l10n("Remembered Password")) {
+                    if store.hasRememberedPasswordForActiveServer {
+                        Label(l10n("Saved in Keychain"), systemImage: "key.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else {
+                        Text(l10n("Not saved"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if !store.isSignedInToServerAccount {
                     Button {
                         showingAccountAuth = true
@@ -1136,8 +1147,9 @@ public struct PreferencesView: View {
                     Button(role: .destructive) {
                         showingLogoutConfirmation = true
                     } label: {
-                        Label(l10n("Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
+                        Label(l10n("Sign Out & Clear Credentials"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
+                    .accessibilityLabel(l10n("Sign Out & Clear Credentials"))
                 }
             }
         }

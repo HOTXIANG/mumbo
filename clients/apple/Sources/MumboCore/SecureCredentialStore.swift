@@ -11,6 +11,7 @@ public enum MumboCredentialKind: String, Codable, CaseIterable, Equatable, Hasha
     case refreshToken = "refresh_token"
     case accessToken = "access_token"
     case serverPassphrase = "server_passphrase"
+    case accountPassword = "account_password"
 }
 
 /// Canonical, collision-free secure storage key scoped by `scheme://host[:port][/path]`
@@ -243,6 +244,66 @@ public struct MumboResolvedIdentitySummary: Codable, Equatable, Sendable {
         self.isCredentialStoreLocked = isCredentialStoreLocked
     }
 
+    /// Resolves a human-readable display label that never leaks a raw `usr_...` account ID
+    /// when a display name or username is available, and falls back to `"Member"` for non-guest users.
+    public static func resolveDisplayLabel(
+        displayName: String?,
+        username: String?,
+        userID: String?,
+        isGuest: Bool
+    ) -> String {
+        let trimmedDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedDisplay.isEmpty && !trimmedDisplay.hasPrefix("usr_") {
+            return trimmedDisplay
+        }
+        if let cleanUsername = normalizedHandleComponent(username) {
+            return cleanUsername
+        }
+        let trimmedID = userID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isGuest {
+            return trimmedID.isEmpty ? "Guest" : trimmedID
+        }
+        return "Member"
+    }
+
+    /// Resolves a human-readable handle (without leading `@`), returning `nil` rather than exposing `usr_...`.
+    public static func resolveHandle(
+        username: String?,
+        userID: String?
+    ) -> String? {
+        if let cleanUsername = normalizedHandleComponent(username) {
+            return cleanUsername
+        }
+        let trimmedID = userID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedID.isEmpty || trimmedID.hasPrefix("usr_") {
+            return nil
+        }
+        return trimmedID
+    }
+
+    private static func normalizedHandleComponent(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("@") {
+            trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var preferredDisplayLabel: String {
+        Self.resolveDisplayLabel(
+            displayName: displayName,
+            username: username,
+            userID: userID,
+            isGuest: isGuest
+        )
+    }
+
+    public var preferredHandle: String? {
+        Self.resolveHandle(username: username, userID: userID)
+    }
+
     public var identityTypeLabel: String {
         isGuest ? "Guest" : "Registered"
     }
@@ -320,9 +381,19 @@ public protocol MumboSecureCredentialStore: Sendable {
     func loadSecret(for key: MumboCredentialKey) throws -> Data?
     func deleteSecret(for key: MumboCredentialKey) throws
     func deleteAllSecrets(forServerURL serverURL: String) throws
+    func containsSecret(for key: MumboCredentialKey) throws -> Bool
+    func listStoredSessionServerURLs() throws -> [String]
 }
 
 public extension MumboSecureCredentialStore {
+    func containsSecret(for key: MumboCredentialKey) throws -> Bool {
+        try loadSecret(for: key) != nil
+    }
+
+    func listStoredSessionServerURLs() throws -> [String] {
+        []
+    }
+
     func saveString(_ value: String, for key: MumboCredentialKey) throws {
         guard let data = value.data(using: .utf8) else {
             throw MumboCredentialStoreError.encodingFailed
@@ -410,6 +481,72 @@ public extension MumboSecureCredentialStore {
     func deleteServerPassphrase(forServerURL serverURL: String) throws {
         let key = try MumboCredentialKey(serverURL: serverURL, kind: .serverPassphrase)
         try deleteSecret(for: key)
+    }
+
+    func saveAccountPassword(_ password: String, forServerURL serverURL: String) throws {
+        let key = try MumboCredentialKey(serverURL: serverURL, kind: .accountPassword)
+        try saveString(password, for: key)
+    }
+
+    func loadAccountPassword(forServerURL serverURL: String) throws -> String? {
+        let key = try MumboCredentialKey(serverURL: serverURL, kind: .accountPassword)
+        return try loadString(for: key)
+    }
+
+    func deleteAccountPassword(forServerURL serverURL: String) throws {
+        let key = try MumboCredentialKey(serverURL: serverURL, kind: .accountPassword)
+        try deleteSecret(for: key)
+    }
+
+    func hasAccountPassword(forServerURL serverURL: String) throws -> Bool {
+        let key = try MumboCredentialKey(serverURL: serverURL, kind: .accountPassword)
+        return try containsSecret(for: key)
+    }
+
+    /// Reads secret-free identity summaries for `knownServerURLs` (plus any indexed stored sessions)
+    /// without prompting the user or exposing token/password bytes.
+    func loadStoredIdentitySummaries(
+        forServerURLs knownServerURLs: [String]
+    ) -> (summaries: [MumboResolvedIdentitySummary], lockedServerURLs: Set<String>) {
+        var orderedURLs: [String] = []
+        var seen = Set<String>()
+
+        func appendCanonical(_ raw: String) {
+            guard let canonical = try? MumboServerURLNormalizer.canonicalKey(raw),
+                  seen.insert(canonical).inserted else {
+                return
+            }
+            orderedURLs.append(canonical)
+        }
+
+        for url in knownServerURLs {
+            appendCanonical(url)
+        }
+        var locked = Set<String>()
+        if let storedURLs = try? listStoredSessionServerURLs() {
+            for url in storedURLs {
+                appendCanonical(url)
+            }
+        }
+
+        var summaries: [MumboResolvedIdentitySummary] = []
+        for canonical in orderedURLs {
+            do {
+                if let session = try loadAuthSession(forServerURL: canonical) {
+                    summaries.append(
+                        session.redactedSummary(
+                            hasStoredCredentials: true,
+                            isCredentialStoreLocked: false
+                        )
+                    )
+                }
+            } catch let error as MumboCredentialStoreError where error.isTransientLock {
+                locked.insert(canonical)
+            } catch {
+                // Skip unreadable/corrupt entries during passive startup hydration.
+            }
+        }
+        return (summaries, locked)
     }
 }
 
@@ -537,6 +674,81 @@ public final class MumboKeychainCredentialStore: MumboSecureCredentialStore, @un
         #endif
     }
 
+    public func containsSecret(for key: MumboCredentialKey) throws -> Bool {
+        #if canImport(Security)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key.accountString,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return false
+        }
+        if status == errSecSuccess {
+            return true
+        }
+        throw Self.mapStatus(status)
+        #else
+        throw MumboCredentialStoreError.storageFailed(status: -1)
+        #endif
+    }
+
+    public func listStoredSessionServerURLs() throws -> [String] {
+        #if canImport(Security)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let suffix = "#\(MumboCredentialKind.sessionRecord.rawValue)"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return []
+        }
+        if status != errSecSuccess {
+            throw Self.mapStatus(status)
+        }
+        let rows: [[String: Any]]
+        if let list = item as? [[String: Any]] {
+            rows = list
+        } else if let single = item as? [String: Any] {
+            rows = [single]
+        } else {
+            return []
+        }
+        var urls = Set<String>()
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasSuffix(suffix) else {
+                continue
+            }
+            let rawURL = String(account.dropLast(suffix.count))
+            if let canonical = try? MumboServerURLNormalizer.canonicalKey(rawURL) {
+                urls.insert(canonical)
+            }
+        }
+        return urls.sorted()
+        #else
+        return []
+        #endif
+    }
+
     public func deleteAllSecrets(forServerURL serverURL: String) throws {
         for kind in MumboCredentialKind.allCases {
             let key = try MumboCredentialKey(serverURL: serverURL, kind: kind)
@@ -643,6 +855,32 @@ public final class MumboInMemoryCredentialStore: MumboSecureCredentialStore, @un
             let key = try MumboCredentialKey(serverURL: serverURL, kind: kind)
             try deleteSecret(for: key)
         }
+    }
+
+    public func containsSecret(for key: MumboCredentialKey) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let err = _simulatedReadError {
+            throw err
+        }
+        return storage[key.accountString] != nil
+    }
+
+    public func listStoredSessionServerURLs() throws -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let err = _simulatedReadError {
+            throw err
+        }
+        let suffix = "#\(MumboCredentialKind.sessionRecord.rawValue)"
+        var urls = Set<String>()
+        for account in storage.keys where account.hasSuffix(suffix) {
+            let rawURL = String(account.dropLast(suffix.count))
+            if let canonical = try? MumboServerURLNormalizer.canonicalKey(rawURL) {
+                urls.insert(canonical)
+            }
+        }
+        return urls.sorted()
     }
 
     public func hasSecret(for key: MumboCredentialKey) -> Bool {
