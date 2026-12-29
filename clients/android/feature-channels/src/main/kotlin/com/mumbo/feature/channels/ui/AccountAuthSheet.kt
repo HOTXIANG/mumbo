@@ -362,6 +362,7 @@ fun AccountAuthSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         Column(
             modifier = Modifier

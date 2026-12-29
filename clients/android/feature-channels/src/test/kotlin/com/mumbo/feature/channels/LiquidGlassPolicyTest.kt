@@ -2,6 +2,8 @@ package com.mumbo.feature.channels
 
 import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.SpringSpec
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import com.mumbo.feature.channels.ui.LiquidGlassMotionToken
 import com.mumbo.feature.channels.ui.LiquidGlassTier
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
@@ -16,6 +18,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import ui.feice.mochi.theme.MochiGraphics
+import kotlin.math.pow
 
 class LiquidGlassPolicyTest {
 
@@ -121,5 +124,103 @@ class LiquidGlassPolicyTest {
         assertEquals(dark.glassElevated, mochiSheetContainerColor(dark, isExpanded = false, reducedTransparency = false))
         assertEquals(dark.secondaryBackground, mochiSheetContainerColor(dark, isExpanded = true, reducedTransparency = false))
         assertEquals(dark.secondaryBackground, mochiSheetContainerColor(dark, isExpanded = false, reducedTransparency = true))
+
+        // Verify default reducedTransparency = false overload behavior stays consistent.
+        assertEquals(light.glassElevated, mochiSheetContainerColor(light, isExpanded = false))
+        assertEquals(light.secondaryBackground, mochiSheetContainerColor(light, isExpanded = true))
+        assertEquals(dark.glassElevated, mochiSheetContainerColor(dark, isExpanded = false))
+        assertEquals(dark.secondaryBackground, mochiSheetContainerColor(dark, isExpanded = true))
+    }
+
+    @Test
+    fun `recalibrated liquid glass opacity floors specular highlights and scrims match macOS 942 benchmark`() {
+        val light = NeoMumbleTokens.LightPalette
+        val dark = NeoMumbleTokens.DarkPalette
+
+        assertTrue(light.glassSurface.alpha >= NeoMumbleTokens.GlassMinLightOpacity)
+        assertTrue(dark.glassSurface.alpha >= NeoMumbleTokens.GlassMinDarkOpacity)
+        assertTrue(light.glassElevated.alpha >= light.glassSurface.alpha)
+        assertTrue(dark.glassElevated.alpha >= dark.glassSurface.alpha)
+
+        assertEquals(0.75.dp, NeoMumbleTokens.GlassSpecularStrokeWidth)
+        assertEquals(0.85f, light.glassSpecularHighlight.alpha, 0.001f)
+        assertEquals(0.24f, dark.glassSpecularHighlight.alpha, 0.001f)
+
+        assertEquals(0.08f, light.chatBubbleIncomingBorder.alpha, 0.001f)
+        assertEquals(0.12f, dark.chatBubbleIncomingBorder.alpha, 0.001f)
+        assertEquals(0.08f, light.imessageSingleImageBorder.alpha, 0.001f)
+        assertEquals(0.14f, dark.imessageSingleImageBorder.alpha, 0.001f)
+
+        assertEquals(0.20f, light.sheetScrim.alpha, 0.001f)
+        assertEquals(0.17f, dark.sheetScrim.alpha, 0.001f)
+    }
+
+    @Test
+    fun `shadow polarity keeps dark neutral chrome shadow-free while preserving semantic and photo depth`() {
+        val light = NeoMumbleTokens.LightPalette
+        val dark = NeoMumbleTokens.DarkPalette
+
+        assertTrue(light.glassShadowElevation > 0.dp)
+        assertEquals(0.dp, dark.glassShadowElevation)
+        assertEquals(Color.Transparent, dark.glassShadow)
+
+        assertEquals(0.26f, light.outgoingBubbleShadow.alpha, 0.001f)
+        assertEquals(0.22f, dark.outgoingBubbleShadow.alpha, 0.001f)
+        assertEquals(0.14f, light.toastShadow.alpha, 0.001f)
+        assertEquals(0.30f, dark.toastShadow.alpha, 0.001f)
+        assertEquals(0.14f, light.imessagePhotoStackShadow.alpha, 0.001f)
+        assertEquals(0.35f, dark.imessagePhotoStackShadow.alpha, 0.001f)
+    }
+
+    @Test
+    fun `self accent unread badges photo overlays and active channel titles meet WCAG AA contrast`() {
+        val light = NeoMumbleTokens.LightPalette
+        val dark = NeoMumbleTokens.DarkPalette
+
+        assertTrue(contrastRatio(light.selfAccent, Color.White) >= 4.5)
+        assertTrue(contrastRatio(light.selfAccent, light.background) >= 4.5)
+        assertTrue(contrastRatio(dark.selfAccent, Color.Black) >= 4.5)
+        assertTrue(contrastRatio(dark.selfAccent, dark.secondaryBackground) >= 4.5)
+        assertTrue(contrastRatio(dark.selfAccent, Color(0xFF2C2C2E)) >= 4.5)
+
+        assertTrue(contrastRatio(light.unreadBadgeContent, light.unreadBadgeBackground) >= 4.5)
+        assertTrue(contrastRatio(dark.unreadBadgeContent, dark.unreadBadgeBackground) >= 4.5)
+
+        assertTrue(contrastRatio(Color.White, compositeOver(light.imessagePhotoBadgeBg, Color.White)) >= 4.5)
+        assertTrue(contrastRatio(Color.White, compositeOver(dark.imessagePhotoBadgeBg, Color.White)) >= 4.5)
+        assertTrue(contrastRatio(Color.White, compositeOver(light.overPhotoChromeBg, Color.White)) >= 4.5)
+        assertTrue(contrastRatio(Color.White, compositeOver(dark.overPhotoChromeBg, Color.White)) >= 4.5)
+
+        assertTrue(contrastRatio(light.activeChannelTitle, compositeOver(light.activeChannelTint, light.background)) >= 4.5)
+        assertTrue(contrastRatio(light.activeChannelTitle, compositeOver(light.activeChannelTint, light.secondaryBackground)) >= 4.5)
+        assertTrue(contrastRatio(dark.activeChannelTitle, compositeOver(dark.activeChannelTint, dark.background)) >= 4.5)
+        assertTrue(contrastRatio(dark.activeChannelTitle, compositeOver(dark.activeChannelTint, dark.secondaryBackground)) >= 4.5)
+    }
+
+    private fun compositeOver(foreground: Color, background: Color): Color {
+        val a = foreground.alpha.coerceIn(0f, 1f)
+        val inv = 1f - a
+        return Color(
+            red = foreground.red * a + background.red * inv,
+            green = foreground.green * a + background.green * inv,
+            blue = foreground.blue * a + background.blue * inv,
+            alpha = 1f,
+        )
+    }
+
+    private fun relativeLuminance(color: Color): Double {
+        fun channel(v: Float): Double {
+            val d = v.toDouble().coerceIn(0.0, 1.0)
+            return if (d <= 0.03928) d / 12.92 else ((d + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+    }
+
+    private fun contrastRatio(first: Color, second: Color): Double {
+        val l1 = relativeLuminance(first)
+        val l2 = relativeLuminance(second)
+        val lighter = maxOf(l1, l2)
+        val darker = minOf(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
     }
 }

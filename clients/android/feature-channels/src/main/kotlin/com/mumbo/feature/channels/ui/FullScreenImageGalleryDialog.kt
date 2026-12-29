@@ -6,8 +6,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -439,6 +441,7 @@ fun FullScreenImageGalleryDialog(
         return
     }
 
+    val palette = rememberNeoMumblePalette()
     val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
     val safeInitialIndex = IMessageChatPresentation.clampPagerIndex(initialIndex, attachmentIds.size)
     val pagerState = rememberPagerState(
@@ -755,7 +758,11 @@ fun FullScreenImageGalleryDialog(
                         // (kept translucent dark scrim without backdrop capture to preserve API 34+ HDR gainmaps).
                         Surface(
                             shape = g2CapsuleShape(),
-                            color = Color.White.copy(alpha = 0.14f),
+                            color = palette.overPhotoChromeBg,
+                            border = BorderStroke(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                            ),
                         ) {
                             Text(
                                 text = "${safePageIndex + 1} / ${attachmentIds.size}",
@@ -780,7 +787,12 @@ fun FullScreenImageGalleryDialog(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(32.dp)
-                            .background(Color.White.copy(alpha = 0.16f), g2CapsuleShape())
+                            .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                            .border(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                                shape = g2CapsuleShape(),
+                            )
                             .clickable(onClick = closeGallery)
                             .semantics { contentDescription = "Close gallery" },
                     ) {
@@ -1195,7 +1207,12 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canPrev) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
+                                    .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                                    .border(
+                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                        color = palette.imessagePhotoBadgeBorder,
+                                        shape = g2CapsuleShape(),
+                                    )
                                     .clickable(enabled = canPrev) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage - 1)
@@ -1216,7 +1233,12 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canNext) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
+                                    .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                                    .border(
+                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                        color = palette.imessagePhotoBadgeBorder,
+                                        shape = g2CapsuleShape(),
+                                    )
                                     .clickable(enabled = canNext) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage + 1)
@@ -1284,7 +1306,11 @@ fun FullScreenImageGalleryDialog(
                         }
                         Surface(
                             shape = g2CapsuleShape(),
-                            color = Color.White.copy(alpha = 0.16f),
+                            color = palette.overPhotoChromeBg,
+                            border = BorderStroke(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                            ),
                             modifier = Modifier
                                 .clickable(onClick = playOrReplayLivePhoto)
                                 .semantics {
