@@ -167,6 +167,15 @@ func TestHealthAndServerInfo(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /healthz: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("GET /healthz Cache-Control: want %q, got %q", "no-store", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("GET /healthz X-Content-Type-Options: want %q, got %q", "nosniff", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("GET /healthz Content-Type: want %q, got %q", "application/json; charset=utf-8", got)
+	}
 	var health healthResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
 		t.Fatalf("decode health: %v", err)
@@ -197,6 +206,50 @@ func TestHealthAndServerInfo(t *testing.T) {
 	infoRec := doJSON(t, h, http.MethodGet, "/api/v1/info", nil)
 	if infoRec.Code != http.StatusNotFound {
 		t.Fatalf("GET /api/v1/info: want 404, got %d", infoRec.Code)
+	}
+}
+
+func TestHealthNoStoreAndUnthrottled(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:            ":0",
+		LiveKitURL:            "ws://localhost:7880",
+		LiveKitAPIKey:         testAPIKey,
+		LiveKitAPISecret:      testAPISecret,
+		ServerName:            "Mumbo Test",
+		ServerVersion:         "0.1.0",
+		ProtocolVersion:       "1",
+		TokenTTL:              time.Hour,
+		ShutdownTimeout:       5 * time.Second,
+		StatusRateLimitPerMin: config.DefaultStatusRateLimitPerMin,
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(cfg, channel.NewStore(), minter, minter, nil)
+
+	const totalRequests = config.DefaultStatusRateLimitPerMin + 30 // 150 > 120
+	for i := range totalRequests {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.RemoteAddr = "203.0.113.99:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d/%d: want 200 (never 429), got %d (%s)", i+1, totalRequests, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("request %d/%d Cache-Control: want %q, got %q", i+1, totalRequests, "no-store", got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("request %d/%d X-Content-Type-Options: want %q, got %q", i+1, totalRequests, "nosniff", got)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+			t.Fatalf("request %d/%d Content-Type: want %q, got %q", i+1, totalRequests, "application/json; charset=utf-8", got)
+		}
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok"}` {
+			t.Fatalf("request %d/%d body: want %q, got %q", i+1, totalRequests, `{"status":"ok"}`, got)
+		}
 	}
 }
 
