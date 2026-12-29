@@ -3,6 +3,7 @@ package com.mumbo.feature.channels
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.feature.channels.camera.CameraFlashMode
 import com.mumbo.feature.channels.camera.CameraLensFacing
+import com.mumbo.feature.channels.camera.CameraSessionPolicy
 import com.mumbo.feature.channels.camera.CameraTempFilePolicy
 import com.mumbo.feature.channels.camera.CapturedPhotoDraft
 import com.mumbo.feature.channels.camera.ComposerCameraMenuPolicy
@@ -462,5 +463,254 @@ class MobileCameraPolicyTest {
         assertTrue(pendingText.contains("previewBytes=16"))
         assertTrue(pendingText.contains("isLivePhoto=true"))
         assertTrue(pendingText.contains("hasLiveVideo=true"))
+    }
+
+    @Test
+    fun `capture session rebuild policy coalesces rapid Live toggles, handles null initial state, and defers while capturing`() {
+        // Initial session state (null) triggers a rebuild when camera is open and idle.
+        assertTrue(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = null,
+                desiredLiveEnabled = true,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+        assertTrue(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = null,
+                desiredLiveEnabled = false,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = null,
+                desiredLiveEnabled = true,
+                liveSupported = false,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = null,
+                desiredLiveEnabled = true,
+                liveSupported = true,
+                hasCameraDevice = false,
+                captureInFlight = false,
+            ),
+        )
+
+        // Rapid true -> false -> true toggles converge to latest desired = true before handler drains.
+        var activeSessionLive: Boolean? = true
+        val queuedUpdates = listOf(false, true)
+        val latestDesiredAfterBurst = queuedUpdates.last()
+        var rebuildCount = 0
+        queuedUpdates.forEach {
+            if (CameraSessionPolicy.shouldRebuildCaptureSession(
+                    activeSessionLiveEnabled = activeSessionLive,
+                    desiredLiveEnabled = latestDesiredAfterBurst,
+                    liveSupported = true,
+                    hasCameraDevice = true,
+                    captureInFlight = false,
+                )
+            ) {
+                rebuildCount += 1
+                activeSessionLive = latestDesiredAfterBurst
+            }
+        }
+        assertEquals(0, rebuildCount)
+        assertEquals(true, activeSessionLive)
+
+        // Rapid false -> true -> false toggles also coalesce to zero rebuilds.
+        assertFalse(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = false,
+                desiredLiveEnabled = false,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+
+        // Genuine mismatch while idle rebuilds; captureInFlight defers rebuild until idle.
+        assertFalse(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = true,
+                desiredLiveEnabled = false,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = null,
+                desiredLiveEnabled = true,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = true,
+            ),
+        )
+        assertTrue(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = true,
+                desiredLiveEnabled = false,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+        assertTrue(
+            CameraSessionPolicy.shouldRebuildCaptureSession(
+                activeSessionLiveEnabled = false,
+                desiredLiveEnabled = true,
+                liveSupported = true,
+                hasCameraDevice = true,
+                captureInFlight = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `post-startRecording audio commit gate blocks audioLoopActive if VoIP call or state changes`() {
+        assertTrue(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+
+        // VoIP call flips true during record.startRecording() -> must NOT commit audioLoopActive.
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = true,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+
+        // Stale epoch, missing encoder, existing record, active loop, failed start, revoked mic, or Live disabled/unsupported.
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = false,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = false,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = true,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = true,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = false,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = false,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = false,
+                isLivePhotoSupported = true,
+            ),
+        )
+        assertFalse(
+            CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = true,
+                hasVideoEncoder = true,
+                hasExistingAudioRecord = false,
+                isAudioLoopActive = false,
+                didStartRecording = true,
+                isInVoiceCall = false,
+                hasRecordAudioPermission = true,
+                isLivePhotoEnabled = true,
+                isLivePhotoSupported = false,
+            ),
+        )
     }
 }

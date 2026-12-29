@@ -284,6 +284,45 @@ object VoiceCallAudioPolicy {
 }
 
 /**
+ * Pure session-coordination policies for coalescing rapid Live-toggle session rebuilds
+ * and enforcing the post-`startRecording()` VoIP audio commit gate.
+ */
+object CameraSessionPolicy {
+    fun shouldRebuildCaptureSession(
+        activeSessionLiveEnabled: Boolean?,
+        desiredLiveEnabled: Boolean,
+        liveSupported: Boolean,
+        hasCameraDevice: Boolean,
+        captureInFlight: Boolean,
+    ): Boolean {
+        if (!liveSupported || !hasCameraDevice || captureInFlight) return false
+        return activeSessionLiveEnabled != desiredLiveEnabled
+    }
+
+    fun shouldCommitAudioCapture(
+        isEpochActive: Boolean,
+        hasVideoEncoder: Boolean,
+        hasExistingAudioRecord: Boolean,
+        isAudioLoopActive: Boolean,
+        didStartRecording: Boolean,
+        isInVoiceCall: Boolean,
+        hasRecordAudioPermission: Boolean,
+        isLivePhotoEnabled: Boolean,
+        isLivePhotoSupported: Boolean,
+    ): Boolean =
+        isEpochActive &&
+            hasVideoEncoder &&
+            !hasExistingAudioRecord &&
+            !isAudioLoopActive &&
+            didStartRecording &&
+            VoiceCallAudioPolicy.shouldOpenAudioRecord(
+                isInVoiceCall = isInVoiceCall,
+                hasRecordAudioPermission = hasRecordAudioPermission,
+                isLivePhotoEnabled = isLivePhotoEnabled && isLivePhotoSupported,
+            )
+}
+
+/**
  * Pure policy for the Composer `+` menu `"Take Photo"` entry.
  */
 object ComposerCameraMenuPolicy {

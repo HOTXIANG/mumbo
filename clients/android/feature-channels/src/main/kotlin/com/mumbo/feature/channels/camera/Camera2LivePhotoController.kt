@@ -58,8 +58,9 @@ import kotlin.math.abs
  * - Tags every open/close/callback/main-thread delivery with a monotonic [sessionEpoch] and
  *   cancels queued main callbacks in [release]/[destroy], deleting any un-delivered MP4 temp file.
  * - Serializes [AudioRecord] creation, start, and stop under [audioLock] (never blocking the main
- *   thread), re-verifying [VoiceCallAudioPolicy.shouldOpenAudioRecord] inside [audioLock] right
- *   before `startRecording()`, and only starting audio when [videoEncoder] is active.
+ *   thread), re-verifying [VoiceCallAudioPolicy.shouldOpenAudioRecord] inside [audioLock] both
+ *   before and after `startRecording()` (before committing `audioLoopActive`), and only starting
+ *   audio when [videoEncoder] is active.
  * - Falls back gracefully to still-only capture on `LEGACY` cameras or encoder/muxer errors.
  * - Writes companion MP4 files strictly inside `cacheDir/camera-capture/` (`0700` dir / `0600` file).
  */
@@ -136,6 +137,8 @@ class Camera2LivePhotoController(
     private var boundSurfaceTexture: SurfaceTexture? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var activeSessionLiveEnabled: Boolean? = null
+    private var captureSessionSeq: Long = 0L
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var previewSurface: Surface? = null
     private var imageReader: ImageReader? = null
@@ -310,8 +313,19 @@ class Camera2LivePhotoController(
                 stopAudioCapture()
             }
             if (!isEpochActive(epoch)) return@post
-            if (liveToggled && liveSupported && cameraDevice != null && !captureInFlight.get()) {
-                if (!liveEnabled) {
+            val desiredLive = this.liveEnabled
+            val latestInVoiceCall = this.isInVoiceCall
+            val latestHasMicPermission = this.hasMicPermission
+            val shouldRebuild = (liveToggled || activeSessionLiveEnabled != null) &&
+                CameraSessionPolicy.shouldRebuildCaptureSession(
+                    activeSessionLiveEnabled = activeSessionLiveEnabled,
+                    desiredLiveEnabled = desiredLive,
+                    liveSupported = liveSupported,
+                    hasCameraDevice = cameraDevice != null,
+                    captureInFlight = captureInFlight.get(),
+                )
+            if (shouldRebuild) {
+                if (!desiredLive) {
                     stopAudioCapture()
                     stopVideoEncoder()
                     ringBuffer.clear()
@@ -319,10 +333,10 @@ class Camera2LivePhotoController(
                 createCaptureSessionInternal(epoch)
             } else {
                 if (videoEncoder != null &&
-                    liveEnabled &&
+                    desiredLive &&
                     liveSupported &&
-                    !isInVoiceCall &&
-                    hasMicPermission &&
+                    !latestInVoiceCall &&
+                    latestHasMicPermission &&
                     !hasActiveAudioCapture()
                 ) {
                     startAudioCaptureIfAllowed(epoch)
@@ -770,6 +784,7 @@ class Camera2LivePhotoController(
         val handler = getExistingCameraHandler() ?: return
 
         closeSessionOnly()
+        val sessionSeq = captureSessionSeq
 
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
         val preview = runCatching { Surface(surfaceTexture) }.getOrNull() ?: return
@@ -792,11 +807,13 @@ class Camera2LivePhotoController(
         imageReader = reader
 
         val surfaces = mutableListOf(preview, reader.surface)
+        var configuredLiveEnabled = false
 
         if (liveSupported && liveEnabled) {
             val encoderSurface = startVideoEncoder(videoSize, handler, epoch)
             if (encoderSurface != null) {
                 surfaces.add(encoderSurface)
+                configuredLiveEnabled = true
                 startAudioCaptureIfAllowed(epoch)
             } else {
                 liveSupported = false
@@ -813,11 +830,15 @@ class Camera2LivePhotoController(
                 surfaces,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (!isEpochActive(epoch) || cameraDevice !== device) {
+                        if (!isEpochActive(epoch) ||
+                            cameraDevice !== device ||
+                            sessionSeq != captureSessionSeq
+                        ) {
                             runCatching { session.close() }
                             return
                         }
                         captureSession = session
+                        activeSessionLiveEnabled = configuredLiveEnabled
                         runCatching {
                             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             builder.addTarget(preview)
@@ -842,7 +863,8 @@ class Camera2LivePhotoController(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (!isEpochActive(epoch)) return
+                        if (!isEpochActive(epoch) || sessionSeq != captureSessionSeq) return
+                        activeSessionLiveEnabled = null
                         if (videoInputSurface != null && liveSupported) {
                             // Graceful fallback: disable Live encoder surface and retry still-only session.
                             stopAudioCapture()
@@ -862,7 +884,9 @@ class Camera2LivePhotoController(
                 },
                 handler,
             )
+            activeSessionLiveEnabled = configuredLiveEnabled
         }.onFailure { err ->
+            activeSessionLiveEnabled = null
             postToMainIfEpochCurrent(epoch) {
                 callbacks.onCameraError(err.message ?: "Unable to configure camera session.")
             }
@@ -875,8 +899,11 @@ class Camera2LivePhotoController(
         videoOutputFormat = null
         hasSeenVideoTimestamp = false
 
+        var codec: MediaCodec? = null
+        var surface: Surface? = null
         return runCatching {
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = encoder
             val format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC,
                 size.width,
@@ -891,7 +918,7 @@ class Camera2LivePhotoController(
                 // Always use setInteger for API 24 compatibility (setFloat requires API 25+).
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            codec.setCallback(
+            encoder.setCallback(
                 object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
 
@@ -945,13 +972,16 @@ class Camera2LivePhotoController(
                 },
                 handler,
             )
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = codec.createInputSurface()
-            codec.start()
-            videoEncoder = codec
-            videoInputSurface = surface
-            surface
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val inputSurface = encoder.createInputSurface()
+            surface = inputSurface
+            encoder.start()
+            videoEncoder = encoder
+            videoInputSurface = inputSurface
+            inputSurface
         }.onFailure {
+            runCatching { surface?.release() }
+            runCatching { codec?.release() }
             stopVideoEncoder()
         }.getOrNull()
     }
@@ -1013,19 +1043,23 @@ class Camera2LivePhotoController(
             return
         }
 
+        var createdCodec: MediaCodec? = null
         val codec = runCatching {
-            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
-                    setInteger(
-                        MediaFormat.KEY_AAC_PROFILE,
-                        MediaCodecInfo.CodecProfileLevel.AACObjectLC,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, bufferSize)
-                }
-                configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            createdCodec = encoder
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                setInteger(
+                    MediaFormat.KEY_AAC_PROFILE,
+                    MediaCodecInfo.CodecProfileLevel.AACObjectLC,
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, bufferSize)
             }
+            encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+            encoder
+        }.onFailure {
+            runCatching { createdCodec?.release() }
         }.getOrNull()
 
         if (codec == null) {
@@ -1034,16 +1068,18 @@ class Camera2LivePhotoController(
         }
 
         val startedThread: Thread? = synchronized(audioLock) {
-            // Re-verify VoIP and epoch strictly inside audioLock right before startRecording().
-            val allowedNow = isEpochActive(epoch) &&
-                videoEncoder != null &&
-                audioRecord == null &&
-                !audioLoopActive.get() &&
-                VoiceCallAudioPolicy.shouldOpenAudioRecord(
-                    isInVoiceCall = isInVoiceCall,
-                    hasRecordAudioPermission = hasMicPermission,
-                    isLivePhotoEnabled = liveEnabled && liveSupported,
-                )
+            // Re-verify VoIP and epoch strictly inside audioLock before and after startRecording().
+            val allowedNow = CameraSessionPolicy.shouldCommitAudioCapture(
+                isEpochActive = isEpochActive(epoch),
+                hasVideoEncoder = videoEncoder != null,
+                hasExistingAudioRecord = audioRecord != null,
+                isAudioLoopActive = audioLoopActive.get(),
+                didStartRecording = true,
+                isInVoiceCall = isInVoiceCall,
+                hasRecordAudioPermission = hasMicPermission,
+                isLivePhotoEnabled = liveEnabled,
+                isLivePhotoSupported = liveSupported,
+            )
             if (!allowedNow) {
                 null
             } else {
@@ -1051,7 +1087,18 @@ class Camera2LivePhotoController(
                     record.startRecording()
                     true
                 }.getOrDefault(false)
-                if (!started) {
+                val commitAllowed = CameraSessionPolicy.shouldCommitAudioCapture(
+                    isEpochActive = isEpochActive(epoch),
+                    hasVideoEncoder = videoEncoder != null,
+                    hasExistingAudioRecord = audioRecord != null,
+                    isAudioLoopActive = audioLoopActive.get(),
+                    didStartRecording = started,
+                    isInVoiceCall = isInVoiceCall,
+                    hasRecordAudioPermission = hasMicPermission,
+                    isLivePhotoEnabled = liveEnabled,
+                    isLivePhotoSupported = liveSupported,
+                )
+                if (!commitAllowed) {
                     null
                 } else {
                     audioRecord = record
@@ -1351,9 +1398,11 @@ class Camera2LivePhotoController(
     }
 
     private fun closeSessionOnly() {
+        captureSessionSeq += 1L
         cancelPendingCapture(pendingCaptureGeneration)
         runCatching { captureSession?.close() }
         captureSession = null
+        activeSessionLiveEnabled = null
         previewRequestBuilder = null
         runCatching { previewSurface?.release() }
         previewSurface = null
