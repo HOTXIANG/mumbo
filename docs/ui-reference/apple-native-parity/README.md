@@ -9,10 +9,12 @@
 > - [`docs/ui-reference/mentions-and-direct-messages/README.md`](../mentions-and-direct-messages/README.md) (`@user`/`@all` mentions & dedicated 1:1 DM inbox)
 >
 > - [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md) (Apple `#625` HDR / Live Photo / expired-media Light/Dark screenshots & contrast ratios)
+> - [`docs/ui-reference/liquid-glass-materials/README.md`](../liquid-glass-materials/README.md) (recalibrated active-window Liquid Glass tokens, 8-dimension delta table, & scroll-performance red line)
+> - [`docs/ui-reference/focused-apple-visual-audit/README.md`](../focused-apple-visual-audit/README.md) (canonical 9-screen active-vs-inactive cross-platform PASS/FAIL audit matrix)
 >
 > **Status & screenshot note:**
-> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` and `clients/apple/Sources/MumboCore/` on `origin/main` (`e872654`), which includes `#549` (`3b584a7`, native Liquid Glass soft scroll-edge blur), `#610` / PR `#612` (`e8f9d29`, macOS polish delta), and `#712` (`e93749b`).
-> - Light/Dark macOS screenshots for the **`#612` polish delta** are now archived under [`screenshots/`](screenshots/) (see Section 0 below).
+> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` and `clients/apple/Sources/MumboCore/` on `origin/main` (`af0787d4`, including `#549` / `3b584a7`, `#610` / PR `#612` / `e8f9d29`, `#712` / `e93749b`, and `#746` / `#787` / PR `#942` real-`MumboApp` focused macOS 27.3.1 recaptures).
+> - Light/Dark macOS screenshots for the **`#612` polish delta** are archived under [`screenshots/`](screenshots/) with exact filenames preserved (`macos-612-{welcome,chat,quicklook}-{light,dark}.png`, see Section 0 below).
 > - Issues **`#591`–`#594`** remain **open** non-Apple target parity requirements (Live Photo inline hover/long-press playback & SDR fallback when HDR is unsupported); the Apple benchmark (`#590` / PR `#625`) is archived in [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md).
 
 ---
@@ -39,6 +41,7 @@ Captured directly from the real `MumboApp` executable's production scenes via a 
   - `quicklook`: light `windowNumber=31999`, `appIsActive=true`, `windowIsKey=true`, `1282241` B (`readinessAttempts=3`, `readinessElapsedSeconds=1.65`, `flatAchromaticCornerCount=0`, `uniqueQuantizedColors=24`); dark `windowNumber=32016`, `appIsActive=true`, `windowIsKey=true`, `1267524` B (`readinessAttempts=9`, `readinessElapsedSeconds=8.53`, `flatAchromaticCornerCount=0`, `uniqueQuantizedColors=40`).
 - **Layout & control-placement parity check:** Visually inspected Light & Dark PNGs. `welcome` and `connected-chat` render active full-color red/yellow/green traffic lights, unclipped Liquid Glass toolbar pills (`Deafen | Mute | Leave` with icon-only red hangup), consistent sidebar proportions, focused accent selections, and clean `18 pt` composer/bubbles. `quicklook` renders full synthetic artwork with `Share` and `Open with Preview` controls, zero loading spinner, and zero dark border artifacts.
 - **Synthetic fixture attestation:** 100% synthetic entities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`), bookmarks (`Demo Server`, `Acoustic Lab`, `http://demo.example.org:8080`, `http://lab.example.org:8080`), messages, and procedural CoreGraphics PNG artwork. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
+- **Active-window visual-fidelity note (`#746` / `#749`):** Measured directly against the `#942` focused active key-window PNGs (`af0787d4`), active macOS 27.3.1 traffic lights restore full saturation (`max_chroma = 182` Light / `245` Dark vs. `2.0` / `0.0` in unfocused `cb564e26`), active `#Studio A` sidebar selection reads `#aed3f4` (`sat 28.7%`, Light) / `#246ba1` (`sat 77.6%`, Dark) with `#c4f3ff` / `#48a0e5` specular rims, and floating Tier 1 capsules (`Deafen | Mute | Leave` pill, composer, Welcome Favourites cards) render `#ffffff` (Light) / `~+45..+50` RGB-lift (Dark) `0.75 pt` top specular highlights with Light-only neutral drop shadows (`Dark` neutral surfaces stay shadow-free while outgoing blue bubbles keep `blue @ 0.22` subtle lift). On `live-stage-active-stats-{light,dark}.png`, the bottom composer visibly refracts scrolled message text underneath (`p95–p5` span `120.0` Light / `65.0` Dark RGB levels), so non-Apple Tier 1 composers must maintain a legible tint floor (`--glass-bg >= 0.76` L / `>= 0.72` D) with strong blur. Full 8-dimension delta table: [`../liquid-glass-materials/README.md`](../liquid-glass-materials/README.md#12-unfocused-legacy-vs-focused-746--942-recalibration-delta-measured-pixels).
 
 ---
 
@@ -265,7 +268,9 @@ Sources: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboAdaptiveWork
 
 ## 2. Cross-Platform Apple-Native Capability Parity Matrix
 
-Every row below is **mandatory** across all end-user clients under [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md). `"OS-only"` excuses are **disallowed**.
+Every row below is **mandatory** across all end-user clients under [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md). `"OS-only"` excuses are **disallowed**. Active-vs-inactive visual PASS/FAIL criteria for every screen are consolidated in [`docs/ui-reference/focused-apple-visual-audit/README.md`](../focused-apple-visual-audit/README.md).
+
+> **Post-`#746` / `#942` reconciliation notes:** Prior unfocused captures masked (1) saturated active selection contrast vs. dimmed behind-sheet rows (`#aed3f4` L / `#246ba1` D vs. `#a7b6c3` L / `#1e3a4f` D behind `.sheet`), (2) live chromatic refraction inside the concentric `36 pt` toolbar pill (`#f2f7ff` L / `#4a4e54` D with `#677185` refracted blue edge), (3) `0.75 pt` Dark-mode top specular rims (`+45..+50` RGB lift on `#3a3a3a`/`#3c3d3c`) and composer scrolled-text refraction (`120.0` L / `65.0` D RGB span), (4) outgoing blue-bubble Dark-mode glow (`blue @ 0.22`) vs. zero neutral card shadows in Dark, and (5) macOS 27 `Color.red` unread badge contrast (`#ef2b2e` L `4.15:1` / `#ff7171` D `2.67:1` vs. `#fff`), confirming non-Apple clients MUST keep hardened `#D70015` (L) / `#C62828` or `#D70015` (D, `>= 4.5:1`).
 
 | Capability | Canonical Token / Spec | Apple (Benchmark) | Windows (WinUI 3) | Linux (GTK4/libadwaita) | Web (TypeScript) | Android (Jetpack Compose) | Allowed OS Exception? |
 | --- | --- | --- | --- | --- | --- | --- | :---: |
