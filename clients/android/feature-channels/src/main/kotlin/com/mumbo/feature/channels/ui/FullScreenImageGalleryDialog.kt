@@ -84,6 +84,7 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.feature.channels.ImageSizeMemory
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -818,15 +819,20 @@ fun FullScreenImageGalleryDialog(
                     val maxHeightPx = with(density) { stageMaxHeight.toPx() }.coerceAtLeast(1f)
 
                     val currentThumbPreview = currentId?.let { thumbnailImages[it] }
+                    val currentRememberedSize = remember(currentId) {
+                        currentId?.let { ImageSizeMemory.shared.get(it) }
+                    }
                     val currentSourceW = when {
                         currentDecoded != null && currentDecoded.width > 0 -> currentDecoded.width.toFloat()
                         currentMeta != null && currentMeta.width > 0 -> currentMeta.width.toFloat()
+                        currentRememberedSize != null -> currentRememberedSize.width.toFloat()
                         currentThumbPreview != null && currentThumbPreview.width > 0 -> currentThumbPreview.width.toFloat()
                         else -> 0f
                     }
                     val currentSourceH = when {
                         currentDecoded != null && currentDecoded.height > 0 -> currentDecoded.height.toFloat()
                         currentMeta != null && currentMeta.height > 0 -> currentMeta.height.toFloat()
+                        currentRememberedSize != null -> currentRememberedSize.height.toFloat()
                         currentThumbPreview != null && currentThumbPreview.height > 0 -> currentThumbPreview.height.toFloat()
                         else -> 0f
                     }
@@ -952,15 +958,18 @@ fun FullScreenImageGalleryDialog(
                             }
                         }
 
+                        val rememberedSize = remember(id) { ImageSizeMemory.shared.get(id) }
                         val sourceW = when {
                             decoded != null && decoded.width > 0 -> decoded.width.toFloat()
                             pageMeta != null && pageMeta.width > 0 -> pageMeta.width.toFloat()
+                            rememberedSize != null -> rememberedSize.width.toFloat()
                             thumbPreview != null && thumbPreview.width > 0 -> thumbPreview.width.toFloat()
                             else -> 0f
                         }
                         val sourceH = when {
                             decoded != null && decoded.height > 0 -> decoded.height.toFloat()
                             pageMeta != null && pageMeta.height > 0 -> pageMeta.height.toFloat()
+                            rememberedSize != null -> rememberedSize.height.toFloat()
                             thumbPreview != null && thumbPreview.height > 0 -> thumbPreview.height.toFloat()
                             else -> 0f
                         }
