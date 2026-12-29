@@ -84,6 +84,7 @@ class UiScrollPerfTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { MinimalFakeApiClient() },
+            ioDispatcher = testDispatcher,
         )
         advanceUntilIdle()
 
@@ -130,6 +131,7 @@ class UiScrollPerfTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { MinimalFakeApiClient() },
+            ioDispatcher = testDispatcher,
         )
         val bookmark = ServerBookmark("srv-1", "Perf", "https://example.invalid", "alice", "Alice")
         vm.connectToServer(bookmark)
@@ -192,6 +194,7 @@ class UiScrollPerfTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { MinimalFakeApiClient() },
+            ioDispatcher = testDispatcher,
         )
         val cache = BoundedBitmapCache<String, Int>(maxBytes = 100) { it }
         val registryToken = Any()

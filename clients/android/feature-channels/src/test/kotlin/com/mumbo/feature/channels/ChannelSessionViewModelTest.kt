@@ -411,6 +411,7 @@ class ChannelSessionViewModelTest {
         val freshVm = ChannelSessionViewModel(
             voiceTransport = freshVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         assertEquals(0, freshVoice.connectCallCount)
         assertNull(freshVm.uiState.value.activeBookmark)
@@ -528,6 +529,7 @@ class ChannelSessionViewModelTest {
                     previewBytes = bytes,
                 )
             },
+            ioDispatcher = testDispatcher,
         )
         vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         advanceUntilIdle()
@@ -640,7 +642,11 @@ class ChannelSessionViewModelTest {
         val slowVoice = object : VoiceTransport by fakeVoice {
             override suspend fun connect(joinToken: JoinTokenResponse) = connectGate.await()
         }
-        val slowViewModel = ChannelSessionViewModel(voiceTransport = slowVoice, apiClientFactory = { fakeApi })
+        val slowViewModel = ChannelSessionViewModel(
+            voiceTransport = slowVoice,
+            apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
+        )
         slowViewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         advanceUntilIdle()
         val general = slowViewModel.uiState.value.channels.first { it.id == "general" }
