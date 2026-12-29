@@ -161,9 +161,104 @@ public struct LivePhotoCapturedDraft: Equatable, Sendable {
     }
 }
 
+public enum LivePhotoCaptureFinalizationDecision: Equatable, Sendable {
+    case wait
+    case failAndCleanupMovie
+    case completeStillOnly
+    case completeWithMovieCheck
+}
+
+/// Pure gesture state coordinator distinguishing short-tap toggle from press-and-hold
+/// Live Photo preview in Review so lifting a finger never triggers a double AVPlayer mount.
+public struct LivePhotoReviewPlaybackGestureState: Equatable, Sendable {
+    public private(set) var didActivateLongPress: Bool = false
+
+    public init() {}
+
+    public mutating func handleTap(
+        canPlay: Bool,
+        playback: inout MumboLivePhotoPlaybackState,
+        isVoiceCallActive: Bool,
+        isAudioOutputMuted: Bool
+    ) {
+        guard canPlay, !didActivateLongPress else { return }
+        if playback.isPlaying {
+            playback.endPlayback()
+        } else {
+            playback.beginPlayback(
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                isHoverTriggered: false
+            )
+        }
+    }
+
+    public mutating func handleLongPressHeld(
+        canPlay: Bool,
+        playback: inout MumboLivePhotoPlaybackState,
+        isVoiceCallActive: Bool,
+        isAudioOutputMuted: Bool
+    ) {
+        guard canPlay, !didActivateLongPress else { return }
+        didActivateLongPress = true
+        playback.beginPlayback(
+            isVoiceCallActive: isVoiceCallActive,
+            isAudioOutputMuted: isAudioOutputMuted,
+            isHoverTriggered: false
+        )
+    }
+
+    public mutating func handleLongPressEnded(playback: inout MumboLivePhotoPlaybackState) {
+        guard didActivateLongPress else { return }
+        didActivateLongPress = false
+        playback.endPlayback()
+    }
+
+    public mutating func reset(playback: inout MumboLivePhotoPlaybackState) {
+        didActivateLongPress = false
+        playback.endPlayback()
+    }
+}
+
 /// Offline-testable policy helpers for composer camera visibility, VoIP audio isolation,
-/// companion video pre-flight validation, and staged thumbnail Live Photo badges.
+/// companion video pre-flight validation, capture finalization, and staged thumbnail badges.
 public enum LivePhotoCameraPolicy {
+    /// Returns `true` only when a non-nil preview layer and active capture device exist
+    /// and either the layer changed or the device changed. Prevents creating an
+    /// `AVCaptureDevice.RotationCoordinator` with `previewLayer: nil`.
+    public static func shouldRebuildRotationCoordinator(
+        hasActiveDevice: Bool,
+        currentLayerID: ObjectIdentifier?,
+        coordinatedLayerID: ObjectIdentifier?,
+        deviceChanged: Bool = false
+    ) -> Bool {
+        guard hasActiveDevice, let currentLayerID else { return false }
+        return deviceChanged || coordinatedLayerID != currentLayerID
+    }
+
+    /// Decides when a Live Photo capture can finalize so still-photo errors fail fast
+    /// instead of stalling permanently waiting for an uncalled movie delegate callback.
+    public static func captureFinalizationDecision(
+        captureFinished: Bool,
+        hasPhotoError: Bool,
+        hasStillData: Bool,
+        expectsLiveMovie: Bool,
+        movieFinished: Bool,
+        hasMovieError: Bool
+    ) -> LivePhotoCaptureFinalizationDecision {
+        guard captureFinished else { return .wait }
+        if hasPhotoError || !hasStillData {
+            return .failAndCleanupMovie
+        }
+        if expectsLiveMovie && !movieFinished {
+            return .wait
+        }
+        if expectsLiveMovie {
+            return hasMovieError ? .completeStillOnly : .completeWithMovieCheck
+        }
+        return .completeStillOnly
+    }
+
     public static func showsTakePhotoMenuItem(isIOS: Bool, hasUploadImage: Bool) -> Bool {
         isIOS && hasUploadImage
     }
@@ -629,13 +724,107 @@ private struct PendingLivePhotoCapture {
     var captureFinished: Bool = false
 }
 
+/// Lock-protected registry so capture entries are registered synchronously before
+/// `AVCapturePhotoOutput.capturePhoto` and safely updated from delegate callbacks.
+private final class PendingLivePhotoCaptureRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [Int64: PendingLivePhotoCapture] = [:]
+
+    func insert(_ id: Int64, capture: PendingLivePhotoCapture) {
+        lock.lock()
+        entries[id] = capture
+        lock.unlock()
+    }
+
+    @discardableResult
+    func updatePhoto(id: Int64, data: Data?, error: Error?, isHEIC: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[id] else { return false }
+        entry.stillData = data
+        entry.photoError = error
+        if isHEIC && !entry.filename.lowercased().hasSuffix(".heic") {
+            let stem = (entry.filename as NSString).deletingPathExtension
+            entry.filename = "\(stem).heic"
+        }
+        entries[id] = entry
+        return true
+    }
+
+    func updateMovieAndCheckFinalization(
+        id: Int64,
+        movieURL: URL,
+        durationMs: Int?,
+        error: Error?
+    ) -> (found: Bool, readyToFinalize: PendingLivePhotoCapture?, decision: LivePhotoCaptureFinalizationDecision) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[id] else {
+            return (false, nil, .wait)
+        }
+        entry.movieURL = movieURL
+        entry.movieDurationMs = durationMs
+        entry.movieError = error
+        entry.movieFinished = true
+        let decision = LivePhotoCameraPolicy.captureFinalizationDecision(
+            captureFinished: entry.captureFinished,
+            hasPhotoError: entry.photoError != nil,
+            hasStillData: entry.stillData?.isEmpty == false,
+            expectsLiveMovie: entry.expectsLiveMovie,
+            movieFinished: entry.movieFinished,
+            hasMovieError: entry.movieError != nil
+        )
+        if decision == .wait {
+            entries[id] = entry
+            return (true, nil, .wait)
+        }
+        entries.removeValue(forKey: id)
+        return (true, entry, decision)
+    }
+
+    func markCaptureFinishedAndCheckFinalization(
+        id: Int64,
+        error: Error?
+    ) -> (readyToFinalize: PendingLivePhotoCapture?, decision: LivePhotoCaptureFinalizationDecision) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[id] else { return (nil, .wait) }
+        entry.captureFinished = true
+        if error != nil && entry.photoError == nil {
+            entry.photoError = error
+        }
+        let decision = LivePhotoCameraPolicy.captureFinalizationDecision(
+            captureFinished: entry.captureFinished,
+            hasPhotoError: entry.photoError != nil,
+            hasStillData: entry.stillData?.isEmpty == false,
+            expectsLiveMovie: entry.expectsLiveMovie,
+            movieFinished: entry.movieFinished,
+            hasMovieError: entry.movieError != nil
+        )
+        if decision == .wait {
+            entries[id] = entry
+            return (nil, .wait)
+        }
+        entries.removeValue(forKey: id)
+        return (entry, decision)
+    }
+
+    func removeAllMovieURLs() -> [URL] {
+        lock.lock()
+        let urls = entries.values.compactMap(\.movieURL)
+        entries.removeAll()
+        lock.unlock()
+        return urls
+    }
+}
+
 @MainActor
 private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
     @Published var model: LivePhotoCameraModel
     @Published var previewImage: UIImage?
     @Published var isShowingFocusReticle: Bool = false
     @Published var focusPointInView: CGPoint = .zero
-    @Published var previewRotationAngle: CGFloat = 0
+    private var previewRotationAngle: CGFloat = 0
 
     let captureSession = AVCaptureSession()
     let tempStore = LivePhotoCaptureTempStore()
@@ -643,17 +832,20 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
     private let isVoiceCallActive: Bool
     private let sessionQueue = DispatchQueue(label: "mumbo.ios.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
+    private let pendingRegistry = PendingLivePhotoCaptureRegistry()
 
     private var videoDeviceInput: AVCaptureDeviceInput?
     private var audioDeviceInput: AVCaptureDeviceInput?
+    private var activeVideoDevice: AVCaptureDevice?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var previewAngleObservation: NSKeyValueObservation?
     private var captureAngleObservation: NSKeyValueObservation?
+    private weak var coordinatedPreviewLayer: AVCaptureVideoPreviewLayer?
+    private var coordinatedDeviceID: String?
     private var currentCaptureAngle: CGFloat = 0
     private var isSessionConfigured: Bool = false
     private var isSessionRunning: Bool = false
-    private var baseZoomFactor: CGFloat = 1.0
-    private var pendingCaptures: [Int64: PendingLivePhotoCapture] = [:]
+    private var activeZoomBaseline: CGFloat?
     private var focusHideTask: Task<Void, Never>?
     private weak var activePreviewLayer: AVCaptureVideoPreviewLayer?
 
@@ -692,6 +884,7 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         activePreviewLayer = layer
         layer.session = captureSession
         layer.videoGravity = .resizeAspectFill
+        rebuildRotationCoordinatorIfNeeded()
         if let connection = layer.connection,
            connection.isVideoRotationAngleSupported(previewRotationAngle) {
             connection.videoRotationAngle = previewRotationAngle
@@ -780,11 +973,11 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
     func flipCamera() {
         guard model.phase == .viewfinder else { return }
         model.flipLens()
-        baseZoomFactor = 1.0
         InteractionFeedback.action()
         let targetLens = model.lens
         sessionQueue.async { [weak self] in
             guard let self, self.isSessionConfigured else { return }
+            self.activeZoomBaseline = nil
             self.reconfigureVideoInput(for: targetLens)
         }
     }
@@ -825,15 +1018,14 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         }
     }
 
-    func beginZoomGesture() {
-        baseZoomFactor = model.zoomFactor
-    }
-
     func updateZoom(magnification: CGFloat) {
         guard model.phase == .viewfinder else { return }
-        let proposed = baseZoomFactor * magnification
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDeviceInput?.device else { return }
+            if self.activeZoomBaseline == nil {
+                self.activeZoomBaseline = device.videoZoomFactor
+            }
+            let proposed = (self.activeZoomBaseline ?? device.videoZoomFactor) * magnification
             let minZoom = device.minAvailableVideoZoomFactor
             let maxZoom = device.maxAvailableVideoZoomFactor
             let clamped = LivePhotoCameraModel.clampZoomFactor(proposed, min: minZoom, max: maxZoom)
@@ -847,6 +1039,12 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
             } catch {
                 // Ignore transient lock failures.
             }
+        }
+    }
+
+    func endZoomGesture() {
+        sessionQueue.async { [weak self] in
+            self?.activeZoomBaseline = nil
         }
     }
 
@@ -910,14 +1108,16 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
             let ext = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? "heic" : "jpg"
             let filename = "photo-\(UUID().uuidString.prefix(8).lowercased()).\(ext)"
             let uniqueID = settings.uniqueID
-            Task { @MainActor in
-                self.pendingCaptures[uniqueID] = PendingLivePhotoCapture(
+            // Register synchronously before capturePhoto so fast delegate callbacks never drop state.
+            self.pendingRegistry.insert(
+                uniqueID,
+                capture: PendingLivePhotoCapture(
                     stillData: nil,
                     filename: filename,
                     movieURL: movieURL,
                     expectsLiveMovie: expectsLive
                 )
-            }
+            )
 
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
@@ -941,10 +1141,15 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
     }
 
     func cancelAndCleanup() {
-        defer { tempStore.cleanupAll() }
+        let pendingURLs = pendingRegistry.removeAllMovieURLs()
+        defer {
+            for url in pendingURLs {
+                tempStore.cleanupCaptureURL(url)
+            }
+            tempStore.cleanupAll()
+        }
         stop()
         previewImage = nil
-        pendingCaptures.removeAll()
         model.dismiss()
     }
 
@@ -995,9 +1200,10 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
                 }
                 self.captureSession.commitConfiguration()
                 self.isSessionConfigured = true
-                self.installRotationCoordinatorLocked(for: device)
 
                 Task { @MainActor in
+                    self.activeVideoDevice = device
+                    self.rebuildRotationCoordinatorIfNeeded()
                     self.model.updateLivePhotoSupport(liveSupported)
                     self.reconcileAudioInputIfNeeded()
                 }
@@ -1069,11 +1275,28 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         }
         captureSession.commitConfiguration()
         if let active = videoDeviceInput?.device {
-            installRotationCoordinatorLocked(for: active)
-        }
-        let finalLiveSupported = photoOutput.isLivePhotoCaptureSupported && photoOutput.isLivePhotoCaptureEnabled
-        Task { @MainActor in
-            self.model.updateLivePhotoSupport(finalLiveSupported)
+            do {
+                try active.lockForConfiguration()
+                active.videoZoomFactor = LivePhotoCameraModel.clampZoomFactor(
+                    1.0,
+                    min: active.minAvailableVideoZoomFactor,
+                    max: active.maxAvailableVideoZoomFactor
+                )
+                active.unlockForConfiguration()
+            } catch {
+                // Ignore transient hardware lock failures on lens switch.
+            }
+            let finalLiveSupported = photoOutput.isLivePhotoCaptureSupported && photoOutput.isLivePhotoCaptureEnabled
+            Task { @MainActor in
+                self.activeVideoDevice = active
+                self.rebuildRotationCoordinatorIfNeeded()
+                self.model.updateLivePhotoSupport(finalLiveSupported)
+            }
+        } else {
+            let finalLiveSupported = photoOutput.isLivePhotoCaptureSupported && photoOutput.isLivePhotoCaptureEnabled
+            Task { @MainActor in
+                self.model.updateLivePhotoSupport(finalLiveSupported)
+            }
         }
     }
 
@@ -1083,30 +1306,42 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
             ?? AVCaptureDevice.default(for: .video)
     }
 
-    private func installRotationCoordinatorLocked(for device: AVCaptureDevice) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.previewAngleObservation?.invalidate()
-            self.captureAngleObservation?.invalidate()
-            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: self.activePreviewLayer)
-            self.rotationCoordinator = coordinator
-            self.applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
-            self.currentCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
-            self.previewAngleObservation = coordinator.observe(
-                \.videoRotationAngleForHorizonLevelPreview,
-                options: [.new]
-            ) { [weak self] coord, _ in
-                Task { @MainActor in
-                    self?.applyPreviewRotationAngle(coord.videoRotationAngleForHorizonLevelPreview)
-                }
+    private func rebuildRotationCoordinatorIfNeeded() {
+        let device = activeVideoDevice
+        let layer = activePreviewLayer
+        let currentLayerID = layer.map(ObjectIdentifier.init)
+        let coordinatedLayerID = coordinatedPreviewLayer.map(ObjectIdentifier.init)
+        let deviceChanged = (device?.uniqueID != coordinatedDeviceID)
+        guard LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+            hasActiveDevice: device != nil,
+            currentLayerID: currentLayerID,
+            coordinatedLayerID: coordinatedLayerID,
+            deviceChanged: deviceChanged
+        ), let device, let layer else {
+            return
+        }
+        previewAngleObservation?.invalidate()
+        captureAngleObservation?.invalidate()
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        rotationCoordinator = coordinator
+        coordinatedPreviewLayer = layer
+        coordinatedDeviceID = device.uniqueID
+        applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+        currentCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        previewAngleObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] coord, _ in
+            Task { @MainActor in
+                self?.applyPreviewRotationAngle(coord.videoRotationAngleForHorizonLevelPreview)
             }
-            self.captureAngleObservation = coordinator.observe(
-                \.videoRotationAngleForHorizonLevelCapture,
-                options: [.new]
-            ) { [weak self] coord, _ in
-                Task { @MainActor in
-                    self?.currentCaptureAngle = coord.videoRotationAngleForHorizonLevelCapture
-                }
+        }
+        captureAngleObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelCapture,
+            options: [.new]
+        ) { [weak self] coord, _ in
+            Task { @MainActor in
+                self?.currentCaptureAngle = coord.videoRotationAngleForHorizonLevelCapture
             }
         }
     }
@@ -1119,34 +1354,57 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
         }
     }
 
-    private func tryFinalizeCapture(uniqueID: Int64) {
-        guard let pending = pendingCaptures[uniqueID], pending.captureFinished else { return }
-        if pending.expectsLiveMovie && !pending.movieFinished {
+    private func finalizeCapture(
+        _ pending: PendingLivePhotoCapture,
+        decision: LivePhotoCaptureFinalizationDecision
+    ) {
+        switch decision {
+        case .wait:
             return
-        }
-        pendingCaptures.removeValue(forKey: uniqueID)
-
-        guard let stillData = pending.stillData, !stillData.isEmpty, pending.photoError == nil else {
+        case .failAndCleanupMovie:
             tempStore.cleanupCaptureURL(pending.movieURL)
             model.failCapture(noticeKey: "Camera unavailable")
             return
-        }
-
-        let capturedPreview = UIImage(data: stillData)
-        previewImage = capturedPreview
-
-        if pending.expectsLiveMovie, let movieURL = pending.movieURL {
-            tempStore.sealFile(at: movieURL)
-            if pending.movieError != nil {
-                defer { tempStore.cleanupCaptureURL(movieURL) }
+        case .completeStillOnly:
+            guard let stillData = pending.stillData, !stillData.isEmpty else {
+                tempStore.cleanupCaptureURL(pending.movieURL)
+                model.failCapture(noticeKey: "Camera unavailable")
+                return
+            }
+            defer { tempStore.cleanupCaptureURL(pending.movieURL) }
+            previewImage = UIImage(data: stillData)
+            if pending.expectsLiveMovie && pending.movieError != nil {
                 model.completeCapture(
                     stillData: stillData,
                     filename: pending.filename,
                     companionVideoData: nil,
                     stripReasonOverride: .exportFailed
                 )
+            } else {
+                model.completeCapture(
+                    stillData: stillData,
+                    filename: pending.filename,
+                    companionVideoData: nil
+                )
+            }
+            return
+        case .completeWithMovieCheck:
+            guard let stillData = pending.stillData, !stillData.isEmpty else {
+                tempStore.cleanupCaptureURL(pending.movieURL)
+                model.failCapture(noticeKey: "Camera unavailable")
                 return
             }
+            previewImage = UIImage(data: stillData)
+            guard let movieURL = pending.movieURL else {
+                model.completeCapture(
+                    stillData: stillData,
+                    filename: pending.filename,
+                    companionVideoData: nil,
+                    stripReasonOverride: .emptyData
+                )
+                return
+            }
+            tempStore.sealFile(at: movieURL)
             let durationMs = pending.movieDurationMs
             let filename = pending.filename
             let isEffectiveE2EE = model.isEffectiveE2EEChannel
@@ -1195,13 +1453,6 @@ private final class IOSLivePhotoCameraController: NSObject, ObservableObject {
                     )
                 }
             }
-        } else {
-            tempStore.cleanupCaptureURL(pending.movieURL)
-            model.completeCapture(
-                stillData: stillData,
-                filename: pending.filename,
-                companionVideoData: nil
-            )
         }
     }
 }
@@ -1216,16 +1467,7 @@ extension IOSLivePhotoCameraController: AVCapturePhotoCaptureDelegate {
         let data = photo.fileDataRepresentation()
         let isHEIC = photo.resolvedSettings.photoDimensions.width > 0
             && (photo.metadata["UTI"] as? String)?.lowercased().contains("heic") == true
-        Task { @MainActor [weak self] in
-            guard let self, var pending = self.pendingCaptures[uniqueID] else { return }
-            pending.stillData = data
-            pending.photoError = error
-            if isHEIC && !pending.filename.lowercased().hasSuffix(".heic") {
-                let stem = (pending.filename as NSString).deletingPathExtension
-                pending.filename = "\(stem).heic"
-            }
-            self.pendingCaptures[uniqueID] = pending
-        }
+        pendingRegistry.updatePhoto(id: uniqueID, data: data, error: error, isHEIC: isHEIC)
     }
 
     nonisolated func photoOutput(
@@ -1251,22 +1493,26 @@ extension IOSLivePhotoCameraController: AVCapturePhotoCaptureDelegate {
         let durationMs = (seconds.isFinite && seconds > 0)
             ? Int((seconds * 1000.0).rounded())
             : nil
-        Task { @MainActor [weak self] in
-            guard let self else {
-                LivePhotoCaptureTempStore.removeTemporaryFile(at: outputFileURL)
-                return
+        tempStore.sealFile(at: outputFileURL)
+        let result = pendingRegistry.updateMovieAndCheckFinalization(
+            id: uniqueID,
+            movieURL: outputFileURL,
+            durationMs: durationMs,
+            error: error
+        )
+        guard result.found else {
+            tempStore.cleanupCaptureURL(outputFileURL)
+            return
+        }
+        if let pending = result.readyToFinalize {
+            let decision = result.decision
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    LivePhotoCaptureTempStore.removeTemporaryFile(at: outputFileURL)
+                    return
+                }
+                self.finalizeCapture(pending, decision: decision)
             }
-            self.tempStore.sealFile(at: outputFileURL)
-            guard var pending = self.pendingCaptures[uniqueID] else {
-                self.tempStore.cleanupCaptureURL(outputFileURL)
-                return
-            }
-            pending.movieURL = outputFileURL
-            pending.movieDurationMs = durationMs
-            pending.movieError = error
-            pending.movieFinished = true
-            self.pendingCaptures[uniqueID] = pending
-            self.tryFinalizeCapture(uniqueID: uniqueID)
         }
     }
 
@@ -1276,14 +1522,19 @@ extension IOSLivePhotoCameraController: AVCapturePhotoCaptureDelegate {
         error: Error?
     ) {
         let uniqueID = resolvedSettings.uniqueID
-        Task { @MainActor [weak self] in
-            guard let self, var pending = self.pendingCaptures[uniqueID] else { return }
-            pending.captureFinished = true
-            if error != nil && pending.photoError == nil {
-                pending.photoError = error
+        let result = pendingRegistry.markCaptureFinishedAndCheckFinalization(
+            id: uniqueID,
+            error: error
+        )
+        if let pending = result.readyToFinalize {
+            let decision = result.decision
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    LivePhotoCaptureTempStore.removeTemporaryFile(at: pending.movieURL)
+                    return
+                }
+                self.finalizeCapture(pending, decision: decision)
             }
-            self.pendingCaptures[uniqueID] = pending
-            self.tryFinalizeCapture(uniqueID: uniqueID)
         }
     }
 }
@@ -1319,6 +1570,7 @@ public struct MobileCameraCaptureView: View {
 
     @StateObject private var controller: IOSLivePhotoCameraController
     @State private var playbackState = MumboLivePhotoPlaybackState()
+    @State private var reviewGestureState = LivePhotoReviewPlaybackGestureState()
     @State private var isShutterPressed: Bool = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1370,12 +1622,12 @@ public struct MobileCameraCaptureView: View {
             controller.start()
         }
         .onDisappear {
-            playbackState.endPlayback()
+            reviewGestureState.reset(playback: &playbackState)
             controller.cancelAndCleanup()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
-                playbackState.endPlayback()
+                reviewGestureState.reset(playback: &playbackState)
                 controller.handleBackgroundTransition()
             } else if newPhase == .active {
                 controller.resumeIfNeeded()
@@ -1400,7 +1652,7 @@ public struct MobileCameraCaptureView: View {
                                 controller.updateZoom(magnification: value.magnification)
                             }
                             .onEnded { _ in
-                                controller.beginZoomGesture()
+                                controller.endZoomGesture()
                             }
                     )
 
@@ -1584,32 +1836,29 @@ public struct MobileCameraCaptureView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        guard keepLive, draft?.tempVideoURL != nil else { return }
-                        if playbackState.isPlaying {
-                            playbackState.endPlayback()
-                        } else {
-                            playbackState.beginPlayback(
-                                isVoiceCallActive: isVoiceCallActive,
-                                isAudioOutputMuted: isAudioOutputMuted,
-                                isHoverTriggered: false
-                            )
-                        }
+                        reviewGestureState.handleTap(
+                            canPlay: keepLive && draft?.tempVideoURL != nil,
+                            playback: &playbackState,
+                            isVoiceCallActive: isVoiceCallActive,
+                            isAudioOutputMuted: isAudioOutputMuted
+                        )
                     }
-                    .onLongPressGesture(
-                        minimumDuration: 0.25,
-                        pressing: { pressing in
-                            guard keepLive, draft?.tempVideoURL != nil else { return }
-                            if pressing {
-                                playbackState.beginPlayback(
-                                    isVoiceCallActive: isVoiceCallActive,
-                                    isAudioOutputMuted: isAudioOutputMuted,
-                                    isHoverTriggered: false
-                                )
-                            } else {
-                                playbackState.endPlayback()
+                    .gesture(
+                        LongPressGesture(minimumDuration: 0.25)
+                            .sequenced(before: DragGesture(minimumDistance: 0))
+                            .onChanged { value in
+                                if case .second(true, _) = value {
+                                    reviewGestureState.handleLongPressHeld(
+                                        canPlay: keepLive && draft?.tempVideoURL != nil,
+                                        playback: &playbackState,
+                                        isVoiceCallActive: isVoiceCallActive,
+                                        isAudioOutputMuted: isAudioOutputMuted
+                                    )
+                                }
                             }
-                        },
-                        perform: {}
+                            .onEnded { _ in
+                                reviewGestureState.handleLongPressEnded(playback: &playbackState)
+                            }
                     )
                     .accessibilityLabel(
                         keepLive
@@ -1631,7 +1880,7 @@ public struct MobileCameraCaptureView: View {
                                 isActive: keepLive,
                                 isEnabled: true,
                                 action: {
-                                    playbackState.endPlayback()
+                                    reviewGestureState.reset(playback: &playbackState)
                                     controller.model.toggleKeepLivePhoto()
                                     InteractionFeedback.cancel()
                                 }
@@ -1659,7 +1908,7 @@ public struct MobileCameraCaptureView: View {
 
                     HStack {
                         Button {
-                            playbackState.endPlayback()
+                            reviewGestureState.reset(playback: &playbackState)
                             controller.retake()
                         } label: {
                             Text("Retake")
@@ -1674,7 +1923,7 @@ public struct MobileCameraCaptureView: View {
                         Spacer()
 
                         Button {
-                            playbackState.endPlayback()
+                            reviewGestureState.reset(playback: &playbackState)
                             guard let payload = controller.confirmPayload() else { return }
                             InteractionFeedback.action()
                             onUsePhoto(payload)
@@ -1759,7 +2008,7 @@ public struct MobileCameraCaptureView: View {
 
     private var closeButton: some View {
         Button {
-            playbackState.endPlayback()
+            reviewGestureState.reset(playback: &playbackState)
             controller.cancelAndCleanup()
             onCancel()
         } label: {

@@ -479,4 +479,168 @@ final class MobileCameraLivePhotoTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(inactiveWhiteOverScrim, 4.5)
     }
+
+    func testRotationCoordinatorRebuildPolicy() {
+        final class DummyLayer {}
+        let layerA = DummyLayer()
+        let layerB = DummyLayer()
+        let idA = ObjectIdentifier(layerA)
+        let idB = ObjectIdentifier(layerB)
+
+        // Never build coordinator when preview layer is nil or device is absent.
+        XCTAssertFalse(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: true,
+                currentLayerID: nil,
+                coordinatedLayerID: nil
+            )
+        )
+        XCTAssertFalse(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: false,
+                currentLayerID: idA,
+                coordinatedLayerID: nil
+            )
+        )
+        // First non-nil layer attachment with active device triggers build.
+        XCTAssertTrue(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: true,
+                currentLayerID: idA,
+                coordinatedLayerID: nil
+            )
+        )
+        // Re-attaching the same layer and same device is a no-op.
+        XCTAssertFalse(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: true,
+                currentLayerID: idA,
+                coordinatedLayerID: idA,
+                deviceChanged: false
+            )
+        )
+        // Switching lens or attaching a new preview layer rebuilds coordinator.
+        XCTAssertTrue(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: true,
+                currentLayerID: idA,
+                coordinatedLayerID: idA,
+                deviceChanged: true
+            )
+        )
+        XCTAssertTrue(
+            LivePhotoCameraPolicy.shouldRebuildRotationCoordinator(
+                hasActiveDevice: true,
+                currentLayerID: idB,
+                coordinatedLayerID: idA,
+                deviceChanged: false
+            )
+        )
+    }
+
+    func testCaptureFinalizationDoesNotStallOnPhotoError() {
+        // Still waiting while didFinishCaptureFor has not fired.
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: false,
+                hasPhotoError: true,
+                hasStillData: false,
+                expectsLiveMovie: true,
+                movieFinished: false,
+                hasMovieError: false
+            ),
+            .wait
+        )
+        // Photo error or missing still fails immediately even when live movie callback never arrived.
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: true,
+                hasPhotoError: true,
+                hasStillData: false,
+                expectsLiveMovie: true,
+                movieFinished: false,
+                hasMovieError: false
+            ),
+            .failAndCleanupMovie
+        )
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: true,
+                hasPhotoError: false,
+                hasStillData: false,
+                expectsLiveMovie: true,
+                movieFinished: false,
+                hasMovieError: false
+            ),
+            .failAndCleanupMovie
+        )
+        // Valid still waiting for expected movie still waits cleanly.
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: true,
+                hasPhotoError: false,
+                hasStillData: true,
+                expectsLiveMovie: true,
+                movieFinished: false,
+                hasMovieError: false
+            ),
+            .wait
+        )
+        // Movie error falls back to still-only instead of failing capture.
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: true,
+                hasPhotoError: false,
+                hasStillData: true,
+                expectsLiveMovie: true,
+                movieFinished: true,
+                hasMovieError: true
+            ),
+            .completeStillOnly
+        )
+        // Healthy still + movie completes with movie validation.
+        XCTAssertEqual(
+            LivePhotoCameraPolicy.captureFinalizationDecision(
+                captureFinished: true,
+                hasPhotoError: false,
+                hasStillData: true,
+                expectsLiveMovie: true,
+                movieFinished: true,
+                hasMovieError: false
+            ),
+            .completeWithMovieCheck
+        )
+    }
+
+    func testReviewPlaybackGestureTapAndLongPressDoNotConflict() {
+        var gesture = LivePhotoReviewPlaybackGestureState()
+        var playback = MumboLivePhotoPlaybackState()
+
+        // Short tap toggles playback ON, then second tap toggles OFF cleanly.
+        gesture.handleTap(canPlay: true, playback: &playback, isVoiceCallActive: false, isAudioOutputMuted: false)
+        XCTAssertTrue(playback.isPlaying)
+        XCTAssertFalse(gesture.didActivateLongPress)
+
+        gesture.handleTap(canPlay: true, playback: &playback, isVoiceCallActive: false, isAudioOutputMuted: false)
+        XCTAssertFalse(playback.isPlaying)
+
+        // Long press holds playback active (muted during voice call); tap during hold is ignored; release stops it.
+        gesture.handleLongPressHeld(canPlay: true, playback: &playback, isVoiceCallActive: true, isAudioOutputMuted: false)
+        XCTAssertTrue(playback.isPlaying)
+        XCTAssertTrue(playback.isMuted)
+        XCTAssertTrue(gesture.didActivateLongPress)
+
+        gesture.handleTap(canPlay: true, playback: &playback, isVoiceCallActive: true, isAudioOutputMuted: false)
+        XCTAssertTrue(playback.isPlaying, "Tap callback must not interrupt active long-press hold")
+
+        gesture.handleLongPressEnded(playback: &playback)
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertFalse(gesture.didActivateLongPress)
+
+        // Disabled playback ignores both tap and long press.
+        gesture.handleTap(canPlay: false, playback: &playback, isVoiceCallActive: false, isAudioOutputMuted: false)
+        gesture.handleLongPressHeld(canPlay: false, playback: &playback, isVoiceCallActive: false, isAudioOutputMuted: false)
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertFalse(gesture.didActivateLongPress)
+    }
 }
