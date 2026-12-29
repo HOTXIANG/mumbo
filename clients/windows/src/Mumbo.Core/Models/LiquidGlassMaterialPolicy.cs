@@ -75,15 +75,17 @@ public readonly record struct LiquidGlassEnvironment(
     bool AnimationsEnabled,
     bool IsSoftwareRendering,
     bool IsEnergySaverActive,
-    bool IsHighContrast = false)
+    bool IsHighContrast = false,
+    bool IsWindowActive = true)
 {
-    /// <summary>Baseline desktop GPU environment with transparency and animations enabled.</summary>
+    /// <summary>Baseline desktop GPU environment with transparency, animations, and active key-window focus enabled.</summary>
     public static LiquidGlassEnvironment FullCapability { get; } = new(
         TransparencyEnabled: true,
         AnimationsEnabled: true,
         IsSoftwareRendering: false,
         IsEnergySaverActive: false,
-        IsHighContrast: false);
+        IsHighContrast: false,
+        IsWindowActive: true);
 }
 
 /// <summary>
@@ -103,7 +105,8 @@ public sealed record LiquidGlassMaterialTokens(
     float Saturation,
     double BorderThickness,
     double SpecularThickness,
-    bool HasAmbientShadow);
+    bool HasAmbientShadow,
+    bool IsWindowActive = true);
 
 /// <summary>2D point emitted by <see cref="LiquidGlassMaterialPolicy"/> G2 continuous corner geometry math.</summary>
 public readonly record struct G2Point(double X, double Y);
@@ -176,33 +179,121 @@ public static class LiquidGlassMaterialPolicy
     /// <summary>Reduced-motion / lightweight frosted acrylic saturation multiplier.</summary>
     public const float FrostedAcrylicSaturation = 1.2f;
 
-    // Canonical surface tokens aligned with NeoMumbleTokens.xaml and liquid-glass-materials/README.md.
-    private static readonly LiquidGlassColor LightStaticTint = new(0xC2, 0xFF, 0xFF, 0xFF);      // white @ 0.76
-    private static readonly LiquidGlassColor LightStaticFallback = new(0xEB, 0xFF, 0xFF, 0xFF);  // white @ 0.92
-    private static readonly LiquidGlassColor LightOverlayTint = new(0xDB, 0xFF, 0xFF, 0xFF);     // white @ 0.86
-    private static readonly LiquidGlassColor LightOverlayFallback = new(0xF2, 0xFF, 0xFF, 0xFF); // white @ 0.95
+    /// <summary>Desaturated multiplier applied to unfocused / inactive window chrome (<c>#746</c> / <c>#942</c>).</summary>
+    public const float InactiveWindowSaturation = 1.0f;
+
+    /// <summary>Opacity applied to static floating chrome capsules when the host window is deactivated.</summary>
+    public const double InactiveChromeOpacity = 0.90;
+
+    /// <summary>Canonical focused-window active modal scrims measured from macOS <c>Go Live</c> sheet captures (<c>#942</c>).</summary>
+    public static readonly LiquidGlassColor LightModalScrimColor = new(0x33, 0x00, 0x00, 0x00); // black @ 0.20
+    public static readonly LiquidGlassColor DarkModalScrimColor = new(0x2B, 0x00, 0x00, 0x00);  // black @ 0.17
+
+    /// <summary>Canonical active sidebar row, rim, and joined-channel text tokens (<c>#942</c>).</summary>
+    public static readonly LiquidGlassColor LightActiveRowColor = new(0xFF, 0xAE, 0xD3, 0xF4);         // #AED3F4
+    public static readonly LiquidGlassColor DarkActiveRowColor = new(0xFF, 0x24, 0x6B, 0xA1);          // #246BA1
+    public static readonly LiquidGlassColor LightInactiveActiveRowColor = new(0xFF, 0xA7, 0xB6, 0xC3); // #A7B6C3
+    public static readonly LiquidGlassColor DarkInactiveActiveRowColor = new(0xFF, 0x1E, 0x3A, 0x4F);  // #1E3A4F
+    public static readonly LiquidGlassColor LightActiveRowRimColor = new(0xFF, 0xC4, 0xF3, 0xFF);      // #C4F3FF
+    public static readonly LiquidGlassColor DarkActiveRowRimColor = new(0xFF, 0x48, 0xA0, 0xE5);       // #48A0E5
+    public static readonly LiquidGlassColor LightActiveRowTextColor = new(0xFF, 0x00, 0x60, 0x2F);     // #00602F (4.95:1 vs #AED3F4)
+    public static readonly LiquidGlassColor DarkActiveRowTextColor = new(0xFF, 0x7F, 0xFF, 0xB8);      // #7FFFB8 (4.58:1 vs #246BA1)
+
+    /// <summary>Hardened WCAG AA unread badge background (<c>#D70015</c>, 5.38:1 vs white).</summary>
+    public static readonly LiquidGlassColor UnreadBadgeColor = new(0xFF, 0xD7, 0x00, 0x15);
+
+    /// <summary>Icon-only red hangup glyph colors (<c>#F32E31</c> Light / <c>#FF7272</c> Dark, <c>#942</c>).</summary>
+    public static readonly LiquidGlassColor LightHangupIconColor = new(0xFF, 0xF3, 0x2E, 0x31);
+    public static readonly LiquidGlassColor DarkHangupIconColor = new(0xFF, 0xFF, 0x72, 0x72);
+
+    /// <summary>Reply &amp; Edit accent bar colors (<c>#942</c> / <c>aud-1</c> screen 9).</summary>
+    public static readonly LiquidGlassColor LightReplyAccentColor = new(0xFF, 0x38, 0x6D, 0xB2); // #386DB2
+    public static readonly LiquidGlassColor DarkReplyAccentColor = new(0xFF, 0x78, 0xCE, 0xFA);  // #78CEFA
+    public static readonly LiquidGlassColor LightEditAccentColor = new(0xFF, 0xEB, 0x96, 0x41);  // #EB9641
+    public static readonly LiquidGlassColor DarkEditAccentColor = new(0xFF, 0xEC, 0x9A, 0x46);   // #EC9A46
+
+    /// <summary>Mixer active track selection highlight (<c>#4B7EF7</c>, <c>aud-1</c> screen 8).</summary>
+    public static readonly LiquidGlassColor MixerActiveTrackColor = new(0xFF, 0x4B, 0x7E, 0xF7);
+
+    /// <summary>Photo Stack <c>overPhoto</c> hairline border (<c>white @ 0.24</c>, <c>IMessagePhotoStackView.swift</c>).</summary>
+    public static readonly LiquidGlassColor OverPhotoBorderColor = new(0x3D, 0xFF, 0xFF, 0xFF);
+
+    // Canonical surface tokens aligned with NeoMumbleTokens.xaml and recalibrated #746 / #942 liquid-glass-materials/README.md.
+    private static readonly LiquidGlassColor LightStaticTint = new(0xC2, 0xFF, 0xFF, 0xFF);              // white @ 0.76
+    private static readonly LiquidGlassColor LightStaticFallback = new(0xEB, 0xFF, 0xFF, 0xFF);          // white @ 0.92
+    private static readonly LiquidGlassColor LightOverlayTint = new(0xDB, 0xFF, 0xFF, 0xFF);             // white @ 0.86
+    private static readonly LiquidGlassColor LightOverlayFallback = new(0xF2, 0xFF, 0xFF, 0xFF);         // white @ 0.95
+    private static readonly LiquidGlassColor LightInactiveStaticTint = new(0xE0, 0xF2, 0xF2, 0xF4);      // #F2F2F4 @ 0.88
+    private static readonly LiquidGlassColor LightInactiveOverlayTint = new(0xEB, 0xF2, 0xF2, 0xF4);     // #F2F2F4 @ 0.92
     private static readonly LiquidGlassColor LightSolidTint = new(0xF2, 0xF5, 0xF5, 0xF7);
     private static readonly LiquidGlassColor LightSolidFallback = new(0xFF, 0xF5, 0xF5, 0xF7);
-    private static readonly LiquidGlassColor LightBorder = new(0x14, 0x00, 0x00, 0x00);          // black @ 0.08
-    private static readonly LiquidGlassColor LightSpecularTop = new(0x52, 0xFF, 0xFF, 0xFF);     // white @ 0.32
-    private static readonly LiquidGlassColor LightSpecularBottom = new(0x14, 0xFF, 0xFF, 0xFF);  // white @ 0.08
+    private static readonly LiquidGlassColor LightBorder = new(0x14, 0x00, 0x00, 0x00);                  // black @ 0.08
+    private static readonly LiquidGlassColor LightInactiveBorder = new(0x1F, 0x00, 0x00, 0x00);          // black @ 0.12
+    private static readonly LiquidGlassColor LightSpecularTop = new(0xD9, 0xFF, 0xFF, 0xFF);             // white @ 0.85 (--glass-specular-highlight)
+    private static readonly LiquidGlassColor LightInactiveSpecularTop = new(0x66, 0xFF, 0xFF, 0xFF);     // white @ 0.40
+    private static readonly LiquidGlassColor LightSpecularBottom = new(0x14, 0xFF, 0xFF, 0xFF);          // white @ 0.08
+    private static readonly LiquidGlassColor LightInactiveSpecularBottom = new(0x0A, 0xFF, 0xFF, 0xFF);  // white @ 0.04
     private static readonly LiquidGlassColor LightForeground = new(0xFF, 0x1C, 0x1C, 0x1E);
 
-    private static readonly LiquidGlassColor DarkStaticTint = new(0xB8, 0x2C, 0x2C, 0x2E);       // #2c2c2e @ 0.72
-    private static readonly LiquidGlassColor DarkStaticFallback = new(0xE6, 0x2C, 0x2C, 0x30);   // #2c2c30 @ 0.90
-    private static readonly LiquidGlassColor DarkOverlayTint = new(0xDB, 0x36, 0x36, 0x3A);      // #36363a @ 0.86
-    private static readonly LiquidGlassColor DarkOverlayFallback = new(0xF2, 0x2C, 0x2C, 0x30);  // #2c2c30 @ 0.95
+    private static readonly LiquidGlassColor DarkStaticTint = new(0xB8, 0x2C, 0x2C, 0x2E);               // #2C2C2E @ 0.72
+    private static readonly LiquidGlassColor DarkStaticFallback = new(0xE6, 0x2C, 0x2C, 0x30);           // #2C2C30 @ 0.90
+    private static readonly LiquidGlassColor DarkOverlayTint = new(0xDB, 0x36, 0x36, 0x3A);              // #36363A @ 0.86
+    private static readonly LiquidGlassColor DarkOverlayFallback = new(0xF2, 0x2C, 0x2C, 0x30);          // #2C2C30 @ 0.95
+    private static readonly LiquidGlassColor DarkInactiveStaticTint = new(0xD6, 0x28, 0x28, 0x2A);       // #28282A @ 0.84
+    private static readonly LiquidGlassColor DarkInactiveOverlayTint = new(0xE6, 0x30, 0x30, 0x33);      // #303033 @ 0.90
     private static readonly LiquidGlassColor DarkSolidTint = new(0xEB, 0x2C, 0x2C, 0x30);
     private static readonly LiquidGlassColor DarkSolidFallback = new(0xFF, 0x2C, 0x2C, 0x30);
-    private static readonly LiquidGlassColor DarkBorder = new(0x1F, 0xFF, 0xFF, 0xFF);           // white @ 0.12
-    private static readonly LiquidGlassColor DarkSpecularTop = new(0x38, 0xFF, 0xFF, 0xFF);      // white @ 0.22
-    private static readonly LiquidGlassColor DarkSpecularBottom = new(0x0D, 0xFF, 0xFF, 0xFF);   // white @ 0.05
+    private static readonly LiquidGlassColor DarkBorder = new(0x24, 0xFF, 0xFF, 0xFF);                   // white @ 0.14 (--glass-specular-hairline)
+    private static readonly LiquidGlassColor DarkInactiveBorder = new(0x1A, 0xFF, 0xFF, 0xFF);           // white @ 0.10
+    private static readonly LiquidGlassColor DarkSpecularTop = new(0x3D, 0xFF, 0xFF, 0xFF);              // white @ 0.24 (#942 +45..+50 RGB lift)
+    private static readonly LiquidGlassColor DarkInactiveSpecularTop = new(0x1A, 0xFF, 0xFF, 0xFF);      // white @ 0.10
+    private static readonly LiquidGlassColor DarkSpecularBottom = new(0x0D, 0xFF, 0xFF, 0xFF);           // white @ 0.05
+    private static readonly LiquidGlassColor DarkInactiveSpecularBottom = new(0x05, 0xFF, 0xFF, 0xFF);   // white @ 0.02
     private static readonly LiquidGlassColor DarkForeground = new(0xFF, 0xF5, 0xF5, 0xF7);
+
+    /// <summary>Returns the modal sheet parent dim scrim color for the given theme.</summary>
+    public static LiquidGlassColor GetModalScrimColor(bool isLightTheme) =>
+        isLightTheme ? LightModalScrimColor : DarkModalScrimColor;
+
+    /// <summary>Returns the icon-only red hangup glyph color for the given theme.</summary>
+    public static LiquidGlassColor GetHangupIconColor(bool isLightTheme) =>
+        isLightTheme ? LightHangupIconColor : DarkHangupIconColor;
+
+    /// <summary>Returns the hardened WCAG AA unread badge background color.</summary>
+    public static LiquidGlassColor GetUnreadBadgeColor(bool isLightTheme)
+    {
+        _ = isLightTheme;
+        return UnreadBadgeColor;
+    }
+
+    /// <summary>Returns the Reply accent bar color for the given theme.</summary>
+    public static LiquidGlassColor GetReplyAccentColor(bool isLightTheme) =>
+        isLightTheme ? LightReplyAccentColor : DarkReplyAccentColor;
+
+    /// <summary>Returns the Edit accent bar color for the given theme.</summary>
+    public static LiquidGlassColor GetEditAccentColor(bool isLightTheme) =>
+        isLightTheme ? LightEditAccentColor : DarkEditAccentColor;
+
+    /// <summary>Returns the active sidebar channel row fill color, desaturated when the window is inactive.</summary>
+    public static LiquidGlassColor GetActiveRowColor(bool isLightTheme, bool isWindowActive = true) =>
+        isLightTheme
+            ? (isWindowActive ? LightActiveRowColor : LightInactiveActiveRowColor)
+            : (isWindowActive ? DarkActiveRowColor : DarkInactiveActiveRowColor);
+
+    /// <summary>Returns the active sidebar channel row inner specular rim color.</summary>
+    public static LiquidGlassColor GetActiveRowRimColor(bool isLightTheme) =>
+        isLightTheme ? LightActiveRowRimColor : DarkActiveRowRimColor;
+
+    /// <summary>Returns the contrast-safe active joined-channel label color.</summary>
+    public static LiquidGlassColor GetActiveRowTextColor(bool isLightTheme) =>
+        isLightTheme ? LightActiveRowTextColor : DarkActiveRowTextColor;
 
     /// <summary>
     /// Deterministically resolves the material tier for a surface role and environment.
     /// Hard invariant: <see cref="LiquidGlassSurfaceRole.ScrollingRow"/> ALWAYS resolves to
     /// <see cref="LiquidGlassMaterialTier.SolidTranslucent"/>.
+    /// Inactive windows gracefully step down from <see cref="LiquidGlassMaterialTier.RefractiveGlass"/>
+    /// to single-pass <see cref="LiquidGlassMaterialTier.FrostedAcrylic"/> without saturation boost.
     /// </summary>
     public static LiquidGlassMaterialTier ResolveTier(
         LiquidGlassSurfaceRole surfaceRole,
@@ -222,7 +313,7 @@ public static class LiquidGlassMaterialPolicy
             return LiquidGlassMaterialTier.SolidTranslucent;
         }
 
-        if (!environment.AnimationsEnabled)
+        if (!environment.AnimationsEnabled || !environment.IsWindowActive)
         {
             return LiquidGlassMaterialTier.FrostedAcrylic;
         }
@@ -231,19 +322,21 @@ public static class LiquidGlassMaterialPolicy
     }
 
     /// <summary>
-    /// Returns theme- and tier-appropriate Liquid Glass tokens.
+    /// Returns theme-, tier-, and focus-state-appropriate Liquid Glass tokens.
     /// Passing <see cref="LiquidGlassSurfaceRole.ScrollingRow"/> forces zero blur regardless of <paramref name="tier"/>.
     /// </summary>
     public static LiquidGlassMaterialTokens GetTokens(
         LiquidGlassSurfaceRole role,
         LiquidGlassMaterialTier tier,
-        bool isLightTheme)
+        bool isLightTheme,
+        bool isWindowActive = true)
     {
         LiquidGlassMaterialTier effectiveTier = role == LiquidGlassSurfaceRole.ScrollingRow
             ? LiquidGlassMaterialTier.SolidTranslucent
             : tier;
 
         bool isOverlay = role == LiquidGlassSurfaceRole.OnDemandOverlay;
+        bool activeChrome = isWindowActive && role != LiquidGlassSurfaceRole.ScrollingRow;
 
         LiquidGlassColor tint;
         LiquidGlassColor fallback;
@@ -252,33 +345,59 @@ public static class LiquidGlassMaterialPolicy
 
         if (effectiveTier == LiquidGlassMaterialTier.SolidTranslucent)
         {
-            tint = isLightTheme ? LightSolidTint : DarkSolidTint;
+            tint = isLightTheme
+                ? (activeChrome || role == LiquidGlassSurfaceRole.ScrollingRow
+                    ? LightSolidTint
+                    : LightInactiveOverlayTint)
+                : (activeChrome || role == LiquidGlassSurfaceRole.ScrollingRow
+                    ? DarkSolidTint
+                    : DarkInactiveOverlayTint);
             fallback = isLightTheme ? LightSolidFallback : DarkSolidFallback;
             blur = 0.0f;
-            saturation = 1.0f;
+            saturation = InactiveWindowSaturation;
         }
         else if (effectiveTier == LiquidGlassMaterialTier.FrostedAcrylic)
         {
             tint = isLightTheme
-                ? (isOverlay ? LightOverlayTint : LightStaticTint)
-                : (isOverlay ? DarkOverlayTint : DarkStaticTint);
+                ? (isOverlay
+                    ? (isWindowActive ? LightOverlayTint : LightInactiveOverlayTint)
+                    : (isWindowActive ? LightStaticTint : LightInactiveStaticTint))
+                : (isOverlay
+                    ? (isWindowActive ? DarkOverlayTint : DarkInactiveOverlayTint)
+                    : (isWindowActive ? DarkStaticTint : DarkInactiveStaticTint));
             fallback = isLightTheme
                 ? (isOverlay ? LightOverlayFallback : LightStaticFallback)
                 : (isOverlay ? DarkOverlayFallback : DarkStaticFallback);
             blur = FrostedAcrylicBlurRadius;
-            saturation = FrostedAcrylicSaturation;
+            saturation = isWindowActive ? FrostedAcrylicSaturation : InactiveWindowSaturation;
         }
         else
         {
             tint = isLightTheme
-                ? (isOverlay ? LightOverlayTint : LightStaticTint)
-                : (isOverlay ? DarkOverlayTint : DarkStaticTint);
+                ? (isOverlay
+                    ? (isWindowActive ? LightOverlayTint : LightInactiveOverlayTint)
+                    : (isWindowActive ? LightStaticTint : LightInactiveStaticTint))
+                : (isOverlay
+                    ? (isWindowActive ? DarkOverlayTint : DarkInactiveOverlayTint)
+                    : (isWindowActive ? DarkStaticTint : DarkInactiveStaticTint));
             fallback = isLightTheme
                 ? (isOverlay ? LightOverlayFallback : LightStaticFallback)
                 : (isOverlay ? DarkOverlayFallback : DarkStaticFallback);
             blur = isOverlay ? OverlayBlurRadius : StaticChromeBlurRadius;
-            saturation = isOverlay ? OverlaySaturation : StaticChromeSaturation;
+            saturation = isWindowActive
+                ? (isOverlay ? OverlaySaturation : StaticChromeSaturation)
+                : InactiveWindowSaturation;
         }
+
+        LiquidGlassColor borderColor = isLightTheme
+            ? (isWindowActive ? LightBorder : LightInactiveBorder)
+            : (isWindowActive ? DarkBorder : DarkInactiveBorder);
+        LiquidGlassColor specularTopColor = isLightTheme
+            ? (isWindowActive ? LightSpecularTop : LightInactiveSpecularTop)
+            : (isWindowActive ? DarkSpecularTop : DarkInactiveSpecularTop);
+        LiquidGlassColor specularBottomColor = isLightTheme
+            ? (isWindowActive ? LightSpecularBottom : LightInactiveSpecularBottom)
+            : (isWindowActive ? DarkSpecularBottom : DarkInactiveSpecularBottom);
 
         return new LiquidGlassMaterialTokens(
             Tier: effectiveTier,
@@ -286,15 +405,16 @@ public static class LiquidGlassMaterialPolicy
             IsLightTheme: isLightTheme,
             TintColor: tint,
             FallbackColor: fallback,
-            BorderColor: isLightTheme ? LightBorder : DarkBorder,
-            SpecularTopColor: isLightTheme ? LightSpecularTop : DarkSpecularTop,
-            SpecularBottomColor: isLightTheme ? LightSpecularBottom : DarkSpecularBottom,
+            BorderColor: borderColor,
+            SpecularTopColor: specularTopColor,
+            SpecularBottomColor: specularBottomColor,
             ForegroundColor: isLightTheme ? LightForeground : DarkForeground,
             BlurRadius: blur,
             Saturation: saturation,
             BorderThickness: 1.0,
             SpecularThickness: 0.75,
-            HasAmbientShadow: isLightTheme && role != LiquidGlassSurfaceRole.ScrollingRow);
+            HasAmbientShadow: isLightTheme && isWindowActive && role != LiquidGlassSurfaceRole.ScrollingRow,
+            IsWindowActive: isWindowActive);
     }
 
     /// <summary>Computes WCAG 2.1 relative luminance for an sRGB color (ignoring alpha).</summary>

@@ -11,11 +11,11 @@
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
                     <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF1F2020" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF272828" />
-                    <SolidColorBrush x:Key="PrefCardBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF292A2A" />
+                    <SolidColorBrush x:Key="PrefCardBrush" Color="#FF2E2F2F" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#6626262B" />
-                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FFF5F5F7" />
                     <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF0A84FF" />
@@ -38,14 +38,14 @@
                     <SolidColorBrush x:Key="PrefContinuousBannerBorderBrush" Color="#66FF9F0A" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#E6FFFFFF" />
-                    <SolidColorBrush x:Key="PrefCardBrush" Color="#CCFFFFFF" />
+                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="PrefCardBrush" Color="#FFF0F0F0" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#0D000000" />
-                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1A000000" />
-                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FF1C1C1E" />
-                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FF6E6E73" />
+                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FF5A5A5F" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF007AFF" />
                     <SolidColorBrush x:Key="PrefAccentIndigoBrush" Color="#FF5856D6" />
                     <SolidColorBrush x:Key="PrefGreenBrush" Color="#FF34C759" />

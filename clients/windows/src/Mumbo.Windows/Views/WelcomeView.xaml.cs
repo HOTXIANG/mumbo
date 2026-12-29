@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Theme;
 using Color = global::Windows.UI.Color;
 using VirtualKey = global::Windows.System.VirtualKey;
 
@@ -52,22 +53,15 @@ public sealed partial class WelcomeView : UserControl
     private static readonly SolidColorBrush BlueLight = new(Color.FromArgb(0xFF, 0x00, 0x7A, 0xFF));
     private static readonly SolidColorBrush SystemGray = new(Color.FromArgb(0xFF, 0x8E, 0x8E, 0x93));
 
-    // Glass surface tokens (Dark / Light)
-    private static readonly SolidColorBrush DarkGlassBg = new(Color.FromArgb(0xB3, 0x1E, 0x1E, 0x22));
-    private static readonly SolidColorBrush DarkCardBg = new(Color.FromArgb(0xFF, 0x3A, 0x3A, 0x3A));
-    private static readonly SolidColorBrush DarkSubtleBg = new(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush DarkGlassBorder = new(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush LightGlassBg = new(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush LightSubtleBg = new(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush LightRowBg = new(Color.FromArgb(0xFF, 0xE5, 0xE5, 0xEA));
-    private static readonly SolidColorBrush LightGlassBorder = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
-
-    // Sidebar, detail and card surfaces of the macOS welcome window.
-    private static readonly SolidColorBrush LightSidebarBg = new(Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEC));
-    private static readonly SolidColorBrush DarkSidebarBg = new(Color.FromArgb(0xFF, 0x26, 0x26, 0x28));
+    // Recalibrated Welcome surfaces matching focused macOS 27.3.1 #942 captures (aud-1 screen 1).
+    private static readonly SolidColorBrush LightSidebarBg = new(Color.FromArgb(0xFF, 0xED, 0xED, 0xED));
+    private static readonly SolidColorBrush DarkSidebarBg = new(Color.FromArgb(0xFF, 0x26, 0x26, 0x27));
     private static readonly SolidColorBrush LightDetailBg = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush DarkDetailBg = new(Color.FromArgb(0xFF, 0x1E, 0x1E, 0x1E));
     private static readonly SolidColorBrush LightCardBg = new(Color.FromArgb(0xFF, 0xFD, 0xFD, 0xFD));
+    private static readonly SolidColorBrush DarkCardBg = new(Color.FromArgb(0xFF, 0x3C, 0x3D, 0x3C));
+    private static readonly SolidColorBrush LightRowBg = new(Color.FromArgb(0xFF, 0xE5, 0xE5, 0xEA));
+    private static readonly SolidColorBrush DarkSubtleBg = new(Color.FromArgb(0xFF, 0x2F, 0x30, 0x2F));
     private static readonly SolidColorBrush LightSelectedNavBg = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
     private static readonly SolidColorBrush DarkSelectedNavBg = new(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush TransparentBrush = new(Microsoft.UI.Colors.Transparent);
@@ -87,6 +81,10 @@ public sealed partial class WelcomeView : UserControl
     private bool _sectionSeeded;
     private bool _isBusy;
     private bool _sidebarHidden;
+    private bool _isWindowActive = true;
+    private readonly LiquidGlassBrush _favouriteActionsGlassBrush;
+    private readonly LiquidGlassBrush _hideSidebarGlassBrush;
+    private readonly LiquidGlassBrush _showSidebarGlassBrush;
     private string? _quickProbeUrl;
     private long? _quickLatencyMs;
     private bool _quickPingFailed;
@@ -98,15 +96,50 @@ public sealed partial class WelcomeView : UserControl
     {
         InitializeComponent();
 
+        _favouriteActionsGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome, ActualTheme, isWindowActive: _isWindowActive);
+        _hideSidebarGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome, ActualTheme, isWindowActive: _isWindowActive);
+        _showSidebarGlassBrush = LiquidGlassBrush.CreateForChrome(
+            LiquidGlassSurfaceRole.StaticChrome, ActualTheme, isWindowActive: _isWindowActive);
+        FavouriteActions.Background = _favouriteActionsGlassBrush;
+        HideSidebarButton.Background = _hideSidebarGlassBrush;
+        ShowSidebarButton.Background = _showSidebarGlassBrush;
+        G2CornerClipHelper.ApplyContinuousCornerClip(FavouriteActions, 18.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(HideSidebarButton, 18.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(ShowSidebarButton, 18.0);
+
         QuickConnectUsernameBox.Text = Environment.UserName;
         SizeChanged += OnWelcomeViewSizeChanged;
         ActualThemeChanged += OnActualThemeChanged;
+        Unloaded += OnWelcomeViewUnloaded;
 
         ApplyThemeBrushes();
         ApplyResponsiveLayout(ActualWidth);
         SelectSection(1);
         RebuildFavouriteCards();
         RebuildRecentCards();
+    }
+
+    /// <summary>Updates active vs. inactive window chrome state for Welcome toolbar capsules and cards.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        ApplyThemeBrushes();
+        RebuildFavouriteCards();
+        RebuildRecentCards();
+    }
+
+    private void OnWelcomeViewUnloaded(object sender, RoutedEventArgs e)
+    {
+        G2CornerClipHelper.DetachContinuousCornerClip(FavouriteActions);
+        G2CornerClipHelper.DetachContinuousCornerClip(HideSidebarButton);
+        G2CornerClipHelper.DetachContinuousCornerClip(ShowSidebarButton);
     }
 
     /// <summary>Raised when the user clicks Connect on a saved or recent server card.</summary>
@@ -483,36 +516,57 @@ public sealed partial class WelcomeView : UserControl
 
     private void ApplyThemeBrushes()
     {
-        bool isLight = ActualTheme == ElementTheme.Light;
+        ElementTheme theme = ActualTheme;
+        bool isLight = theme == ElementTheme.Light;
+        LiquidGlassMaterialTier chromeTier = NeoMumbleThemeHelper.GetLiquidGlassTier(
+            LiquidGlassSurfaceRole.StaticChrome, isWindowActive: _isWindowActive);
+        LiquidGlassMaterialTokens chromeTokens = NeoMumbleThemeHelper.GetLiquidGlassTokens(
+            LiquidGlassSurfaceRole.StaticChrome, chromeTier, theme, _isWindowActive);
+        LinearGradientBrush specularBorder = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.StaticChrome, theme, chromeTier, _isWindowActive);
+        LinearGradientBrush cardSpecularBorder = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+            LiquidGlassSurfaceRole.StaticChrome, theme, LiquidGlassMaterialTier.SolidTranslucent, _isWindowActive);
+        SolidColorBrush cardBg = isLight ? LightCardBg : DarkCardBg;
+        SolidColorBrush fallbackSurfaceBg = NeoMumbleThemeHelper.CreateBrush(
+            NeoMumbleThemeHelper.ToUiColor(chromeTokens.FallbackColor));
+        double chromeOpacity = _isWindowActive ? 1.0 : LiquidGlassMaterialPolicy.InactiveChromeOpacity;
 
         NavigationPane.Background = isLight ? LightSidebarBg : DarkSidebarBg;
         DetailArea.Background = isLight ? LightDetailBg : DarkDetailBg;
         ApplyNavigationSelection();
 
-        QuickConnectCard.Background = isLight ? LightGlassBg : DarkGlassBg;
-        QuickConnectCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        QuickConnectCard.Background = isLight ? cardBg : fallbackSurfaceBg;
+        QuickConnectCard.BorderBrush = cardSpecularBorder;
         QuickConnectButton.Background = isLight ? BlueLight : BlueDark;
 
-        VadOnboardingButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        VadOnboardingButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        PreferencesButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        PreferencesButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        VadOnboardingButton.Background = cardBg;
+        VadOnboardingButton.BorderBrush = cardSpecularBorder;
+        PreferencesButton.Background = cardBg;
+        PreferencesButton.BorderBrush = cardSpecularBorder;
 
-        RecentPanel.Background = isLight ? LightGlassBg : DarkGlassBg;
-        RecentPanel.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        FavouriteActions.Background = isLight ? LightCardBg : DarkSubtleBg;
-        FavouriteActions.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        foreach (Button toggle in new[] { HideSidebarButton, ShowSidebarButton })
-        {
-            toggle.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-            toggle.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        }
+        RecentPanel.Background = isLight ? cardBg : fallbackSurfaceBg;
+        RecentPanel.BorderBrush = cardSpecularBorder;
+
+        _favouriteActionsGlassBrush.SetTheme(theme);
+        _favouriteActionsGlassBrush.SetWindowActive(_isWindowActive);
+        FavouriteActions.BorderBrush = specularBorder;
+        FavouriteActions.Opacity = chromeOpacity;
+
+        _hideSidebarGlassBrush.SetTheme(theme);
+        _hideSidebarGlassBrush.SetWindowActive(_isWindowActive);
+        HideSidebarButton.BorderBrush = specularBorder;
+        HideSidebarButton.Opacity = chromeOpacity;
+
+        _showSidebarGlassBrush.SetTheme(theme);
+        _showSidebarGlassBrush.SetWindowActive(_isWindowActive);
+        ShowSidebarButton.BorderBrush = specularBorder;
+        ShowSidebarButton.Opacity = chromeOpacity;
 
         VadRecommendedText.Foreground = new SolidColorBrush(isLight
             ? Color.FromArgb(0xFF, 0x4B, 0x49, 0xC8)
             : Color.FromArgb(0xFF, 0xA5, 0xA4, 0xFF));
-        FavouritesEmptyCard.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        FavouritesEmptyCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
+        FavouritesEmptyCard.Background = cardBg;
+        FavouritesEmptyCard.BorderBrush = cardSpecularBorder;
         ApplyQuickConnectStatusVisuals();
     }
 
@@ -685,16 +739,20 @@ public sealed partial class WelcomeView : UserControl
             return card;
         }
 
-        // The rounded border carries the surface and shadow; the button inside keeps its hover states.
+        // The rounded border carries the surface, specular top rim, and Light-only shadow; the button inside keeps hover states.
         var surface = new Border
         {
             CornerRadius = new CornerRadius(16),
             Background = isLight ? LightCardBg : DarkCardBg,
-            BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder,
+            BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome,
+                ActualTheme,
+                LiquidGlassMaterialTier.SolidTranslucent,
+                _isWindowActive),
             BorderThickness = new Thickness(1),
             Child = card,
         };
-        if (isLight)
+        if (isLight && _isWindowActive)
         {
             surface.Shadow = new ThemeShadow();
             surface.Translation = new System.Numerics.Vector3(0, 0, 12);

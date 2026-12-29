@@ -22,40 +22,55 @@
             <SolidColorBrush x:Key="NeoSidebarBackgroundBrush" Color="#E6F2F2F7" />
             <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E6F5F5F7" />
 
-            <!-- Liquid Glass & Acrylic Card / Surface Brushes -->
+            <!-- Liquid Glass & Acrylic Card / Surface Brushes (recalibrated #746 / #942) -->
             <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
                           TintColor="#FFFFFFFF"
-                          TintOpacity="0.72"
-                          TintLuminosityOpacity="0.85"
-                          FallbackColor="#CCFFFFFF" />
-            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#CCFFFFFF" />
+                          TintOpacity="0.76"
+                          TintLuminosityOpacity="0.88"
+                          FallbackColor="#EBFFFFFF" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#EBFFFFFF" />
 
             <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
                           TintColor="#FFFFFFFF"
-                          TintOpacity="0.58"
-                          TintLuminosityOpacity="0.75"
-                          FallbackColor="#CCFFFFFF" />
-            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#CCFFFFFF" />
-            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#B8FFFFFF" />
+                          TintOpacity="0.76"
+                          TintLuminosityOpacity="0.84"
+                          FallbackColor="#E0F2F2F4" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#EBFFFFFF" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#C2FFFFFF" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#99FF3B30" />
 
-            <!-- Cross-Platform Liquid Glass Tokens (Light, #678 / liquid-glass-materials/README.md) -->
+            <!-- Cross-Platform Liquid Glass Tokens (Light, #678 / #746 / #942 / liquid-glass-materials/README.md) -->
             <Color x:Key="NeoLiquidGlassStaticTintColor">#C2FFFFFF</Color>
             <Color x:Key="NeoLiquidGlassStaticFallbackColor">#EBFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassOverlayTintColor">#DBFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F2FFFFFF</Color>
-            <Color x:Key="NeoLiquidGlassSpecularTopColor">#52FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveStaticTintColor">#E0F2F2F4</Color>
+            <Color x:Key="NeoLiquidGlassInactiveOverlayTintColor">#EBF2F2F4</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#D9FFFFFF</Color>
             <Color x:Key="NeoLiquidGlassSpecularBottomColor">#14FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularTopColor">#66FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularBottomColor">#0AFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassBorderColor">#14000000</Color>
+            <Color x:Key="NeoLiquidGlassInactiveBorderColor">#1F000000</Color>
             <Color x:Key="NeoLiquidGlassEdgeTintColor">#26F5F5F7</Color>
             <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveStaticTintBrush" Color="{StaticResource NeoLiquidGlassInactiveStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveOverlayTintBrush" Color="{StaticResource NeoLiquidGlassInactiveOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
+            <SolidColorBrush x:Key="NeoModalScrimBrush" Color="#33000000" />
+            <SolidColorBrush x:Key="NeoHangupRedBrush" Color="#FFF32E31" />
+            <SolidColorBrush x:Key="NeoUnreadBadgeRedBrush" Color="#FFD70015" />
+            <SolidColorBrush x:Key="NeoActiveRowBrush" Color="#FFAED3F4" />
+            <SolidColorBrush x:Key="NeoActiveRowRimBrush" Color="#FFC4F3FF" />
+            <SolidColorBrush x:Key="NeoMixerActiveTrackBrush" Color="#FF4B7EF7" />
+            <SolidColorBrush x:Key="NeoReplyAccentBrush" Color="#FF386DB2" />
+            <SolidColorBrush x:Key="NeoEditAccentBrush" Color="#FFEB9641" />
 
             <!-- Subtle Borders & Logo Glow Pairing -->
-            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#14000000" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#1F000000" />
             <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
             <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#298C80FF" />
@@ -103,7 +118,7 @@
             <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#14000000" />
             <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FF3A3A3C" />
             <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
-            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#3DFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#14000000" />
             <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#24000000" />
@@ -199,40 +214,55 @@
             <SolidColorBrush x:Key="NeoSidebarBackgroundBrush" Color="#CC1E1F22" />
             <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E61B1C1F" />
 
-            <!-- Liquid Glass & Acrylic Card / Surface Brushes -->
+            <!-- Liquid Glass & Acrylic Card / Surface Brushes (recalibrated #746 / #942) -->
             <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
-                          TintColor="#FF1E1E22"
-                          TintOpacity="0.70"
-                          TintLuminosityOpacity="0.80"
-                          FallbackColor="#B31E1E22" />
-            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#B31E1E22" />
+                          TintColor="#FF2C2C2E"
+                          TintOpacity="0.72"
+                          TintLuminosityOpacity="0.84"
+                          FallbackColor="#E62C2C30" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#E62C2C30" />
 
             <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
-                          TintColor="#FF1E1E22"
-                          TintOpacity="0.52"
-                          TintLuminosityOpacity="0.70"
-                          FallbackColor="#991E1E22" />
-            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#991E1E22" />
-            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
+                          TintColor="#FF2C2C2E"
+                          TintOpacity="0.72"
+                          TintLuminosityOpacity="0.80"
+                          FallbackColor="#D628282A" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#E62C2C30" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#B82C2C2E" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
 
-            <!-- Cross-Platform Liquid Glass Tokens (Dark, #678 / liquid-glass-materials/README.md) -->
+            <!-- Cross-Platform Liquid Glass Tokens (Dark, #678 / #746 / #942 / liquid-glass-materials/README.md) -->
             <Color x:Key="NeoLiquidGlassStaticTintColor">#B82C2C2E</Color>
             <Color x:Key="NeoLiquidGlassStaticFallbackColor">#E62C2C30</Color>
             <Color x:Key="NeoLiquidGlassOverlayTintColor">#DB36363A</Color>
             <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F22C2C30</Color>
-            <Color x:Key="NeoLiquidGlassSpecularTopColor">#38FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveStaticTintColor">#D628282A</Color>
+            <Color x:Key="NeoLiquidGlassInactiveOverlayTintColor">#E6303033</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#3DFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassSpecularBottomColor">#0DFFFFFF</Color>
-            <Color x:Key="NeoLiquidGlassBorderColor">#1FFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularTopColor">#1AFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularBottomColor">#05FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassBorderColor">#24FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveBorderColor">#1AFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassEdgeTintColor">#26161618</Color>
             <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveStaticTintBrush" Color="{StaticResource NeoLiquidGlassInactiveStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveOverlayTintBrush" Color="{StaticResource NeoLiquidGlassInactiveOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
+            <SolidColorBrush x:Key="NeoModalScrimBrush" Color="#2B000000" />
+            <SolidColorBrush x:Key="NeoHangupRedBrush" Color="#FFFF7272" />
+            <SolidColorBrush x:Key="NeoUnreadBadgeRedBrush" Color="#FFD70015" />
+            <SolidColorBrush x:Key="NeoActiveRowBrush" Color="#FF246BA1" />
+            <SolidColorBrush x:Key="NeoActiveRowRimBrush" Color="#FF48A0E5" />
+            <SolidColorBrush x:Key="NeoMixerActiveTrackBrush" Color="#FF4B7EF7" />
+            <SolidColorBrush x:Key="NeoReplyAccentBrush" Color="#FF78CEFA" />
+            <SolidColorBrush x:Key="NeoEditAccentBrush" Color="#FFEC9A46" />
 
             <!-- Subtle Borders & Logo Glow Pairing -->
-            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
             <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
             <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#2EFFFFFF" />
@@ -280,7 +310,7 @@
             <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
             <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FFEBEBF5" />
             <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
-            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#3DFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#59000000" />
@@ -376,37 +406,52 @@
             <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E61B1C1F" />
 
             <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
-                          TintColor="#FF1E1E22"
-                          TintOpacity="0.70"
-                          TintLuminosityOpacity="0.80"
-                          FallbackColor="#B31E1E22" />
-            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#B31E1E22" />
+                          TintColor="#FF2C2C2E"
+                          TintOpacity="0.72"
+                          TintLuminosityOpacity="0.84"
+                          FallbackColor="#E62C2C30" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#E62C2C30" />
 
             <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
-                          TintColor="#FF1E1E22"
-                          TintOpacity="0.52"
-                          TintLuminosityOpacity="0.70"
-                          FallbackColor="#991E1E22" />
-            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#991E1E22" />
-            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
+                          TintColor="#FF2C2C2E"
+                          TintOpacity="0.72"
+                          TintLuminosityOpacity="0.80"
+                          FallbackColor="#D628282A" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#E62C2C30" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#B82C2C2E" />
             <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
 
-            <!-- Cross-Platform Liquid Glass Tokens (Dark, #678 / liquid-glass-materials/README.md) -->
+            <!-- Cross-Platform Liquid Glass Tokens (Dark Default, #678 / #746 / #942 / liquid-glass-materials/README.md) -->
             <Color x:Key="NeoLiquidGlassStaticTintColor">#B82C2C2E</Color>
             <Color x:Key="NeoLiquidGlassStaticFallbackColor">#E62C2C30</Color>
             <Color x:Key="NeoLiquidGlassOverlayTintColor">#DB36363A</Color>
             <Color x:Key="NeoLiquidGlassOverlayFallbackColor">#F22C2C30</Color>
-            <Color x:Key="NeoLiquidGlassSpecularTopColor">#38FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveStaticTintColor">#D628282A</Color>
+            <Color x:Key="NeoLiquidGlassInactiveOverlayTintColor">#E6303033</Color>
+            <Color x:Key="NeoLiquidGlassSpecularTopColor">#3DFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassSpecularBottomColor">#0DFFFFFF</Color>
-            <Color x:Key="NeoLiquidGlassBorderColor">#1FFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularTopColor">#1AFFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveSpecularBottomColor">#05FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassBorderColor">#24FFFFFF</Color>
+            <Color x:Key="NeoLiquidGlassInactiveBorderColor">#1AFFFFFF</Color>
             <Color x:Key="NeoLiquidGlassEdgeTintColor">#26161618</Color>
             <SolidColorBrush x:Key="NeoLiquidGlassStaticTintBrush" Color="{StaticResource NeoLiquidGlassStaticTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassStaticFallbackBrush" Color="{StaticResource NeoLiquidGlassStaticFallbackColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayTintBrush" Color="{StaticResource NeoLiquidGlassOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassOverlayFallbackBrush" Color="{StaticResource NeoLiquidGlassOverlayFallbackColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveStaticTintBrush" Color="{StaticResource NeoLiquidGlassInactiveStaticTintColor}" />
+            <SolidColorBrush x:Key="NeoLiquidGlassInactiveOverlayTintBrush" Color="{StaticResource NeoLiquidGlassInactiveOverlayTintColor}" />
             <SolidColorBrush x:Key="NeoLiquidGlassBorderBrush" Color="{StaticResource NeoLiquidGlassBorderColor}" />
+            <SolidColorBrush x:Key="NeoModalScrimBrush" Color="#2B000000" />
+            <SolidColorBrush x:Key="NeoHangupRedBrush" Color="#FFFF7272" />
+            <SolidColorBrush x:Key="NeoUnreadBadgeRedBrush" Color="#FFD70015" />
+            <SolidColorBrush x:Key="NeoActiveRowBrush" Color="#FF246BA1" />
+            <SolidColorBrush x:Key="NeoActiveRowRimBrush" Color="#FF48A0E5" />
+            <SolidColorBrush x:Key="NeoMixerActiveTrackBrush" Color="#FF4B7EF7" />
+            <SolidColorBrush x:Key="NeoReplyAccentBrush" Color="#FF78CEFA" />
+            <SolidColorBrush x:Key="NeoEditAccentBrush" Color="#FFEC9A46" />
 
-            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
             <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
             <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#2EFFFFFF" />
@@ -452,7 +497,7 @@
             <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
             <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FFEBEBF5" />
             <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
-            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#3DFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#24FFFFFF" />
             <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#59000000" />
@@ -550,7 +595,7 @@
     <CornerRadius x:Key="NeoChatPhotoStackCornerRadius">18</CornerRadius>
     <CornerRadius x:Key="NeoChatPhotoGridTileCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoChatPendingThumbCornerRadius">12</CornerRadius>
-    <CornerRadius x:Key="NeoComposerCornerRadius">20</CornerRadius>
+    <CornerRadius x:Key="NeoComposerCornerRadius">18</CornerRadius>
     <CornerRadius x:Key="NeoToastCornerRadius">24</CornerRadius>
     <CornerRadius x:Key="NeoWelcomeCardCornerRadius">27</CornerRadius>
     <CornerRadius x:Key="NeoOnboardingCardCornerRadius">32</CornerRadius>

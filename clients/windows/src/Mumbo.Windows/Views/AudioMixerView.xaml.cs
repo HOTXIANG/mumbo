@@ -1695,7 +1695,7 @@ public sealed partial class AudioMixerView : UserControl
             FontSize = 10,
             FontWeight = FontWeights.Bold,
             FontFamily = _monospaceFont,
-            Foreground = badgeFg,
+            Foreground = isSelected ? ResolveThemeBrush("MixerAccentBrush") : badgeFg,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -1704,7 +1704,9 @@ public sealed partial class AudioMixerView : UserControl
             Width = 34,
             Height = 24,
             CornerRadius = new CornerRadius(6),
-            Background = badgeBg,
+            Background = isSelected
+                ? CreateBrush(global::Windows.UI.Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF))
+                : badgeBg,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText,
         };

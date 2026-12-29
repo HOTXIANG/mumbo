@@ -30,13 +30,13 @@
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#29000000" />
             <SolidColorBrush x:Key="MacDirectSelectedFillBrush" Color="#240A84FF" />
             <SolidColorBrush x:Key="MacDirectSelectedStrokeBrush" Color="Transparent" />
-            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF9BD1F0" />
+            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FFAED3F4" />
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
-                <GradientStop Offset="0" Color="#CCAEF3FF" />
-                <GradientStop Offset="1" Color="#66AEF3FF" />
+                <GradientStop Offset="0" Color="#FFC4F3FF" />
+                <GradientStop Offset="1" Color="#66C4F3FF" />
             </LinearGradientBrush>
-            <SolidColorBrush x:Key="MacIncomingFillBrush" Color="#FFF2F2F2" />
-            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#12000000" />
+            <SolidColorBrush x:Key="MacIncomingFillBrush" Color="#FFF3F2F2" />
+            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#14000000" />
             <LinearGradientBrush x:Key="MacOutgoingFillBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#FF148AFF" />
                 <GradientStop Offset="1" Color="#FF0570F5" />
@@ -45,9 +45,14 @@
                 <GradientStop Offset="0" Color="#52FFFFFF" />
                 <GradientStop Offset="1" Color="#14FFFFFF" />
             </LinearGradientBrush>
-            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#08007AFF" />
-            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F0FDFDFD" />
+            <!-- 4-pass stacked stroke effective alpha ~0.26 matching Apple blue @ 0.26 Light shadow -->
+            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#12007AFF" />
+            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F2FBFBFB" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#1A000000" />
+            <LinearGradientBrush x:Key="MacFieldRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#FFFFFFFF" />
+                <GradientStop Offset="0.35" Color="#00FFFFFF" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C007AFF" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Dark">
@@ -69,13 +74,13 @@
             <SolidColorBrush x:Key="MacRowSelectedFillBrush" Color="#40FFFFFF" />
             <SolidColorBrush x:Key="MacDirectSelectedFillBrush" Color="#470A84FF" />
             <SolidColorBrush x:Key="MacDirectSelectedStrokeBrush" Color="Transparent" />
-            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF007CB2" />
+            <SolidColorBrush x:Key="MacRowActiveFillBrush" Color="#FF246BA1" />
             <LinearGradientBrush x:Key="MacRowActiveRimBrush" StartPoint="0,0" EndPoint="0,1">
-                <GradientStop Offset="0" Color="#FF00B0F1" />
-                <GradientStop Offset="1" Color="#8000B0F1" />
+                <GradientStop Offset="0" Color="#FF48A0E5" />
+                <GradientStop Offset="1" Color="#8048A0E5" />
             </LinearGradientBrush>
             <SolidColorBrush x:Key="MacIncomingFillBrush" Color="#FF494949" />
-            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="MacIncomingStrokeBrush" Color="#24FFFFFF" />
             <LinearGradientBrush x:Key="MacOutgoingFillBrush" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Offset="0" Color="#FF148AFF" />
                 <GradientStop Offset="1" Color="#FF0570F5" />
@@ -84,9 +89,14 @@
                 <GradientStop Offset="0" Color="#52FFFFFF" />
                 <GradientStop Offset="1" Color="#14FFFFFF" />
             </LinearGradientBrush>
-            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#080A84FF" />
-            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F03B3B3B" />
+            <!-- 4-pass stacked stroke effective alpha ~0.22 matching Apple Dark blue @ 0.22 outgoing lift -->
+            <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="#0F0A84FF" />
+            <SolidColorBrush x:Key="MacFieldFillBrush" Color="#F03A3A3A" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="#24FFFFFF" />
+            <LinearGradientBrush x:Key="MacFieldRimBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#3DFFFFFF" />
+                <GradientStop Offset="0.35" Color="#00FFFFFF" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="#8C0A84FF" />
         </ResourceDictionary>
         <!-- Text keeps its Light/Dark colors here, so fills stay on the window color and outlines carry the state. -->
@@ -111,6 +121,7 @@
             <SolidColorBrush x:Key="MacOutgoingGlowBrush" Color="Transparent" />
             <SolidColorBrush x:Key="MacFieldFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="MacFieldStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="MacFieldRimBrush" Color="Transparent" />
             <SolidColorBrush x:Key="MacFocusStrokeBrush" Color="{ThemeResource SystemColorHighlightColor}" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
@@ -164,6 +175,7 @@
         <Setter Property="Radius" Value="18" />
         <Setter Property="Fill" Value="{ThemeResource MacFieldFillBrush}" />
         <Setter Property="Stroke" Value="{ThemeResource MacFieldStrokeBrush}" />
+        <Setter Property="Rim" Value="{ThemeResource MacFieldRimBrush}" />
     </Style>
     <Style x:Key="MacFocusRingStyle" TargetType="mac:MacSurface">
         <Setter Property="Radius" Value="18" />

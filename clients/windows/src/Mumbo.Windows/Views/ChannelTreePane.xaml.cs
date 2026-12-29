@@ -85,9 +85,9 @@ public sealed partial class ChannelTreePane : UserControl
     private SolidColorBrush BrushMuted => ActualTheme == ElementTheme.Light ? BrushMutedLight : BrushMutedDark;
     private static readonly SolidColorBrush BrushMutedDark = BrushFromArgb(0xFF, 0xB0, 0xB0, 0xB4);
 
-    // Text on the blue row of the joined channel (macOS green, darkened in Light to stay readable).
+    // Text on the blue row of the joined channel (recalibrated #942: #00602F Light 4.95:1 / #7FFFB8 Dark 4.58:1).
     private static readonly SolidColorBrush BrushActiveTextLight = BrushFromArgb(0xFF, 0x00, 0x60, 0x2F);
-    private static readonly SolidColorBrush BrushActiveTextDark = BrushFromArgb(0xFF, 0x28, 0xFF, 0xBC);
+    private static readonly SolidColorBrush BrushActiveTextDark = BrushFromArgb(0xFF, 0x7F, 0xFF, 0xB8);
     private SolidColorBrush BrushActiveText => ActualTheme == ElementTheme.Light ? BrushActiveTextLight : BrushActiveTextDark;
     private static readonly SolidColorBrush BrushSwitchingChannelBg = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBorder = BrushFromArgb(0x80, 0x0A, 0x84, 0xFF);
@@ -168,6 +168,7 @@ public sealed partial class ChannelTreePane : UserControl
     private int _openFlyoutCount;
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
+    private bool _isWindowActive = true;
     private LiquidGlassBrush? _searchBoxGlassBrush;
     private double _pullWheelDelta;
     private long _lastPullWheelMs;
@@ -198,7 +199,28 @@ public sealed partial class ChannelTreePane : UserControl
             SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
                 LiquidGlassSurfaceRole.StaticChrome,
                 ActualTheme,
-                _searchBoxGlassBrush.ActiveTier);
+                _searchBoxGlassBrush.ActiveTier,
+                _isWindowActive);
+        }
+    }
+
+    /// <summary>Updates active vs. inactive window state for the floating pull-to-reveal search capsule.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        if (_searchBoxGlassBrush is not null)
+        {
+            _searchBoxGlassBrush.SetWindowActive(isWindowActive);
+            SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
+                LiquidGlassSurfaceRole.StaticChrome,
+                ActualTheme,
+                _searchBoxGlassBrush.ActiveTier,
+                _isWindowActive);
         }
     }
 
@@ -207,12 +229,14 @@ public sealed partial class ChannelTreePane : UserControl
         _searchBoxGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.StaticChrome,
             ActualTheme,
-            _animationsEnabled);
+            _animationsEnabled,
+            _isWindowActive);
         SearchBox.Background = _searchBoxGlassBrush;
         SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
             LiquidGlassSurfaceRole.StaticChrome,
             ActualTheme,
-            _searchBoxGlassBrush.ActiveTier);
+            _searchBoxGlassBrush.ActiveTier,
+            _isWindowActive);
         G2CornerClipHelper.ApplyContinuousCornerClip(SearchBox, 16.0);
         G2CornerClipHelper.ApplyContinuousCornerClip(SearchBarHost, 16.0);
     }
@@ -222,10 +246,12 @@ public sealed partial class ChannelTreePane : UserControl
         if (_searchBoxGlassBrush is not null)
         {
             _searchBoxGlassBrush.SetTheme(ActualTheme);
+            _searchBoxGlassBrush.SetWindowActive(_isWindowActive);
             SearchBox.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
                 LiquidGlassSurfaceRole.StaticChrome,
                 ActualTheme,
-                _searchBoxGlassBrush.ActiveTier);
+                _searchBoxGlassBrush.ActiveTier,
+                _isWindowActive);
         }
 
         ApplyTreeEdgeThemeColor();
@@ -235,8 +261,8 @@ public sealed partial class ChannelTreePane : UserControl
     private void ApplyTreeEdgeThemeColor()
     {
         TreeEdgeOverlay.EdgeColor = ActualTheme == ElementTheme.Light
-            ? global::Windows.UI.Color.FromArgb(0xFF, 0xEE, 0xEE, 0xEE)
-            : global::Windows.UI.Color.FromArgb(0xFF, 0x42, 0x42, 0x42);
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0xED, 0xED, 0xED)
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x26, 0x26, 0x27);
     }
 
     private SolidColorBrush GetSelfAccentBrush(bool isLight)
