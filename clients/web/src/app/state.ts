@@ -89,20 +89,450 @@ export interface AccountSummary {
 }
 
 export const WEB_SESSION_MEMORY_NOTICE =
-  "Web sessions are kept in memory for this tab only. Reloading the page requires signing in again.";
+  'Web sessions stay in memory by default for this tab. Opt in to "Keep me signed in (this session)" to persist session tokens in sessionStorage for this tab only (never localStorage, never passwords).';
+
+export const SESSION_AUTH_STORAGE_KEY = "mumbo.web.authSession.v1";
+export const AUTH_TOKEN_REFRESH_LEEWAY_MS = 60_000;
+
+export type PreconnectAuthMode = "guest" | "account";
+
+export interface PreferredDisplayLabelInput {
+  displayName?: string | null;
+  username?: string | null;
+  userId?: string | null;
+  isGuest?: boolean;
+}
+
+export function isInternalUserId(value: string | null | undefined): boolean {
+  if (typeof value !== "string") return false;
+  return value.trim().toLowerCase().startsWith("usr_");
+}
+
+function normalizeDisplayHandle(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/^@+/, "");
+}
+
+/**
+ * Human-readable display label precedence matching Apple
+ * `MumboResolvedIdentitySummary.resolveDisplayLabel`:
+ * 1. Non-empty `displayName` not starting with `usr_`
+ * 2. Non-empty `username` (stripping duplicate leading `@`)
+ * 3. Non-empty non-`usr_` `userId` strictly for Guests (`"Guest"` if empty/`usr_`)
+ * 4. `"Member"` fallback for non-guest accounts
+ */
+export function preferredDisplayLabel(input: PreferredDisplayLabelInput): string {
+  const cleanDisplayName =
+    typeof input.displayName === "string" ? input.displayName.trim() : "";
+  if (cleanDisplayName.length > 0 && !isInternalUserId(cleanDisplayName)) {
+    return cleanDisplayName;
+  }
+  const cleanUsername = normalizeDisplayHandle(input.username);
+  if (cleanUsername.length > 0 && !isInternalUserId(cleanUsername)) {
+    return cleanUsername;
+  }
+  if (input.isGuest === true) {
+    const cleanUserId = typeof input.userId === "string" ? input.userId.trim() : "";
+    if (cleanUserId.length > 0 && !isInternalUserId(cleanUserId)) {
+      return cleanUserId;
+    }
+    return "Guest";
+  }
+  return "Member";
+}
+
+/**
+ * Displayable handle without leading `@`, or `null` when absent or an internal `usr_...` ID.
+ */
+export function preferredHandle(
+  username?: string | null,
+  fallbackId?: string | null,
+): string | null {
+  const cleanUsername = normalizeDisplayHandle(username);
+  if (cleanUsername.length > 0 && !isInternalUserId(cleanUsername)) {
+    return cleanUsername;
+  }
+  const cleanFallback = normalizeDisplayHandle(fallbackId);
+  if (cleanFallback.length > 0 && !isInternalUserId(cleanFallback)) {
+    return cleanFallback;
+  }
+  return null;
+}
 
 export function buildAccountSummary(user: AuthUser, authMethod: string): AccountSummary {
   const normalizedMethod = authMethod.trim().toLowerCase();
   const normalizedProvider = user.provider.trim().toLowerCase();
   const trimmedUsername = typeof user.username === "string" ? user.username.trim() : "";
+  const isGuest = normalizedProvider === "guest" || normalizedMethod === "guest";
   return {
     user_id: user.user_id.trim(),
-    display_name: user.display_name.trim() || trimmedUsername || user.user_id.trim(),
+    display_name: preferredDisplayLabel({
+      displayName: user.display_name,
+      username: trimmedUsername,
+      userId: user.user_id,
+      isGuest,
+    }),
     ...(trimmedUsername.length > 0 ? { username: trimmedUsername } : {}),
     provider: normalizedProvider || "guest",
     auth_method: normalizedMethod || normalizedProvider || "guest",
-    is_guest: normalizedProvider === "guest" || normalizedMethod === "guest",
+    is_guest: isGuest,
   };
+}
+
+export interface PersistedAuthSessionRecord {
+  version: 1;
+  canonical_server_url: string;
+  user: AuthUser;
+  access_token: string;
+  access_expires_at: string;
+  refresh_token: string;
+  refresh_expires_at: string;
+  family_id: string;
+  auth_method: string;
+}
+
+interface PersistedAuthSessionStore {
+  version: 1;
+  sessions: Record<string, PersistedAuthSessionRecord>;
+}
+
+const FORBIDDEN_PERSISTED_SECRET_KEYS = new Set([
+  "password",
+  "rawpassword",
+  "raw_password",
+  "passphrase",
+  "invitecode",
+  "invite_code",
+  "streamkey",
+  "stream_key",
+  "whipurl",
+  "whip_url",
+  "admintoken",
+  "admin_token",
+  "adminbearertoken",
+  "admin_bearer_token",
+]);
+
+const EXPORT_STRIPPED_SECRET_KEYS = new Set([
+  ...FORBIDDEN_PERSISTED_SECRET_KEYS,
+  "accesstoken",
+  "access_token",
+  "refreshtoken",
+  "refresh_token",
+  "token",
+  "jwt",
+  "authorization",
+  "secret",
+]);
+
+export interface ServerBookmarkProfile {
+  serverUrl: string;
+  label?: string;
+  authMode: PreconnectAuthMode;
+  savedUsername?: string;
+  keepSignedIn: boolean;
+}
+
+function canonicalizeAuthSessionServerUrl(rawUrl: string): string {
+  return (
+    normalizePreconnectServerUrl(rawUrl) ??
+    rawUrl.trim().replace(/\/+$/, "").toLowerCase()
+  );
+}
+
+function containsForbiddenKey(
+  value: unknown,
+  forbiddenKeys: ReadonlySet<string>,
+  seen = new WeakSet<object>(),
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsForbiddenKey(item, forbiddenKeys, seen));
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (forbiddenKeys.has(key.toLowerCase())) return true;
+    if (containsForbiddenKey(entry, forbiddenKeys, seen)) return true;
+  }
+  return false;
+}
+
+function sanitizePersistedAuthUser(raw: unknown): AuthUser | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (containsForbiddenKey(raw, FORBIDDEN_PERSISTED_SECRET_KEYS)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.user_id !== "string" ||
+    candidate.user_id.trim().length === 0 ||
+    typeof candidate.display_name !== "string" ||
+    typeof candidate.provider !== "string" ||
+    typeof candidate.created_at !== "string" ||
+    typeof candidate.updated_at !== "string" ||
+    typeof candidate.last_seen_at !== "string"
+  ) {
+    return null;
+  }
+  const username =
+    typeof candidate.username === "string" && candidate.username.trim().length > 0
+      ? candidate.username.trim()
+      : undefined;
+  return {
+    user_id: candidate.user_id.trim(),
+    display_name: candidate.display_name,
+    ...(username ? { username } : {}),
+    provider: candidate.provider.trim(),
+    created_at: candidate.created_at,
+    updated_at: candidate.updated_at,
+    last_seen_at: candidate.last_seen_at,
+  };
+}
+
+function sanitizePersistedSessionRecord(
+  raw: unknown,
+  expectedCanonicalUrl: string,
+): PersistedAuthSessionRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (containsForbiddenKey(raw, FORBIDDEN_PERSISTED_SECRET_KEYS)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (candidate.version !== 1) return null;
+  if (
+    typeof candidate.canonical_server_url !== "string" ||
+    canonicalizeAuthSessionServerUrl(candidate.canonical_server_url) !== expectedCanonicalUrl ||
+    typeof candidate.access_token !== "string" ||
+    typeof candidate.access_expires_at !== "string" ||
+    typeof candidate.refresh_token !== "string" ||
+    candidate.refresh_token.trim().length === 0 ||
+    typeof candidate.refresh_expires_at !== "string" ||
+    typeof candidate.family_id !== "string" ||
+    typeof candidate.auth_method !== "string"
+  ) {
+    return null;
+  }
+  const user = sanitizePersistedAuthUser(candidate.user);
+  if (!user) return null;
+  const summary = buildAccountSummary(user, candidate.auth_method);
+  if (summary.is_guest) return null;
+  return {
+    version: 1,
+    canonical_server_url: expectedCanonicalUrl,
+    user,
+    access_token: candidate.access_token,
+    access_expires_at: candidate.access_expires_at,
+    refresh_token: candidate.refresh_token,
+    refresh_expires_at: candidate.refresh_expires_at,
+    family_id: candidate.family_id,
+    auth_method: candidate.auth_method,
+  };
+}
+
+function resolveDefaultSessionStorage(): StorageLike | null {
+  try {
+    const ss = (globalThis as { sessionStorage?: StorageLike }).sessionStorage;
+    if (ss && typeof ss.getItem === "function" && typeof ss.setItem === "function") {
+      return ss;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return null;
+}
+
+function readPersistedAuthStore(storage: StorageLike | null): PersistedAuthSessionStore {
+  if (!storage) return { version: 1, sessions: {} };
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(SESSION_AUTH_STORAGE_KEY);
+  } catch {
+    return { version: 1, sessions: {} };
+  }
+  if (!raw || raw.trim().length === 0) return { version: 1, sessions: {} };
+  let dirty = false;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthSessionStore>;
+    if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+      return { version: 1, sessions: {} };
+    }
+    if (!parsed.sessions || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions)) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+      return { version: 1, sessions: {} };
+    }
+    const clean: Record<string, PersistedAuthSessionRecord> = {};
+    for (const [key, value] of Object.entries(parsed.sessions)) {
+      const canonical = canonicalizeAuthSessionServerUrl(key);
+      if (!canonical) {
+        dirty = true;
+        continue;
+      }
+      if (canonical !== key) {
+        dirty = true;
+      }
+      const sanitized = sanitizePersistedSessionRecord(value, canonical);
+      if (sanitized) {
+        clean[canonical] = sanitized;
+      } else {
+        dirty = true;
+      }
+    }
+    const result = { version: 1 as const, sessions: clean };
+    if (dirty) {
+      writePersistedAuthStore(result, storage);
+    }
+    return result;
+  } catch {
+    writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+    return { version: 1, sessions: {} };
+  }
+}
+
+function writePersistedAuthStore(
+  store: PersistedAuthSessionStore,
+  storage: StorageLike | null,
+): void {
+  if (!storage) return;
+  const keys = Object.keys(store.sessions);
+  try {
+    if (keys.length === 0) {
+      if (typeof storage.removeItem === "function") {
+        storage.removeItem(SESSION_AUTH_STORAGE_KEY);
+      } else {
+        storage.setItem(SESSION_AUTH_STORAGE_KEY, JSON.stringify({ version: 1, sessions: {} }));
+      }
+      return;
+    }
+    storage.setItem(
+      SESSION_AUTH_STORAGE_KEY,
+      JSON.stringify({ version: 1, sessions: store.sessions }),
+    );
+  } catch {
+    // Ignore quota / restricted storage errors.
+  }
+}
+
+/**
+ * Loads an opted-in session record strictly from `sessionStorage` for the given canonical server URL.
+ * Returns `null` if absent, guest, malformed, or containing forbidden secret fields.
+ */
+export function loadPersistedAuthSession(
+  rawServerUrl: string,
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): PersistedAuthSessionRecord | null {
+  const canonical = canonicalizeAuthSessionServerUrl(rawServerUrl);
+  if (!canonical || !storage) return null;
+  const store = readPersistedAuthStore(storage);
+  return store.sessions[canonical] ?? null;
+}
+
+/**
+ * Persists an opted-in non-guest session record strictly to `sessionStorage` (never `localStorage`,
+ * never raw passwords), rebuilding the object from explicit allowlisted fields only.
+ */
+export function savePersistedAuthSession(
+  record: Omit<PersistedAuthSessionRecord, "version" | "canonical_server_url"> & {
+    canonical_server_url: string;
+  },
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): boolean {
+  const canonical = canonicalizeAuthSessionServerUrl(record.canonical_server_url);
+  if (!canonical || !storage) return false;
+  const sanitized = sanitizePersistedSessionRecord(
+    {
+      version: 1,
+      canonical_server_url: canonical,
+      user: {
+        user_id: record.user.user_id,
+        display_name: record.user.display_name,
+        ...(typeof record.user.username === "string" && record.user.username.trim().length > 0
+          ? { username: record.user.username.trim() }
+          : {}),
+        provider: record.user.provider,
+        created_at: record.user.created_at,
+        updated_at: record.user.updated_at,
+        last_seen_at: record.user.last_seen_at,
+      },
+      access_token: record.access_token,
+      access_expires_at: record.access_expires_at,
+      refresh_token: record.refresh_token,
+      refresh_expires_at: record.refresh_expires_at,
+      family_id: record.family_id,
+      auth_method: record.auth_method,
+    },
+    canonical,
+  );
+  if (!sanitized) return false;
+  const store = readPersistedAuthStore(storage);
+  store.sessions[canonical] = sanitized;
+  writePersistedAuthStore(store, storage);
+  return true;
+}
+
+/**
+ * Removes any persisted `sessionStorage` session entry for the given canonical server URL,
+ * and scrubs malformed/tampered entries so forbidden data cannot linger.
+ */
+export function clearPersistedAuthSession(
+  rawServerUrl: string,
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): void {
+  const canonical = canonicalizeAuthSessionServerUrl(rawServerUrl);
+  if (!canonical || !storage) return;
+  let hadRawEntry = false;
+  try {
+    hadRawEntry = Boolean(storage.getItem(SESSION_AUTH_STORAGE_KEY));
+  } catch {
+    return;
+  }
+  const store = readPersistedAuthStore(storage);
+  const hadKey = canonical in store.sessions;
+  if (hadKey) {
+    delete store.sessions[canonical];
+  }
+  if (hadKey || (hadRawEntry && Object.keys(store.sessions).length === 0)) {
+    writePersistedAuthStore(store, storage);
+  }
+}
+
+/**
+ * Returns true when `accessToken` is missing, empty, unparseable, expired, or within `<= leewayMs` (60s).
+ */
+export function isAuthTokenExpiringSoon(
+  accessToken: string | null | undefined,
+  accessExpiresAt: string | null | undefined,
+  nowMs: number = Date.now(),
+  leewayMs: number = AUTH_TOKEN_REFRESH_LEEWAY_MS,
+): boolean {
+  if (typeof accessToken !== "string" || accessToken.trim().length === 0) return true;
+  if (typeof accessExpiresAt !== "string" || accessExpiresAt.trim().length === 0) return true;
+  const expiresAtMs = Date.parse(accessExpiresAt);
+  if (!Number.isFinite(expiresAtMs)) return true;
+  return expiresAtMs - nowMs <= leewayMs;
+}
+
+/**
+ * Recursively strips passwords, tokens, passphrases, invite codes, and WHIP secrets
+ * for bookmark/profile JSON export, and forces `keepSignedIn` / `rememberPassword` to `false`.
+ */
+export function stripSecretsForExport<T>(value: T, seen = new WeakSet<object>()): T {
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSecretsForExport(item, seen)) as unknown as T;
+  }
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const lowered = key.toLowerCase();
+    if (EXPORT_STRIPPED_SECRET_KEYS.has(lowered)) {
+      continue;
+    }
+    if (lowered === "keepsignedin" || lowered === "keep_signed_in" || lowered === "rememberpassword" || lowered === "remember_password") {
+      output[key] = false;
+      continue;
+    }
+    output[key] = stripSecretsForExport(entry, seen);
+  }
+  return output as T;
 }
 
 export function isSignedInToAccount(
@@ -551,6 +981,7 @@ export interface AudioPreferencesState {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export interface LocalMicPreviewState {
@@ -650,6 +1081,9 @@ export interface WebAppViewState {
   identity: string;
   activeJoinTokenIdentity: string | null;
   accountSummary: AccountSummary | null;
+  restoredAccountSummary: AccountSummary | null;
+  preconnectAuthMode: PreconnectAuthMode;
+  keepSignedInThisSession: boolean;
   directMessageRequiresAccount: boolean;
   accountAuthModalOpen: boolean;
   accountAuthInitialMode: AccountAuthMode | null;
@@ -1127,6 +1561,9 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   identity: "",
   activeJoinTokenIdentity: null,
   accountSummary: null,
+  restoredAccountSummary: null,
+  preconnectAuthMode: "guest",
+  keepSignedInThisSession: false,
   directMessageRequiresAccount: false,
   accountAuthModalOpen: false,
   accountAuthInitialMode: null,

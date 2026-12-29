@@ -25,18 +25,27 @@ import type {
 } from "../src/index.ts";
 import { MumboWebClientController } from "../src/app/client-controller.ts";
 import {
+  AUTH_TOKEN_REFRESH_LEEWAY_MS,
+  SESSION_AUTH_STORAGE_KEY,
   WEB_SESSION_MEMORY_NOTICE,
   buildAccountAuthRequest,
   buildAccountSummary,
   canSubmitAccountAuthForm,
+  clearPersistedAuthSession,
   effectiveLocalIdentityFromState,
   getAvailableAccountAuthModes,
   getDefaultAccountAuthMode,
+  isAuthTokenExpiringSoon,
   isSignedInToAccount,
+  loadPersistedAuthSession,
+  preferredDisplayLabel,
+  preferredHandle,
   resolveEffectiveLocalIdentity,
+  savePersistedAuthSession,
   shouldShowGuestDirectMessageBanner,
+  stripSecretsForExport,
 } from "../src/app/state.ts";
-import type { StorageLike } from "../src/app/state.ts";
+import type { ServerBookmarkProfile, StorageLike } from "../src/app/state.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -44,12 +53,17 @@ const WEB_ROOT = path.resolve(__dirname, "..");
 class SpyStorage implements StorageLike {
   readonly data = new Map<string, string>();
   readonly writes: Array<{ key: string; value: string }> = [];
+  readonly removals: string[] = [];
   getItem(key: string): string | null {
     return this.data.get(key) ?? null;
   }
   setItem(key: string, value: string): void {
     this.writes.push({ key, value });
     this.data.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.removals.push(key);
+    this.data.delete(key);
   }
 }
 
@@ -1125,4 +1139,717 @@ test("AccountAuthModal, CSS, and copy adhere to zero-CDN and secret-clearing rul
   assert.equal(cssSrc.includes(".dm-guest-banner"), true);
   assert.equal(cssSrc.includes(".account-auth-modal"), true);
   assert.equal(cssSrc.includes(".btn-signin-mini"), true);
+});
+
+test("preferredDisplayLabel, preferredHandle, and buildAccountSummary never leak usr_ IDs", () => {
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "Alice",
+      username: "alice",
+      userId: "usr_alice01",
+      isGuest: false,
+    }),
+    "Alice",
+  );
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "usr_alice01",
+      username: "@@alice",
+      userId: "usr_alice01",
+      isGuest: false,
+    }),
+    "alice",
+  );
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "   ",
+      username: "",
+      userId: "usr_alice01",
+      isGuest: false,
+    }),
+    "Member",
+  );
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "usr_alice01",
+      username: "usr_alice01",
+      userId: "usr_alice01",
+      isGuest: false,
+    }),
+    "Member",
+  );
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "",
+      username: "",
+      userId: "guest-jordan",
+      isGuest: true,
+    }),
+    "guest-jordan",
+  );
+  assert.equal(
+    preferredDisplayLabel({
+      displayName: "usr_guest01",
+      username: "",
+      userId: "usr_guest01",
+      isGuest: true,
+    }),
+    "Guest",
+  );
+  assert.equal(preferredHandle("@alice", "usr_alice01"), "alice");
+  assert.equal(preferredHandle(undefined, "usr_alice01"), null);
+  assert.equal(preferredHandle("usr_alice01", "usr_alice01"), null);
+  assert.equal(preferredHandle(undefined, "guest-bob"), "guest-bob");
+
+  const leakedSummary = buildAccountSummary(
+    {
+      ...makeAuthResponse().user,
+      display_name: "usr_alice01",
+      username: "alice",
+    },
+    "local_login",
+  );
+  assert.equal(leakedSummary.display_name, "alice");
+  assert.equal(leakedSummary.user_id, "usr_alice01");
+
+  const memberSummary = buildAccountSummary(
+    {
+      ...makeAuthResponse().user,
+      display_name: "usr_alice01",
+      username: undefined,
+    },
+    "local_login",
+  );
+  assert.equal(memberSummary.display_name, "Member");
+  assert.equal(memberSummary.user_id, "usr_alice01");
+});
+
+test("sessionStorage auth persistence scopes by canonical URL, strips/rejects secrets, and checks <=60s expiry", () => {
+  const sessionStore = new SpyStorage();
+  const authRes = makeAuthResponse();
+  const saved = savePersistedAuthSession(
+    {
+      canonical_server_url: "HTTP://127.0.0.1:8080/",
+      user: {
+        ...authRes.user,
+        ...({ password: "MUST-NOT-PERSIST" } as Record<string, unknown>),
+      },
+      access_token: authRes.access_token,
+      access_expires_at: authRes.access_expires_at,
+      refresh_token: authRes.refresh_token,
+      refresh_expires_at: authRes.refresh_expires_at,
+      family_id: authRes.family_id,
+      auth_method: authRes.auth_method,
+    },
+    sessionStore,
+  );
+  assert.equal(saved, true);
+  const rawStored = sessionStore.getItem(SESSION_AUTH_STORAGE_KEY) ?? "";
+  assert.equal(rawStored.includes("MUST-NOT-PERSIST"), false);
+  assert.equal(rawStored.includes("password"), false);
+
+  assert.equal(
+    loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore)?.user.user_id,
+    "usr_alice01",
+  );
+  assert.equal(loadPersistedAuthSession("https://other.example:8443", sessionStore), null);
+
+  // Guest sessions are rejected.
+  assert.equal(
+    savePersistedAuthSession(
+      {
+        canonical_server_url: "http://127.0.0.1:9090",
+        user: { ...authRes.user, provider: "guest" },
+        access_token: "at",
+        access_expires_at: authRes.access_expires_at,
+        refresh_token: "rt",
+        refresh_expires_at: authRes.refresh_expires_at,
+        family_id: "fam",
+        auth_method: "guest",
+      },
+      sessionStore,
+    ),
+    false,
+  );
+
+  // Records tampered with forbidden secret fields are ignored AND scrubbed immediately on load.
+  sessionStore.setItem(
+    SESSION_AUTH_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        "http://127.0.0.1:8080": {
+          version: 1,
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: { ...authRes.user, password: "leaked" },
+          access_token: authRes.access_token,
+          access_expires_at: authRes.access_expires_at,
+          refresh_token: authRes.refresh_token,
+          refresh_expires_at: authRes.refresh_expires_at,
+          family_id: authRes.family_id,
+          auth_method: authRes.auth_method,
+        },
+      },
+    }),
+  );
+  assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  // Invalid JSON and wrong version are also scrubbed immediately on load.
+  sessionStore.setItem(SESSION_AUTH_STORAGE_KEY, "{not-valid-json");
+  assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  sessionStore.setItem(SESSION_AUTH_STORAGE_KEY, JSON.stringify({ version: 2, sessions: {} }));
+  assert.equal(loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore), null);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+  // Server A valid + Server B tampered: B is scrubbed immediately while A is preserved.
+  sessionStore.setItem(
+    SESSION_AUTH_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        "http://127.0.0.1:8080": {
+          version: 1,
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: authRes.user,
+          access_token: authRes.access_token,
+          access_expires_at: authRes.access_expires_at,
+          refresh_token: authRes.refresh_token,
+          refresh_expires_at: authRes.refresh_expires_at,
+          family_id: authRes.family_id,
+          auth_method: authRes.auth_method,
+        },
+        "http://127.0.0.1:9099": {
+          version: 1,
+          canonical_server_url: "http://127.0.0.1:9099",
+          user: { ...authRes.user, password: "tampered-b-password" },
+          access_token: "at_b",
+          access_expires_at: authRes.access_expires_at,
+          refresh_token: "rt_b",
+          refresh_expires_at: authRes.refresh_expires_at,
+          family_id: "fam_b",
+          auth_method: "local_login",
+        },
+      },
+    }),
+  );
+  clearPersistedAuthSession("http://127.0.0.1:9099", sessionStore);
+  const afterScrubRaw = sessionStore.getItem(SESSION_AUTH_STORAGE_KEY) ?? "";
+  assert.equal(afterScrubRaw.includes("tampered-b-password"), false);
+  assert.equal(afterScrubRaw.includes("127.0.0.1:9099"), false);
+  assert.equal(
+    loadPersistedAuthSession("http://127.0.0.1:8080", sessionStore)?.user.user_id,
+    "usr_alice01",
+  );
+
+  // Token expiry helper checks <= 60s leeway and invalid timestamps.
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  assert.equal(AUTH_TOKEN_REFRESH_LEEWAY_MS, 60_000);
+  assert.equal(isAuthTokenExpiringSoon("", "2026-12-29T01:00:00Z", now), true);
+  assert.equal(isAuthTokenExpiringSoon("tok", "not-a-date", now), true);
+  assert.equal(isAuthTokenExpiringSoon("tok", "2026-12-29T00:01:00Z", now), true);
+  assert.equal(isAuthTokenExpiringSoon("tok", "2026-12-28T23:59:59Z", now), true);
+  assert.equal(isAuthTokenExpiringSoon("tok", "2026-12-29T00:01:01Z", now), false);
+
+  // stripSecretsForExport strips passwords/tokens and forces keepSignedIn/rememberPassword false.
+  const bookmark: ServerBookmarkProfile & Record<string, unknown> = {
+    serverUrl: "http://127.0.0.1:8080",
+    label: "Local",
+    authMode: "account",
+    savedUsername: "alice",
+    keepSignedIn: true,
+    rememberPassword: true,
+    password: "raw-password-value",
+    access_token: "at_secret",
+    refresh_token: "rt_secret",
+    nested: {
+      invite_code: "inv_1",
+      passphrase: "pp_1",
+      streamKey: "sk_1",
+      keep_signed_in: true,
+      label: "keep-me",
+    },
+  };
+  const stripped = stripSecretsForExport(bookmark);
+  const serialized = JSON.stringify(stripped);
+  assert.equal(serialized.includes("raw-password-value"), false);
+  assert.equal(serialized.includes("at_secret"), false);
+  assert.equal(serialized.includes("rt_secret"), false);
+  assert.equal(serialized.includes("inv_1"), false);
+  assert.equal(serialized.includes("pp_1"), false);
+  assert.equal(serialized.includes("sk_1"), false);
+  assert.equal(stripped.keepSignedIn, false);
+  assert.equal((stripped as Record<string, unknown>).rememberPassword, false);
+  assert.equal(((stripped as Record<string, unknown>).nested as Record<string, unknown>).keep_signed_in, false);
+  assert.equal(((stripped as Record<string, unknown>).nested as Record<string, unknown>).label, "keep-me");
+  assert.equal(stripped.savedUsername, "alice");
+
+  clearPersistedAuthSession("http://127.0.0.1:8080", sessionStore);
+  assert.equal(sessionStore.getItem(SESSION_AUTH_STORAGE_KEY), null);
+});
+
+test("Pre-connect Account login, Disconnect preserving sessionStorage, proactive <=60s refresh, stale guard, and Sign Out", async () => {
+  const localStorageSpy = new SpyStorage();
+  const sessionStorageSpy = new SpyStorage();
+  const rooms: FakeRoom[] = [];
+  const callOrder: string[] = [];
+  const tokenCalls: Array<{ auth: string | null; body: { identity?: string; display_name?: string } }> = [];
+  let logoutCalls = 0;
+  let refreshCount = 0;
+  let fakeNowMs = Date.parse("2026-12-29T00:00:00Z");
+  let refreshMode: "ok" | "401" | "deferred" = "ok";
+  let deferredRefresh: ReturnType<typeof createDeferred<Response>> | null = null;
+  let authFailNext = false;
+
+  const initialAuth = makeAuthResponse({
+    user: {
+      ...makeAuthResponse().user,
+      display_name: "usr_alice01",
+      username: "alice",
+    },
+    access_token: "at_initial_login",
+    access_expires_at: "2026-12-29T00:00:45Z", // 45s left -> triggers proactive <=60s refresh on reconnect
+    refresh_token: "rt_initial_login",
+  });
+  const rotatedAuth = makeAuthResponse({
+    user: {
+      ...makeAuthResponse().user,
+      display_name: "usr_alice01",
+      username: "alice",
+    },
+    access_token: "at_rotated_token",
+    access_expires_at: "2026-12-29T01:00:00Z", // 60m left
+    refresh_token: "rt_rotated_token",
+  });
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/api/v1/auth/session")) {
+      callOrder.push("auth_session");
+      if (authFailNext) {
+        authFailNext = false;
+        return makeJsonResponse(
+          { error: { code: "invalid_credentials", message: "bad secret-pw-xyz" } },
+          401,
+        );
+      }
+      return makeJsonResponse(initialAuth);
+    }
+    if (url.endsWith("/api/v1/auth/refresh")) {
+      callOrder.push("auth_refresh");
+      refreshCount += 1;
+      if (refreshMode === "401") {
+        return makeJsonResponse({ error: { code: "session_revoked", message: "expired" } }, 401);
+      }
+      if (refreshMode === "deferred" && deferredRefresh) {
+        return deferredRefresh.promise;
+      }
+      return makeJsonResponse(rotatedAuth);
+    }
+    if (url.endsWith("/api/v1/auth/logout")) {
+      logoutCalls += 1;
+      return new Response(null, { status: 204 });
+    }
+    if (url.endsWith("/healthz")) {
+      callOrder.push("healthz");
+      return makeJsonResponse({ status: "ok" });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      callOrder.push("server_info");
+      return makeJsonResponse({
+        name: "Test Mumbo",
+        version: "0.2.0",
+        protocol_version: "1",
+        root_channel_id: "ch-1",
+        channel_count: 1,
+        auth_mode: "optional",
+        allow_local_accounts: true,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      callOrder.push("channels");
+      return makeJsonResponse({
+        channels: [
+          {
+            id: "ch-1",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            room_name: "room-lobby",
+            position: 0,
+            max_users: 0,
+            is_root: true,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) return makeJsonResponse({ participants: [] });
+    if (url.includes("/api/v1/channels/ch-1/messages")) return makeJsonResponse({ messages: [], has_more: false });
+    if (url.includes("/api/v1/channels/ch-1/read-cursors")) {
+      return makeJsonResponse({ channel_id: "ch-1", read_cursors: [], total_readers: 0 });
+    }
+    if (url.includes("/api/v1/channels/ch-1/live")) return makeJsonResponse({ streams: [] });
+    if (url.includes("/api/v1/direct-messages?limit=")) {
+      return makeJsonResponse({ conversations: [], has_more: false });
+    }
+    if (url.endsWith("/api/v1/channels/ch-1/token")) {
+      callOrder.push("join_token");
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        identity?: string;
+        display_name?: string;
+      };
+      tokenCalls.push({ auth: headers.get("authorization"), body });
+      return makeJsonResponse({
+        url: "ws://127.0.0.1:7880",
+        token: "alice_join_jwt",
+        channel_id: "ch-1",
+        room_name: "room-lobby",
+        identity: "usr_alice01",
+        display_name: body.display_name ?? "alice",
+        expires_at: "2026-12-29T01:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/v1/events/stream")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const roomFactory = makeRoomFactory(rooms);
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    roomFactory,
+    fetchImpl,
+    storage: localStorageSpy,
+    sessionStorage: sessionStorageSpy,
+    nowMs: () => fakeNowMs,
+  });
+  controller.setServerUrl("http://127.0.0.1:8080/");
+  controller.setIdentity("guest-jordan");
+
+  try {
+    // 1. Pre-connect failure stays on WelcomeView with redacted message and zero join calls.
+    authFailNext = true;
+    const failedOk = await controller.connectWithAccount({
+      username: "alice",
+      password: "secret-pw-xyz",
+      keepSignedIn: true,
+    });
+    assert.equal(failedOk, false);
+    assert.equal(controller.getState().serverConnected, false);
+    assert.equal(controller.getState().serverError, "Invalid username or password.");
+    assert.equal(tokenCalls.length, 0);
+    assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+    assert.equal(JSON.stringify(localStorageSpy.writes).includes("secret-pw-xyz"), false);
+    assert.equal(JSON.stringify(sessionStorageSpy.writes).includes("secret-pw-xyz"), false);
+
+    // 2. Pre-connect login succeeds BEFORE speculative join token & uses username instead of usr_.
+    callOrder.length = 0;
+    const ok = await controller.connectWithAccount(
+      { username: "alice", password: "correct-password-123", keepSignedIn: true },
+      "http://127.0.0.1:8080/",
+      { autoJoinChannelId: "ch-1" },
+    );
+    assert.equal(ok, true);
+    assert.equal(callOrder[0], "auth_session");
+    assert.ok(callOrder.indexOf("auth_session") < callOrder.indexOf("join_token"));
+    assert.equal(tokenCalls.length, 1);
+    assert.equal(tokenCalls[0].auth, `Bearer ${initialAuth.access_token}`);
+    assert.equal(tokenCalls[0].body.display_name, "alice");
+    assert.equal(tokenCalls[0].body.display_name?.startsWith("usr_"), false);
+
+    // Reuses authenticated speculative token on joinChannel (zero double-join).
+    assert.equal(await controller.joinChannel("ch-1"), true);
+    assert.equal(tokenCalls.length, 1);
+
+    // Verify localStorage has ZERO secrets/tokens/passwords and sessionStorage has ZERO passwords.
+    assert.equal(JSON.stringify(localStorageSpy.writes).includes(initialAuth.access_token), false);
+    assert.equal(JSON.stringify(localStorageSpy.writes).includes(initialAuth.refresh_token), false);
+    assert.equal(JSON.stringify(localStorageSpy.writes).includes("correct-password-123"), false);
+    const savedRaw = sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY) ?? "";
+    assert.ok(savedRaw.includes(initialAuth.refresh_token));
+    assert.equal(savedRaw.includes("correct-password-123"), false);
+    assert.equal(savedRaw.includes("password"), false);
+
+    // 3. Disconnect preserves sessionStorage and hydrates restoredAccountSummary (no usr_ leak).
+    await controller.disconnectServer();
+    assert.equal(controller.getState().serverConnected, false);
+    assert.equal(controller.getState().accountSummary, null);
+    assert.equal(controller.getState().restoredAccountSummary?.display_name, "alice");
+    assert.equal(controller.getState().keepSignedInThisSession, true);
+    assert.equal(controller.getState().identity, "guest-jordan");
+    assert.ok(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY));
+
+    // 4. Cold-start tab reload hydration triggers zero network calls and zero auth prompts.
+    const reloadedCallsStart = callOrder.length;
+    const reloaded = new MumboWebClientController({
+      transport: new LiveKitWebVoiceTransport({ roomFactory }),
+      roomFactory,
+      fetchImpl,
+      storage: localStorageSpy,
+      sessionStorage: sessionStorageSpy,
+      nowMs: () => fakeNowMs,
+    });
+    try {
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      assert.equal(reloaded.getState().keepSignedInThisSession, true);
+      assert.equal(callOrder.length, reloadedCallsStart);
+
+      // 5. Reconnect with <=60s access token triggers proactive refresh BEFORE join token.
+      callOrder.length = 0;
+      tokenCalls.length = 0;
+      const reconnOk = await reloaded.connectToServer("http://127.0.0.1:8080", {
+        autoJoinChannelId: "ch-1",
+      });
+      assert.equal(reconnOk, true);
+      assert.equal(refreshCount, 1);
+      assert.ok(callOrder.indexOf("auth_refresh") < callOrder.indexOf("join_token"));
+      assert.equal(tokenCalls[0]?.auth, `Bearer ${rotatedAuth.access_token}`);
+      assert.ok(
+        (sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY) ?? "").includes(rotatedAuth.refresh_token),
+      );
+
+      // Fresh token (>60s remaining) skips refresh on next reconnect.
+      await reloaded.disconnectServer();
+      await reloaded.connectToServer("http://127.0.0.1:8080");
+      assert.equal(refreshCount, 1);
+
+      // 6. Stale refresh response after disconnectServer cannot resurrect session or overwrite storage.
+      await reloaded.disconnectServer();
+      fakeNowMs = Date.parse("2026-12-29T00:59:30Z"); // 30s left on rotated token
+      refreshMode = "deferred";
+      deferredRefresh = createDeferred<Response>();
+      const inflightConnect = reloaded.connectToServer("http://127.0.0.1:8080");
+      await waitFor(() => refreshCount === 2);
+      await reloaded.disconnectServer();
+      reloaded.setKeepSignedInThisSession(false);
+      deferredRefresh.resolve(
+        makeJsonResponse(makeAuthResponse({ access_token: "at_resurrected", refresh_token: "rt_resurrected" })),
+      );
+      assert.equal(await inflightConnect, false);
+      assert.equal(reloaded.getState().accountSummary, null);
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+      // 7. Expired/revoked refresh (401) clears sessionStorage, stays on WelcomeView, no Guest fallback.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: "at_expired",
+          access_expires_at: "2026-12-29T00:00:00Z",
+          refresh_token: "rt_revoked",
+          refresh_expires_at: "2027-01-29T00:00:00Z",
+          family_id: "fam_01",
+          auth_method: "local_login",
+        },
+        sessionStorageSpy,
+      );
+      refreshMode = "401";
+      const expiredOk = await reloaded.connectToServer("http://127.0.0.1:8080");
+      assert.equal(expiredOk, false);
+      assert.equal(reloaded.getState().serverConnected, false);
+      assert.equal(reloaded.getState().preconnectAuthMode, "account");
+      assert.equal(reloaded.getState().serverError, "Your session expired. Please sign in again.");
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+      // 8. Sign Out from disconnected WelcomeView clears sessionStorage and revokes server session best-effort.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: rotatedAuth.access_token,
+          access_expires_at: rotatedAuth.access_expires_at,
+          refresh_token: rotatedAuth.refresh_token,
+          refresh_expires_at: rotatedAuth.refresh_expires_at,
+          family_id: rotatedAuth.family_id,
+          auth_method: rotatedAuth.auth_method,
+        },
+        sessionStorageSpy,
+      );
+      await reloaded.logoutAuthSession();
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(logoutCalls, 1);
+
+      // 9. logoutAuthSession during an in-flight pre-connect refresh unlocks serverConnecting immediately
+      //    and suppresses late rejection/resolution (no stuck UI, no stale error toast, no resurrection).
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: "at_expiring",
+          access_expires_at: "2026-12-29T00:00:00Z",
+          refresh_token: "rt_inflight",
+          refresh_expires_at: "2027-01-29T00:00:00Z",
+          family_id: "fam_01",
+          auth_method: "local_login",
+        },
+        sessionStorageSpy,
+      );
+      refreshMode = "deferred";
+      deferredRefresh = createDeferred<Response>();
+      const prevRefreshCount = refreshCount;
+      const prevErrorToasts = reloaded.getState().toasts.filter((t) => t.tone === "error").length;
+      const abortedConnect = reloaded.connectToServer("http://127.0.0.1:8080");
+      await waitFor(() => refreshCount === prevRefreshCount + 1);
+      assert.equal(reloaded.getState().serverConnecting, true);
+      await reloaded.logoutAuthSession();
+      assert.equal(reloaded.getState().serverConnecting, false);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+      deferredRefresh.reject(new Error("late network failure after logout"));
+      assert.equal(await abortedConnect, false);
+      assert.equal(reloaded.getState().serverConnecting, false);
+      assert.equal(reloaded.getState().accountSummary, null);
+      assert.equal(reloaded.getState().serverError, null);
+      assert.equal(
+        reloaded.getState().toasts.filter((t) => t.tone === "error").length,
+        prevErrorToasts,
+      );
+      assert.equal(sessionStorageSpy.getItem(SESSION_AUTH_STORAGE_KEY), null);
+
+      // 10. Server A has a saved session -> direct connectToServer / connectWithAccount to Server B
+      //     failing MUST clear A's restoredAccountSummary & keepSignedInThisSession from B's state,
+      //     and Sign Out on B MUST leave A's sessionStorage record untouched.
+      savePersistedAuthSession(
+        {
+          canonical_server_url: "http://127.0.0.1:8080",
+          user: initialAuth.user,
+          access_token: rotatedAuth.access_token,
+          access_expires_at: rotatedAuth.access_expires_at,
+          refresh_token: rotatedAuth.refresh_token,
+          refresh_expires_at: rotatedAuth.refresh_expires_at,
+          family_id: rotatedAuth.family_id,
+          auth_method: rotatedAuth.auth_method,
+        },
+        sessionStorageSpy,
+      );
+      reloaded.setServerUrl("http://127.0.0.1:9099");
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      assert.equal(reloaded.getState().keepSignedInThisSession, true);
+
+      authFailNext = true;
+      const bAccountFail = await reloaded.connectWithAccount(
+        { username: "bob", password: "wrong-b-password", keepSignedIn: true },
+        "http://127.0.0.1:9099",
+      );
+      assert.equal(bAccountFail, false);
+      assert.equal(reloaded.getState().serverUrl, "http://127.0.0.1:9099");
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(reloaded.getState().keepSignedInThisSession, false);
+      await reloaded.logoutAuthSession();
+      assert.equal(
+        loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+        rotatedAuth.refresh_token,
+      );
+
+      reloaded.setServerUrl("http://127.0.0.1:8080");
+      assert.equal(reloaded.getState().restoredAccountSummary?.display_name, "alice");
+      const bEmptyFail = await reloaded.connectWithAccount(
+        { username: "", password: "", keepSignedIn: true },
+        "http://127.0.0.1:9099",
+      );
+      assert.equal(bEmptyFail, false);
+      assert.equal(reloaded.getState().restoredAccountSummary, null);
+      assert.equal(reloaded.getState().keepSignedInThisSession, false);
+      assert.equal(
+        loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+        rotatedAuth.refresh_token,
+      );
+
+      // Also test non-account connectToServer("http://127.0.0.1:9099") failing on unreachable B.
+      const failingBFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.startsWith("http://127.0.0.1:9099")) {
+          throw new Error("server B unreachable");
+        }
+        return fetchImpl(input);
+      };
+      const iso = new MumboWebClientController({
+        transport: new LiveKitWebVoiceTransport({ roomFactory }),
+        roomFactory,
+        fetchImpl: failingBFetch,
+        storage: localStorageSpy,
+        sessionStorage: sessionStorageSpy,
+        nowMs: () => fakeNowMs,
+      });
+      try {
+        iso.setServerUrl("http://127.0.0.1:8080");
+        assert.equal(iso.getState().restoredAccountSummary?.display_name, "alice");
+        assert.equal(await iso.connectToServer("http://127.0.0.1:9099"), false);
+        assert.equal(iso.getState().restoredAccountSummary, null);
+        assert.equal(iso.getState().keepSignedInThisSession, false);
+        assert.equal(
+          loadPersistedAuthSession("http://127.0.0.1:8080", sessionStorageSpy)?.refresh_token,
+          rotatedAuth.refresh_token,
+        );
+      } finally {
+        iso.dispose();
+      }
+    } finally {
+      reloaded.dispose();
+    }
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("Issue #965 UI invariants: Leave Server footer, WelcomeView autofill, zero usr_ leaks, zero CDN", () => {
+  const welcomeSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/WelcomeView.tsx"), "utf8");
+  const treeSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/ChannelTreePane.tsx"), "utf8");
+  const chatSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  const prefsSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/PreferencesModal.tsx"), "utf8");
+  const appSrc = fs.readFileSync(path.join(WEB_ROOT, "src/app/App.tsx"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+
+  // WelcomeView native autofill form & secret clearing.
+  assert.equal(/<form\b/.test(welcomeSrc), true);
+  assert.equal(welcomeSrc.includes('autoComplete="username"'), true);
+  assert.equal(welcomeSrc.includes('type="password"'), true);
+  assert.equal(welcomeSrc.includes('autoComplete="current-password"'), true);
+  assert.equal(welcomeSrc.includes("Keep me signed in (this session)"), true);
+  assert.equal(welcomeSrc.includes("Sign Out &amp; Clear Session"), true);
+  assert.equal(welcomeSrc.includes("clearAccountPassword()"), true);
+  assert.equal(welcomeSrc.includes("preferredDisplayLabel"), true);
+  assert.equal(/https?:\/\//i.test(welcomeSrc.replace('placeholder="http://127.0.0.1:8080"', "")), false);
+
+  // ChannelTreePane footer Leave Server visible for both Guest and signed-in accounts, no user_id leak.
+  assert.equal(treeSrc.includes("btn-leave-server-mini"), true);
+  assert.equal(treeSrc.includes('aria-label="Leave Server"'), true);
+  assert.equal(treeSrc.includes("onDisconnectServer"), true);
+  assert.equal(treeSrc.includes("btn-signin-mini"), true);
+  assert.equal(treeSrc.includes("signedInAccount.user_id"), false);
+  assert.equal(treeSrc.includes("preferredDisplayLabel"), true);
+  assert.equal(treeSrc.includes("preferredHandle"), true);
+  // Leave Server button sits outside the {!signedInAccount && ...} block so both modes render it.
+  const actionsIdx = treeSrc.indexOf('class="channels-footer-actions"');
+  const signInIdx = treeSrc.indexOf("btn-signin-mini", actionsIdx);
+  const leaveIdx = treeSrc.indexOf("btn-leave-server-mini", actionsIdx);
+  assert.ok(actionsIdx > 0 && signInIdx > actionsIdx && leaveIdx > signInIdx);
+
+  // ChatPane & PreferencesModal avoid usr_ leaks (raw user_id strictly in User ID row).
+  assert.equal(chatSrc.includes("preferredDisplayLabel"), true);
+  assert.equal(chatSrc.includes("isInternalUserId(c.peer_display_name)"), true);
+  assert.equal(prefsSrc.includes("preferredDisplayLabel"), true);
+  assert.equal(prefsSrc.includes("preferredHandle"), true);
+  assert.equal(prefsSrc.includes("Keep me signed in (this session)"), true);
+  assert.equal(prefsSrc.includes("<span>User ID</span>"), true);
+  assert.equal(prefsSrc.includes("{signedInAccount.user_id}"), true);
+
+  // App wires pre-connect & footer disconnect callbacks.
+  assert.equal(appSrc.includes("onDisconnectServer={() => void controller.disconnectServer()}"), true);
+  assert.equal(appSrc.includes("controller.connectWithAccount(credentials)"), true);
+  assert.equal(appSrc.includes("controller.setKeepSignedInThisSession(enabled)"), true);
+  assert.equal(appSrc.includes("controller.setPreconnectAuthMode(mode)"), true);
+
+  // Styles are zero-CDN static chrome rules.
+  assert.equal(cssSrc.includes(".btn-leave-server-mini"), true);
+  assert.equal(cssSrc.includes(".welcome-restored-session"), true);
+  assert.equal(cssSrc.includes(".welcome-auth-mode"), true);
+  assert.equal(/https?:\/\//i.test(cssSrc), false);
 });

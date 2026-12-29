@@ -637,12 +637,20 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onServerUrlChange={(url) => controller.setServerUrl(url)}
           onDisplayNameChange={(name) => controller.setDisplayName(name)}
           onIdentityChange={(id) => controller.setIdentity(id)}
+          onAuthModeChange={(mode) => controller.setPreconnectAuthMode(mode)}
+          onKeepSignedInChange={(enabled) => controller.setKeepSignedInThisSession(enabled)}
           onCycleTheme={() => controller.setTheme(nextTheme(state.theme))}
           onRefreshStatus={() => {
             void controller.refreshPreconnectStatus({ force: true });
           }}
           onConnect={() => {
             void controller.connectToServer();
+          }}
+          onConnectAccount={(credentials) => {
+            void controller.connectWithAccount(credentials);
+          }}
+          onSignOutRestoredSession={() => {
+            void controller.logoutAuthSession();
           }}
         />
         {state.goLiveModalOpen && (
@@ -1025,6 +1033,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 onToggleDirectSection={handleToggleDirectSection}
                 onToggleIgnoreUser={handleToggleIgnoreUser}
                 onOpenAccountAuth={() => controller.openAccountAuthModal()}
+                onDisconnectServer={() => void controller.disconnectServer()}
                 getCachedUserAvatarUrl={handleGetCachedUserAvatarUrl}
                 onLoadUserAvatarUrl={handleLoadUserAvatarUrl}
               />
@@ -1136,6 +1145,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           }}
           onOpenAccountAuth={() => controller.openAccountAuthModal()}
           onSignOutAccount={() => void controller.logoutAuthSession()}
+          onKeepSignedInChange={(enabled) => controller.setKeepSignedInThisSession(enabled)}
           onCheckForUpdates={() => void controller.checkForUpdates()}
           onUpdateChannelChange={(channel) => controller.setUpdateChannel(channel)}
           onCustomManifestUrlApply={(url) => controller.setCustomUpdateManifestUrl(url)}
