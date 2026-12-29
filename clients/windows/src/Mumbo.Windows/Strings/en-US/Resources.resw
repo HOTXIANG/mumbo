@@ -63,9 +63,30 @@
   <data name="AuthRedeemInvite" xml:space="preserve"><value>Redeem Invite</value></data>
   <data name="AuthContinue" xml:space="preserve"><value>Continue</value></data>
   <data name="AuthSignOut" xml:space="preserve"><value>Sign Out</value></data>
+  <data name="AuthSignOutAndClear" xml:space="preserve"><value>Sign Out &amp; Clear Credentials</value></data>
+  <data name="AuthLeaveServer" xml:space="preserve"><value>Leave Server</value></data>
+  <data name="AuthLeaveShort" xml:space="preserve"><value>Leave</value></data>
+  <data name="AuthDisconnectFromServer" xml:space="preserve"><value>Disconnect from Server</value></data>
+  <data name="AuthConnectionMode" xml:space="preserve"><value>Connection Mode</value></data>
+  <data name="AuthModeGuest" xml:space="preserve"><value>Guest</value></data>
+  <data name="AuthModeAccount" xml:space="preserve"><value>Account</value></data>
+  <data name="AuthRememberAccountPassword" xml:space="preserve"><value>Remember account &amp; password</value></data>
+  <data name="AuthRememberedPassword" xml:space="preserve"><value>Remembered Password</value></data>
+  <data name="AuthRememberedPasswordLabel" xml:space="preserve"><value>Remembered Password:</value></data>
+  <data name="AuthSavedInVault" xml:space="preserve"><value>Saved in secure storage</value></data>
+  <data name="AuthNotSaved" xml:space="preserve"><value>Not saved</value></data>
+  <data name="AuthPasswordSavedPlaceholder" xml:space="preserve"><value>Password (saved in secure storage)</value></data>
+  <data name="AuthPasswordStorageNote" xml:space="preserve"><value>Passwords are stored only in Windows DPAPI (CurrentUser) when enabled and are never included in bookmarks or exports.</value></data>
+  <data name="AuthPasswordRequired" xml:space="preserve"><value>Please enter your account password to sign in.</value></data>
+  <data name="AuthPasswordPromptBody" xml:space="preserve"><value>Enter your password to sign in to this account.</value></data>
+  <data name="AuthSessionExpired" xml:space="preserve"><value>Your session expired. Please sign in again.</value></data>
+  <data name="AuthUserIdLabel" xml:space="preserve"><value>User ID:</value></data>
+  <data name="AuthUsernameLabel" xml:space="preserve"><value>Username:</value></data>
+  <data name="AuthMemberFallback" xml:space="preserve"><value>Member</value></data>
+  <data name="AuthNotSignedIn" xml:space="preserve"><value>Not signed in</value></data>
   <data name="AuthStayConnectedAsGuest" xml:space="preserve"><value>Stay Connected as Guest</value></data>
-  <data name="AuthSignOutConfirmTitle" xml:space="preserve"><value>Sign Out?</value></data>
-  <data name="AuthSignOutConfirmBody" xml:space="preserve"><value>Your device session will be revoked on the server and cleared from Windows secure storage.</value></data>
+  <data name="AuthSignOutConfirmTitle" xml:space="preserve"><value>Sign Out &amp; Clear Credentials?</value></data>
+  <data name="AuthSignOutConfirmBody" xml:space="preserve"><value>This revokes your active session on the server and removes all stored Windows secure storage credentials (including any remembered password) for this server.</value></data>
   <data name="AuthCancel" xml:space="preserve"><value>Cancel</value></data>
   <data name="AuthUsername" xml:space="preserve"><value>Username</value></data>
   <data name="AuthPassword" xml:space="preserve"><value>Password</value></data>

@@ -279,6 +279,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.DeleteRecentRequested += WelcomeView_DeleteRecentRequested;
         WelcomeView.LaunchVadOnboardingRequested += WelcomeView_LaunchVadOnboardingRequested;
         WelcomeView.OpenPreferencesRequested += WelcomeView_OpenPreferencesRequested;
+        WelcomeView.SignOutRequested += WelcomeView_SignOutRequested;
 
         ChannelTreePane.ChannelSelected += ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested += ChannelTreePane_ChannelJoinRequested;
@@ -401,6 +402,7 @@ public sealed partial class MainWindow : Window
         WelcomeView.DeleteRecentRequested -= WelcomeView_DeleteRecentRequested;
         WelcomeView.LaunchVadOnboardingRequested -= WelcomeView_LaunchVadOnboardingRequested;
         WelcomeView.OpenPreferencesRequested -= WelcomeView_OpenPreferencesRequested;
+        WelcomeView.SignOutRequested -= WelcomeView_SignOutRequested;
 
         ChannelTreePane.ChannelSelected -= ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested -= ChannelTreePane_ChannelJoinRequested;
@@ -1194,6 +1196,14 @@ public sealed partial class MainWindow : Window
         UpdateLatencyLeaf(connected);
         bool signedIn = _session.IsSignedInToServerAccount;
         bool vaultLocked = _session.IsCredentialStoreLocked;
+        SidebarFooterActionState footerState = SidebarFooterPolicy.Resolve(
+            isConnected: connected,
+            isSignedInAccount: signedIn,
+            isCredentialStoreLocked: vaultLocked,
+            displayName: _session.EffectiveLocalDisplayName,
+            username: _session.ResolvedIdentity?.Username,
+            userId: _session.EffectiveLocalIdentity,
+            serverName: _session.ServerInfo?.Name);
         SidebarAuthStatusIcon.Glyph = vaultLocked
             ? "\uE72E"
             : (signedIn ? "\uEA18" : "\uE77B");
@@ -1204,10 +1214,12 @@ public sealed partial class MainWindow : Window
                 : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1)));
         SidebarSignInButton.Content = AccountAuthLocalization.Get("AuthSignIn");
         AutomationProperties.SetName(SidebarSignInButton, AccountAuthLocalization.Get("AuthSignIn"));
-        SidebarSignInButton.Visibility = connected && !signedIn ? Visibility.Visible : Visibility.Collapsed;
-        ConnectionStatusText.Text = connected && _session.ServerInfo is not null
-            ? $"{_session.EffectiveLocalDisplayName} · {_session.ServerInfo.Name}"
-            : "Disconnected";
+        SidebarSignInButton.Visibility = footerState.ShowSignInButton ? Visibility.Visible : Visibility.Collapsed;
+        SidebarDisconnectButton.Visibility = footerState.ShowLeaveServerButton ? Visibility.Visible : Visibility.Collapsed;
+        SidebarDisconnectButtonText.Text = AccountAuthLocalization.Get("AuthLeaveShort");
+        AutomationProperties.SetName(SidebarDisconnectButton, AccountAuthLocalization.Get("AuthLeaveServer"));
+        ToolTipService.SetToolTip(SidebarDisconnectButton, AccountAuthLocalization.Get("AuthDisconnectFromServer"));
+        ConnectionStatusText.Text = footerState.StatusDisplayLabel;
 
         var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
             ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
@@ -1902,6 +1914,13 @@ public sealed partial class MainWindow : Window
         WelcomeView.SetFavouriteServers(savedItems);
         WelcomeView.SetRecentServers(recentItems);
 
+        // Passive startup hydration reads only secret-free identity metadata and boolean password flags.
+        IEnumerable<string> knownUrls = _session.Bookmarks
+            .Select(b => b.BaseUrl)
+            .Concat(recentBookmarks.Select(r => r.BaseUrl));
+        IReadOnlyList<ResolvedIdentitySummary> hydratedIdentities = _session.HydrateSavedIdentities(knownUrls);
+        WelcomeView.SetSavedIdentities(hydratedIdentities, _session.RememberedPasswordServerUrls);
+
         // Measure once per visit to Welcome; later calls only probe servers that were added or moved.
         bool refresh = !_welcomePingsFresh;
         _welcomePingsFresh = true;
@@ -2406,7 +2425,9 @@ public sealed partial class MainWindow : Window
             _session.IsConnected,
             _session.IsSignedInToServerAccount,
             _session.IsCredentialStoreLocked,
-            _session.ResolvedIdentity?.AuthMethod);
+            _session.ResolvedIdentity?.AuthMethod,
+            _session.ResolvedIdentity?.Username,
+            _session.HasRememberedPasswordForActiveServer);
     }
 
     private async void SidebarSignInButton_Click(object sender, RoutedEventArgs e)
@@ -2439,7 +2460,7 @@ public sealed partial class MainWindow : Window
         {
             Title = AccountAuthLocalization.Get("AuthSignOutConfirmTitle"),
             Content = AccountAuthLocalization.Get("AuthSignOutConfirmBody"),
-            PrimaryButtonText = AccountAuthLocalization.Get("AuthSignOut"),
+            PrimaryButtonText = AccountAuthLocalization.Get("AuthSignOutAndClear"),
             CloseButtonText = AccountAuthLocalization.Get("AuthCancel"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
@@ -2900,6 +2921,20 @@ public sealed partial class MainWindow : Window
 
     private async void WelcomeView_ConnectServerRequested(object? sender, ServerBookmark bookmark)
     {
+        string? promptedPassword = null;
+        bool? promptedRemember = null;
+        if (bookmark.IsAccountMode && !_session.CanReconnectAccountWithoutPrompt(bookmark))
+        {
+            (bool accepted, string? password, bool remember) = await PromptForAccountPasswordAsync(bookmark);
+            if (!accepted || string.IsNullOrEmpty(password))
+            {
+                return;
+            }
+
+            promptedPassword = password;
+            promptedRemember = remember;
+        }
+
         _welcomeRefreshTimer?.Stop();
         StopWelcomeHealthLoop();
         CancelQuickConnectProbe();
@@ -2907,8 +2942,12 @@ public sealed partial class MainWindow : Window
         WelcomeView.SetBusy(true);
         try
         {
-            await _session.ConnectAsync(bookmark);
-            RecordRecent(bookmark);
+            await _session.ConnectAsync(
+                bookmark,
+                autoJoinChannelId: null,
+                accountPassword: promptedPassword,
+                rememberPassword: promptedRemember);
+            RecordRecent(bookmark with { RememberPassword = false });
         }
         catch (Exception ex)
         {
@@ -2916,12 +2955,78 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            promptedPassword = null;
             if (!_isClosed)
             {
                 WelcomeView.SetBusy(_session.IsBusy);
                 UpdateWelcomeRefreshTimerState();
             }
         }
+    }
+
+    private async Task<(bool Accepted, string? Password, bool Remember)> PromptForAccountPasswordAsync(ServerBookmark bookmark)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return (false, null, false);
+        }
+
+        var passwordBox = new PasswordBox
+        {
+            PasswordRevealMode = PasswordRevealMode.Peek,
+            PlaceholderText = AccountAuthLocalization.Get("AuthPassword"),
+            CornerRadius = new CornerRadius(8),
+        };
+        AutomationProperties.SetName(passwordBox, AccountAuthLocalization.Get("AuthPassword"));
+
+        var rememberBox = new CheckBox
+        {
+            Content = AccountAuthLocalization.Get("AuthRememberAccountPassword"),
+            IsChecked = bookmark.RememberPassword,
+            FontSize = 12,
+        };
+
+        var panel = new StackPanel { Spacing = 10, MinWidth = 340 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = AccountAuthLocalization.Get("AuthPasswordPromptBody"),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        panel.Children.Add(passwordBox);
+        panel.Children.Add(rememberBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = AccountAuthLocalization.Get("AuthSignIn"),
+            Content = panel,
+            PrimaryButtonText = AccountAuthLocalization.Get("AuthSignIn"),
+            CloseButtonText = AccountAuthLocalization.Get("AuthCancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        string? capturedPassword = null;
+        bool capturedRemember = false;
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (string.IsNullOrEmpty(passwordBox.Password))
+            {
+                args.Cancel = true;
+                return;
+            }
+
+            capturedPassword = passwordBox.Password;
+            capturedRemember = rememberBox.IsChecked == true;
+            passwordBox.Password = string.Empty;
+        };
+        dialog.Closed += (_, _) => passwordBox.Password = string.Empty;
+
+        ContentDialogResult? result = await ShowDialogSafeAsync(dialog);
+        passwordBox.Password = string.Empty;
+        return result == ContentDialogResult.Primary && !string.IsNullOrEmpty(capturedPassword)
+            ? (true, capturedPassword, capturedRemember)
+            : (false, null, false);
     }
 
     private async void WelcomeView_QuickConnectRequested(object? sender, QuickConnectRequest request)
@@ -2932,17 +3037,33 @@ public sealed partial class MainWindow : Window
         WelcomeView.ClearError();
         WelcomeView.SetBusy(true);
 
+        bool isAccountMode = string.Equals(
+            BookmarkAuthModes.Normalize(request.AuthMode),
+            BookmarkAuthModes.Account,
+            StringComparison.Ordinal);
+        string? normalizedUser = isAccountMode ? AccountAuthValidation.NormalizeUsername(request.Username) : null;
+        // Guest Quick Connect must pass null (never false) so existing saved account passwords are preserved.
+        string? accountPassword = isAccountMode ? request.Password : null;
+        bool? rememberPassword = isAccountMode ? request.RememberPassword : null;
+
         var bookmark = new ServerBookmark(
             Id: "active",
             Name: request.BaseUrl,
             BaseUrl: request.BaseUrl,
-            Identity: request.Identity,
-            DisplayName: request.DisplayName);
+            Identity: isAccountMode && !string.IsNullOrEmpty(normalizedUser) ? normalizedUser : request.Identity,
+            DisplayName: request.DisplayName,
+            AuthMode: isAccountMode ? BookmarkAuthModes.Account : BookmarkAuthModes.Guest,
+            SavedUsername: isAccountMode && !string.IsNullOrEmpty(normalizedUser) ? normalizedUser : null,
+            RememberPassword: isAccountMode && rememberPassword == true);
 
         try
         {
-            await _session.ConnectAsync(bookmark);
-            RecordRecent(bookmark);
+            await _session.ConnectAsync(
+                bookmark,
+                autoJoinChannelId: null,
+                accountPassword: accountPassword,
+                rememberPassword: rememberPassword);
+            RecordRecent(bookmark with { RememberPassword = false });
         }
         catch (Exception ex)
         {
@@ -2950,6 +3071,7 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            accountPassword = null;
             if (!_isClosed)
             {
                 WelcomeView.SetBusy(_session.IsBusy);
@@ -2961,21 +3083,70 @@ public sealed partial class MainWindow : Window
     private async void WelcomeView_AddFavouriteRequested(object? sender, EventArgs e)
     {
         var dialog = new FavouriteServerDialog();
-        if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary && dialog.ResultBookmark is not null)
+        try
         {
-            _session.AddOrUpdateBookmark(dialog.ResultBookmark);
-            SyncWelcomeServers();
+            if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary && dialog.ResultBookmark is not null)
+            {
+                _session.SaveBookmarkWithPassword(
+                    dialog.ResultBookmark,
+                    dialog.ResultPassword,
+                    dialog.ResultRememberPassword);
+                SyncWelcomeServers();
+            }
+        }
+        finally
+        {
+            dialog.ClearSecrets();
         }
     }
 
     private async void WelcomeView_EditFavouriteRequested(object? sender, ServerBookmark bookmark)
     {
-        var dialog = new FavouriteServerDialog(bookmark);
-        if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary && dialog.ResultBookmark is not null)
+        bool hasSavedPassword = _session.HasRememberedPassword(bookmark.BaseUrl);
+        var dialog = new FavouriteServerDialog(bookmark, defaultChannel: null, hasRememberedPassword: hasSavedPassword);
+        try
         {
-            _session.AddOrUpdateBookmark(dialog.ResultBookmark);
-            SyncWelcomeServers();
+            if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary && dialog.ResultBookmark is not null)
+            {
+                _session.SaveBookmarkWithPassword(
+                    dialog.ResultBookmark,
+                    dialog.ResultPassword,
+                    dialog.ResultRememberPassword);
+                SyncWelcomeServers();
+            }
         }
+        finally
+        {
+            dialog.ClearSecrets();
+        }
+    }
+
+    private async void WelcomeView_SignOutRequested(object? sender, ResolvedIdentitySummary summary)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        var confirm = new ContentDialog
+        {
+            Title = AccountAuthLocalization.Get("AuthSignOutConfirmTitle"),
+            Content = AccountAuthLocalization.Get("AuthSignOutConfirmBody"),
+            PrimaryButtonText = AccountAuthLocalization.Get("AuthSignOutAndClear"),
+            CloseButtonText = AccountAuthLocalization.Get("AuthCancel"),
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        await _session.LogoutAndClearCredentialsAsync(
+            serverUrl: summary.CanonicalServerUrl,
+            includePassphrase: true,
+            keepConnectedAsGuest: false);
+        SyncWelcomeServers();
     }
 
     private async void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
@@ -3407,19 +3578,21 @@ public sealed partial class MainWindow : Window
 
         PresenceParticipant? presence = _session.ServerParticipants
             .FirstOrDefault(p => string.Equals(p.Identity, trimmed, StringComparison.Ordinal));
-        if (!string.IsNullOrWhiteSpace(presence?.DisplayName))
+        if (!string.IsNullOrWhiteSpace(presence?.DisplayName)
+            && !ResolvedIdentitySummary.IsAccountUserId(presence.DisplayName))
         {
-            return presence.DisplayName;
+            return presence.DisplayName.Trim();
         }
 
         DirectConversation? conv = _session.GetDirectConversationsSnapshot()
             .FirstOrDefault(c => string.Equals(c.PeerIdentity, trimmed, StringComparison.Ordinal));
-        if (!string.IsNullOrWhiteSpace(conv?.PeerDisplayName))
+        if (!string.IsNullOrWhiteSpace(conv?.PeerDisplayName)
+            && !ResolvedIdentitySummary.IsAccountUserId(conv.PeerDisplayName))
         {
-            return conv.PeerDisplayName;
+            return conv.PeerDisplayName.Trim();
         }
 
-        return trimmed;
+        return DirectMessageDisplayHelper.ResolveTitle(displayName: null, username: null, peerIdentity: trimmed);
     }
 
     private IReadOnlyList<MentionCandidate> BuildMentionCandidates()
@@ -3441,7 +3614,7 @@ public sealed partial class MainWindow : Window
                 inChannel.Add(id);
                 byIdentity[id] = new MentionCandidate(
                     Identity: id,
-                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    DisplayName: DirectMessageDisplayHelper.ResolveTitle(p.DisplayName, username: null, id),
                     IsAll: false,
                     IsInActiveChannel: true,
                     IsOnline: true,
@@ -3462,7 +3635,7 @@ public sealed partial class MainWindow : Window
             {
                 byIdentity[id] = new MentionCandidate(
                     Identity: id,
-                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    DisplayName: DirectMessageDisplayHelper.ResolveTitle(p.DisplayName, username: null, id),
                     IsAll: false,
                     IsInActiveChannel: inChannel.Contains(id),
                     IsOnline: true,
@@ -3481,7 +3654,7 @@ public sealed partial class MainWindow : Window
 
             byIdentity[id] = new MentionCandidate(
                 Identity: id,
-                DisplayName: ReadReceiptPolicy.NonEmptyTrimmed(conv.PeerDisplayName) ?? id,
+                DisplayName: DirectMessageDisplayHelper.ResolveTitle(conv.PeerDisplayName, username: null, id),
                 IsAll: false,
                 IsInActiveChannel: false,
                 IsOnline: false,
@@ -3953,7 +4126,9 @@ public sealed partial class MainWindow : Window
             _session.IsConnected,
             _session.IsSignedInToServerAccount,
             _session.IsCredentialStoreLocked,
-            _session.ResolvedIdentity?.AuthMethod);
+            _session.ResolvedIdentity?.AuthMethod,
+            _session.ResolvedIdentity?.Username,
+            _session.HasRememberedPasswordForActiveServer);
         ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
 
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;

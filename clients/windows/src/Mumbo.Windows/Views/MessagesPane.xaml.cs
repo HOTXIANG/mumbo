@@ -853,7 +853,7 @@ public sealed partial class MessagesPane : UserControl
             return;
         }
 
-        string name = string.IsNullOrWhiteSpace(_directPeerDisplayName) ? DirectPeerIdentity : _directPeerDisplayName;
+        string name = DirectMessageDisplayHelper.ResolveTitle(_directPeerDisplayName, username: null, DirectPeerIdentity);
         (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(DirectPeerIdentity);
         DirectHeaderAvatarBorder.Background = BrushFromArgb(0xFF, r, g, b);
         DirectHeaderAvatarInitial.Text = AvatarFallbackStyle.GetInitialCharacter(name, DirectPeerIdentity);
@@ -861,7 +861,7 @@ public sealed partial class MessagesPane : UserControl
             ? BrushFromArgb(0xFF, 0x30, 0xD1, 0x58)
             : BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
         DirectHeaderNameText.Text = name;
-        DirectHeaderSubtitleText.Text = $"@{DirectPeerIdentity} · {(_directPeerOnline ? "Online" : "Offline")}";
+        DirectHeaderSubtitleText.Text = DirectMessageDisplayHelper.ResolveSubtitle(username: null, DirectPeerIdentity, _directPeerOnline);
         BackToChannelLabel.Text = $"Back to #{_backToChannelName}";
         AutomationProperties.SetName(BackToChannelButton, $"Back to #{_backToChannelName}");
         DirectPrivacyFooterText.Text = $"Direct messages are private between you and {name}. @all is disabled.";
@@ -2442,8 +2442,12 @@ public sealed partial class MessagesPane : UserControl
                 string targetIdentity = segment.Identity!;
                 bool isSelfTarget = !string.IsNullOrWhiteSpace(_localIdentity)
                     && string.Equals(targetIdentity, _localIdentity, StringComparison.Ordinal);
-                AutomationProperties.SetName(pill, $"Mention {targetIdentity}");
-                ToolTipService.SetToolTip(pill, isSelfTarget ? $"@{targetIdentity} (you)" : $"@{targetIdentity} — Click to message");
+                string? targetHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, targetIdentity);
+                string tooltipLabel = targetHandle is not null
+                    ? $"@{targetHandle}"
+                    : DirectMessageDisplayHelper.ResolveTitle(DirectPeerDisplayNameProvider?.Invoke(targetIdentity), username: null, targetIdentity);
+                AutomationProperties.SetName(pill, $"Mention {tooltipLabel}");
+                ToolTipService.SetToolTip(pill, isSelfTarget ? $"{tooltipLabel} (you)" : $"{tooltipLabel} — Click to message");
                 pill.Tapped += (_, args) =>
                 {
                     args.Handled = true;
@@ -2515,7 +2519,10 @@ public sealed partial class MessagesPane : UserControl
     {
         MentionCandidate? candidate = MentionCandidatesProvider?.Invoke()
             .FirstOrDefault(c => !c.IsAll && string.Equals(c.Identity, targetIdentity, StringComparison.Ordinal));
-        string displayName = candidate?.DisplayName ?? targetIdentity;
+        string displayName = DirectMessageDisplayHelper.ResolveTitle(
+            candidate?.DisplayName ?? DirectPeerDisplayNameProvider?.Invoke(targetIdentity),
+            username: null,
+            targetIdentity);
         bool isOnline = candidate?.IsOnline == true || candidate?.IsInActiveChannel == true;
         (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(targetIdentity);
 
@@ -2546,7 +2553,7 @@ public sealed partial class MessagesPane : UserControl
             Children =
             {
                 new TextBlock { Text = displayName, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = _primaryTextBrush },
-                new TextBlock { Text = $"@{targetIdentity} · {(isOnline ? "Online" : "Offline")}", FontSize = 11, Foreground = _mutedTextBrush },
+                new TextBlock { Text = DirectMessageDisplayHelper.ResolveSubtitle(username: null, targetIdentity, isOnline), FontSize = 11, Foreground = _mutedTextBrush },
             },
         });
 
@@ -5777,6 +5784,7 @@ public sealed partial class MessagesPane : UserControl
             }
             else
             {
+                string? candidateHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
                 var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 nameRow.Children.Add(new TextBlock
                 {
@@ -5786,13 +5794,16 @@ public sealed partial class MessagesPane : UserControl
                     Foreground = _primaryTextBrush,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
-                nameRow.Children.Add(new TextBlock
+                if (candidateHandle is not null)
                 {
-                    Text = $"@{candidate.Identity}",
-                    FontSize = 11,
-                    Foreground = _mutedTextBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
+                    nameRow.Children.Add(new TextBlock
+                    {
+                        Text = $"@{candidateHandle}",
+                        FontSize = 11,
+                        Foreground = _mutedTextBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                }
                 labelStack.Children.Add(nameRow);
             }
 
@@ -5834,9 +5845,14 @@ public sealed partial class MessagesPane : UserControl
                 Child = rowGrid,
             };
 
+            string? a11yHandle = candidate.IsAll
+                ? null
+                : ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
             string a11y = candidate.IsAll
                 ? "Mention everyone (@all)"
-                : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{candidate.Identity}, In channel" : $"{candidate.DisplayName}, @{candidate.Identity}");
+                : a11yHandle is not null
+                    ? (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{a11yHandle}, In channel" : $"{candidate.DisplayName}, @{a11yHandle}")
+                    : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, In channel" : candidate.DisplayName);
             AutomationProperties.SetName(row, a11y);
 
             int capturedIndex = i;

@@ -118,6 +118,94 @@ public sealed record ResolvedIdentitySummary(
 
     public bool IsSignedInAccount => !IsGuest && !string.IsNullOrWhiteSpace(UserId);
 
+    /// <summary>
+    /// Human-readable display label that never leaks a raw <c>usr_...</c> account ID
+    /// when a display name or username is available, falling back to <c>"Member"</c> for non-Guest accounts.
+    /// </summary>
+    public string PreferredDisplayLabel =>
+        ResolvePreferredDisplayLabel(DisplayName, Username, UserId, IsGuest);
+
+    /// <summary>Human-readable handle without leading <c>@</c>, or <see langword="null"/> instead of exposing <c>usr_...</c>.</summary>
+    public string? PreferredHandle =>
+        ResolvePreferredHandle(Username, UserId);
+
+    public string IdentityTypeLabel => IsGuest ? "Guest" : "Registered";
+
+    public static bool IsAccountUserId(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Trim().StartsWith("usr_", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Resolves a human-readable display label with precedence:
+    /// trimmed non-<c>usr_</c> <paramref name="displayName"/> → trimmed <paramref name="username"/>
+    /// → <paramref name="userId"/> (Guests only, or <c>"Guest"</c>) → <c>"Member"</c>.
+    /// </summary>
+    public static string ResolvePreferredDisplayLabel(
+        string? displayName,
+        string? username,
+        string? userId,
+        bool isGuest)
+    {
+        string trimmedDisplay = (displayName ?? string.Empty).Trim();
+        if (trimmedDisplay.Length > 0 && !IsAccountUserId(trimmedDisplay))
+        {
+            return trimmedDisplay;
+        }
+
+        string? cleanUsername = NormalizeHandleComponent(username);
+        if (cleanUsername is not null)
+        {
+            return cleanUsername;
+        }
+
+        string trimmedId = (userId ?? string.Empty).Trim();
+        if (isGuest)
+        {
+            return trimmedId.Length == 0 ? "Guest" : trimmedId;
+        }
+
+        return "Member";
+    }
+
+    /// <summary>Resolves a human-readable handle (without leading <c>@</c>), returning <see langword="null"/> for <c>usr_...</c>.</summary>
+    public static string? ResolvePreferredHandle(string? username, string? userId)
+    {
+        string? cleanUsername = NormalizeHandleComponent(username);
+        if (cleanUsername is not null)
+        {
+            return cleanUsername;
+        }
+
+        string trimmedId = (userId ?? string.Empty).Trim();
+        if (trimmedId.Length == 0 || IsAccountUserId(trimmedId))
+        {
+            return null;
+        }
+
+        return trimmedId;
+    }
+
+    private static string? NormalizeHandleComponent(string? raw)
+    {
+        string trimmed = (raw ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            return null;
+        }
+
+        if (trimmed.StartsWith('@'))
+        {
+            trimmed = trimmed[1..].Trim();
+        }
+
+        if (trimmed.Length == 0 || IsAccountUserId(trimmed))
+        {
+            return null;
+        }
+
+        return trimmed;
+    }
+
     public ResolvedIdentitySummary WithCredentialStoreLocked(bool locked) =>
         this with { IsCredentialStoreLocked = locked };
 
@@ -135,6 +223,20 @@ public sealed record ResolvedIdentitySummary(
             Roles: [],
             HasStoredCredentials: false,
             IsCredentialStoreLocked: false);
+}
+
+/// <summary>
+/// Remembered account password record bound strictly to <c>(CanonicalServerUrl, NormalizedUsername)</c>
+/// so a single vault slot per canonical server URL can never leak across accounts.
+/// Never logged or serialized outside <see cref="IAuthCredentialStore"/>.
+/// </summary>
+public sealed record StoredAccountPassword(
+    string CanonicalServerUrl,
+    string NormalizedUsername,
+    string Password)
+{
+    public override string ToString() =>
+        $"StoredAccountPassword(Server={CanonicalServerUrl}, HasOwner={!string.IsNullOrEmpty(NormalizedUsername)}, Password=[REDACTED])";
 }
 
 /// <summary>
@@ -257,7 +359,8 @@ public sealed class AuthCredentialStoreException : Exception
 }
 
 /// <summary>
-/// Platform secure storage boundary for account session tokens and server passphrases.
+/// Platform secure storage boundary for account session tokens, server passphrases,
+/// and opt-in remembered account passwords bound to canonical server URL and owner username.
 /// Production uses DPAPI <c>CurrentUser</c>; unit tests use <see cref="InMemoryAuthCredentialStore"/>.
 /// </summary>
 public interface IAuthCredentialStore
@@ -273,6 +376,35 @@ public interface IAuthCredentialStore
     void SaveServerPassphrase(string serverUrl, string passphrase);
 
     void DeleteServerPassphrase(string serverUrl);
+
+    string? LoadAccountPassword(string serverUrl);
+
+    void SaveAccountPassword(string serverUrl, string password);
+
+    void DeleteAccountPassword(string serverUrl);
+
+    /// <summary>Returns <see langword="true"/> when a remembered password entry exists without decrypting/exposing secret bytes.</summary>
+    bool HasAccountPassword(string serverUrl) => !string.IsNullOrEmpty(LoadAccountPassword(serverUrl));
+
+    /// <summary>
+    /// Loads the owner-bound remembered password record for <paramref name="serverUrl"/>.
+    /// Defaults to <see langword="null"/> (fail-closed) if a store implementation does not support owner metadata.
+    /// </summary>
+    StoredAccountPassword? LoadAccountPasswordRecord(string serverUrl) => null;
+
+    /// <summary>
+    /// Saves a remembered account password strictly bound to <paramref name="normalizedUsername"/>.
+    /// Stores must reject empty usernames when enforcing owner binding.
+    /// </summary>
+    void SaveAccountPasswordRecord(string serverUrl, string normalizedUsername, string password)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedUsername))
+        {
+            throw new ArgumentException("Owner username is required when saving an account password.", nameof(normalizedUsername));
+        }
+
+        SaveAccountPassword(serverUrl, password);
+    }
 }
 
 /// <summary>Thread-safe in-memory credential store for offline tests with simulated lock support.</summary>
@@ -281,6 +413,7 @@ public sealed class InMemoryAuthCredentialStore : IAuthCredentialStore
     private readonly object _sync = new();
     private readonly Dictionary<string, StoredAuthSession> _sessions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _passphrases = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, StoredAccountPassword> _accountPasswords = new(StringComparer.Ordinal);
     private bool _isLocked;
 
     public bool IsLocked
@@ -359,6 +492,74 @@ public sealed class InMemoryAuthCredentialStore : IAuthCredentialStore
         {
             ThrowIfLocked();
             _passphrases.Remove(key);
+        }
+    }
+
+    public string? LoadAccountPassword(string serverUrl)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            return _accountPasswords.TryGetValue(key, out StoredAccountPassword? record)
+                ? record.Password
+                : null;
+        }
+    }
+
+    public void SaveAccountPassword(string serverUrl, string password)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            _accountPasswords[key] = new StoredAccountPassword(key, string.Empty, password);
+        }
+    }
+
+    public void DeleteAccountPassword(string serverUrl)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            _accountPasswords.Remove(key);
+        }
+    }
+
+    public bool HasAccountPassword(string serverUrl)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            return _accountPasswords.ContainsKey(key);
+        }
+    }
+
+    public StoredAccountPassword? LoadAccountPasswordRecord(string serverUrl)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            return _accountPasswords.GetValueOrDefault(key);
+        }
+    }
+
+    public void SaveAccountPasswordRecord(string serverUrl, string normalizedUsername, string password)
+    {
+        string key = ServerUrlNormalizer.CredentialScopeKey(serverUrl);
+        string owner = AccountAuthValidation.NormalizeUsername(normalizedUsername);
+        if (owner.Length == 0)
+        {
+            throw new ArgumentException("Owner username is required when saving an account password.", nameof(normalizedUsername));
+        }
+
+        lock (_sync)
+        {
+            ThrowIfLocked();
+            _accountPasswords[key] = new StoredAccountPassword(key, owner, password);
         }
     }
 
@@ -464,6 +665,10 @@ public static class AccountAuthCopy
     public const string SignedInRejoinToast = "Signed in. Rejoin the channel to refresh your channel session.";
     public const string VaultLockedToast = "Waiting for secure storage to unlock before reconnecting.";
     public const string SignedOutPendingWipeToast = "Signed out on server; local credential wipe pending unlock.";
+    public const string PasswordRequiredToast = "Please enter your account password to sign in.";
+    public const string SessionExpiredToast = "Your session expired. Please sign in again.";
+    public const string LeaveServerLabel = "Leave Server";
+    public const string DisconnectFromServerTooltip = "Disconnect from Server";
 
     public static bool IsDirectMessageAccountRequiredError(Exception? error) =>
         error is MumboApiException apiEx
@@ -731,5 +936,100 @@ public static class OperatorAuthPolicy
                 Succeeded: false,
                 ErrorMessage: ModerationErrorFormatter.FormatError(ex, trimmed));
         }
+    }
+}
+
+/// <summary>Pure, offline-testable state snapshot for the workspace sidebar footer.</summary>
+public sealed record SidebarFooterActionState(
+    bool ShowSignInButton,
+    bool ShowLeaveServerButton,
+    bool ShowVaultLockedIndicator,
+    string StatusDisplayLabel,
+    string LeaveServerLabel,
+    string LeaveServerTooltip);
+
+/// <summary>
+/// Pure policy resolving sidebar footer visibility and display labels for Guests,
+/// signed-in accounts, and locked-vault states. Always keeps <c>Leave Server</c>
+/// visible when connected (separate from destructive <c>Sign Out</c>).
+/// </summary>
+public static class SidebarFooterPolicy
+{
+    public static SidebarFooterActionState Resolve(
+        bool isConnected,
+        bool isSignedInAccount,
+        bool isCredentialStoreLocked,
+        string? displayName,
+        string? username,
+        string? userId,
+        string? serverName)
+    {
+        if (!isConnected)
+        {
+            return new SidebarFooterActionState(
+                ShowSignInButton: false,
+                ShowLeaveServerButton: false,
+                ShowVaultLockedIndicator: false,
+                StatusDisplayLabel: "Disconnected",
+                LeaveServerLabel: AccountAuthCopy.LeaveServerLabel,
+                LeaveServerTooltip: AccountAuthCopy.DisconnectFromServerTooltip);
+        }
+
+        string label = ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+            displayName,
+            username,
+            userId,
+            isGuest: !isSignedInAccount);
+        string statusText = string.IsNullOrWhiteSpace(serverName)
+            ? label
+            : $"{label} · {serverName.Trim()}";
+
+        return new SidebarFooterActionState(
+            ShowSignInButton: !isSignedInAccount,
+            ShowLeaveServerButton: true,
+            ShowVaultLockedIndicator: isCredentialStoreLocked,
+            StatusDisplayLabel: statusText,
+            LeaveServerLabel: AccountAuthCopy.LeaveServerLabel,
+            LeaveServerTooltip: AccountAuthCopy.DisconnectFromServerTooltip);
+    }
+}
+
+/// <summary>Pure formatting helpers suppressing raw <c>usr_...</c> IDs across DM chrome and Welcome server cards.</summary>
+public static class DirectMessageDisplayHelper
+{
+    public static string ResolveTitle(string? displayName, string? username, string? peerIdentity) =>
+        ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+            displayName,
+            username,
+            peerIdentity,
+            isGuest: !ResolvedIdentitySummary.IsAccountUserId(peerIdentity));
+
+    public static string ResolveSubtitle(string? username, string? peerIdentity, bool isOnline)
+    {
+        string presence = isOnline ? "Online" : "Offline";
+        string? handle = ResolvedIdentitySummary.ResolvePreferredHandle(username, peerIdentity);
+        return handle is null ? presence : $"@{handle} · {presence}";
+    }
+
+    public static string FormatWelcomeServerMeta(ServerBookmark bookmark, ResolvedIdentitySummary? savedIdentity = null)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        bool useSavedAccount = savedIdentity is { IsSignedInAccount: true }
+            && ServerUrlNormalizer.TryCredentialScopeKey(bookmark.BaseUrl, out string canon)
+            && string.Equals(savedIdentity.CanonicalServerUrl, canon, StringComparison.Ordinal);
+
+        string label = useSavedAccount
+            ? savedIdentity!.PreferredDisplayLabel
+            : bookmark.PreferredDisplayLabel;
+        string? handle = useSavedAccount
+            ? savedIdentity!.PreferredHandle
+            : ResolvedIdentitySummary.ResolvePreferredHandle(bookmark.SavedUsername, bookmark.Identity);
+
+        if (handle is not null && !string.Equals(handle, label, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{label} (@{handle}) · {bookmark.BaseUrl}";
+        }
+
+        return $"{label} · {bookmark.BaseUrl}";
     }
 }

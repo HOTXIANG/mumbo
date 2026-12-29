@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 using Color = global::Windows.UI.Color;
 using VirtualKey = global::Windows.System.VirtualKey;
@@ -17,11 +18,20 @@ namespace Mumbo.Windows.Views;
 
 /// <summary>
 /// Payload raised when the user submits the Quick-Connect card in <see cref="WelcomeView"/>.
+/// Redacts <see cref="Password"/> in <see cref="ToString"/>.
 /// </summary>
 public sealed record QuickConnectRequest(
     string BaseUrl,
     string DisplayName,
-    string Identity);
+    string Identity,
+    string AuthMode = BookmarkAuthModes.Guest,
+    string? Username = null,
+    string? Password = null,
+    bool? RememberPassword = null)
+{
+    public override string ToString() =>
+        $"QuickConnectRequest(BaseUrl={BaseUrl}, DisplayName={DisplayName}, AuthMode={AuthMode}, Password={(Password is null ? "(none)" : "[REDACTED]")}, RememberPassword={RememberPassword})";
+}
 
 /// <summary>
 /// View-state descriptor for a favourite or recent server glass card in <see cref="WelcomeView"/>.
@@ -78,6 +88,10 @@ public sealed partial class WelcomeView : UserControl
     private readonly List<WelcomeServerItem> _recents = [];
     private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _favouritePingVisuals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<Action<WelcomeServerItem>>> _recentPingVisuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ResolvedIdentitySummary> _savedIdentitiesByUrl = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _rememberedPasswordUrls = new(StringComparer.Ordinal);
+    private ResolvedIdentitySummary? _primarySavedIdentity;
+    private bool _quickIsAccountMode;
     private bool _sectionSeeded;
     private bool _isBusy;
     private bool _sidebarHidden;
@@ -110,6 +124,8 @@ public sealed partial class WelcomeView : UserControl
         G2CornerClipHelper.ApplyContinuousCornerClip(ShowSidebarButton, 18.0);
 
         QuickConnectUsernameBox.Text = Environment.UserName;
+        ApplyLocalizationCopy();
+        ApplyQuickConnectModeUi();
         SizeChanged += OnWelcomeViewSizeChanged;
         ActualThemeChanged += OnActualThemeChanged;
         Unloaded += OnWelcomeViewUnloaded;
@@ -137,9 +153,109 @@ public sealed partial class WelcomeView : UserControl
 
     private void OnWelcomeViewUnloaded(object sender, RoutedEventArgs e)
     {
+        QuickConnectPasswordBox.Password = string.Empty;
         G2CornerClipHelper.DetachContinuousCornerClip(FavouriteActions);
         G2CornerClipHelper.DetachContinuousCornerClip(HideSidebarButton);
         G2CornerClipHelper.DetachContinuousCornerClip(ShowSidebarButton);
+    }
+
+    private void ApplyLocalizationCopy()
+    {
+        QuickModeGuestButton.Content = AccountAuthLocalization.Get("AuthModeGuest");
+        QuickModeAccountButton.Content = AccountAuthLocalization.Get("AuthModeAccount");
+        QuickConnectAccountUsernameLabel.Text = AccountAuthLocalization.Get("AuthUsername");
+        QuickConnectPasswordLabel.Text = AccountAuthLocalization.Get("AuthPassword");
+        QuickConnectAccountDisplayNameLabel.Text = AccountAuthLocalization.Get("AuthDisplayNameOptional");
+        QuickConnectRememberPasswordCheckBox.Content = AccountAuthLocalization.Get("AuthRememberAccountPassword");
+        QuickConnectPasswordNoteText.Text = AccountAuthLocalization.Get("AuthPasswordStorageNote");
+        WelcomeIdentitySignOutButton.Content = AccountAuthLocalization.Get("AuthSignOutAndClear");
+        AutomationProperties.SetName(QuickModeGuestButton, AccountAuthLocalization.Get("AuthModeGuest"));
+        AutomationProperties.SetName(QuickModeAccountButton, AccountAuthLocalization.Get("AuthModeAccount"));
+        AutomationProperties.SetName(WelcomeIdentitySignOutButton, AccountAuthLocalization.Get("AuthSignOutAndClear"));
+        AutomationProperties.SetName(WelcomeFooterSignOutButton, AccountAuthLocalization.Get("AuthSignOutAndClear"));
+        ToolTipService.SetToolTip(WelcomeFooterSignOutButton, AccountAuthLocalization.Get("AuthSignOutAndClear"));
+        UpdateSavedIdentityChrome();
+    }
+
+    /// <summary>Updates hydrated secret-free saved identity badges and footer state without prompts or secrets.</summary>
+    public void SetSavedIdentities(
+        IEnumerable<ResolvedIdentitySummary> summaries,
+        IEnumerable<string>? rememberedPasswordUrls = null)
+    {
+        ArgumentNullException.ThrowIfNull(summaries);
+        _savedIdentitiesByUrl.Clear();
+        _primarySavedIdentity = null;
+        foreach (ResolvedIdentitySummary summary in summaries)
+        {
+            if (!string.IsNullOrWhiteSpace(summary.CanonicalServerUrl))
+            {
+                _savedIdentitiesByUrl[summary.CanonicalServerUrl] = summary;
+            }
+
+            if (_primarySavedIdentity is null && summary.IsSignedInAccount)
+            {
+                _primarySavedIdentity = summary;
+            }
+        }
+
+        _rememberedPasswordUrls.Clear();
+        if (rememberedPasswordUrls is not null)
+        {
+            foreach (string url in rememberedPasswordUrls)
+            {
+                if (ServerUrlNormalizer.TryCredentialScopeKey(url, out string canonical))
+                {
+                    _rememberedPasswordUrls.Add(canonical);
+                }
+            }
+        }
+
+        UpdateSavedIdentityChrome();
+        RebuildFavouriteCards();
+        RebuildRecentCards();
+    }
+
+    private void UpdateSavedIdentityChrome()
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        ResolvedIdentitySummary? primary = _primarySavedIdentity;
+        if (primary is null)
+        {
+            WelcomeFooterIdentityIcon.Glyph = "\uE77B";
+            WelcomeFooterIdentityIcon.Foreground = SystemGray;
+            WelcomeFooterIdentityText.Text = AccountAuthLocalization.Get("AuthNotSignedIn");
+            WelcomeFooterIdentityTypeText.Visibility = Visibility.Collapsed;
+            WelcomeFooterSignOutButton.Visibility = Visibility.Collapsed;
+            WelcomeIdentitySummaryCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        WelcomeFooterIdentityIcon.Glyph = primary.IsCredentialStoreLocked ? "\uE72E" : "\uEA18";
+        WelcomeFooterIdentityIcon.Foreground = primary.IsCredentialStoreLocked
+            ? new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0x95, 0x00))
+            : (isLight ? BlueLight : BlueDark);
+        WelcomeFooterIdentityText.Text = primary.PreferredDisplayLabel;
+        WelcomeFooterIdentityTypeText.Text = primary.IdentityTypeLabel;
+        WelcomeFooterIdentityTypeText.Visibility = Visibility.Visible;
+        WelcomeFooterSignOutButton.Visibility = Visibility.Visible;
+
+        WelcomeIdentityTitleText.Text = primary.PreferredDisplayLabel;
+        string? handle = primary.PreferredHandle;
+        if (handle is not null && !string.Equals(handle, primary.PreferredDisplayLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            WelcomeIdentityHandleText.Text = $"@{handle}";
+            WelcomeIdentityHandleText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            WelcomeIdentityHandleText.Visibility = Visibility.Collapsed;
+        }
+
+        bool hasSavedPassword = _rememberedPasswordUrls.Contains(primary.CanonicalServerUrl);
+        WelcomeIdentityMetaText.Text = hasSavedPassword
+            ? $"{primary.IdentityTypeLabel} · {primary.CanonicalServerUrl} · {AccountAuthLocalization.Get("AuthSavedInVault")}"
+            : $"{primary.IdentityTypeLabel} · {primary.CanonicalServerUrl}";
+        WelcomeIdentitySummaryCard.Visibility = Visibility.Visible;
     }
 
     /// <summary>Raised when the user clicks Connect on a saved or recent server card.</summary>
@@ -171,6 +287,9 @@ public sealed partial class WelcomeView : UserControl
 
     /// <summary>Raised when the user clicks the Preferences button.</summary>
     public event EventHandler? OpenPreferencesRequested;
+
+    /// <summary>Raised when the user clicks Sign Out &amp; Clear Credentials on a saved account row or summary card.</summary>
+    public event EventHandler<ResolvedIdentitySummary>? SignOutRequested;
 
     /// <summary>Current Quick-Connect Server URL text.</summary>
     public string QuickConnectUrl
@@ -220,6 +339,14 @@ public sealed partial class WelcomeView : UserControl
         QuickConnectButton.IsEnabled = !isBusy;
         QuickConnectUrlBox.IsEnabled = !isBusy;
         QuickConnectUsernameBox.IsEnabled = !isBusy;
+        QuickModeGuestButton.IsEnabled = !isBusy;
+        QuickModeAccountButton.IsEnabled = !isBusy;
+        QuickConnectAccountUsernameBox.IsEnabled = !isBusy;
+        QuickConnectPasswordBox.IsEnabled = !isBusy;
+        QuickConnectAccountDisplayNameBox.IsEnabled = !isBusy;
+        QuickConnectRememberPasswordCheckBox.IsEnabled = !isBusy;
+        WelcomeIdentitySignOutButton.IsEnabled = !isBusy;
+        WelcomeFooterSignOutButton.IsEnabled = !isBusy;
         QuickConnectProgress.IsActive = isBusy;
         QuickConnectProgress.Visibility = isBusy ? Visibility.Visible : Visibility.Collapsed;
         QuickConnectIcon.Visibility = isBusy ? Visibility.Collapsed : Visibility.Visible;
@@ -538,6 +665,10 @@ public sealed partial class WelcomeView : UserControl
         QuickConnectCard.Background = isLight ? cardBg : fallbackSurfaceBg;
         QuickConnectCard.BorderBrush = cardSpecularBorder;
         QuickConnectButton.Background = isLight ? BlueLight : BlueDark;
+        WelcomeIdentitySummaryCard.Background = isLight ? cardBg : fallbackSurfaceBg;
+        WelcomeIdentitySummaryCard.BorderBrush = cardSpecularBorder;
+        ApplyQuickConnectModeUi();
+        UpdateSavedIdentityChrome();
 
         VadOnboardingButton.Background = cardBg;
         VadOnboardingButton.BorderBrush = cardSpecularBorder;
@@ -665,9 +796,23 @@ public sealed partial class WelcomeView : UserControl
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
+        ResolvedIdentitySummary? savedIdentity = ServerUrlNormalizer.TryCredentialScopeKey(bookmark.BaseUrl, out string canonicalUrl)
+            ? _savedIdentitiesByUrl.GetValueOrDefault(canonicalUrl)
+            : null;
+        string metaLine = DirectMessageDisplayHelper.FormatWelcomeServerMeta(bookmark, savedIdentity);
+        if (bookmark.IsAccountMode)
+        {
+            bool passwordSaved = bookmark.RememberPassword
+                && !string.IsNullOrEmpty(canonicalUrl)
+                && _rememberedPasswordUrls.Contains(canonicalUrl);
+            metaLine += passwordSaved
+                ? $" · {AccountAuthLocalization.Get("AuthModeAccount")} · {AccountAuthLocalization.Get("AuthSavedInVault")}"
+                : $" · {AccountAuthLocalization.Get("AuthModeAccount")}";
+        }
+
         info.Children.Add(new TextBlock
         {
-            Text = $"{bookmark.DisplayName} (@{bookmark.Identity}) · {bookmark.BaseUrl}",
+            Text = metaLine,
             FontSize = 12,
             Opacity = 0.72,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1121,6 +1266,64 @@ public sealed partial class WelcomeView : UserControl
         OpenPreferencesRequested?.Invoke(this, EventArgs.Empty);
     }
 
+    private void OnQuickModeGuestClicked(object sender, RoutedEventArgs e)
+    {
+        if (!_quickIsAccountMode)
+        {
+            return;
+        }
+
+        _quickIsAccountMode = false;
+        QuickConnectPasswordBox.Password = string.Empty;
+        ClearError();
+        ApplyQuickConnectModeUi();
+    }
+
+    private void OnQuickModeAccountClicked(object sender, RoutedEventArgs e)
+    {
+        if (_quickIsAccountMode)
+        {
+            return;
+        }
+
+        _quickIsAccountMode = true;
+        QuickConnectPasswordBox.Password = string.Empty;
+        ClearError();
+        ApplyQuickConnectModeUi();
+    }
+
+    private void ApplyQuickConnectModeUi()
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        SolidColorBrush selectedBg = isLight ? BlueLight : BlueDark;
+        SolidColorBrush unselectedFg = new(Color.FromArgb(0xCC, 0x8E, 0x8E, 0x93));
+        SolidColorBrush selectedFg = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+
+        QuickConnectGuestFieldsPanel.Visibility = _quickIsAccountMode ? Visibility.Collapsed : Visibility.Visible;
+        QuickConnectAccountFieldsPanel.Visibility = _quickIsAccountMode ? Visibility.Visible : Visibility.Collapsed;
+
+        QuickModeGuestButton.Background = _quickIsAccountMode ? TransparentBrush : selectedBg;
+        QuickModeGuestButton.Foreground = _quickIsAccountMode ? unselectedFg : selectedFg;
+        QuickModeAccountButton.Background = _quickIsAccountMode ? selectedBg : TransparentBrush;
+        QuickModeAccountButton.Foreground = _quickIsAccountMode ? selectedFg : unselectedFg;
+    }
+
+    private void OnQuickConnectPasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (ErrorBanner.Visibility == Visibility.Visible)
+        {
+            ClearError();
+        }
+    }
+
+    private void OnFooterSignOutClicked(object sender, RoutedEventArgs e)
+    {
+        if (_primarySavedIdentity is { } summary)
+        {
+            SignOutRequested?.Invoke(this, summary);
+        }
+    }
+
     private void SubmitQuickConnect()
     {
         if (_isBusy)
@@ -1134,6 +1337,42 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
+        if (_quickIsAccountMode)
+        {
+            string normalizedUser = AccountAuthValidation.NormalizeUsername(QuickConnectAccountUsernameBox.Text);
+            if (normalizedUser.Length == 0)
+            {
+                ShowError("Please enter your account username.");
+                return;
+            }
+
+            string password = QuickConnectPasswordBox.Password;
+            if (string.IsNullOrEmpty(password))
+            {
+                ShowError(AccountAuthLocalization.Get("AuthPasswordRequired"));
+                return;
+            }
+
+            string optionalDisplay = QuickConnectAccountDisplayNameBox.Text.Trim();
+            string effectiveDisplay = optionalDisplay.Length > 0 ? optionalDisplay : normalizedUser;
+            bool remember = QuickConnectRememberPasswordCheckBox.IsChecked == true;
+
+            // Clear password field immediately before raising connect event.
+            QuickConnectPasswordBox.Password = string.Empty;
+            ClearError();
+            QuickConnectRequested?.Invoke(
+                this,
+                new QuickConnectRequest(
+                    BaseUrl: normalizedUrl,
+                    DisplayName: effectiveDisplay,
+                    Identity: normalizedUser,
+                    AuthMode: BookmarkAuthModes.Account,
+                    Username: normalizedUser,
+                    Password: password,
+                    RememberPassword: remember));
+            return;
+        }
+
         string displayName = QuickConnectUsernameBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(displayName))
         {
@@ -1141,12 +1380,18 @@ public sealed partial class WelcomeView : UserControl
             return;
         }
 
+        // Guest Quick Connect passes null (never false) so existing remembered passwords are preserved.
+        QuickConnectPasswordBox.Password = string.Empty;
         ClearError();
         QuickConnectRequested?.Invoke(
             this,
             new QuickConnectRequest(
                 BaseUrl: normalizedUrl,
                 DisplayName: displayName,
-                Identity: displayName));
+                Identity: displayName,
+                AuthMode: BookmarkAuthModes.Guest,
+                Username: null,
+                Password: null,
+                RememberPassword: null));
     }
 }
