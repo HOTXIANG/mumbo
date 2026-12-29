@@ -93,7 +93,34 @@ public sealed class MumboApiClient
     }
 
     /// <summary>
-    /// Unauthenticated lightweight status probe (<c>GET /api/v1/status</c>) with <c>Cache-Control: no-store</c>.
+    /// Lightweight unauthenticated RTT probe (<c>GET /healthz</c>) with <c>Cache-Control: no-cache, no-store</c>
+    /// and <c>Accept: application/json</c>. Never sends <c>Authorization</c>, cookies, or user identity,
+    /// and reuses the injected pooled <see cref="HttpClient"/>.
+    /// </summary>
+    public async Task<HealthResponse> ProbeHealthAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ServerLatencyBoard.TryNormalizeProbeBaseUrl(_baseUri.AbsoluteUri, out string? canonicalBaseUrl))
+        {
+            throw new InvalidOperationException(
+                "Health probe requires a valid http:// or https:// base URL without embedded credentials.");
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri($"{canonicalBaseUrl}/healthz"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await ReadJsonOrThrowAsync<HealthResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Unauthenticated lightweight status probe (<c>GET /api/v1/status</c>) with <c>Cache-Control: no-cache, no-store</c>.
     /// Never sends <c>Authorization</c>, cookies, or user identity.
     /// Falls back to <c>GET /healthz</c> strictly on HTTP <c>404 Not Found</c>, preserving
     /// <see cref="PublicStatusResponse.ActiveUsers"/> and <see cref="PublicStatusResponse.MaxUsers"/> as <see langword="null"/>.
@@ -109,7 +136,7 @@ public sealed class MumboApiClient
         Uri targetUri = new($"{canonicalBaseUrl}/api/v1/status");
         using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
 
         using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
             .ConfigureAwait(false);
@@ -117,7 +144,7 @@ public sealed class MumboApiClient
         {
             using var healthRequest = new HttpRequestMessage(HttpMethod.Get, new Uri($"{canonicalBaseUrl}/healthz"));
             healthRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            healthRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            healthRequest.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
             using HttpResponseMessage healthResponse = await _httpClient.SendAsync(healthRequest, cancellationToken)
                 .ConfigureAwait(false);
             HealthResponse health = await ReadJsonOrThrowAsync<HealthResponse>(healthResponse, cancellationToken)
