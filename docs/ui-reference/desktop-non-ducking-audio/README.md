@@ -64,6 +64,15 @@ Inside `PreferencesView` → **Audio** tab → **Voice Processing** section (imm
 
 ---
 
-## 5. Screenshot Capture Status
+## 5. Screenshot Reference (Cross-Linked — No Duplicate PNGs)
 
-Light/Dark synthetic-data screenshots of the macOS `Preferences → Audio → Voice Processing` section are **deferred to interactive macOS GUI verification** when running in a headless/non-interactive agent session (no live Cocoa window capture is required to verify the pure state, policy mapping, and UI formatting tests). Follow-up capture should place optimized 2× PNGs under `docs/ui-reference/desktop-non-ducking-audio/screenshots/` covering Light/Dark modes and active Software AEC3 vs opted-in Apple `VPIO` states.
+The real `MumboApp` `Settings(PreferencesView.audio)` Light and Dark captures (`#787`) automatically scroll to the **Voice Processing** section and show the `Non-Ducking Desktop Voice Mode` toggle, caption, and `Voice Processing Backend` readback (`Configured: WebRTC software AEC3 (non-ducking when connected)`). They are cross-linked from [`../apple-device-picker-mixer-window-titlebar/screenshots/`](../apple-device-picker-mixer-window-titlebar/README.md) without duplicating binary assets:
+
+| Light Mode | Dark Mode | Real `MumboApp` Scene / PNG (`px`, 2×) |
+| :---: | :---: | :---: |
+| ![Preferences Audio Light](../apple-device-picker-mixer-window-titlebar/screenshots/macos-preferences-audio-light.png) | ![Preferences Audio Dark](../apple-device-picker-mixer-window-titlebar/screenshots/macos-preferences-audio-dark.png) | `Settings(PreferencesView.audio)` (`1800 × 1136` px) |
+
+- **Capture Provenance (`#787`):** `host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, `/usr/sbin/screencapture -x -o -l <windowNumber>` via WindowServer (zero `cacheDisplay` / `ImageRenderer` fallback); light `windowNumber=31416`, `appIsActive=true`, `windowIsKey=true`, `343874` B; dark `windowNumber=31436`, `appIsActive=true`, `windowIsKey=true`, `479755` B.
+- **Reproducible Command:** `scripts/capture-macos-ui-reference.sh --scenario preferences-audio --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+- **Layout & Parity Check:** Verified active red close button (minimize/zoom disabled per macOS `Settings` standard), `Audio` tab highlighted, `Non-Ducking Desktop Voice Mode` toggle enabled, helper caption unclipped, and `Voice Processing Backend` readback legible in both Light and Dark appearances.
+- **Data Hygiene:** 100% synthetic data (`Demo Server`, zero real hosts, credentials, tokens, local paths, or PII). Opted-in live Apple `VPIO` active-call state remains outside this offline synthetic capture.

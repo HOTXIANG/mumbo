@@ -12,12 +12,23 @@
 
 ## 1. Light & Dark Synthetic Reference Screenshots
 
-All screenshots are captured directly from real `MumboUI` views (`MessagesView`, `MumboComposerActionBannerView`, `MumboReactionPillsView`, `MumboQuickReactionPickerView`, `MumboQuotedReplyHeaderView`, `MumboDeletedMessageBubbleView`) on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_MESSAGE_ACTIONS_SCREENSHOTS=1`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1280 × 1040` and `1040 × 1000` px) with **100% synthetic data** (`Maya`, `Alex`, `Sam`, `Pat`, `#Studio-Lobby`). Zero real credentials, hostnames, or PII.
+Recaptured directly from real `MumboApp` production windows (replacing the retired hand-assembled `statesShowcase` `VStack` and detached view harness) via staged `MumboUIReferenceCapture.app` (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64) in verified focused active key-window state (`NSApp.isActive == true && window.isKeyWindow == true`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / `ImageRenderer` fallback, `--backdrop gradient`) with **100% synthetic data**. Stored directly under `docs/ui-reference/message-actions/` (no `screenshots/` subdirectory).
 
-| View / State | Light Mode | Dark Mode | Logical Size (pt) / PNG Scale |
+| View / State | Light Mode | Dark Mode | Real `MumboApp` Scene / PNG (`px`, 2×) |
 | --- | :---: | :---: | :---: |
-| **Message timeline with quote, `(edited)`, reactions & deleted tombstone** | ![Timeline Light](message-actions-timeline-light.png) | ![Timeline Dark](message-actions-timeline-dark.png) | `640 × 520` pt (`2x`) |
-| **Standalone action states** (reply banner, edit banner, active/inactive reaction pills, quick reaction picker, deleted quote, tombstone) | ![States Light](message-actions-states-light.png) | ![States Dark](message-actions-states-dark.png) | `520 × 500` pt (`2x`) |
+| **Message timeline with active Reply banner, quote, `(edited)`, reactions & deleted tombstone** (`message-actions`) | ![Timeline Light](message-actions-timeline-light.png) | ![Timeline Dark](message-actions-timeline-dark.png) | `WindowGroup(Mumbo)/MessagesView/ComposerActionBanner` (`2200 × 1640` px) |
+| **Message timeline with active Edit banner, quote, `(edited)`, reactions & deleted tombstone** (`message-actions-states`) | ![States Light](message-actions-states-light.png) | ![States Dark](message-actions-states-dark.png) | `WindowGroup(Mumbo)/MessagesView/ActionStatesBanner` (`2200 × 1640` px) |
+
+### Capture Provenance & Parity Check (`#787`)
+
+- **Reproducible commands:**
+  - `scripts/capture-macos-ui-reference.sh --scenario message-actions --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario message-actions-states --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+- **Window & assertion log (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `method="screencapture -x -o -l"`):**
+  - `message-actions`: light `windowNumber=31161`, `appIsActive=true`, `windowIsKey=true`, `857037` B; dark `windowNumber=31176`, `appIsActive=true`, `windowIsKey=true`, `809536` B.
+  - `message-actions-states`: light `windowNumber=31191`, `appIsActive=true`, `windowIsKey=true`, `856232` B; dark `windowNumber=31206`, `appIsActive=true`, `windowIsKey=true`, `809594` B.
+- **Layout & control-placement parity check:** Visually inspected all 4 Light & Dark PNGs — active full-color red/yellow/green traffic lights, unclipped `Deafen | Mute | Leave` toolbar pill, `Replying to Maya` blue accent banner (`message-actions`) and `Editing message` orange accent banner (`message-actions-states`) docked cleanly above the `18 pt` composer capsule, flat scroll-safe quoted reply / reaction pills / tombstone bubble (zero per-row shaders), and authentic `MumboApp` sidebar & chrome.
+- **Synthetic fixture attestation:** 100% synthetic identities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`), messages, and procedural PNG artwork. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
 
 ---
 

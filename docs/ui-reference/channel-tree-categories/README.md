@@ -22,19 +22,21 @@
 
 ## 2. Screenshots (Synthetic Demo Data — Light & Dark)
 
-| Appearance | Focused Active-Key WindowServer Capture |
+| Appearance | Focused Active-Key WindowServer Capture (`2200 × 1640` px) |
 | --- | :---: |
 | Light (`aqua`) | ![Channel Tree Categories Light](screenshots/channel-tree-categories-light.png) |
 | Dark (`darkAqua`) | ![Channel Tree Categories Dark](screenshots/channel-tree-categories-dark.png) |
 
-### Capture Provenance
+### Capture Provenance & Parity Check (`#787`)
 
-- **macOS Version**: `macOS 27.3.1 (Build 26C91)` (arm64)
-- **Active / Key Focus Assertion**: Verified `NSApp.isActive == true && window.isKeyWindow == true` immediately prior to capture (titled focusable `NSWindow` with `NSVisualEffectView(material: .sidebar, blendingMode: .withinWindow, state: .active)`).
-  - Light capture: `windowID=24253`, `isActive=true`, `isKeyWindow=true`, `121894 bytes`
-  - Dark capture: `windowID=24262`, `isActive=true`, `isKeyWindow=true`, `105536 bytes`
-- **Capture Method**: `/usr/sbin/screencapture -x -o -l <windowID>` via real WindowServer composition (zero offscreen `cacheDisplay` or `ImageRenderer` fallback).
-- **Data Hygiene**: 100% synthetic demo names (`Mumbo HQ`, `Lobby`, `Maya`, `Leo`, `Studio A`, `Voice Lounges`, `Chill Chat`, `Sam`, `Scrim Room`, `Events`, `Town Hall`, `Mod Log`, `Staff Only`). Zero real hostnames, tokens, credentials, or PII.
+- **Real `MumboApp` Scene**: `WindowGroup(Mumbo)/ChannelTreeView(categories)` (staged `MumboUIReferenceCapture.app`, `host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64).
+- **Reproducible Command**: `scripts/capture-macos-ui-reference.sh --scenario sidebar-categories --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+- **Active / Key Focus Assertion**: Verified `NSApp.isActive == true && window.isKeyWindow == true` immediately before and after capture:
+  - Light capture: `windowNumber=31480`, `appIsActive=true`, `windowIsKey=true`, `945369` B
+  - Dark capture: `windowNumber=31495`, `appIsActive=true`, `windowIsKey=true`, `908073` B
+- **Capture Method**: `/usr/sbin/screencapture -x -o -l <windowNumber>` via real WindowServer composition (`--backdrop gradient`, zero offscreen `cacheDisplay` or `ImageRenderer` fallback).
+- **Layout & Control-Placement Parity Check**: Visually inspected Light & Dark PNGs — active full-color red/yellow/green traffic lights, unclipped `Deafen | Mute | Leave` Liquid Glass pill, `Maya` green talking glow and `Leo` muted icon inside `#Lobby` (`2/24`), `#Studio A` orange password lock, flat recessed `Voice Lounges` / `Events` category folders, flat recessed `Mod Log` / `Staff Only` restricted channels (`lock.slash`), and clean connected chat timeline.
+- **Data Hygiene**: 100% synthetic demo names (`Mumbo HQ`, `Lobby`, `Maya`, `Leo`, `Studio A`, `Voice Lounges`, `Chill Chat`, `Sam`, `Scrim Room`, `Events`, `Town Hall`, `Mod Log`, `Staff Only`, `Alex`, `Pat`, `Bob`). Zero real hostnames, tokens, credentials, stream keys, local paths, or PII.
 
 ---
 
