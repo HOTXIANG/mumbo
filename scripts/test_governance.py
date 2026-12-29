@@ -323,6 +323,112 @@ class TestOwnershipAndStall(unittest.TestCase):
         self.assertEqual(res["verdict"], "STALLED")
         self.assertTrue(res["can_takeover"])
 
+    def test_evaluate_stall_stale_draft_clean_is_stalled(self) -> None:
+        res = vg.evaluate_stall_status(
+            {
+                "ownership": "self",
+                "other_owners": [],
+                "stale_minutes": 30,
+                "active_processes": [],
+                "open_prs": [
+                    {
+                        "number": 953,
+                        "updated_age_minutes": 45,
+                        "pending_checks": 0,
+                        "merge_state": "CLEAN",
+                        "is_draft": True,
+                    }
+                ],
+                "worktree_dirty_age_minutes": 60,
+                "latest_commit_age_minutes": 90,
+                "latest_issue_activity_age_minutes": 120,
+            }
+        )
+        self.assertEqual(res["verdict"], "STALLED")
+        self.assertTrue(res["can_takeover"])
+
+    def test_evaluate_stall_draft_recent_or_pending_is_active(self) -> None:
+        base = {
+            "ownership": "self",
+            "other_owners": [],
+            "stale_minutes": 30,
+            "active_processes": [],
+            "worktree_dirty_age_minutes": 60,
+            "latest_commit_age_minutes": 90,
+            "latest_issue_activity_age_minutes": 120,
+        }
+        cases = [
+            {
+                **base,
+                "open_prs": [
+                    {
+                        "number": 953,
+                        "updated_age_minutes": 10,
+                        "pending_checks": 0,
+                        "merge_state": "CLEAN",
+                        "is_draft": True,
+                    }
+                ],
+            },
+            {
+                **base,
+                "open_prs": [
+                    {
+                        "number": 953,
+                        "updated_age_minutes": 95,
+                        "pending_checks": 1,
+                        "merge_state": "CLEAN",
+                        "is_draft": True,
+                    }
+                ],
+            },
+        ]
+        for payload in cases:
+            res = vg.evaluate_stall_status(payload)
+            self.assertEqual(res["verdict"], "ACTIVE", f"expected ACTIVE for {payload}")
+            self.assertFalse(res["can_takeover"])
+
+    def test_evaluate_stall_nondraft_clean_is_active(self) -> None:
+        base = {
+            "ownership": "self",
+            "other_owners": [],
+            "stale_minutes": 30,
+            "active_processes": [],
+            "worktree_dirty_age_minutes": 60,
+            "latest_commit_age_minutes": 90,
+            "latest_issue_activity_age_minutes": 120,
+        }
+        cases = [
+            {
+                **base,
+                "open_prs": [
+                    {
+                        "number": 954,
+                        "updated_age_minutes": 95,
+                        "pending_checks": 0,
+                        "merge_state": "CLEAN",
+                        "is_draft": False,
+                    }
+                ],
+            },
+            {
+                **base,
+                "open_prs": [
+                    {
+                        "number": 954,
+                        "updated_age_minutes": 95,
+                        "pending_checks": 0,
+                        "merge_state": "CLEAN",
+                    }
+                ],
+            },
+        ]
+        for payload in cases:
+            res = vg.evaluate_stall_status(payload)
+            self.assertEqual(res["verdict"], "ACTIVE", f"expected ACTIVE for {payload}")
+            self.assertFalse(res["can_takeover"])
+            self.assertTrue(any("CLEAN and ready to merge" in r for r in res["reasons"]))
+
 
 class TestAutoMergeWorkflow(unittest.TestCase):
     def test_auto_merge_workflow_closes_linked_issues_safely(self) -> None:

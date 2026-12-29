@@ -279,7 +279,7 @@ cmd_inspect() {
 
   local issue_json prs_json wt_list remote_branches ps_out
   issue_json="$(gh issue view "$issue_num" --json number,state,title,labels,updatedAt,comments)"
-  prs_json="$(gh pr list --state open --limit 100 --json number,title,body,headRefName,updatedAt,mergeStateStatus,statusCheckRollup)"
+  prs_json="$(gh pr list --state open --limit 100 --json number,title,body,headRefName,updatedAt,mergeStateStatus,statusCheckRollup,isDraft)"
   wt_list="$(git -C "$REPO_ROOT" worktree list --porcelain)"
   remote_branches="$(git -C "$REPO_ROOT" for-each-ref --format='%(refname:short) %(committerdate:unix)' refs/remotes/origin)"
   ps_out="$(ps -eo pid,command 2>/dev/null || true)"
@@ -352,6 +352,7 @@ for pr in json.loads(prs_json_str):
                 "headRefName": pr.get("headRefName", ""),
                 "updated_age_minutes": parse_iso_age_min(pr.get("updatedAt")),
                 "merge_state": str(pr.get("mergeStateStatus") or ""),
+                "is_draft": bool(pr.get("isDraft")),
                 "pending_checks": pending,
             }
         )
@@ -494,7 +495,8 @@ else:
     print(f"  Open PRs:        {len(matching_prs)}")
     for pr in matching_prs:
         age_s = f"{pr['updated_age_minutes']:.1f}m ago" if pr["updated_age_minutes"] is not None else "unknown"
-        print(f"    - PR #{pr['number']} ({pr['headRefName']}) updated {age_s}, merge={pr['merge_state']}, pending_checks={pr['pending_checks']}")
+        draft_tag = " [draft]" if pr.get("is_draft") else ""
+        print(f"    - PR #{pr['number']}{draft_tag} ({pr['headRefName']}) updated {age_s}, merge={pr['merge_state']}, pending_checks={pr['pending_checks']}")
     print(f"  Remote branches: {len(matching_remote_branches)}")
     for rb in matching_remote_branches:
         age_s = f"{rb['commit_age_minutes']:.1f}m ago" if rb["commit_age_minutes"] is not None else "unknown"

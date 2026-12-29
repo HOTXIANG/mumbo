@@ -456,10 +456,11 @@ def evaluate_stall_status(payload: Dict[str, object]) -> Dict[str, object]:
         pr_num = pr.get("number", "?")
         pending = int(pr.get("pending_checks") or 0)
         merge_state = str(pr.get("merge_state") or "")
+        is_draft = bool(pr.get("is_draft"))
         age = pr.get("updated_age_minutes")
         if pending > 0:
             active_reasons.append(f"Open PR #{pr_num} has {pending} pending/running check(s).")
-        if merge_state == "CLEAN":
+        if merge_state == "CLEAN" and not is_draft:
             active_reasons.append(f"Open PR #{pr_num} is CLEAN and ready to merge.")
         if age is not None and float(age) < stale_minutes:
             active_reasons.append(
