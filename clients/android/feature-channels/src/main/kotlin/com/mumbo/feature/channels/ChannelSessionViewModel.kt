@@ -12,6 +12,8 @@ import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.AuthRefreshRequest
+import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
@@ -19,6 +21,7 @@ import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.CreateWhipIngressRequest
 import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectReadCursor
+import com.mumbo.core.network.InMemorySessionCredentialStore
 import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
@@ -36,13 +39,17 @@ import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.network.SessionCredentialStore
+import com.mumbo.core.network.SessionCredentialStoreUnavailableException
 import com.mumbo.core.network.SetReadCursorRequest
+import com.mumbo.core.network.StoredAuthSession
 import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.network.UpdateChannel
 import com.mumbo.core.network.UpdateChannelRequest
 import com.mumbo.core.network.UpdateCheckResult
 import com.mumbo.core.network.UpdateMessageRequest
 import com.mumbo.core.network.UserProfile
+import com.mumbo.core.network.canonicalAuthServerUrl
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.network.redactSensitiveMediaText
 import com.mumbo.feature.channels.ui.UpdateInstallPhase
@@ -118,7 +125,14 @@ class ChannelSessionViewModel(
     private val statusWallClockMs: () -> Long = { System.currentTimeMillis() },
     private val serverRttRefreshIntervalMs: Long = SERVER_RTT_REFRESH_INTERVAL_MS,
     private val serverStatusRefreshIntervalMs: Long = SERVER_STATUS_REFRESH_INTERVAL_MS,
+    private val sessionCredentialStore: SessionCredentialStore = InMemorySessionCredentialStore(),
 ) : ViewModel() {
+
+    private sealed interface AuthRestoreOutcome {
+        data object None : AuthRestoreOutcome
+        data object Locked : AuthRestoreOutcome
+        data class Restored(val session: StoredAuthSession) : AuthRestoreOutcome
+    }
 
     private data class SpeculativeTokenEntry(
         val serverScopeGeneration: Long,
@@ -174,7 +188,12 @@ class ChannelSessionViewModel(
     private var apiClient: MumboControlPlaneClient? = null
     // Strictly private in-memory bearer tokens; never expose in UI state, logs, or cache keys.
     private var activeJoinToken: String? = null
+    private var activeJoinTokenIdentity: String? = null
+    private var activeAuthSession: StoredAuthSession? = null
+    @Volatile
+    private var authSessionGeneration: Long = 0L
     private var adminBearerToken: String? = null
+    @Volatile
     private var sessionScopeGeneration: Long = 0L
     private var eventSequenceApplied: Long = 0L
     private var directConversationsMutationGeneration: Long = 0L
@@ -246,7 +265,7 @@ class ChannelSessionViewModel(
                     incomingMicError == lastSeenMicPublishError
                 ) {
                     updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
-                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                    updateSpeakingState(snapshot.participants, _uiState.value.effectiveLocalIdentity)
                     return@collect
                 }
                 lastNormalizedTransportSnapshot = normalizedSnapshot
@@ -366,7 +385,7 @@ class ChannelSessionViewModel(
                     _speakingState.value = SpeakingState()
                 } else {
                     updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
-                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                    updateSpeakingState(snapshot.participants, _uiState.value.effectiveLocalIdentity)
                 }
                 newMicPublishError = if (incomingMicError == null) {
                     lastSeenMicPublishError = null
@@ -994,6 +1013,9 @@ class ChannelSessionViewModel(
             _uiState.value.switchStatus.isActive
         cancelServerStatusProbing()
         advanceSessionScope()
+        authSessionGeneration += 1L
+        activeAuthSession = null
+        activeJoinTokenIdentity = null
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
         adminBearerToken = null
@@ -1006,12 +1028,14 @@ class ChannelSessionViewModel(
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         val connectGen = sessionScopeGeneration
+        val authGenAtConnect = authSessionGeneration
+        val canonicalServerKey = canonicalAuthServerUrl(bookmark.baseUrl)
         val cleanAutoJoinId = autoJoinChannelId?.trim()?.takeIf { it.isNotEmpty() }
         viewModelScope.launch {
             if (hadActiveVoice) {
                 voiceTransport.disconnect()
             }
-            if (sessionScopeGeneration != connectGen) return@launch
+            if (sessionScopeGeneration != connectGen || authSessionGeneration != authGenAtConnect) return@launch
             _uiState.update {
                 it.copy(
                     isLoading = true,
@@ -1037,6 +1061,13 @@ class ChannelSessionViewModel(
                     mentionUnreadCountsByChannel = emptyMap(),
                     typingByChannel = emptyMap(),
                     typingByDirectPeer = emptyMap(),
+                    activeAuthAccount = null,
+                    activeJoinTokenIdentity = null,
+                    isAuthSessionLocked = false,
+                    isAccountAuthSheetVisible = false,
+                    isAuthenticatingAccount = false,
+                    accountAuthError = null,
+                    directMessageRequiresAccount = false,
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
@@ -1062,22 +1093,16 @@ class ChannelSessionViewModel(
                             emptyList()
                         }
                     }
-                    val speculativeTokenDeferred = cleanAutoJoinId?.let { targetId ->
-                        async {
-                            try {
-                                client.createChannelTokenWithTiming(
-                                    channelId = targetId,
-                                    request = CreateTokenRequest(
-                                        identity = bookmark.identity,
-                                        displayName = bookmark.displayName,
-                                    ),
-                                )
-                            } catch (cancel: CancellationException) {
-                                throw cancel
-                            } catch (_: Throwable) {
-                                // Graceful fallback if target is deleted, password-gated, or unauthorized.
-                                null
-                            }
+                    val authRestoreDeferred = async {
+                        if (canonicalServerKey == null) {
+                            AuthRestoreOutcome.None
+                        } else {
+                            restoreAuthSessionForConnect(
+                                client = client,
+                                canonicalServerKey = canonicalServerKey,
+                                expectedAuthGen = authGenAtConnect,
+                                expectedScopeGen = connectGen,
+                            )
                         }
                     }
                     val info = serverInfoDeferred.await()
@@ -1095,15 +1120,47 @@ class ChannelSessionViewModel(
                             }
                         }
                     }
+                    val authRestore = authRestoreDeferred.await()
+                    val specIdentity = when (authRestore) {
+                        is AuthRestoreOutcome.Restored -> authRestore.session.user.userId
+                        AuthRestoreOutcome.Locked -> null
+                        AuthRestoreOutcome.None -> bookmark.identity
+                    }
+                    val specToken = if (cleanAutoJoinId != null && specIdentity != null) {
+                        val specDisplayName = when (authRestore) {
+                            is AuthRestoreOutcome.Restored ->
+                                authRestore.session.user.displayName.ifBlank { bookmark.displayName }
+                            else -> bookmark.displayName
+                        }
+                        val specBearer = (authRestore as? AuthRestoreOutcome.Restored)?.session?.accessToken
+                        try {
+                            client.createChannelTokenWithTiming(
+                                channelId = cleanAutoJoinId,
+                                request = CreateTokenRequest(
+                                    identity = specIdentity,
+                                    displayName = specDisplayName,
+                                ),
+                                bearerToken = specBearer,
+                            )
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Throwable) {
+                            // Graceful fallback if target is deleted, password-gated, or unauthorized.
+                            null
+                        }
+                    } else {
+                        null
+                    }
                     val initialHealthRttMs = healthDeferred.await()
                     val loadedChannels = channelsDeferred.await()
                     val loadedPresence = presenceDeferred.await()
-                    val specToken = speculativeTokenDeferred?.await()
                     ConnectFanOutResult(
                         serverInfo = info,
                         channels = loadedChannels,
                         presence = loadedPresence,
                         speculativeToken = specToken,
+                        speculativeIdentity = specIdentity,
+                        authRestore = authRestore,
                         initialHealthRttMs = initialHealthRttMs,
                     )
                 }
@@ -1113,21 +1170,26 @@ class ChannelSessionViewModel(
             } catch (err: Throwable) {
                 Result.failure(err)
             }
-            if (sessionScopeGeneration != connectGen) return@launch
+            if (sessionScopeGeneration != connectGen || authSessionGeneration != authGenAtConnect) return@launch
             val serverConnectMs = elapsedMsSince(connectStartNs)
             result.onSuccess { fanOut ->
                 val serverInfo = fanOut.serverInfo
                 val channels = fanOut.channels
                 val presence = fanOut.presence
                 lastServerConnectMs = serverConnectMs
+                val restoredSession = (fanOut.authRestore as? AuthRestoreOutcome.Restored)?.session
+                val isAuthLocked = fanOut.authRestore is AuthRestoreOutcome.Locked
+                activeAuthSession = restoredSession
                 val validSpeculative = fanOut.speculativeToken?.takeIf {
-                    cleanAutoJoinId != null && channels.any { ch -> ch.id == cleanAutoJoinId }
+                    cleanAutoJoinId != null &&
+                        fanOut.speculativeIdentity != null &&
+                        channels.any { ch -> ch.id == cleanAutoJoinId }
                 }
-                speculativeTokenEntry = if (validSpeculative != null && cleanAutoJoinId != null) {
+                speculativeTokenEntry = if (validSpeculative != null && cleanAutoJoinId != null && fanOut.speculativeIdentity != null) {
                     SpeculativeTokenEntry(
                         serverScopeGeneration = connectGen,
                         channelId = cleanAutoJoinId,
-                        identity = bookmark.identity,
+                        identity = fanOut.speculativeIdentity,
                         result = validSpeculative,
                         fetchedAtNanoTime = System.nanoTime(),
                     )
@@ -1170,6 +1232,8 @@ class ChannelSessionViewModel(
                         selectedChannelId = selected,
                         chatMessagesByChannel = nextMessages,
                         unreadCountsByChannel = nextUnread,
+                        activeAuthAccount = restoredSession?.let { authSummaryFrom(it) },
+                        isAuthSessionLocked = isAuthLocked,
                         isLoading = false,
                     )
                 }
@@ -1234,6 +1298,9 @@ class ChannelSessionViewModel(
             }
         }
         advanceSessionScope()
+        authSessionGeneration += 1L
+        activeAuthSession = null
+        activeJoinTokenIdentity = null
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
@@ -1297,6 +1364,13 @@ class ChannelSessionViewModel(
                     liveConfigByChannel = emptyMap(),
                     liveVideoTracks = emptyList(),
                     videoQoSByTrackSid = emptyMap(),
+                    activeAuthAccount = null,
+                    activeJoinTokenIdentity = null,
+                    isAuthSessionLocked = false,
+                    isAccountAuthSheetVisible = false,
+                    isAuthenticatingAccount = false,
+                    accountAuthError = null,
+                    directMessageRequiresAccount = false,
                 )
             }
             if (isServerHubForeground && _uiState.value.activeBookmark == null) {
@@ -1474,7 +1548,8 @@ class ChannelSessionViewModel(
             return
         }
         val bookmark = stateSnapshot.activeBookmark ?: return
-        if (identity == bookmark.identity) {
+        val localIdentity = stateSnapshot.effectiveLocalIdentity ?: bookmark.identity
+        if (identity == localIdentity) {
             if (stateSnapshot.pendingMovePasswordPrompt?.participant?.id == identity) {
                 _uiState.update { it.copy(pendingMovePasswordPrompt = null) }
             }
@@ -1727,6 +1802,16 @@ class ChannelSessionViewModel(
             return
         }
         val bookmark = _uiState.value.activeBookmark ?: return
+        if (_uiState.value.isAuthSessionLocked) {
+            _uiState.update { it.copy(isAccountAuthSheetVisible = true) }
+            showFeedback(
+                FeedbackType.Info,
+                "Sign in to unlock your saved account session.",
+                FeedbackAction.OPEN_ACCOUNT_AUTH,
+                "Sign In",
+            )
+            return
+        }
         // Ignore duplicate tap for the exact channel already in flight; other channels supersede (latest-wins).
         if (_uiState.value.switchStatus.isTargeting(channel.id)) return
 
@@ -1754,23 +1839,30 @@ class ChannelSessionViewModel(
         channelSwitchJob = viewModelScope.launch {
             val joinStartNs = System.nanoTime()
             val scopeGenAtJoin = sessionScopeGeneration
+            val authGenAtJoin = authSessionGeneration
+            val signedInSession = activeAuthSession?.takeIf { it.isSignedInAccount }
+            val mintIdentity = signedInSession?.user?.userId ?: bookmark.identity
+            val mintDisplayName = signedInSession?.user?.displayName?.takeIf { it.isNotBlank() }
+                ?: bookmark.displayName
+            val mintBearerToken = signedInSession?.accessToken
             val serverConnectMsForJoin = lastServerConnectMs
             var pendingToken: String? = null
             try {
                 val tokenResult = consumeSpeculativeToken(
                     serverScopeGeneration = scopeGenAtJoin,
                     channelId = channel.id,
-                    identity = bookmark.identity,
+                    identity = mintIdentity,
                 ) ?: client.createChannelTokenWithTiming(
                     channelId = channel.id,
                     request = CreateTokenRequest(
-                        identity = bookmark.identity,
-                        displayName = bookmark.displayName,
+                        identity = mintIdentity,
+                        displayName = mintDisplayName,
                     ),
+                    bearerToken = mintBearerToken,
                 )
                 val joinToken = tokenResult.token
                 pendingToken = joinToken.token
-                if (gen != channelSwitchGen) return@launch
+                if (gen != channelSwitchGen || sessionScopeGeneration != scopeGenAtJoin || authSessionGeneration != authGenAtJoin) return@launch
                 advanceChannelSwitch(gen, ChannelSwitchPhase.REQUESTING_TOKEN, ChannelSwitchProgress.TOKEN_RECEIVED)
 
                 val tokenTiming = JoinTimingDiagnostics(
@@ -1800,7 +1892,7 @@ class ChannelSessionViewModel(
                 } finally {
                     progressTicker.cancel()
                 }
-                if (gen != channelSwitchGen) return@launch
+                if (gen != channelSwitchGen || sessionScopeGeneration != scopeGenAtJoin || authSessionGeneration != authGenAtJoin) return@launch
                 val transportTiming = voiceTransport.state.value.switchStatus.timing
                 val timeToEnterMs = elapsedMsSince(joinStartNs)
                 val mergedTiming = mergeJoinTiming(
@@ -1841,7 +1933,10 @@ class ChannelSessionViewModel(
                 clearDirectReadState()
                 cancelAllAttachmentUploads()
                 clearSensitiveAttachmentState()
-                activeJoinToken = joinToken.token
+                setActiveJoinTokenBinding(
+                    token = joinToken.token,
+                    identity = joinToken.identity.ifBlank { mintIdentity },
+                )
                 activeVoiceNodeUrl = joinToken.url
 
                 if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
@@ -2180,7 +2275,7 @@ class ChannelSessionViewModel(
     fun toggleIgnoreUser(identity: String) {
         val clean = identity.trim()
         if (clean.isEmpty()) return
-        val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
+        val self = _uiState.value.effectiveLocalIdentity.orEmpty()
         if (self.isNotEmpty() && clean == self) return
         _uiState.update { current ->
             val nextIgnored = if (clean in current.ignoredIdentities) {
@@ -2195,7 +2290,7 @@ class ChannelSessionViewModel(
     fun openDirectConversation(peerIdentity: String, displayName: String? = null) {
         val cleanPeer = peerIdentity.trim()
         if (cleanPeer.isEmpty()) return
-        val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
+        val self = _uiState.value.effectiveLocalIdentity.orEmpty()
         if (self.isNotEmpty() && cleanPeer == self) return
         typingComposerEmitter.stop()
         val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
@@ -2270,7 +2365,12 @@ class ChannelSessionViewModel(
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                if ((err as? MumboApiException.HttpError)?.isAccountRequired == true &&
+                    isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)
+                ) {
+                    _uiState.update { it.copy(directMessageRequiresAccount = true) }
+                }
                 // Silent fail-safe; never log DM inbox, peer identities, or tokens.
             }
         }
@@ -2377,7 +2477,7 @@ class ChannelSessionViewModel(
         require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
         val bookmark = _uiState.value.activeBookmark
         val serverUrl = bookmark?.baseUrl.orEmpty()
-        val identity = bookmark?.identity.orEmpty()
+        val identity = _uiState.value.effectiveLocalIdentity.orEmpty()
         if (variant == AttachmentVariant.ORIGINAL) {
             val localFile = attachmentCache.cachedOriginalFile(attachmentId)
             if (localFile != null) {
@@ -2458,7 +2558,7 @@ class ChannelSessionViewModel(
         attachmentCache.markExpired(
             attachmentId = attachmentId,
             serverUrl = bookmark?.baseUrl.orEmpty(),
-            identity = bookmark?.identity.orEmpty(),
+            identity = _uiState.value.effectiveLocalIdentity.orEmpty(),
         )
     }
 
@@ -2910,7 +3010,12 @@ class ChannelSessionViewModel(
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
+                if ((err as? MumboApiException.HttpError)?.isAccountRequired == true &&
+                    isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)
+                ) {
+                    _uiState.update { it.copy(directMessageRequiresAccount = true) }
+                }
                 // Silent fail-safe; never log DM bodies, peers, cursors, or receipts.
             }
         }
@@ -2996,7 +3101,7 @@ class ChannelSessionViewModel(
         val body = rawBody.trim()
         val state = _uiState.value
         val peer = state.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        val self = state.activeBookmark?.identity?.trim().orEmpty()
+        val self = state.effectiveLocalIdentity.orEmpty()
         if (self.isNotEmpty() && peer == self) return
         val hasInFlight = state.pendingAttachments.any {
             it.status == PendingAttachmentStatus.Compressing ||
@@ -3022,7 +3127,7 @@ class ChannelSessionViewModel(
             isDirectMessage = true,
         )
         val senderId = self.ifEmpty { "local" }
-        val senderName = state.activeBookmark?.displayName ?: "You"
+        val senderName = state.effectiveLocalDisplayName
         val clientMsgId = UUID.randomUUID().toString()
         val nowMs = System.currentTimeMillis()
         val nowIso = formatIsoUtc(nowMs)
@@ -3129,16 +3234,33 @@ class ChannelSessionViewModel(
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
-                } catch (_: Throwable) {
+                } catch (err: Throwable) {
                     if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
-                    // Generic non-leaky error string: never log or surface DM bodies/peers/tokens.
-                    markLocalDirectMessageState(
-                        peerIdentity = peer,
-                        clientMsgId = clientMsgId,
-                        state = MessageDeliveryState.FAILED,
-                        error = MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR,
-                    )
-                    showFeedback(FeedbackType.Error, MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR)
+                    val isAccountRequired = (err as? MumboApiException.HttpError)?.isAccountRequired == true
+                    if (isAccountRequired) {
+                        _uiState.update { it.copy(directMessageRequiresAccount = true) }
+                        markLocalDirectMessageState(
+                            peerIdentity = peer,
+                            clientMsgId = clientMsgId,
+                            state = MessageDeliveryState.FAILED,
+                            error = MentionsAndDmPolicy.ACCOUNT_REQUIRED_DM_ERROR,
+                        )
+                        showFeedback(
+                            FeedbackType.Error,
+                            MentionsAndDmPolicy.ACCOUNT_REQUIRED_DM_ERROR,
+                            FeedbackAction.OPEN_ACCOUNT_AUTH,
+                            "Sign In",
+                        )
+                    } else {
+                        // Generic non-leaky error string: never log or surface DM bodies/peers/tokens.
+                        markLocalDirectMessageState(
+                            peerIdentity = peer,
+                            clientMsgId = clientMsgId,
+                            state = MessageDeliveryState.FAILED,
+                            error = MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR,
+                        )
+                        showFeedback(FeedbackType.Error, MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR)
+                    }
                 }
             }
         }
@@ -3157,7 +3279,7 @@ class ChannelSessionViewModel(
         val body = rawBody.trim()
         if (cleanChannelId.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
         val state = _uiState.value
-        val localIdentity = state.activeBookmark?.identity?.trim()
+        val localIdentity = state.effectiveLocalIdentity
         val previous = state.chatMessagesByChannel[cleanChannelId]
             ?.firstOrNull { it.id == cleanMessageId }
             ?: return
@@ -3273,7 +3395,7 @@ class ChannelSessionViewModel(
         val body = rawBody.trim()
         if (cleanPeer.isEmpty() || cleanMessageId.isEmpty() || body.isEmpty()) return
         val state = _uiState.value
-        val localIdentity = state.activeBookmark?.identity?.trim()
+        val localIdentity = state.effectiveLocalIdentity
         val previous = state.directMessagesByPeer[cleanPeer]
             ?.firstOrNull { it.id == cleanMessageId }
             ?: return
@@ -3436,8 +3558,8 @@ class ChannelSessionViewModel(
         typingComposerEmitter.stop()
 
         val channelId = state.currentChatChannelId ?: return
-        val senderId = state.activeBookmark?.identity ?: "local"
-        val senderName = state.activeBookmark?.displayName ?: "You"
+        val senderId = state.effectiveLocalIdentity ?: "local"
+        val senderName = state.effectiveLocalDisplayName
         val clientMsgId = UUID.randomUUID().toString()
         val client = apiClient
         val token = activeJoinToken
@@ -4186,7 +4308,7 @@ class ChannelSessionViewModel(
     }
 
     private fun clearSensitiveAttachmentState() {
-        activeJoinToken = null
+        clearActiveJoinTokenBinding()
         attachmentCache.clear()
         SharedBitmapCacheRegistry.clearAll()
     }
@@ -4717,7 +4839,7 @@ class ChannelSessionViewModel(
                 eventSequenceApplied += 1L
                 val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
                     ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
-                val localIdentity = _uiState.value.activeBookmark?.identity
+                val localIdentity = _uiState.value.effectiveLocalIdentity
                 val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
                 val isFromSelf = !localIdentity.isNullOrBlank() && dto.senderIdentity == localIdentity
                 val isCurrentlyViewed = _uiState.value.currentChatChannelId == targetChannelId &&
@@ -4785,7 +4907,7 @@ class ChannelSessionViewModel(
                 if (dto.scope == "direct" || !dto.recipientIdentity.isNullOrBlank()) return
                 val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
                     ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
-                val localIdentity = _uiState.value.activeBookmark?.identity
+                val localIdentity = _uiState.value.effectiveLocalIdentity
                 val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
                 _uiState.update { current ->
                     val existing = current.chatMessagesByChannel[targetChannelId].orEmpty()
@@ -4804,7 +4926,7 @@ class ChannelSessionViewModel(
 
             PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED -> {
                 val dto = event.message ?: return
-                val localIdentity = _uiState.value.activeBookmark?.identity
+                val localIdentity = _uiState.value.effectiveLocalIdentity
                 // Fail closed: silently drop unauthorized third-party events without logging.
                 val peerIdentity = MentionsAndDmPolicy.resolveDirectPeerIdentity(dto, localIdentity) ?: return
                 val converted = messageDtoToUi(
@@ -4842,7 +4964,7 @@ class ChannelSessionViewModel(
 
             PublicEvent.TYPE_DIRECT_MESSAGE_CREATED -> {
                 val dto = event.message ?: return
-                val localIdentity = _uiState.value.activeBookmark?.identity
+                val localIdentity = _uiState.value.effectiveLocalIdentity
                 // Fail closed: silently drop unauthorized third-party events without logging.
                 val peerIdentity = MentionsAndDmPolicy.resolveDirectPeerIdentity(dto, localIdentity) ?: return
                 val converted = messageDtoToUi(
@@ -5028,13 +5150,16 @@ class ChannelSessionViewModel(
         val channels: List<Channel>,
         val presence: List<com.mumbo.core.network.PresenceParticipant>,
         val speculativeToken: JoinTokenResult?,
+        val speculativeIdentity: String? = null,
+        val authRestore: AuthRestoreOutcome = AuthRestoreOutcome.None,
         val initialHealthRttMs: Long,
     )
 
     private fun captureScope(): SessionScope? {
-        val bookmark = _uiState.value.activeBookmark ?: return null
+        val state = _uiState.value
+        val bookmark = state.activeBookmark ?: return null
         val serverKey = bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
-        val identity = bookmark.identity.trim()
+        val identity = state.effectiveLocalIdentity.orEmpty()
         if (serverKey.isEmpty() || identity.isEmpty()) return null
         return SessionScope(
             generation = sessionScopeGeneration,
@@ -5050,9 +5175,10 @@ class ChannelSessionViewModel(
         matchJoinToken: Boolean = false,
     ): Boolean {
         if (sessionScopeGeneration != scope.generation) return false
-        val bookmark = _uiState.value.activeBookmark ?: return false
+        val state = _uiState.value
+        val bookmark = state.activeBookmark ?: return false
         val currentServerKey = bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
-        val currentIdentity = bookmark.identity.trim()
+        val currentIdentity = state.effectiveLocalIdentity.orEmpty()
         if (currentServerKey != scope.serverKey || currentIdentity != scope.identity) return false
         if (requireJoinToken) {
             val currentToken = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() } ?: return false
@@ -5125,7 +5251,7 @@ class ChannelSessionViewModel(
 
     private fun applyTypingUpdatedEvent(event: PublicEvent, payload: TypingUpdatedPayload) {
         val state = _uiState.value
-        val selfIdentity = state.activeBookmark?.identity
+        val selfIdentity = state.effectiveLocalIdentity
         val channelId = (payload.channelId ?: event.channelId).orEmpty().trim()
         val directPeerKey = if (payload.scope == "direct") {
             TypingIndicatorPolicy.resolveDirectPeerIdentity(payload, selfIdentity) ?: return
@@ -5433,7 +5559,7 @@ class ChannelSessionViewModel(
                     hasAvatar = payload.hasAvatar,
                     avatarEtag = payload.avatarEtag,
                 )
-                recordReportedChannelCursor(channelId, listOf(cursor), _uiState.value.activeBookmark?.identity)
+                recordReportedChannelCursor(channelId, listOf(cursor), _uiState.value.effectiveLocalIdentity)
                 _uiState.update { current ->
                     current.copy(
                         channelReadCursorsByChannel = mergeChannelReadCursorsMap(
@@ -5446,7 +5572,7 @@ class ChannelSessionViewModel(
             }
 
             "direct" -> {
-                val localIdentity = _uiState.value.activeBookmark?.identity
+                val localIdentity = _uiState.value.effectiveLocalIdentity
                 // Fail closed: reject any DM read cursor event unless localIdentity is a participant.
                 if (!ReadReceiptPolicy.isAuthorizedDirectEvent(payload, localIdentity)) return
                 val local = localIdentity!!.trim()
@@ -5601,9 +5727,531 @@ class ChannelSessionViewModel(
         return formatter.format(Date(if (epochMs > 0L) epochMs else System.currentTimeMillis()))
     }
 
-    private fun showFeedback(type: FeedbackType, message: String) {
-        _uiState.update { it.copy(feedback = FeedbackMessage(type, message)) }
+    private fun showFeedback(
+        type: FeedbackType,
+        message: String,
+        action: FeedbackAction? = null,
+        actionLabel: String? = null,
+    ) {
+        _uiState.update {
+            it.copy(
+                feedback = FeedbackMessage(
+                    type = type,
+                    message = message,
+                    action = action,
+                    actionLabel = actionLabel,
+                ),
+            )
+        }
     }
+
+    // ---- Account Authentication, Session Persistence & Live Re-Mint ----
+
+    fun handleFeedbackAction(action: FeedbackAction) {
+        when (action) {
+            FeedbackAction.OPEN_ACCOUNT_AUTH -> {
+                dismissFeedback()
+                openAccountAuthSheet()
+            }
+        }
+    }
+
+    fun openAccountAuthSheet() {
+        _uiState.update { it.copy(isAccountAuthSheetVisible = true, accountAuthError = null) }
+    }
+
+    fun dismissAccountAuthSheet() {
+        _uiState.update { it.copy(isAccountAuthSheetVisible = false, accountAuthError = null) }
+    }
+
+    fun clearAccountAuthError() {
+        _uiState.update { it.copy(accountAuthError = null) }
+    }
+
+    fun authenticateSession(request: AuthSessionRequest) {
+        val client = apiClient ?: run {
+            _uiState.update { it.copy(accountAuthError = "Connect to a server before signing in.") }
+            return
+        }
+        val bookmark = _uiState.value.activeBookmark ?: return
+        val serverKey = canonicalAuthServerUrl(bookmark.baseUrl) ?: run {
+            _uiState.update { it.copy(accountAuthError = "Invalid server address.") }
+            return
+        }
+        val expectedScopeGen = sessionScopeGeneration
+        authSessionGeneration += 1L
+        val expectedAuthGen = authSessionGeneration
+        _uiState.update {
+            it.copy(
+                isAuthenticatingAccount = true,
+                accountAuthError = null,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val response = client.createAuthSession(request)
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                val stored = StoredAuthSession(
+                    serverUrl = serverKey,
+                    user = response.user,
+                    accessToken = response.accessToken,
+                    accessExpiresAt = response.accessExpiresAt,
+                    refreshToken = response.refreshToken,
+                    refreshExpiresAt = response.refreshExpiresAt,
+                    familyId = response.familyId,
+                    authMethod = response.authMethod,
+                )
+                val saveWarning = try {
+                    withContext(ioDispatcher) {
+                        if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                            sessionCredentialStore.save(stored)
+                        }
+                    }
+                    null
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: SessionCredentialStoreUnavailableException) {
+                    "Signed in for this session, but encrypted storage is unavailable."
+                }
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                activeAuthSession = stored
+                speculativeTokenEntry = null
+                _uiState.update {
+                    it.copy(
+                        activeAuthAccount = authSummaryFrom(stored),
+                        isAuthSessionLocked = false,
+                        isAuthenticatingAccount = false,
+                        isAccountAuthSheetVisible = false,
+                        accountAuthError = null,
+                        directMessageRequiresAccount = false,
+                    )
+                }
+                val activeChannel = _uiState.value.activeChannel
+                if (activeChannel != null) {
+                    reMintActiveChannelAfterAuthChange(
+                        client = client,
+                        channel = activeChannel,
+                        session = stored,
+                        expectedAuthGen = expectedAuthGen,
+                        expectedScopeGen = expectedScopeGen,
+                        expectedServerKey = serverKey,
+                        saveWarning = saveWarning,
+                    )
+                } else {
+                    refreshChannels()
+                    if (saveWarning != null) {
+                        showFeedback(FeedbackType.Info, saveWarning)
+                    } else {
+                        showFeedback(FeedbackType.Success, "Signed in as ${stored.user.displayName}.")
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                val safeMessage = com.mumbo.core.network.AccountAuthErrorMapper.userMessage(err)
+                _uiState.update {
+                    it.copy(
+                        isAuthenticatingAccount = false,
+                        accountAuthError = safeMessage,
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshAuthSession() {
+        val client = apiClient ?: return
+        val bookmark = _uiState.value.activeBookmark ?: return
+        val serverKey = canonicalAuthServerUrl(bookmark.baseUrl) ?: return
+        val stored = activeAuthSession ?: return
+        if (stored.refreshToken.isBlank()) return
+        val expectedScopeGen = sessionScopeGeneration
+        authSessionGeneration += 1L
+        val expectedAuthGen = authSessionGeneration
+        viewModelScope.launch {
+            try {
+                val rotated = client.refreshAuthSession(AuthRefreshRequest(refreshToken = stored.refreshToken))
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                val updated = StoredAuthSession(
+                    serverUrl = serverKey,
+                    user = rotated.user,
+                    accessToken = rotated.accessToken,
+                    accessExpiresAt = rotated.accessExpiresAt,
+                    refreshToken = rotated.refreshToken,
+                    refreshExpiresAt = rotated.refreshExpiresAt,
+                    familyId = rotated.familyId,
+                    authMethod = rotated.authMethod,
+                )
+                try {
+                    withContext(ioDispatcher) {
+                        if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                            sessionCredentialStore.save(updated)
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: SessionCredentialStoreUnavailableException) {
+                    // Keep in-memory rotated session active; never downgrade to Guest.
+                }
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                activeAuthSession = updated
+                _uiState.update {
+                    it.copy(
+                        activeAuthAccount = authSummaryFrom(updated),
+                        isAuthSessionLocked = false,
+                        directMessageRequiresAccount = false,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                if ((err as? MumboApiException.HttpError)?.isAuthSessionInvalid == true) {
+                    withContext(ioDispatcher) {
+                        if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                            sessionCredentialStore.clear(serverKey)
+                        }
+                    }
+                    if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) return@launch
+                    activeAuthSession = null
+                    clearActiveJoinTokenBinding()
+                    _uiState.update {
+                        it.copy(
+                            activeAuthAccount = null,
+                            isAuthSessionLocked = false,
+                        )
+                    }
+                    showFeedback(
+                        FeedbackType.Error,
+                        "Your session has expired. Please sign in again.",
+                        FeedbackAction.OPEN_ACCOUNT_AUTH,
+                        "Sign In",
+                    )
+                }
+                // Preserve stored session on transient network/5xx errors without downgrading to Guest.
+            }
+        }
+    }
+
+    fun logoutAuthSession(keepConnectedAsGuest: Boolean = false) {
+        val client = apiClient
+        val bookmark = _uiState.value.activeBookmark
+        val serverKey = bookmark?.baseUrl?.let { canonicalAuthServerUrl(it) }
+        val tokenToRevoke = activeAuthSession?.accessToken
+        val refreshToRevoke = activeAuthSession?.refreshToken
+        val previousChannel = _uiState.value.activeChannel
+        val allowGuestStay = keepConnectedAsGuest &&
+            _uiState.value.serverInfo?.normalizedAuthMode == "optional"
+        val expectedScopeGen = sessionScopeGeneration
+        authSessionGeneration += 1L
+        val expectedAuthGen = authSessionGeneration
+        activeAuthSession = null
+        speculativeTokenEntry = null
+        cancelActiveSwitch(resetStatus = true)
+        clearDirectReadState()
+        cancelAllAttachmentUploads()
+        clearSensitiveAttachmentState()
+        _uiState.update {
+            it.copy(
+                activeAuthAccount = null,
+                activeJoinTokenIdentity = null,
+                isAuthSessionLocked = false,
+                isAccountAuthSheetVisible = false,
+                isAuthenticatingAccount = false,
+                accountAuthError = null,
+                directMessageRequiresAccount = false,
+                directConversations = emptyList(),
+                directMessagesByPeer = emptyMap(),
+                activeDirectPeer = null,
+                activeDirectPeerDisplayName = null,
+                directUnreadCountsByPeer = emptyMap(),
+                directSelfCursorsByPeer = emptyMap(),
+                directPeerReceiptsByPeer = emptyMap(),
+            )
+        }
+        viewModelScope.launch {
+            if (serverKey != null) {
+                withContext(ioDispatcher) {
+                    if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                        sessionCredentialStore.clear(serverKey)
+                    }
+                }
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                    return@launch
+                }
+            }
+            if (previousChannel != null) {
+                runCatching { voiceTransport.disconnectSplitStreamRoom() }
+                voiceTransport.disconnect()
+                activeVoiceNodeUrl = null
+                _uiState.update {
+                    it.copy(
+                        activeChannelId = null,
+                        mediaQoS = null,
+                        isScreenSharing = false,
+                    )
+                }
+            }
+            try {
+                if (client != null && (!tokenToRevoke.isNullOrBlank() || !refreshToRevoke.isNullOrBlank())) {
+                    client.logoutAuthSession(
+                        bearerToken = tokenToRevoke,
+                        refreshToken = refreshToRevoke,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Local sign-out always succeeds even if server revoke is unreachable.
+            }
+            if (serverKey != null && !isAuthGuardValid(expectedAuthGen, expectedScopeGen, serverKey)) {
+                return@launch
+            }
+            if (allowGuestStay && previousChannel != null) {
+                joinChannel(previousChannel)
+            } else {
+                client?.let { startEventSync(it) }
+                showFeedback(FeedbackType.Info, "Signed out.")
+            }
+        }
+    }
+
+    private suspend fun restoreAuthSessionForConnect(
+        client: MumboControlPlaneClient,
+        canonicalServerKey: String,
+        expectedAuthGen: Long,
+        expectedScopeGen: Long,
+    ): AuthRestoreOutcome {
+        val stored = try {
+            withContext(ioDispatcher) {
+                sessionCredentialStore.load(canonicalServerKey)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: SessionCredentialStoreUnavailableException) {
+            return AuthRestoreOutcome.Locked
+        } ?: return AuthRestoreOutcome.None
+
+        if (stored.isGuest || stored.accessToken.isBlank()) {
+            return AuthRestoreOutcome.None
+        }
+
+        return try {
+            val me = client.getAuthMe(stored.accessToken)
+            if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                return AuthRestoreOutcome.None
+            }
+            val refreshedMeta = stored.copy(
+                user = me.user,
+                accessExpiresAt = me.accessExpiresAt,
+                familyId = me.familyId,
+                authMethod = me.authMethod,
+            )
+            if (refreshedMeta != stored) {
+                try {
+                    withContext(ioDispatcher) {
+                        if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                            sessionCredentialStore.save(refreshedMeta)
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: SessionCredentialStoreUnavailableException) {
+                    // Keep verified session in memory for this connection.
+                }
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                    return AuthRestoreOutcome.None
+                }
+            }
+            AuthRestoreOutcome.Restored(refreshedMeta)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                return AuthRestoreOutcome.None
+            }
+            val httpErr = err as? MumboApiException.HttpError
+            if (httpErr?.isAuthSessionInvalid == true && stored.refreshToken.isNotBlank()) {
+                try {
+                    val rotated = client.refreshAuthSession(
+                        AuthRefreshRequest(refreshToken = stored.refreshToken),
+                    )
+                    if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                        return AuthRestoreOutcome.None
+                    }
+                    val updated = StoredAuthSession(
+                        serverUrl = canonicalServerKey,
+                        user = rotated.user,
+                        accessToken = rotated.accessToken,
+                        accessExpiresAt = rotated.accessExpiresAt,
+                        refreshToken = rotated.refreshToken,
+                        refreshExpiresAt = rotated.refreshExpiresAt,
+                        familyId = rotated.familyId,
+                        authMethod = rotated.authMethod,
+                    )
+                    try {
+                        withContext(ioDispatcher) {
+                            if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                                sessionCredentialStore.save(updated)
+                            }
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: SessionCredentialStoreUnavailableException) {
+                        // Keep rotated session in memory without downgrading.
+                    }
+                    if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                        return AuthRestoreOutcome.None
+                    }
+                    AuthRestoreOutcome.Restored(updated)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (refreshErr: Throwable) {
+                    if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                        return AuthRestoreOutcome.None
+                    }
+                    if ((refreshErr as? MumboApiException.HttpError)?.isAuthSessionInvalid == true) {
+                        withContext(ioDispatcher) {
+                            if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                                sessionCredentialStore.clear(canonicalServerKey)
+                            }
+                        }
+                        AuthRestoreOutcome.None
+                    } else {
+                        AuthRestoreOutcome.Locked
+                    }
+                }
+            } else if (httpErr?.isAuthSessionInvalid == true) {
+                withContext(ioDispatcher) {
+                    if (isAuthGuardValid(expectedAuthGen, expectedScopeGen, canonicalServerKey)) {
+                        sessionCredentialStore.clear(canonicalServerKey)
+                    }
+                }
+                AuthRestoreOutcome.None
+            } else {
+                // Transient outage/5xx: keep stored session locked rather than downgrading to Guest.
+                AuthRestoreOutcome.Locked
+            }
+        }
+    }
+
+    private suspend fun reMintActiveChannelAfterAuthChange(
+        client: MumboControlPlaneClient,
+        channel: Channel,
+        session: StoredAuthSession,
+        expectedAuthGen: Long,
+        expectedScopeGen: Long,
+        expectedServerKey: String,
+        saveWarning: String?,
+    ) {
+        val previousIdentity = activeJoinTokenIdentity ?: _uiState.value.activeBookmark?.identity?.trim()
+        val activeDirectPeerBefore = _uiState.value.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
+        try {
+            val tokenResult = client.createChannelTokenWithTiming(
+                channelId = channel.id,
+                request = CreateTokenRequest(
+                    identity = session.user.userId,
+                    displayName = session.user.displayName,
+                ),
+                bearerToken = session.accessToken,
+            )
+            if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, expectedServerKey)) return
+            if (_uiState.value.activeChannelId != channel.id) return
+            val joinToken = tokenResult.token
+            val confirmedIdentity = joinToken.identity.ifBlank { session.user.userId }
+            setActiveJoinTokenBinding(joinToken.token, confirmedIdentity)
+            activeVoiceNodeUrl = joinToken.url
+            if (previousIdentity != confirmedIdentity) {
+                voiceTransport.connect(joinToken)
+                if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, expectedServerKey)) return
+                if (_uiState.value.activeChannelId != channel.id) return
+            }
+            startEventSync(client)
+            loadChannelHistory(channel.id)
+            refreshChannelReadCursors(channel.id)
+            refreshChannels()
+            loadDirectConversations()
+            if (activeDirectPeerBefore != null) {
+                loadDirectMessages(activeDirectPeerBefore)
+            }
+            if (saveWarning != null) {
+                showFeedback(FeedbackType.Info, saveWarning)
+            } else {
+                showFeedback(FeedbackType.Success, "Signed in as ${session.user.displayName}.")
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, expectedServerKey)) return
+            // Critical invariant: NEVER reuse a stale Guest join token after re-mint fails.
+            clearActiveJoinTokenBinding()
+            activeVoiceNodeUrl = null
+            runCatching { voiceTransport.disconnectSplitStreamRoom() }
+            runCatching { voiceTransport.disconnect() }
+            _uiState.update {
+                it.copy(
+                    activeChannelId = null,
+                    mediaQoS = null,
+                    isScreenSharing = false,
+                )
+            }
+            startEventSync(client)
+            showFeedback(
+                FeedbackType.Error,
+                "Signed in, but failed to refresh channel session. Rejoin #${channel.name} to continue.",
+            )
+        }
+    }
+
+    private fun setActiveJoinTokenBinding(token: String, identity: String) {
+        val cleanToken = token.trim()
+        val cleanIdentity = identity.trim()
+        activeJoinToken = cleanToken.takeIf { it.isNotEmpty() }
+        activeJoinTokenIdentity = cleanIdentity.takeIf { it.isNotEmpty() }
+        _uiState.update { current ->
+            if (current.activeJoinTokenIdentity == activeJoinTokenIdentity) {
+                current
+            } else {
+                current.copy(activeJoinTokenIdentity = activeJoinTokenIdentity)
+            }
+        }
+    }
+
+    private fun clearActiveJoinTokenBinding() {
+        activeJoinToken = null
+        activeJoinTokenIdentity = null
+        _uiState.update { current ->
+            if (current.activeJoinTokenIdentity == null) {
+                current
+            } else {
+                current.copy(activeJoinTokenIdentity = null)
+            }
+        }
+    }
+
+    private fun isAuthGuardValid(
+        expectedAuthGen: Long,
+        expectedScopeGen: Long,
+        expectedServerKey: String,
+    ): Boolean {
+        if (authSessionGeneration != expectedAuthGen) return false
+        if (sessionScopeGeneration != expectedScopeGen) return false
+        val currentServerKey = _uiState.value.activeBookmark?.baseUrl
+            ?.let { canonicalAuthServerUrl(it) }
+            ?: return false
+        return currentServerKey == expectedServerKey
+    }
+
+    private fun authSummaryFrom(session: StoredAuthSession): ResolvedAccountSummary =
+        ResolvedAccountSummary(
+            userId = session.user.userId,
+            displayName = session.user.displayName.ifBlank { session.user.username.ifBlank { session.user.userId } },
+            username = session.user.username,
+            provider = session.user.provider,
+            authMethod = session.authMethod,
+            expiresAt = session.accessExpiresAt,
+        )
 
     private fun appendSystemMessage(
         existing: Map<String, List<ChannelChatMessage>>,
@@ -5727,6 +6375,7 @@ class ChannelSessionViewModel(
             currentVersionCode: Long = 1L,
             preferredAbi: String = "arm64-v8a",
             updatesCacheDir: File? = null,
+            sessionCredentialStore: SessionCredentialStore = InMemorySessionCredentialStore(),
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -5741,6 +6390,7 @@ class ChannelSessionViewModel(
                     currentVersionCode = currentVersionCode,
                     preferredAbi = preferredAbi,
                     updatesCacheDir = updatesCacheDir,
+                    sessionCredentialStore = sessionCredentialStore,
                 ) as T
             }
         }

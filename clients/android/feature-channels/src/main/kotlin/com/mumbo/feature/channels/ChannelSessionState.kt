@@ -234,11 +234,38 @@ enum class FeedbackType {
     Error,
 }
 
+enum class FeedbackAction {
+    OPEN_ACCOUNT_AUTH,
+}
+
 @Immutable
 data class FeedbackMessage(
     val type: FeedbackType,
     val message: String,
+    val action: FeedbackAction? = null,
+    val actionLabel: String? = null,
 )
+
+/**
+ * Redacted summary of the signed-in server account held in UI state.
+ * Strictly omits raw access/refresh tokens so secrets never enter Compose state, logs, or MCP snapshots.
+ */
+@Immutable
+data class ResolvedAccountSummary(
+    val userId: String,
+    val displayName: String,
+    val username: String = "",
+    val provider: String = "guest",
+    val authMethod: String = "guest",
+    val expiresAt: String = "",
+) {
+    val isGuest: Boolean
+        get() = authMethod.equals("guest", ignoreCase = true) ||
+            provider.equals("guest", ignoreCase = true)
+
+    val isSignedInAccount: Boolean
+        get() = !isGuest && userId.isNotBlank()
+}
 
 /**
  * Audio / VAD settings state replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
@@ -754,7 +781,48 @@ data class ChannelSessionUiState(
     val pendingMovePasswordPrompt: MovePasswordPromptState? = null,
     // In-app APK updater state (`ADR 0007`, `docs/ui-reference/in-app-updates/README.md`).
     val updateState: UpdateUiState = UpdateUiState(),
+    // Account Auth & Guest DM access state (zero raw tokens ever stored in UI state).
+    val activeAuthAccount: ResolvedAccountSummary? = null,
+    val activeJoinTokenIdentity: String? = null,
+    val isAuthSessionLocked: Boolean = false,
+    val isAccountAuthSheetVisible: Boolean = false,
+    val isAuthenticatingAccount: Boolean = false,
+    val accountAuthError: String? = null,
+    val directMessageRequiresAccount: Boolean = false,
 ) {
+    /** True when the user has an authenticated non-guest account on the active server. */
+    val isSignedInAccount: Boolean
+        get() = activeAuthAccount?.isSignedInAccount == true
+
+    /** True only when the server explicitly advertises `guest_direct_messages: false`. */
+    val isGuestDirectMessagesExplicitlyDisabled: Boolean
+        get() = serverInfo?.areGuestDirectMessagesExplicitlyDisabled == true
+
+    /**
+     * Shows the static inline banner above the DM composer when viewing a DM thread as a Guest
+     * and the server either disables guest DMs or returned `403 account_required`.
+     */
+    val shouldShowGuestDirectMessageBanner: Boolean
+        get() = isViewingDirectMessage &&
+            !isSignedInAccount &&
+            (isGuestDirectMessagesExplicitlyDisabled || directMessageRequiresAccount)
+
+    /**
+     * Authoritative local sender/self identity matching Apple `MumboSessionStore.effectiveLocalIdentity`:
+     * 1. Server-confirmed `activeJoinTokenIdentity` (bound strictly to the live join token);
+     * 2. Signed-in non-guest account `user.userId` (`usr_...`);
+     * 3. Fallback `activeBookmark?.identity` strictly for Guests.
+     */
+    val effectiveLocalIdentity: String?
+        get() = activeJoinTokenIdentity?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeAuthAccount?.takeIf { it.isSignedInAccount }?.userId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeBookmark?.identity?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** Display name paired with [effectiveLocalIdentity]. */
+    val effectiveLocalDisplayName: String
+        get() = activeAuthAccount?.takeIf { it.isSignedInAccount }?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeBookmark?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "You"
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
             val merged = LinkedHashMap<String, MutableList<VoiceParticipant>>()
@@ -942,7 +1010,7 @@ data class ChannelSessionUiState(
         isDirectMessage: Boolean,
         channelId: String? = currentChatChannelId,
     ): List<MentionCandidate> {
-        val self = activeBookmark?.identity?.trim().orEmpty()
+        val self = effectiveLocalIdentity.orEmpty()
         val byIdentity = LinkedHashMap<String, MentionCandidate>()
 
         // 1. Active channel participants first.
@@ -1023,7 +1091,7 @@ data class ChannelSessionUiState(
             participants = presenceParticipants,
             existingConversations = directConversations,
             query = query,
-            selfIdentity = activeBookmark?.identity,
+            selfIdentity = effectiveLocalIdentity,
             ignoredIdentities = ignoredIdentities,
         )
 
@@ -1032,7 +1100,7 @@ data class ChannelSessionUiState(
         val cursors = channelReadCursorsByChannel[channelId].orEmpty()
         return ReadReceiptPolicy.countOtherChannelReaders(
             cursors = cursors,
-            localIdentity = activeBookmark?.identity,
+            localIdentity = effectiveLocalIdentity,
             targetMessageId = message.id,
             targetSeq = message.seq,
         )
@@ -1057,7 +1125,7 @@ data class ChannelSessionUiState(
         return ReadReceiptPolicy.watermarkReadersByMessage(
             messages = messages,
             cursors = cursors,
-            excludingIdentity = activeBookmark?.identity,
+            excludingIdentity = effectiveLocalIdentity,
             presenceParticipants = presenceParticipants,
             channelParticipants = channelMembers,
             historySenderNames = ReadReceiptPolicy.historySenderNames(messages),
@@ -1078,7 +1146,7 @@ data class ChannelSessionUiState(
             cursors = cursors,
             messageId = message.id,
             messageSeq = message.seq,
-            excludingIdentity = activeBookmark?.identity,
+            excludingIdentity = effectiveLocalIdentity,
             presenceParticipants = presenceParticipants,
             channelParticipants = channelMembers,
             historySenderNames = historySenderNamesForChannel(channelId),
@@ -1109,7 +1177,7 @@ data class ChannelSessionUiState(
             directPeerDisplayName = directPeerDisplayName,
             channelParticipants = channelMembers,
             presenceParticipants = presenceParticipants,
-            localIdentity = activeBookmark?.identity,
+            localIdentity = effectiveLocalIdentity,
             historySenderNames = historySenderNamesForChannel(channelId),
             isDirectMessage = isDirectMessage,
         )
@@ -1128,7 +1196,7 @@ data class ChannelSessionUiState(
         targetChannelId: String? = null,
     ): Boolean {
         if (targetChannelId != null && targetChannelId == sourceChannelId) return false
-        val localIdentity = activeBookmark?.identity?.trim()
+        val localIdentity = effectiveLocalIdentity
         val isSelf = !localIdentity.isNullOrEmpty() && participant.id == localIdentity
         if (isSelf || canModerateParticipants) {
             return if (targetChannelId != null) {

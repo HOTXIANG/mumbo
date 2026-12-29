@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
             currentVersionCode = versionCode,
             preferredAbi = preferredAbi,
             updatesCacheDir = app.apkInstallHelper.updatesCacheDir,
+            sessionCredentialStore = app.sessionCredentialStore,
         )
     }
 
@@ -450,6 +451,12 @@ class MainActivity : ComponentActivity() {
                             onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
                             onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
                             onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onOpenAccountAuth = viewModel::openAccountAuthSheet,
+                            onDismissAccountAuth = viewModel::dismissAccountAuthSheet,
+                            onClearAccountAuthError = viewModel::clearAccountAuthError,
+                            onSubmitAccountAuth = viewModel::authenticateSession,
+                            onSignOutAccount = { viewModel.logoutAuthSession(keepConnectedAsGuest = false) },
+                            onFeedbackAction = viewModel::handleFeedbackAction,
                         )
                     }
                 }

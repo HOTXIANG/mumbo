@@ -6,4 +6,18 @@
     <string name="update_unknown_sources_action">Allow Unknown Apps</string>
     <string name="update_install_action">Install Update</string>
     <string name="update_installer_unavailable">No system package installer is available on this device.</string>
+    <string name="auth_sign_in">Sign In</string>
+    <string name="auth_sign_in_or_create">Sign In / Create Account</string>
+    <string name="auth_create_account">Create Account</string>
+    <string name="auth_invite_code">Invite Code</string>
+    <string name="auth_passphrase">Passphrase</string>
+    <string name="auth_redeem_invite">Redeem Invite</string>
+    <string name="auth_sign_out">Sign Out</string>
+    <string name="auth_dm_requires_account">Direct messages require a signed-in account.</string>
+    <string name="auth_sign_in_required">Sign in required</string>
+    <string name="auth_local_disabled_invite">Local accounts are disabled on this server. Redeem an invite code to sign in.</string>
+    <string name="auth_local_disabled_passphrase">Local accounts are disabled on this server. Enter the server passphrase to sign in.</string>
+    <string name="auth_invalid_credentials">Invalid username or password.</string>
+    <string name="auth_username_taken">That username is already taken.</string>
+    <string name="auth_rate_limited">Too many attempts. Please wait and try again.</string>
 </resources>
